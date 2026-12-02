@@ -513,6 +513,17 @@ def test_theorem_1_end_to_end_tiny_inkling2_loop_lora_and_checkpointing():
         assert not torch.equal(q1_snap, pack2.q_msg)
         assert not torch.equal(w1_snap, pack2.w_dm_flat)
 
+        # Verify in-place position_ids mutation invalidates _document_seq_idx and _document_conv_window_mask caches.
+        pos = torch.tensor([[0, 1, 2, 0, 1, 2]])
+        s1 = ink2._document_seq_idx(pos, 1)
+        m1 = ink2._document_conv_window_mask(pos, 4, 1)
+        pos.copy_(torch.tensor([[0, 1, 2, 3, 4, 5]]))
+        s2 = ink2._document_seq_idx(pos, 1)
+        m2 = ink2._document_conv_window_mask(pos, 4, 1)
+        assert not torch.equal(s1, s2)
+        assert not torch.equal(m1, m2)
+        assert (s2 == 0).all()
+
         ink2._simplex_allow_cpu = False
     """)
 

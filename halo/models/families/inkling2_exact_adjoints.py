@@ -30,12 +30,10 @@ def _get_frozen_short_conv_weights(weight: torch.Tensor) -> tuple[torch.Tensor, 
         return cached[1], cached[2]
 
     w_hk = weight.detach().squeeze(1).to(acc_dtype)  # [H, K]
-    k_size = w_hk.shape[1]
-    inv_denom = 1.0 / math.sqrt(k_size + 1)
-    # Upstream lag 0 uses w[:, K-1], lag d uses w[:, K-1-d].
-    w_raw = (w_hk.flip(-1).t() * inv_denom).contiguous()  # [K, H]
+    # Upstream lag 0 uses w[:, K-1], lag d uses w[:, K-1-d]; keep unscaled so forward divides once by sqrt(K+1).
+    w_raw = w_hk.flip(-1).t().contiguous()  # [K, H]
     w_nomask = w_raw.clone()
-    w_nomask[0].add_(inv_denom)
+    w_nomask[0].add_(1.0)
     w_nomask = w_nomask.contiguous()
     register_static_tensor(w_raw)
     register_static_tensor(w_nomask)
@@ -65,7 +63,7 @@ def _frozen_short_conv_fwd_kernel(
     stride_os,
     stride_seq_b,
     stride_cm_b,
-    inv_denom,
+    denom,
     K: tl.constexpr,
     BLOCK_S: tl.constexpr,
     BLOCK_H: tl.constexpr,
@@ -90,7 +88,9 @@ def _frozen_short_conv_fwd_kernel(
 
     acc = tl.zeros((BLOCK_S, BLOCK_H), dtype=acc_ty)
     x_base = x_ptr + b * stride_xb
-    for lag in tl.static_range(K):
+    # Sum oldest-to-newest (lag = K-1..0) matching causal_conv1d_fn tap order, then divide once by sqrt(K+1).
+    for j in tl.static_range(K):
+        lag = K - 1 - j
         s_src = s_offs - lag
         valid = s_mask & (s_src >= 0)
         if HAS_SEQ_IDX and lag > 0:
@@ -106,15 +106,16 @@ def _frozen_short_conv_fwd_kernel(
         ).to(acc_ty)
         w_lag = tl.load(w_ptr + lag * H + h_offs, mask=h_mask, other=0.0).to(acc_ty)
         if HAS_CONV_MASK and lag == 0:
-            w0 = tl.where(m_cur[:, None], w_lag[None, :] + inv_denom, inv_denom)
+            w0 = tl.where(m_cur[:, None], w_lag[None, :] + 1.0, 1.0)
             acc += w0 * x_lag
         else:
             acc += w_lag[None, :] * x_lag
 
+    out_val = acc / denom if ACC_FP64 else tl.div_rn(acc, denom)
     out_base = out_ptr + b * stride_ob
     tl.store(
         out_base + s_offs[:, None] * stride_os + h_offs[None, :],
-        acc.to(out_ptr.dtype.element_ty),
+        out_val.to(out_ptr.dtype.element_ty),
         mask=s_mask[:, None] & h_mask[None, :],
     )
 
@@ -135,7 +136,7 @@ def _frozen_short_conv_bwd_kernel(
     stride_dxs,
     stride_seq_b,
     stride_cm_b,
-    inv_denom,
+    denom,
     K: tl.constexpr,
     BLOCK_S: tl.constexpr,
     BLOCK_H: tl.constexpr,
@@ -175,15 +176,16 @@ def _frozen_short_conv_bwd_kernel(
         ).to(acc_ty)
         w_lag = tl.load(w_ptr + lag * H + h_offs, mask=h_mask, other=0.0).to(acc_ty)
         if HAS_CONV_MASK and lag == 0:
-            w0 = tl.where(m_cur[:, None], w_lag[None, :] + inv_denom, inv_denom)
+            w0 = tl.where(m_cur[:, None], w_lag[None, :] + 1.0, 1.0)
             acc += w0 * dy_lag
         else:
             acc += w_lag[None, :] * dy_lag
 
+    dx_val = acc / denom if ACC_FP64 else tl.div_rn(acc, denom)
     dx_base = dx_ptr + b * stride_dxb
     tl.store(
         dx_base + s_offs[:, None] * stride_dxs + h_offs[None, :],
-        acc.to(dx_ptr.dtype.element_ty),
+        dx_val.to(dx_ptr.dtype.element_ty),
         mask=s_mask[:, None] & h_mask[None, :],
     )
 
@@ -199,7 +201,7 @@ class _ZeroSaveFrozenShortConvFn(torch.autograd.Function):
         seq_idx: torch.Tensor | None,
         conv_mask: torch.Tensor | None,
         k_size: int,
-        inv_denom: float,
+        denom: float,
     ) -> torch.Tensor:
         x_c = x if x.stride(-1) == 1 else x.contiguous()
         b_size, s_len, h_dim = x_c.shape
@@ -230,7 +232,7 @@ class _ZeroSaveFrozenShortConvFn(torch.autograd.Function):
             out.stride(1),
             seq_c.stride(0) if has_seq else 0,
             cm_c.stride(0) if has_cm else 0,
-            inv_denom,
+            denom,
             K=k_size,
             BLOCK_S=block_s,
             BLOCK_H=block_h,
@@ -242,7 +244,7 @@ class _ZeroSaveFrozenShortConvFn(torch.autograd.Function):
         # ZERO bytes of x saved! Only static w_use + optional tiny metadata tensors.
         empty = torch.empty(0, device=x_c.device)
         ctx.save_for_backward(w_use, seq_c if has_seq else empty, cm_c if has_cm else empty)
-        ctx.meta = (b_size, s_len, h_dim, k_size, inv_denom, block_s, block_h, has_seq, has_cm, acc_fp64, x_c.dtype)
+        ctx.meta = (b_size, s_len, h_dim, k_size, denom, block_s, block_h, has_seq, has_cm, acc_fp64, x_c.dtype)
         return out
 
     @staticmethod
@@ -250,7 +252,7 @@ class _ZeroSaveFrozenShortConvFn(torch.autograd.Function):
         if not ctx.needs_input_grad[0]:
             return None, None, None, None, None, None
         w_use, seq_saved, cm_saved = ctx.saved_tensors
-        b_size, s_len, h_dim, k_size, inv_denom, block_s, block_h, has_seq, has_cm, acc_fp64, x_dtype = ctx.meta
+        b_size, s_len, h_dim, k_size, denom, block_s, block_h, has_seq, has_cm, acc_fp64, x_dtype = ctx.meta
         dy = grad_out if grad_out.stride(-1) == 1 else grad_out.contiguous()
         dx = torch.empty((b_size, s_len, h_dim), device=dy.device, dtype=x_dtype)
         seq_c = seq_saved if has_seq else dy
@@ -272,7 +274,7 @@ class _ZeroSaveFrozenShortConvFn(torch.autograd.Function):
             dx.stride(1),
             seq_c.stride(0) if has_seq else 0,
             cm_c.stride(0) if has_cm else 0,
-            inv_denom,
+            denom,
             K=k_size,
             BLOCK_S=block_s,
             BLOCK_H=block_h,
@@ -292,10 +294,10 @@ def apply_frozen_short_conv(
 ) -> torch.Tensor:
     """Apply exact 0-save frozen ``ShortConvolution`` with tap-0 residual absorption."""
     k_size = conv1d_weight.shape[-1]
-    inv_denom = 1.0 / math.sqrt(k_size + 1)
+    denom = math.sqrt(k_size + 1)
     w_nomask, w_raw = _get_frozen_short_conv_weights(conv1d_weight)
     w_use = w_raw if conv_mask is not None else w_nomask
-    return _ZeroSaveFrozenShortConvFn.apply(hidden_states, w_use, seq_idx, conv_mask, k_size, inv_denom)
+    return _ZeroSaveFrozenShortConvFn.apply(hidden_states, w_use, seq_idx, conv_mask, k_size, denom)
 
 
 # ---------------------------------------------------------------------------
@@ -337,16 +339,19 @@ def _output_reused_l2_clip_fwd_kernel(
         y = x * s
     else:
         y = x
-    norm = tl.sqrt(tl.sum(y * y, axis=0))
+    sum_sq = tl.sum(y * y, axis=0)
+    norm = tl.sqrt(sum_sq) if ACC_FP64 else tl.sqrt_rn(sum_sq)
     tl.store(norm_ptr + row, norm)
-    factor = tl.minimum(threshold / (norm + 1e-6), 1.0)
+    raw_ratio = threshold / (norm + 1e-6) if ACC_FP64 else tl.div_rn(threshold, norm + 1e-6)
+    factor = tl.minimum(raw_ratio, 1.0)
     if HAS_LOG_SCALE:
         tok = row // H_HEADS
         b_idx = tok // S_LEN
         s_idx = tok % S_LEN
         pos = tl.load(pos_ptr + b_idx * stride_pos_b + s_idx * stride_pos_s).to(acc_ty)
-        ratio_pos = tl.maximum((pos + 1.0) / log_n_floor, 1.0)
-        lm = 1.0 + log_alpha * tl.log(ratio_pos)
+        pos_div = (pos + 1.0) / log_n_floor if ACC_FP64 else tl.div_rn(pos + 1.0, log_n_floor)
+        ratio_pos = tl.maximum(pos_div, 1.0)
+        lm = tl.where(pos_div > 1.0, 1.0 + log_alpha * tl.log(ratio_pos), 1.0)
         out_val = y * (factor * lm)
     else:
         out_val = y * factor
@@ -390,15 +395,18 @@ def _output_reused_l2_clip_bwd_kernel(
         b_idx = tok // S_LEN
         s_idx = tok % S_LEN
         pos = tl.load(pos_ptr + b_idx * stride_pos_b + s_idx * stride_pos_s).to(acc_ty)
-        lm = 1.0 + log_alpha * tl.log(tl.maximum((pos + 1.0) / log_n_floor, 1.0))
+        pos_div = (pos + 1.0) / log_n_floor if ACC_FP64 else tl.div_rn(pos + 1.0, log_n_floor)
+        lm = tl.where(pos_div > 1.0, 1.0 + log_alpha * tl.log(tl.maximum(pos_div, 1.0)), 1.0)
     else:
         lm = 1.0
 
-    ratio = threshold / (norm + 1e-6)
+    ratio = threshold / (norm + 1e-6) if ACC_FP64 else tl.div_rn(threshold, norm + 1e-6)
     if ratio < 1.0:
         dot_dz = tl.sum(dout * z, axis=0)
         # Exact cancellation of (norm + eps): dy = (ratio * lm) * dout - (<dout, z> / (lm * threshold * norm)) * z.
-        dy = (ratio * lm) * dout - (dot_dz / (lm * threshold * tl.maximum(norm, 1e-12))) * z
+        denom_z = lm * threshold * tl.maximum(norm, 1e-12)
+        coeff_z = dot_dz / denom_z if ACC_FP64 else tl.div_rn(dot_dz, denom_z)
+        dy = (ratio * lm) * dout - coeff_z * z
     else:
         dy = lm * dout
 
@@ -578,7 +586,11 @@ def _output_reused_rms_norm_fwd_kernel(
         offs = tl.arange(0, BLOCK_D)
         mask = offs < D
         x = tl.load(x_row + offs, mask=mask, other=0.0).to(acc_ty)
-        inv_r = tl.rsqrt(tl.sum(x * x, axis=0) / D + eps)
+        sum_sq = tl.sum(x * x, axis=0)
+        if ACC_FP64:
+            inv_r = 1.0 / tl.sqrt(sum_sq / D + eps)
+        else:
+            inv_r = tl.div_rn(1.0, tl.sqrt_rn(tl.div_rn(sum_sq, float(D)) + eps))
         tl.store(inv_r_ptr + row, inv_r)
         tl.store(out_row + offs, (x * inv_r).to(out_ptr.dtype.element_ty), mask=mask)
     else:
@@ -588,7 +600,10 @@ def _output_reused_rms_norm_fwd_kernel(
             mask = offs < D
             x = tl.load(x_row + offs, mask=mask, other=0.0).to(acc_ty)
             sum_sq += tl.sum(x * x, axis=0)
-        inv_r = tl.rsqrt(sum_sq / D + eps)
+        if ACC_FP64:
+            inv_r = 1.0 / tl.sqrt(sum_sq / D + eps)
+        else:
+            inv_r = tl.div_rn(1.0, tl.sqrt_rn(tl.div_rn(sum_sq, float(D)) + eps))
         tl.store(inv_r_ptr + row, inv_r)
         for d0 in range(0, D, BLOCK_D):
             offs = d0 + tl.arange(0, BLOCK_D)
@@ -731,7 +746,7 @@ def _compact_dyn_short_conv_fwd_kernel(
     stride_sw_k,
     stride_seq_b,
     stride_cm_b,
-    inv_denom,
+    denom,
     N_HEADS: tl.constexpr,
     D: tl.constexpr,
     K: tl.constexpr,
@@ -756,13 +771,8 @@ def _compact_dyn_short_conv_fwd_kernel(
         seq_cur = tl.load(seq_ptr + b * stride_seq_b + s_offs, mask=s_mask, other=-1)
 
     x_base = x_ptr + b * stride_xb
-    # Residual branch (always unmasked, matches upstream apply_mask_to_padding_states).
-    acc = tl.load(
-        x_base + s_offs[:, None] * stride_xs + c_offs[None, :],
-        mask=s_mask[:, None] & d_mask[None, :],
-        other=0.0,
-    ).to(acc_ty)
-
+    # Accumulate tap sum first, then add unmasked residual and divide once by sqrt(2K+1) (matches upstream).
+    acc = tl.zeros((BLOCK_S, BLOCK_D), dtype=acc_ty)
     dw_base = dw_ptr + b * stride_dwb + head * stride_dwh
     for lag in tl.static_range(K):
         s_src = s_offs - lag
@@ -782,10 +792,16 @@ def _compact_dyn_short_conv_fwd_kernel(
         dw_lag = tl.load(dw_base + s_offs * stride_dws + lag, mask=s_mask, other=0.0).to(acc_ty)
         acc += (sw_lag[None, :] + dw_lag[:, None]) * x_lag
 
+    res = tl.load(
+        x_base + s_offs[:, None] * stride_xs + c_offs[None, :],
+        mask=s_mask[:, None] & d_mask[None, :],
+        other=0.0,
+    ).to(acc_ty)
+    out_val = (acc + res) / denom if ACC_FP64 else tl.div_rn(acc + res, denom)
     out_base = out_ptr + b * (S * N_HEADS * D)
     tl.store(
         out_base + s_offs[:, None] * (N_HEADS * D) + c_offs[None, :],
-        (acc * inv_denom).to(out_ptr.dtype.element_ty),
+        out_val.to(out_ptr.dtype.element_ty),
         mask=s_mask[:, None] & d_mask[None, :],
     )
 
@@ -812,7 +828,7 @@ def _compact_dyn_short_conv_bwd_kernel(
     stride_sw_k,
     stride_seq_b,
     stride_cm_b,
-    inv_denom,
+    denom,
     N_HEADS: tl.constexpr,
     D: tl.constexpr,
     K: tl.constexpr,
@@ -841,14 +857,12 @@ def _compact_dyn_short_conv_bwd_kernel(
         m_cur = tl.load(cm_ptr + b * stride_cm_b + s_offs, mask=s_mask, other=0) != 0
 
     dy_base = dy_ptr + b * stride_dyb
-    g_cur = (
-        tl.load(
-            dy_base + s_offs[:, None] * stride_dys + c_offs[None, :],
-            mask=s_mask[:, None] & d_mask[None, :],
-            other=0.0,
-        ).to(acc_ty)
-        * inv_denom
-    )
+    dy_cur = tl.load(
+        dy_base + s_offs[:, None] * stride_dys + c_offs[None, :],
+        mask=s_mask[:, None] & d_mask[None, :],
+        other=0.0,
+    ).to(acc_ty)
+    g_cur = dy_cur / denom if ACC_FP64 else tl.div_rn(dy_cur, denom)
 
     if COMPUTE_DX:
         dx_acc = g_cur
@@ -861,14 +875,12 @@ def _compact_dyn_short_conv_bwd_kernel(
                 valid = valid & (seq_src == seq_cur)
             if HAS_CONV_MASK:
                 valid = valid & m_cur
-            g_lag = (
-                tl.load(
-                    dy_base + s_src[:, None] * stride_dys + c_offs[None, :],
-                    mask=valid[:, None] & d_mask[None, :],
-                    other=0.0,
-                ).to(acc_ty)
-                * inv_denom
-            )
+            dy_lag = tl.load(
+                dy_base + s_src[:, None] * stride_dys + c_offs[None, :],
+                mask=valid[:, None] & d_mask[None, :],
+                other=0.0,
+            ).to(acc_ty)
+            g_lag = dy_lag / denom if ACC_FP64 else tl.div_rn(dy_lag, denom)
             sw_lag = tl.load(sw_ptr + lag * stride_sw_k + c_offs, mask=d_mask, other=0.0).to(acc_ty)
             dw_lag = tl.load(dw_base + s_src * stride_dws + lag, mask=valid, other=0.0).to(acc_ty)
             dx_acc += (sw_lag[None, :] + dw_lag[:, None]) * g_lag
@@ -915,7 +927,7 @@ class _CompactDynamicShortConvFn(torch.autograd.Function):
         static_w: torch.Tensor,
         seq_idx: torch.Tensor | None,
         conv_mask: torch.Tensor | None,
-        inv_denom: float,
+        denom: float,
     ) -> torch.Tensor:
         x_c = x if x.stride(-1) == 1 else x.contiguous()
         dw_c = dyn_w.contiguous()
@@ -952,7 +964,7 @@ class _CompactDynamicShortConvFn(torch.autograd.Function):
             sw_c.stride(0),
             seq_c.stride(0) if has_seq else 0,
             cm_c.stride(0) if has_cm else 0,
-            inv_denom,
+            denom,
             N_HEADS=n_heads,
             D=head_dim,
             K=k_size,
@@ -972,7 +984,7 @@ class _CompactDynamicShortConvFn(torch.autograd.Function):
             n_heads,
             head_dim,
             k_size,
-            inv_denom,
+            denom,
             block_s,
             block_d,
             has_seq,
@@ -988,7 +1000,7 @@ class _CompactDynamicShortConvFn(torch.autograd.Function):
         if not (need_dx or need_ddw):
             return None, None, None, None, None, None
         x_c, dw_c, sw_c, seq_saved, cm_saved = ctx.saved_tensors
-        b_size, s_len, h_kv, n_heads, head_dim, k_size, inv_denom, block_s, block_d, has_seq, has_cm, acc_fp64 = (
+        b_size, s_len, h_kv, n_heads, head_dim, k_size, denom, block_s, block_d, has_seq, has_cm, acc_fp64 = (
             ctx.meta
         )
         dy = grad_out if grad_out.stride(-1) == 1 else grad_out.contiguous()
@@ -1021,7 +1033,7 @@ class _CompactDynamicShortConvFn(torch.autograd.Function):
             sw_c.stride(0),
             seq_c.stride(0) if has_seq else 0,
             cm_c.stride(0) if has_cm else 0,
-            inv_denom,
+            denom,
             N_HEADS=n_heads,
             D=head_dim,
             K=k_size,
@@ -1046,5 +1058,5 @@ def apply_compact_dynamic_short_conv(
 ) -> torch.Tensor:
     """Apply exact rank-compact ``DynamicShortConvolution`` (saves only ``x`` and ``dynamic_weights``)."""
     k_size = dynamic_weights.shape[-1]
-    inv_denom = 1.0 / math.sqrt(2 * k_size + 1)
-    return _CompactDynamicShortConvFn.apply(hidden_states, dynamic_weights, static_weight, seq_idx, conv_mask, inv_denom)
+    denom = math.sqrt(2 * k_size + 1)
+    return _CompactDynamicShortConvFn.apply(hidden_states, dynamic_weights, static_weight, seq_idx, conv_mask, denom)

@@ -68,8 +68,8 @@ UPSTREAM_MESSAGE_ATTENTION_RESIDUAL_FORWARD = inkling2_loop_modeling.Inkling2Loo
 # Tensors triggers TorchDynamo graph breaks).
 _crossing_taps_cache: dict[int, tuple[weakref.ref[torch.Tensor], dict[int, tuple[tuple[int, torch.Tensor], ...]]]] = {}
 _restarts_cache: dict[int, tuple[weakref.ref[torch.Tensor], bool]] = {}
-_seq_idx_cache: dict[int, tuple[weakref.ref[torch.Tensor], dict[int, torch.Tensor]]] = {}
-_conv_window_mask_cache: dict[int, tuple[weakref.ref[torch.Tensor], dict[tuple[int, int], torch.Tensor]]] = {}
+_seq_idx_cache: dict[int, tuple[weakref.ref[torch.Tensor], dict[tuple[int, int, int], torch.Tensor]]] = {}
+_conv_window_mask_cache: dict[int, tuple[weakref.ref[torch.Tensor], dict[tuple[int, int, int, int], torch.Tensor]]] = {}
 _model_local = threading.local()
 # Set True only in CPU TRITON_INTERPRET tests so normal CPU tests stay on pure PyTorch.
 _simplex_allow_cpu = False
@@ -1691,8 +1691,11 @@ def _document_seq_idx(position_ids: torch.Tensor, batch_size: int = 1) -> torch.
     if cache is None:
         cache = {}
         _tensor_cache_set(_seq_idx_cache, position_ids, cache)
-    seq_idx = cache.get(batch_size)
+    key = (batch_size, position_ids.data_ptr(), position_ids._version)
+    seq_idx = cache.get(key)
     if seq_idx is None:
+        if len(cache) >= 4:
+            cache.clear()
         pos = position_ids.expand(batch_size, -1)
         seq_len = pos.shape[1]
         if seq_len <= 1:
@@ -1700,7 +1703,7 @@ def _document_seq_idx(position_ids: torch.Tensor, batch_size: int = 1) -> torch.
         else:
             restarts = F.pad((pos[:, 1:] <= pos[:, :-1]).to(torch.int32), (1, 0))
             seq_idx = restarts.cumsum(dim=1, dtype=torch.int32).contiguous()
-        cache[batch_size] = seq_idx
+        cache[key] = seq_idx
     return seq_idx
 
 
@@ -1819,9 +1822,11 @@ def _document_conv_window_mask(position_ids: torch.Tensor, kernel_size: int, bat
     if cache is None:
         cache = {}
         _tensor_cache_set(_conv_window_mask_cache, position_ids, cache)
-    key = (batch_size, kernel_size)
+    key = (batch_size, kernel_size, position_ids.data_ptr(), position_ids._version)
     mask = cache.get(key)
     if mask is None:
+        if len(cache) >= 4:
+            cache.clear()
         seq_idx = _document_seq_idx(position_ids, batch_size)
         context_seq_idx = torch.cat([seq_idx[:, :1].expand(-1, kernel_size - 1), seq_idx], dim=1)
         window_seq_idx = context_seq_idx.unfold(-1, kernel_size, 1).flip(-1)
