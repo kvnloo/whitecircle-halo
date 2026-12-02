@@ -23,6 +23,7 @@ from halo.models.mtp.acceptance import MTP_ACCEPTANCE_GREEDY, MTP_ACCEPTANCE_TV,
 from halo.runtime.ranks import is_global_main_process
 from halo.trainers.construction.ctor_slots import get_ctor_arg, get_ctor_config, resolve_ctor_positions
 from halo.trainers.construction.trainer_rules import reject_cp_packed_collator, reject_multi_document_collator
+from halo.trainers.cuda_graph_runner import build_cuda_graph_runner, supports_cuda_graph_for_trainer
 from halo.trainers.distributed_trainer import DistributedTrainerMixin
 from halo.trainers.metrics.world_metrics import WorldMetrics
 
@@ -129,6 +130,8 @@ class DistributedSFTTrainer(DistributedTrainerMixin, SFTTrainer):
     # False for a subclass whose own loss records none of the loss metrics below: their per-log flush would be a
     # world collective carrying nothing.
     RECORDS_LOSS_METRICS: ClassVar[bool] = True
+    # Direct opt-in: a subclass overriding compute_loss (e.g. self-distillation) must not inherit SFT graph capture.
+    SUPPORTS_CUDA_GRAPH_SFT: ClassVar[bool] = True
 
     def __init__(self, *args, **kwargs):
         _replace_chunked_nll_loss_type(get_ctor_config(args, kwargs, _CTOR_POSITIONS))
@@ -148,6 +151,47 @@ class DistributedSFTTrainer(DistributedTrainerMixin, SFTTrainer):
         self._configure_distributed_modes()
 
         self._loss_metrics = {"train": WorldMetrics(), "eval": WorldMetrics()}
+        self._cuda_graph_runner = None
+        self._cuda_graph_runner_checked = False
+
+    def _ensure_cuda_graph_runner(self):
+        if not self._cuda_graph_runner_checked:
+            self._cuda_graph_runner_checked = True
+            if supports_cuda_graph_for_trainer(self, base_trainer_cls=DistributedSFTTrainer):
+                self._cuda_graph_runner = build_cuda_graph_runner(self)
+        return self._cuda_graph_runner
+
+    def _run_training_step(self, model, inputs, num_items_in_batch=None):
+        runner = self._ensure_cuda_graph_runner()
+        if runner is None:
+            return super()._run_training_step(model, inputs, num_items_in_batch)
+        eager = super()._run_training_step
+        return runner.step(
+            model,
+            inputs,
+            num_items_in_batch=num_items_in_batch,
+            eager_step=lambda: eager(model, inputs, num_items_in_batch),
+        )
+
+    def _forward_sft_loss(self, model, inputs, *, num_items_in_batch=None, record_metrics: bool = False):
+        """Non-CP SFT forward + router aux-loss weighting, shared by eager ``compute_loss`` and CUDA Graph capture."""
+        tree_plan = inputs.get(TREE_ATTENTION_KEY)
+        with expert_load_token_weights(None if tree_plan is None else tree_plan["leaf_count"]):
+            loss, outputs = Trainer.compute_loss(
+                self, model, inputs, return_outputs=True, num_items_in_batch=num_items_in_batch
+            )
+        loss = self._weigh_router_aux_loss(model, loss, outputs, num_items_in_batch)
+        if record_metrics:
+            training = self.model.training
+            _record_loss_metrics(
+                self._loss_metrics["train" if training else "eval"],
+                outputs,
+                inputs,
+                inputs.get("labels"),
+                None,
+                training=training,
+            )
+        return loss, outputs
 
     def compute_loss(self, model, inputs, return_outputs=False, num_items_in_batch=None):
         """Under CP, the wrapper's loss on this rank's chunk. Metrics are recorded for the once-per-log flush, where
@@ -166,12 +210,9 @@ class DistributedSFTTrainer(DistributedTrainerMixin, SFTTrainer):
             loss, outputs = Trainer.compute_loss(self, model, inputs, return_outputs=True)
         else:
             self._add_trl_forward_inputs(inputs, prediction_loss_only)
-            tree_plan = inputs.get(TREE_ATTENTION_KEY)
-            with expert_load_token_weights(None if tree_plan is None else tree_plan["leaf_count"]):
-                loss, outputs = Trainer.compute_loss(
-                    self, model, inputs, return_outputs=True, num_items_in_batch=num_items_in_batch
-                )
-            loss = self._weigh_router_aux_loss(model, loss, outputs, num_items_in_batch)
+            loss, outputs = self._forward_sft_loss(
+                model, inputs, num_items_in_batch=num_items_in_batch, record_metrics=False
+            )
         training = self.model.training
         _record_loss_metrics(
             self._loss_metrics["train" if training else "eval"], outputs, inputs, labels, cp_shard, training=training
