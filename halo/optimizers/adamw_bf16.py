@@ -519,6 +519,9 @@ class AdamWBF16GraphPlan:
         self._one = torch.ones((), dtype=torch.float32, device=device) if fp32_params else None
         self._inf = torch.full((), math.inf, dtype=torch.float32, device=device) if fp32_params else None
         self._last_group_hparams: tuple[tuple[float, float, float, float, float], ...] | None = None
+        self._all_params: tuple[Tensor, ...] = tuple(p for group in optimizer.param_groups for p in group["params"])
+        self._state_dicts: tuple[dict[str, Any], ...] = tuple(optimizer.state[p] for p in self._all_params)
+        self._fused_params_list: list[Tensor] = list(fused_params)
 
     @property
     def num_active_params(self) -> int:
@@ -665,24 +668,25 @@ class AdamWBF16GraphPlan:
             self.opt_step_dev.copy_(eff_step)
 
     def commit_host_step(self, *, record_skip_rollback: bool = True) -> None:
-        """Advance host-side step counters after ``graph.replay()`` and snapshot state for non-finite rollback."""
+        """Advance host-side step counters after ``graph.replay()`` with zero per-step dict allocations."""
         opt = self.optimizer
+        if self._all_params and opt.state.get(self._all_params[0]) is not self._state_dicts[0]:
+            refreshed: list[dict[str, Any]] = []
+            for p in self._all_params:
+                st = opt.state[p]
+                if not st:
+                    st["step"] = 0
+                    st["exp_avg"] = torch.zeros_like(p)
+                    st["exp_avg_sq"] = torch.zeros_like(p)
+                refreshed.append(st)
+            self._state_dicts = tuple(refreshed)
         if record_skip_rollback and self.skip_buf is not None:
-            opt._state_before_step = [
-                (p, dict(opt.state[p]) if p in opt.state else None)
-                for group in opt.param_groups
-                for p in group["params"]
-            ]
-        for group in opt.param_groups:
-            for p in group["params"]:
-                state = opt.state[p]
-                if not state:
-                    state["step"] = 0
-                    state["exp_avg"] = torch.zeros_like(p)
-                    state["exp_avg_sq"] = torch.zeros_like(p)
-                state["step"] += 1
-        if self.fused_params:
-            torch.autograd.graph.increment_version(list(self.fused_params))
+            opt._fast_step_rollback = self._state_dicts
+            opt._state_before_step = None
+        for st in self._state_dicts:
+            st["step"] += 1
+        if self._fused_params_list:
+            torch.autograd.graph.increment_version(self._fused_params_list)
         opt._opt_called = True
 
 

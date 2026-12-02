@@ -3,6 +3,7 @@ metrics, folded across the world once per log."""
 
 import inspect
 import logging
+from collections.abc import Mapping
 from functools import cached_property
 from typing import ClassVar
 
@@ -26,10 +27,12 @@ from halo.trainers.construction.ctor_slots import get_ctor_arg, get_ctor_config,
 from halo.trainers.construction.trainer_rules import reject_cp_packed_collator, reject_multi_document_collator
 from halo.trainers.cuda_graph_runner import (
     build_cuda_graph_runner,
+    cuda_graph_sft_enabled,
     is_coat_actcomp_active,
     supports_cuda_graph_for_trainer,
 )
 from halo.trainers.distributed_trainer import DistributedTrainerMixin
+from halo.trainers.loop.dataloaders import _instance_override
 from halo.trainers.metrics.world_metrics import WorldMetrics
 
 logger = logging.getLogger(__name__)
@@ -169,6 +172,36 @@ class DistributedSFTTrainer(DistributedTrainerMixin, SFTTrainer):
         self._cuda_graph_runner = None
         self._cuda_graph_runner_checked = False
 
+    def _uses_pinned_host_train_batches(self) -> bool:
+        """Keep single-GPU CUDA-Graph SFT batches as pinned CPU tensors so token/mask/attention-FLOPs checks run on
+        host with zero CUDA syncs and graph replay performs one async pinned H2D DMA straight into static buffers."""
+        return (
+            torch.cuda.is_available()
+            and cuda_graph_sft_enabled()
+            and self.parallelism_config.world_size == 1
+            and getattr(self.args, "n_gpu", 1) <= 1
+            and not self._needs_custom_dataloader()
+            and supports_cuda_graph_for_trainer(self, base_trainer_cls=DistributedSFTTrainer)
+        )
+
+    def get_train_dataloader(self):
+        if self._uses_pinned_host_train_batches():
+            with _instance_override(self.accelerator, "device_placement", False):
+                return super().get_train_dataloader()
+        return super().get_train_dataloader()
+
+    def _get_num_items_in_batch(self, batch_samples, device):
+        if (
+            self._uses_pinned_host_train_batches()
+            and batch_samples
+            and isinstance(batch_samples[0], Mapping)
+            and isinstance(batch_samples[0].get("labels"), torch.Tensor)
+            and not batch_samples[0]["labels"].is_cuda
+            and self.get_tp_size() * self.get_cp_size() * self.get_sp_size() == 1
+        ):
+            return super()._get_num_items_in_batch(batch_samples, torch.device("cpu"))
+        return super()._get_num_items_in_batch(batch_samples, device)
+
     def _ensure_cuda_graph_runner(self):
         if not self._cuda_graph_runner_checked:
             self._cuda_graph_runner_checked = True
@@ -182,8 +215,16 @@ class DistributedSFTTrainer(DistributedTrainerMixin, SFTTrainer):
         eager = super()._run_training_step
 
         def _eager_step():
+            step_num_items = (
+                num_items_in_batch.to(self.args.device, non_blocking=True)
+                if isinstance(num_items_in_batch, torch.Tensor)
+                and not num_items_in_batch.is_cuda
+                and getattr(self.args, "device", None) is not None
+                and self.args.device.type == "cuda"
+                else num_items_in_batch
+            )
             with coat_actcomp_context(model, enabled=coat_active):
-                return eager(model, inputs, num_items_in_batch)
+                return eager(model, inputs, step_num_items)
 
         if runner is None:
             return _eager_step()

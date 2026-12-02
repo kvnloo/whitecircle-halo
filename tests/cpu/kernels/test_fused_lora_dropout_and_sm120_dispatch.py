@@ -461,6 +461,38 @@ def test_nvfp4_amax_scratch_is_stream_keyed_and_skips_caching_during_capture(mon
     assert (0, 303) not in scratch_cache
 
 
+def test_supports_fused_lora_triton_accepts_fp32_and_zero_dropout_stays_on_cublas(monkeypatch):
+    """Philox elementwise + cuBLAS LoRA supports fp32/fp16/bf16 on CUDA (eliminating fp32 fallback syncs),
+    while zero-dropout calls bypass Philox kernels and run pure stacked cuBLAS directly."""
+
+    class _FakeCudaTensor:
+        def __init__(self, shape, dtype):
+            self.shape = shape
+            self.dtype = dtype
+            self.is_cuda = True
+
+    monkeypatch.setattr(lora_triton, "_HAS_TRITON", True)
+    x = _FakeCudaTensor((1024, 2560), torch.bfloat16)
+    wa = (_FakeCudaTensor((64, 2560), torch.float32),)
+    wb = (_FakeCudaTensor((2560, 64), torch.float32),)
+
+    for lora_dt in (torch.bfloat16, torch.float16, torch.float32):
+        assert lora_triton.supports_fused_lora_triton(x, wa, wb, lora_dtype=lora_dt, base_dtype=torch.bfloat16) is True
+
+    # Zero-dropout forward/backward must NOT enter fused_dropout_lora_a_fwd.
+    def _forbid_philox(*_a, **_kw):
+        raise AssertionError("dropout_p=0.0 must stay on direct stacked cuBLAS without Philox dropout kernels")
+
+    monkeypatch.setattr(fused_lora, "fused_dropout_lora_a_fwd", _forbid_philox)
+    x_cpu = torch.randn((8, 16), requires_grad=True)
+    w_base = torch.randn((24, 16))
+    wa_cpu = torch.randn((4, 16), requires_grad=True)
+    wb_cpu = torch.randn((24, 4), requires_grad=True)
+    y = fused_lora_linear(x_cpu, w_base, None, wa_cpu, wb_cpu, None, 2.0, dropout_p=0.0)
+    y.sum().backward()
+    assert x_cpu.grad is not None and wa_cpu.grad is not None and wb_cpu.grad is not None
+
+
 # ---------------------------------------------------------------------------
 # Qwen3 SDPA preserves PyTorch default FA2-first backend priority
 # ---------------------------------------------------------------------------

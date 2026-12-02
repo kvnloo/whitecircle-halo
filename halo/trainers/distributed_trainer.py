@@ -658,15 +658,21 @@ class DistributedTrainerMixin(
         # in-flight step's _state_before_step snapshot stays intact.
         if fullstep_inflight:
             if skipped:
-                for group in opt.param_groups:
-                    for p in group["params"]:
-                        if p in opt.state and opt.state[p].get("step", 0) > 0:
-                            opt.state[p]["step"] -= 1
-                before = getattr(opt, "_state_before_step", None)
-                if before is not None:
-                    for _, snap in before:
-                        if snap is not None and snap.get("step", 0) > 0:
-                            snap["step"] -= 1
+                fast_rb = getattr(opt, "_fast_step_rollback", None)
+                if fast_rb is not None:
+                    for st in fast_rb:
+                        if st.get("step", 0) > 0:
+                            st["step"] -= 1
+                else:
+                    for group in opt.param_groups:
+                        for p in group["params"]:
+                            if p in opt.state and opt.state[p].get("step", 0) > 0:
+                                opt.state[p]["step"] -= 1
+                    before = getattr(opt, "_state_before_step", None)
+                    if before is not None:
+                        for _, snap in before:
+                            if snap is not None and snap.get("step", 0) > 0:
+                                snap["step"] -= 1
         else:
             opt.settle_step(skipped=skipped)
         if grad_norm is not None:
@@ -886,6 +892,12 @@ class DistributedTrainerMixin(
                 return
 
         if should_log_now or control.should_evaluate or control.should_save or control.should_training_stop:
+            if control.should_evaluate or control.should_save or control.should_training_stop:
+                runner = getattr(self, "_cuda_graph_runner", None)
+                if runner is not None:
+                    runner.flush_deferred_zero_grad()
+                    if control.should_evaluate:
+                        runner.invalidate_train_mode()
             self._flush_deferred_logs(all_pending=True)
             self._drain_fullstep_window_into_loss_metrics()
 
@@ -899,6 +911,31 @@ class DistributedTrainerMixin(
             start_time,
             learning_rate=learning_rate,
         )
+
+    def _run_epoch(self, model, epoch, train_dataloader, *args, **kwargs):
+        """Defer ``model.zero_grad()`` after full-step CUDA mega-graph replays (which zero static grad buffers
+        on-device at replay start), restoring the original method and flushing any deferred bindings on exit."""
+        orig_zero_grad = model.zero_grad
+        had_instance_attr = "zero_grad" in model.__dict__
+
+        def _deferred_fullstep_zero_grad(set_to_none: bool = True):
+            if getattr(self, "_fullstep_result", None) is not None:
+                runner = getattr(self, "_cuda_graph_runner", None)
+                if runner is not None and runner.mark_fullstep_grads_deferred():
+                    return None
+            return orig_zero_grad(set_to_none=set_to_none)
+
+        model.zero_grad = _deferred_fullstep_zero_grad
+        try:
+            return super()._run_epoch(model, epoch, train_dataloader, *args, **kwargs)
+        finally:
+            if had_instance_attr:
+                model.zero_grad = orig_zero_grad
+            else:
+                model.__dict__.pop("zero_grad", None)
+            runner = getattr(self, "_cuda_graph_runner", None)
+            if runner is not None:
+                runner.flush_deferred_zero_grad()
 
     def _finalize_training(self, *args, **kwargs):
         self._flush_deferred_logs(all_pending=True)
@@ -925,8 +962,6 @@ class DistributedTrainerMixin(
             free_retired_ep_buffers()
             return loss
         self._warn_once_on_thin_memory_margin()
-        # Flush any already-completed deferred log with zero blocking before launching the next step.
-        self._flush_deferred_logs(ready_only=True)
         # HF sets sync_gradients before every training_step, so this is the window's last microbatch.
         self._set_window_end(self.accelerator.sync_gradients)
         try:
@@ -943,9 +978,10 @@ class DistributedTrainerMixin(
         fullstep: FullStepResult | None = getattr(self, "_fullstep_result", None)
         if fullstep is not None:
             self._accumulate_fullstep_window_metrics(fullstep)
-            # While the GPU executes this step's mega-graph, flush the previous step's deferred scalar log.
+            # While the GPU executes this step's mega-graph asynchronously, flush the previous step's deferred log.
             self._flush_deferred_logs(if_full=True)
             return loss
+        self._flush_deferred_logs(ready_only=True)
         self._drain_fullstep_window_into_loss_metrics()
         self._finish_fsdp2_backward(model)
         if self.accelerator.sync_gradients:
@@ -970,6 +1006,10 @@ class DistributedTrainerMixin(
 
     def prediction_step(self, model, inputs, prediction_loss_only=True, ignore_keys=None):
         """Under PP the eval step must run through the schedule (no rank holds the whole model)."""
+        runner = getattr(self, "_cuda_graph_runner", None)
+        if runner is not None:
+            runner.flush_deferred_zero_grad()
+            runner.invalidate_train_mode()
         if self._pp_runner is not None:
             return self._pp_prediction_step(inputs, prediction_loss_only)
         return super().prediction_step(model, inputs, prediction_loss_only, ignore_keys=ignore_keys)

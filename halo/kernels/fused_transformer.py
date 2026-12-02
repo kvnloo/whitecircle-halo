@@ -1435,8 +1435,11 @@ def _down_proj_forward_and_meta(
         return out, None, None, False, base_dtype, base_dtype
 
     lora_dtype = autocast_dtype if autocast_enabled else lora_a_weight.dtype
-    use_fused_triton = dropout_p > 0.0 or supports_fused_lora_triton(
-        act_base, (lora_a_weight,), (lora_b_weight,), lora_dtype=lora_dtype, base_dtype=base_dtype
+    use_fused_triton = dropout_p > 0.0 and (
+        not act_base.is_cuda
+        or supports_fused_lora_triton(
+            act_base, (lora_a_weight,), (lora_b_weight,), lora_dtype=lora_dtype, base_dtype=base_dtype
+        )
     )
     if use_fused_triton:
         seed_src, advance_counter = resolve_lora_dropout_seed(act.device, use_dropout=dropout_p > 0.0)

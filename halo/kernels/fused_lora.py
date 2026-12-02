@@ -107,8 +107,11 @@ class _FusedLoraLinearFunction(torch.autograd.Function):
         )
 
         base_is_frozen = not base_weight.requires_grad and (base_bias is None or not base_bias.requires_grad)
-        use_fused_triton = dropout_p > 0.0 or supports_fused_lora_triton(
-            x_base, (lora_a_weight,), (lora_b_weight,), lora_dtype=lora_dtype, base_dtype=base_dtype
+        use_fused_triton = dropout_p > 0.0 and (
+            not x_base.is_cuda
+            or supports_fused_lora_triton(
+                x_base, (lora_a_weight,), (lora_b_weight,), lora_dtype=lora_dtype, base_dtype=base_dtype
+            )
         )
 
         seed_snap: torch.Tensor | None = None
@@ -702,8 +705,11 @@ class _FusedGroupedLoraLinearFunction(torch.autograd.Function):
         )
 
         any_dropout = any(p > 0.0 for p in dropout_ps)
-        use_fused_triton = any_dropout or supports_fused_lora_triton(
-            x_base, lora_a_weights, lora_b_weights, lora_dtype=lora_dtype, base_dtype=base_dtype
+        use_fused_triton = any_dropout and (
+            not x_base.is_cuda
+            or supports_fused_lora_triton(
+                x_base, lora_a_weights, lora_b_weights, lora_dtype=lora_dtype, base_dtype=base_dtype
+            )
         )
 
         seed_snap: torch.Tensor | None = None

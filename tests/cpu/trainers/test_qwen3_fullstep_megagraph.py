@@ -643,12 +643,14 @@ def test_inflight_skipped_step_verdict_rollback_preserves_next_step_snapshot():
     # Step 2 calls _get_grad_norm, which settles step 1's inf verdict while step 2 is in-flight!
     trainer._get_grad_norm(model)
     assert trainer._nonfinite_steps_skipped == 1
-    # Host step counter must now be 1 (only step 2 applied!), and step 2's snapshot must hold step=0.
+    # Host step counter must now be 1 (only step 2 applied!), and step 2's rollback handle remains intact.
     for p in active:
         assert opt.state[p]["step"] == 1
-    assert opt._state_before_step is not None
-    for _, snap in opt._state_before_step:
-        assert snap["step"] == 0
+    assert opt._fast_step_rollback is not None
+    # Verify step 2's rollback handle still rolls back to 0 if step 2 were also skipped.
+    opt.settle_step(skipped=True)
+    for p in active:
+        assert opt.state[p]["step"] == 0
 
     # Drain mid-window metrics into _loss_metrics cleanly on eager fallback.
     trainer._accumulate_fullstep_window_metrics(trainer._fullstep_result)
@@ -1026,6 +1028,115 @@ def test_adamw_bf16_graph_plan_skips_redundant_copy_when_lr_constant(monkeypatch
     # Subsequent calls at the new constant LR skip again.
     plan.prepare_next_step()
     assert copy_calls["count"] == 1
+
+
+def test_cuda_graph_runner_caches_checkpoint_modules_skips_redundant_train_and_defers_zero_grad(monkeypatch):
+    """Steady-state full-step mega-graph replay avoids walking the full module tree for checkpoint signatures,
+    skips redundant ``model.train()``, and defers ``model.zero_grad()`` until eager/eval/reset."""
+    torch.manual_seed(77)
+    model = _TinyQwen3LoRALM()
+    opt = _make_adamw_bf16(model, lr=1e-2, weight_decay=0.0)
+    trainable = [p for p in model.parameters() if p.requires_grad]
+    grad_buffers = [torch.zeros_like(p) for p in trainable]
+    for p, b in zip(trainable, grad_buffers, strict=True):
+        p.grad = b
+    plan = opt.build_cuda_graph_plan(grad_scale_buf=torch.ones(()), skip_buf=torch.zeros((), dtype=torch.bool))
+    assert plan is not None
+
+    trainer = SimpleNamespace(
+        model=model,
+        optimizer=opt,
+        args=SimpleNamespace(gradient_accumulation_steps=1, max_grad_norm=1.0, use_liger_kernel=False),
+        current_gradient_accumulation_steps=1,
+        accelerator=SimpleNamespace(sync_gradients=True),
+        model_accepts_loss_kwargs=False,
+        compute_loss_func=None,
+        RECORDS_LOSS_METRICS=False,
+        callback_handler=SimpleNamespace(callbacks=[]),
+    )
+    runner = CudaGraphSftRunner(trainer, warmup_steps=0, max_cached_shapes=2)
+    batch = {"input_ids": torch.randint(0, 32, (1, 8)), "labels": torch.randint(0, 32, (1, 8))}
+    key = runner.step.__globals__["resolve_batch_graph_key"](batch, num_items_in_batch=None, loss_is_scaled_for_ga=False)[
+        0
+    ]
+
+    entry = _CapturedGraph(
+        key=key,
+        pool=None,
+        fwd_graph=None,
+        bwd_graph=None,
+        static_inputs={"input_ids": batch["input_ids"].clone(), "labels": batch["labels"].clone()},
+        static_num_items=None,
+        static_loss_scale=torch.ones(()),
+        static_ga_divisor=torch.ones(()),
+        cached_ga_steps=1,
+        checkpoint_signature=_checkpointing_signature(model),
+        static_loss=torch.tensor(1.0),
+        static_metrics=_StaticLossMetrics(),
+        grad_params=list(trainable),
+        grad_buffers=grad_buffers,
+        coat_actcomp_active=False,
+        mega_graph=_DummyGraph(lambda: None),
+        opt_plan=plan,
+        static_grad_norm=torch.tensor(0.5),
+        static_skip=torch.tensor(False),
+        static_grad_scale=torch.ones(()),
+        max_grad_norm=1.0,
+    )
+    runner._graphs[key] = entry
+
+    train_calls = {"count": 0}
+    orig_train = model.train
+    modules_calls = {"count": 0}
+    orig_modules = model.modules
+
+    def _spy_train(mode=True):
+        if mode:
+            train_calls["count"] += 1
+        return orig_train(mode)
+
+    def _spy_modules():
+        modules_calls["count"] += 1
+        return orig_modules()
+
+    monkeypatch.setattr(model, "train", _spy_train)
+    monkeypatch.setattr(model, "modules", _spy_modules)
+
+    for _ in range(4):
+        runner.step(model, batch, num_items_in_batch=None, eager_step=lambda: torch.tensor(0.0))
+        assert runner.mark_fullstep_grads_deferred() is True
+        # Deferred zero_grad keeps static grad buffers bound across consecutive steady-state replays.
+        assert all(p.grad is b for p, b in zip(trainable, grad_buffers, strict=True))
+
+    # Full module tree walked once (cached thereafter) and model.train() called once across 4 steady-state steps.
+    assert modules_calls["count"] == 1
+    assert train_calls["count"] == 1
+    assert runner.fullstep_replay_steps == 4
+    # commit_host_step used zero-allocation fast rollback handle (never built 504-dict _state_before_step).
+    assert opt._state_before_step is None
+    assert opt._fast_step_rollback is not None
+
+    # Flushing deferred zero_grad (e.g. before eval/eager/reset) immediately clears every param.grad to None.
+    runner.flush_deferred_zero_grad()
+    assert all(p.grad is None for p in trainable)
+
+    # After eval (model.training=False), next replay restores train mode cleanly.
+    model.eval()
+    runner.step(model, batch, num_items_in_batch=None, eager_step=lambda: torch.tensor(0.0))
+    assert model.training is True
+    assert train_calls["count"] == 2
+
+
+def test_world_sums_single_rank_cpu_avoids_collective_device(monkeypatch):
+    """Single-rank ``world_sums`` over CPU tensors or Python scalars must never touch CUDA."""
+    import halo.trainers.metrics.world_metrics as wm_mod  # noqa: PLC0415
+
+    monkeypatch.setattr(wm_mod, "is_multi_rank_run", lambda: False)
+    monkeypatch.setattr(wm_mod, "collective_device", lambda: (_ for _ in ()).throw(AssertionError("touched CUDA")))
+
+    out = wm_mod.world_sums([torch.tensor(1024, dtype=torch.int64), 0.125])
+    assert out == [1024.0, 0.125]
+    assert wm_mod.world_sums([0, 0.0]) == [0.0, 0.0]
 
 
 if __name__ == "__main__":

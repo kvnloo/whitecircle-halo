@@ -166,6 +166,8 @@ class _PendingDeferredLog:
     pinned_scalars: torch.Tensor
     copied_event: torch.cuda.Event | None
     settle_verdict: tuple[int, Any] | None
+    input_tokens_cpu: torch.Tensor | int | None = None
+    output_tokens_cpu: torch.Tensor | int | None = None
 
 
 def _to_f64_scalar(
@@ -194,6 +196,8 @@ class DeferredScalarLogger:
         self._max_depth = max(1, max_depth)
         self._queue: deque[_PendingDeferredLog] = deque()
         self._free_pinned: list[torch.Tensor] = []
+        self._free_events: list[torch.cuda.Event] = []
+        self._zero_f64: dict[int, torch.Tensor] = {}
 
     @property
     def pending_count(self) -> int:
@@ -237,20 +241,45 @@ class DeferredScalarLogger:
         has_grad_norm = grad_norm is not None
         has_token_acc = token_acc_num is not None and token_acc_den is not None
 
-        zero = torch.zeros((), device=device, dtype=torch.float64)
+        if use_cuda:
+            dev_idx = device.index if device.index is not None else torch.cuda.current_device()
+            zero = self._zero_f64.get(dev_idx)
+            if zero is None:
+                zero = torch.zeros((), device=device, dtype=torch.float64)
+                self._zero_f64[dev_idx] = zero
+        else:
+            zero = torch.zeros((), device=device, dtype=torch.float64)
+
+        input_tokens_cpu: torch.Tensor | int | None = None
+        if not (isinstance(input_tokens_delta, torch.Tensor) and input_tokens_delta.is_cuda):
+            input_tokens_cpu = (
+                input_tokens_delta.detach().clone()
+                if isinstance(input_tokens_delta, torch.Tensor)
+                else int(input_tokens_delta)
+            )
+        output_tokens_cpu: torch.Tensor | int | None = None
+        if not (isinstance(output_tokens_delta, torch.Tensor) and output_tokens_delta.is_cuda):
+            output_tokens_cpu = (
+                output_tokens_delta.detach().clone()
+                if isinstance(output_tokens_delta, torch.Tensor)
+                else int(output_tokens_delta)
+            )
+
         loss_t = _to_f64_scalar(tr_loss, device=device, zero=zero)
         gn_t = _to_f64_scalar(grad_norm, device=device, zero=zero, present=has_grad_norm)
         acc_n_t = _to_f64_scalar(token_acc_num, device=device, zero=zero, present=has_token_acc)
         acc_d_t = _to_f64_scalar(token_acc_den, device=device, zero=zero, present=has_token_acc)
-        in_tok_t = _to_f64_scalar(input_tokens_delta, device=device, zero=zero)
-        out_tok_t = _to_f64_scalar(output_tokens_delta, device=device, zero=zero)
+        in_tok_t = zero if input_tokens_cpu is not None else _to_f64_scalar(input_tokens_delta, device=device, zero=zero)
+        out_tok_t = (
+            zero if output_tokens_cpu is not None else _to_f64_scalar(output_tokens_delta, device=device, zero=zero)
+        )
         packed = torch.stack((loss_t, gn_t, acc_n_t, acc_d_t, in_tok_t, out_tok_t))
         pinned = self._acquire_pinned(use_cuda)
         pinned.copy_(packed, non_blocking=use_cuda)
 
         copied_event: torch.cuda.Event | None = None
         if use_cuda:
-            copied_event = torch.cuda.Event()
+            copied_event = self._free_events.pop() if self._free_events else torch.cuda.Event()
             copied_event.record(torch.cuda.current_stream(device))
 
         tr_loss.zero_()
@@ -269,6 +298,8 @@ class DeferredScalarLogger:
                 pinned_scalars=pinned,
                 copied_event=copied_event,
                 settle_verdict=settle_verdict,
+                input_tokens_cpu=input_tokens_cpu,
+                output_tokens_cpu=output_tokens_cpu,
             )
         )
 
@@ -311,6 +342,8 @@ class DeferredScalarLogger:
     def _emit_entry(self, entry: _PendingDeferredLog, emit_fn: Callable[[dict[str, Any]], None]) -> None:
         if entry.copied_event is not None:
             entry.copied_event.synchronize()
+            if len(self._free_events) < _PINNED_LOG_SLOTS:
+                self._free_events.append(entry.copied_event)
         vals = entry.pinned_scalars.tolist()
         self._release_pinned(entry.pinned_scalars)
 
@@ -327,8 +360,16 @@ class DeferredScalarLogger:
             if entry.has_token_acc
             else None,
             "attended_tokens": entry.attended_tokens,
-            "input_tokens_delta": round(float(input_tokens_delta)),
-            "output_tokens_delta": round(float(output_tokens_delta)),
+            "input_tokens_delta": (
+                int(entry.input_tokens_cpu)
+                if entry.input_tokens_cpu is not None
+                else round(float(input_tokens_delta))
+            ),
+            "output_tokens_delta": (
+                int(entry.output_tokens_cpu)
+                if entry.output_tokens_cpu is not None
+                else round(float(output_tokens_delta))
+            ),
             "flos_delta": entry.flos_delta,
             "settle_verdict": entry.settle_verdict,
         }
@@ -1007,6 +1048,10 @@ class CudaGraphSftRunner:
         self._static_grads: dict[int, torch.Tensor] = {}
         self._pinned_staging: dict[tuple[str, int], torch.Tensor] = {}
         self._accepts_pos_ids: dict[int, bool] = {}
+        self._checkpoint_modules: dict[int, tuple[nn.Module, ...]] = {}
+        self._trained_model_id: int | None = None
+        self._deferred_zero_grad_params: list[nn.Parameter] | None = None
+        self._last_fullstep_entry: _CapturedGraph | None = None
 
         self.replay_steps: int = 0
         self.fullstep_replay_steps: int = 0
@@ -1019,13 +1064,53 @@ class CudaGraphSftRunner:
     def cached_shapes(self) -> tuple[GraphShapeKey, ...]:
         return tuple(self._graphs.keys())
 
+    def mark_fullstep_grads_deferred(self) -> bool:
+        """Defer ``model.zero_grad()`` after a full-step mega-graph replay; cleared lazily before any non-replay path."""
+        entry = self._last_fullstep_entry
+        if entry is None:
+            return False
+        self._deferred_zero_grad_params = entry.grad_params
+        return True
+
+    def flush_deferred_zero_grad(self) -> None:
+        """Clear deferred full-step static gradient bindings before eager, capture, eval, save, or shutdown."""
+        params, self._deferred_zero_grad_params = self._deferred_zero_grad_params, None
+        self._last_fullstep_entry = None
+        if params is not None:
+            for param in params:
+                param.grad = None
+
+    def invalidate_train_mode(self) -> None:
+        """Force the next replay to call ``model.train()`` (e.g. after evaluation or checkpointing)."""
+        self._trained_model_id = None
+
+    def _fast_checkpointing_signature(self, model: nn.Module) -> tuple[tuple[bool, Callable | None], ...]:
+        """Compute :func:`_checkpointing_signature` over cached checkpoint-capable modules instead of walking the full
+        module tree every step."""
+        model_id = id(model)
+        modules = self._checkpoint_modules.get(model_id)
+        if modules is None:
+            modules = tuple(
+                module
+                for module in model.modules()
+                if hasattr(module, "gradient_checkpointing") or hasattr(module, "_gradient_checkpointing_func")
+            )
+            self._checkpoint_modules[model_id] = modules
+        return tuple(
+            (bool(getattr(module, "gradient_checkpointing", False)), getattr(module, "_gradient_checkpointing_func", None))
+            for module in modules
+        )
+
     def reset(self) -> None:
         """Release all captured CUDA graphs and persistent static gradient buffers."""
+        self.flush_deferred_zero_grad()
         self._graphs.clear()
         self._shape_counts.clear()
         self._failed_keys.clear()
         self._static_grads.clear()
         self._pinned_staging.clear()
+        self._checkpoint_modules.clear()
+        self._trained_model_id = None
         self.last_fullstep_result = None
 
     def _can_use_fullstep(self) -> bool:
@@ -1062,10 +1147,11 @@ class CudaGraphSftRunner:
             loss_is_scaled_for_ga=loss_is_scaled_for_ga,
         )
         if key is None or key in self._failed_keys:
+            self.flush_deferred_zero_grad()
             self.eager_steps += 1
             return eager_step()
 
-        checkpoint_signature = _checkpointing_signature(model)
+        checkpoint_signature = self._fast_checkpointing_signature(model)
         coat_active = is_coat_actcomp_active(self._trainer)
         entry = self._graphs.get(key)
         if entry is not None and (
@@ -1073,11 +1159,13 @@ class CudaGraphSftRunner:
             or entry.coat_actcomp_active != coat_active
             or (entry.mega_graph is not None and not self._can_use_fullstep())
         ):
+            self.flush_deferred_zero_grad()
             del self._graphs[key]
             entry = None
         if entry is not None:
             return self._replay(entry, model, inputs, num_items_in_batch=num_items_in_batch)
 
+        self.flush_deferred_zero_grad()
         if len(self._graphs) >= self._max_cached_shapes:
             self.eager_steps += 1
             return eager_step()
@@ -1533,7 +1621,10 @@ class CudaGraphSftRunner:
         num_items_in_batch: torch.Tensor | int | float | None,
     ) -> torch.Tensor:
         trainer = self._trainer
-        model.train()
+        model_id = id(model)
+        if not model.training or self._trained_model_id != model_id:
+            model.train()
+            self._trained_model_id = model_id
         if hasattr(trainer.optimizer, "train") and callable(trainer.optimizer.train):
             trainer.optimizer.train()
 
@@ -1552,12 +1643,18 @@ class CudaGraphSftRunner:
             entry.cached_ga_steps = ga_steps
 
         if entry.mega_graph is not None and entry.opt_plan is not None:
-            for param, buf in zip(entry.grad_params, entry.grad_buffers, strict=True):
-                if param.grad is not buf:
-                    param.grad = buf
+            if self._deferred_zero_grad_params is entry.grad_params:
+                self._deferred_zero_grad_params = None
+            else:
+                if self._deferred_zero_grad_params is not None:
+                    self.flush_deferred_zero_grad()
+                for param, buf in zip(entry.grad_params, entry.grad_buffers, strict=True):
+                    if param.grad is not buf:
+                        param.grad = buf
             entry.opt_plan.prepare_next_step()
             entry.mega_graph.replay()
             entry.opt_plan.commit_host_step(record_skip_rollback=True)
+            self._last_fullstep_entry = entry
             self.fullstep_replay_steps += 1
             self.replay_steps += 1
             self.last_fullstep_result = FullStepResult(
@@ -1572,6 +1669,7 @@ class CudaGraphSftRunner:
             )
             return entry.static_loss.detach()
 
+        self.flush_deferred_zero_grad()
         _prepare_grad_buffers_for_replay(entry.grad_params, entry.grad_buffers)
         entry.fwd_graph.replay()
         entry.bwd_graph.replay()

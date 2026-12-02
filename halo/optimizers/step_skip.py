@@ -18,6 +18,8 @@ class DeviceStepSkipMixin:
     _armed_skip: Tensor | None = None
     # Shallow copies, None where a parameter had no entry.
     _state_before_step: list[tuple[Tensor, dict | None]] | None = None
+    # Zero-allocation rollback handle for static CUDA Graph plans whose state dicts only bump ``step += 1``.
+    _fast_step_rollback: tuple[dict, ...] | None = None
 
     def skip_next_step_if(self, flag: Tensor) -> None:
         """``flag`` is a 0-dim bool on the parameters' device."""
@@ -26,8 +28,14 @@ class DeviceStepSkipMixin:
     def settle_step(self, skipped: bool) -> None:
         """Where ``skipped``, return every step count and state entry to its value before the step. Either way drop the
         recorded state, which would keep tensors a later ``load_state_dict`` replaces alive until the next step."""
+        fast_rollback, self._fast_step_rollback = self._fast_step_rollback, None
         before_step, self._state_before_step = self._state_before_step, None
         if not skipped:
+            return
+        if fast_rollback is not None:
+            for st in fast_rollback:
+                if st.get("step", 0) > 0:
+                    st["step"] -= 1
             return
         if before_step is None:
             raise RuntimeError(
@@ -43,6 +51,7 @@ class DeviceStepSkipMixin:
     def _take_step_skip(self, param_groups: list[dict]) -> Tensor | None:
         """A flagged step first records the state of ``param_groups``' parameters for :meth:`settle_step`."""
         flag, self._armed_skip = self._armed_skip, None
+        self._fast_step_rollback = None
         self._state_before_step = (
             None
             if flag is None
