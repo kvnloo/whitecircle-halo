@@ -1,25 +1,38 @@
-"""The gradient-checkpointing plan: which text decoder layers a run checkpoints, chosen from one fully checkpointed
-step. Policies replay the same forward, so losses and gradients match full checkpointing on deterministic kernels."""
+"""The gradient-checkpointing plan: which text decoder layers or looped-layer invocations a run checkpoints, chosen
+from one fully checkpointed step. Policies replay the same forward, so losses and gradients match full checkpointing
+on deterministic kernels."""
 
 from __future__ import annotations
 
+import functools
+from collections.abc import Callable, Sequence
 from dataclasses import dataclass, field
 from typing import Any
 
 import torch
 from transformers.modeling_layers import GradientCheckpointingLayer
 
+from halo.models.gradient_checkpointing import in_backward_pass
+from halo.models.introspection.loops import layer_passes as config_layer_passes
 from halo.models.introspection.module_tree import backbone_with_layers, decoder_layers
 from halo.models.introspection.unwrapping import base_transformers_model
 
 RUN_PLAN_VERSION = 1
 CHECKPOINTING_OFF = 0
 # Device share a prediction may fill. Dropless EP routing moves the hot rank's receive count from step to
-# step, so an EP group plans with more headroom than its measured step showed.
+# step, so an EP group plans with more headroom than its measured step showed. Unpacked runs carry an extra
+# headroom margin because variable padding and allocator fragmentation fluctuate more across steps.
 DENSE_BUDGET_FRACTION = 0.85
 EP_BUDGET_FRACTION = 0.75
+UNPACKED_DENSE_BUDGET_FRACTION = 0.80
+UNPACKED_EP_BUDGET_FRACTION = 0.70
 PLAN_OFF_REMEDY = (
     "Set gradient_checkpointing_plan: off (with gradient_checkpointing_kwargs.every_n_layers for a fixed policy)"
+)
+_INVOCATION_BASE_FUNC_ATTR = "_invocation_checkpoint_base"
+_INVOCATION_RESET_HOOK_ATTR = "_invocation_checkpoint_reset_hook"
+_CHECKPOINT_ONLY_KWARGS = frozenset(
+    {"use_reentrant", "preserve_rng_state", "determinism_check", "context_fn", "debug", "early_stop"}
 )
 
 
@@ -55,6 +68,8 @@ class PlanContext:
     ep_group_size: int
     looped_layers: bool
     fingerprint: dict[str, Any] = field(default_factory=dict)
+    layer_passes: tuple[int, ...] = ()
+    max_tokens_per_micro_batch: int | None = None
 
 
 @dataclass(frozen=True)
@@ -63,6 +78,94 @@ class GradientCheckpointingPlan:
     fingerprint: dict[str, Any]
     finished: bool = False
     version: int = RUN_PLAN_VERSION
+    checkpointed_invocations: int | None = None
+
+
+@dataclass(frozen=True)
+class InvocationCheckpointingPlan:
+    """Per-invocation checkpointing schedule for a decoder stack whose layers may execute multiple passes per forward.
+    ``invocation_checkpoints`` holds one boolean per forward call in execution order (True checkpoints that call)."""
+
+    layer_passes: tuple[int, ...]
+    invocation_checkpoints: tuple[bool, ...]
+    predicted_peak_bytes: int
+    budget_bytes: int
+
+    @property
+    def total_invocations(self) -> int:
+        return len(self.invocation_checkpoints)
+
+    @property
+    def checkpointed_invocations(self) -> int:
+        return sum(self.invocation_checkpoints)
+
+    @property
+    def skipped_invocations(self) -> int:
+        return self.total_invocations - self.checkpointed_invocations
+
+
+class _InvocationCursor:
+    """Mutable per-layer forward pass index reset at the start of every backbone forward."""
+
+    __slots__ = ("index",)
+
+    def __init__(self) -> None:
+        self.index = 0
+
+
+def _validate_layer_passes(passes: Sequence[int]) -> tuple[int, ...]:
+    validated = tuple(passes)
+    if not validated or any(not isinstance(count, int) or isinstance(count, bool) or count < 1 for count in validated):
+        raise ValueError(f"layer_passes must be a non-empty sequence of positive integers, got {passes!r}.")
+    return validated
+
+
+def _ceil_scale(value: int, numerator: int, denominator: int) -> int:
+    return -(-value * numerator // denominator)
+
+
+def _unwrap_checkpoint_func(layer: GradientCheckpointingLayer) -> Callable | None:
+    func = getattr(layer, "_gradient_checkpointing_func", None)
+    if func is None:
+        return None
+    base = getattr(func, _INVOCATION_BASE_FUNC_ATTR, None)
+    if base is not None:
+        layer._gradient_checkpointing_func = base
+        return base
+    return func
+
+
+def _clear_invocation_wrappers(model: torch.nn.Module, layers: Sequence[GradientCheckpointingLayer]) -> None:
+    for layer in layers:
+        _unwrap_checkpoint_func(layer)
+    backbone = backbone_with_layers(base_transformers_model(model))
+    if backbone is not None:
+        handle = getattr(backbone, _INVOCATION_RESET_HOOK_ATTR, None)
+        if handle is not None:
+            handle.remove()
+            delattr(backbone, _INVOCATION_RESET_HOOK_ATTR)
+
+
+def _wrap_invocation_checkpoint(
+    base_func: Callable, schedule: tuple[bool, ...], cursor: _InvocationCursor
+) -> Callable:
+    """Wrap a layer's installed checkpoint function to checkpoint only passes marked True in ``schedule``, preserving
+    ``__wrapped__`` and scoped-checkpoint markers on ``base_func``."""
+    period = len(schedule)
+
+    @functools.wraps(base_func)
+    def invocation_checkpoint(function: Callable, *args, **kwargs):
+        pass_idx = cursor.index % period
+        cursor.index = pass_idx + 1
+        if schedule[pass_idx]:
+            return base_func(function, *args, **kwargs)
+        if kwargs:
+            forward_kwargs = {key: value for key, value in kwargs.items() if key not in _CHECKPOINT_ONLY_KWARGS}
+            return function(*args, **forward_kwargs)
+        return function(*args)
+
+    setattr(invocation_checkpoint, _INVOCATION_BASE_FUNC_ATTR, base_func)
+    return invocation_checkpoint
 
 
 def refusal_reasons(ctx: PlanContext) -> list[str]:
@@ -94,13 +197,25 @@ def refusal_reasons(ctx: PlanContext) -> list[str]:
             "auto_find_batch_size answers an OOM by halving the batch mid-run, under a plan measured for the full one"
         )
     if not ctx.packed_rows:
-        reasons.append(
-            "the collator does not pack the rows, so micro-batches vary in token count and the measured step need "
-            "not be the largest (SFT packs them under packing: true or from a corpus pre-processed packed)"
-        )
+        if ctx.max_tokens_per_micro_batch is None:
+            reasons.append(
+                "the collator does not pack the rows, so micro-batches vary in token count and the measured step need "
+                "not be the largest (SFT packs them under packing: true or from a corpus pre-processed packed)"
+            )
+        elif ctx.max_tokens_per_micro_batch <= 0:
+            reasons.append(
+                f"max_tokens_per_micro_batch must be positive to budget unpacked rows, got "
+                f"{ctx.max_tokens_per_micro_batch}"
+            )
     if ctx.multimodal_rows:
         reasons.append("multimodal rows: vision activations do not scale with the measured text shape")
-    if ctx.looped_layers:
+    if ctx.layer_passes:
+        if len(ctx.layer_passes) != ctx.num_layers or any(count < 1 for count in ctx.layer_passes):
+            reasons.append(
+                f"layer_passes has {len(ctx.layer_passes)} entries (each must be >= 1 and match "
+                f"num_layers={ctx.num_layers})"
+            )
+    elif ctx.looped_layers:
         reasons.append(
             "the model loops some of its layers (Inkling-2-Mini): an unchecked looped layer keeps one activation set "
             "per pass, where the plan prices one per layer"
@@ -124,15 +239,119 @@ def checkpointed_layer_count(num_layers: int, every_n_layers: int) -> int:
     return -(-num_layers // every_n_layers)
 
 
-def predict_peak(step: StepMemory, num_layers: int, every_n_layers: int) -> int:
-    """A layer that stops being checkpointed holds ``layer_recompute_bytes - layer_input_bytes`` more through the
-    forward and the backward, and with no layer checkpointed the backward loses its recompute; the optimizer phase,
-    after the activations are freed, is the same under every policy."""
-    checkpointed = checkpointed_layer_count(num_layers, every_n_layers)
-    extra = (num_layers - checkpointed) * (step.layer_recompute_bytes - step.layer_input_bytes)
+def build_invocation_order(passes: Sequence[int]) -> tuple[tuple[int, int], ...]:
+    """Forward execution order of ``(layer_index, pass_index)`` pairs. Contiguous spans with ``passes > 1`` run
+    pass-major (all layers in the span for pass 0, then pass 1, ...), matching looped-decoder forwards."""
+    validated = _validate_layer_passes(passes)
+    order: list[tuple[int, int]] = []
+    index = 0
+    while index < len(validated):
+        if validated[index] == 1:
+            order.append((index, 0))
+            index += 1
+            continue
+        end = index
+        while end < len(validated) and validated[end] > 1:
+            end += 1
+        max_passes = max(validated[index:end])
+        for pass_idx in range(max_passes):
+            for layer_idx in range(index, end):
+                if pass_idx < validated[layer_idx]:
+                    order.append((layer_idx, pass_idx))
+        index = end
+    return tuple(order)
+
+
+def build_per_layer_schedules(
+    passes: Sequence[int], invocation_checkpoints: Sequence[bool]
+) -> tuple[tuple[bool, ...], ...]:
+    """Map a flat execution-order checkpoint mask onto each unique decoder layer's per-pass boolean schedule."""
+    validated = _validate_layer_passes(passes)
+    order = build_invocation_order(validated)
+    if len(invocation_checkpoints) != len(order):
+        raise ValueError(
+            f"invocation_checkpoints has {len(invocation_checkpoints)} entries, expected {len(order)} for "
+            f"layer_passes={validated}."
+        )
+    per_layer: list[list[bool]] = [[False] * count for count in validated]
+    for (layer_idx, pass_idx), should_checkpoint in zip(order, invocation_checkpoints, strict=True):
+        per_layer[layer_idx][pass_idx] = bool(should_checkpoint)
+    return tuple(tuple(schedule) for schedule in per_layer)
+
+
+def scale_step_memory_for_tokens(
+    step: StepMemory,
+    *,
+    measured_tokens: int,
+    max_tokens: int,
+    static_bytes: int | None = None,
+) -> StepMemory:
+    """Scale token-proportional activation readings conservatively from ``measured_tokens`` up to ``max_tokens`` so
+    an unpacked step measured on a shorter batch still prices the largest micro-batch safely. Never scales down."""
+    if measured_tokens <= 0 or max_tokens <= 0:
+        raise ValueError(f"measured_tokens ({measured_tokens}) and max_tokens ({max_tokens}) must both be positive.")
+    if static_bytes is not None and static_bytes < 0:
+        raise ValueError(f"static_bytes must be non-negative, got {static_bytes}.")
+    if max_tokens <= measured_tokens:
+        return step
+    base = 0 if static_bytes is None else min(static_bytes, step.peak, step.head_phase_peak, step.backward_peak)
+    peak = base + _ceil_scale(step.peak - base, max_tokens, measured_tokens)
+    head_phase_peak = base + _ceil_scale(step.head_phase_peak - base, max_tokens, measured_tokens)
+    backward_peak = base + _ceil_scale(step.backward_peak - base, max_tokens, measured_tokens)
+    recompute = _ceil_scale(step.layer_recompute_bytes, max_tokens, measured_tokens)
+    layer_input = step.layer_input_bytes * max_tokens // measured_tokens
+    reserved_peak = _ceil_scale(peak, max(step.reserved_peak, step.peak), max(step.peak, 1))
+    return StepMemory(
+        peak=peak,
+        head_phase_peak=head_phase_peak,
+        backward_peak=backward_peak,
+        layer_recompute_bytes=recompute,
+        layer_input_bytes=layer_input,
+        reserved_peak=reserved_peak,
+        non_torch_bytes=step.non_torch_bytes,
+    )
+
+
+def predict_invocation_peak(step: StepMemory, total_invocations: int, checkpointed_invocations: int) -> int:
+    """Predict peak allocated bytes when ``checkpointed_invocations`` of ``total_invocations`` forward layer calls
+    remain checkpointed. Every uncheckpointed invocation retains ``layer_recompute_bytes - layer_input_bytes`` extra
+    through forward and backward; when none are checkpointed, backward drops its recompute spike."""
+    if total_invocations < 0:
+        raise ValueError(f"total_invocations must be non-negative, got {total_invocations}.")
+    if not 0 <= checkpointed_invocations <= total_invocations:
+        raise ValueError(
+            f"checkpointed_invocations ({checkpointed_invocations}) must be within [0, {total_invocations}]."
+        )
+    per_invocation_delta = max(step.layer_recompute_bytes - step.layer_input_bytes, 0)
+    extra = (total_invocations - checkpointed_invocations) * per_invocation_delta
     head_phase = step.head_phase_peak + extra
-    backward = step.backward_peak + extra - (step.layer_recompute_bytes if checkpointed == 0 else 0)
+    backward = step.backward_peak + extra - (step.layer_recompute_bytes if checkpointed_invocations == 0 else 0)
     return max(head_phase, backward, step.peak)
+
+
+def predict_peak(
+    step: StepMemory,
+    num_layers: int,
+    every_n_layers: int,
+    *,
+    layer_passes: Sequence[int] | None = None,
+) -> int:
+    """A layer invocation that stops being checkpointed holds ``layer_recompute_bytes - layer_input_bytes`` more
+    through the forward and the backward, and with no invocation checkpointed the backward loses its recompute; the
+    optimizer phase, after the activations are freed, is the same under every policy."""
+    if layer_passes is not None:
+        validated = _validate_layer_passes(layer_passes)
+        if len(validated) != num_layers:
+            raise ValueError(f"layer_passes length ({len(validated)}) must match num_layers ({num_layers}).")
+        total_invocations = sum(validated)
+        checkpointed = (
+            0
+            if every_n_layers == CHECKPOINTING_OFF
+            else sum(count for index, count in enumerate(validated) if index % every_n_layers == 0)
+        )
+        return predict_invocation_peak(step, total_invocations, checkpointed)
+    checkpointed = checkpointed_layer_count(num_layers, every_n_layers)
+    return predict_invocation_peak(step, num_layers, checkpointed)
 
 
 def candidate_policies(num_layers: int) -> list[int]:
@@ -147,12 +366,21 @@ def candidate_policies(num_layers: int) -> list[int]:
     return [*policies, 1]
 
 
-def plan_budget_bytes(step: StepMemory, total_device_bytes: int, ep_group_size: int) -> int:
+def plan_budget_bytes(
+    step: StepMemory,
+    total_device_bytes: int,
+    ep_group_size: int,
+    *,
+    packed_rows: bool = True,
+) -> int:
     """The budget fraction net of the memory outside the allocator, scaled by the measured allocated-to-reserved ratio,
     since the device holds what the allocator reserves, fragmentation included."""
-    fraction = EP_BUDGET_FRACTION if ep_group_size > 1 else DENSE_BUDGET_FRACTION
-    device_share = int(total_device_bytes * fraction) - step.non_torch_bytes
-    return device_share * step.peak // max(step.reserved_peak, step.peak)
+    if packed_rows:
+        fraction = EP_BUDGET_FRACTION if ep_group_size > 1 else DENSE_BUDGET_FRACTION
+    else:
+        fraction = UNPACKED_EP_BUDGET_FRACTION if ep_group_size > 1 else UNPACKED_DENSE_BUDGET_FRACTION
+    device_share = max(int(total_device_bytes * fraction) - step.non_torch_bytes, 0)
+    return device_share * step.peak // max(step.reserved_peak, step.peak, 1)
 
 
 def resolve_policy(step: StepMemory, num_layers: int, budget_bytes: int, floor_index: int = 0) -> tuple[int, int]:
@@ -162,6 +390,55 @@ def resolve_policy(step: StepMemory, num_layers: int, budget_bytes: int, floor_i
         if predicted <= budget_bytes or k == 1:
             return k, predicted
     raise AssertionError("unreachable: full checkpointing is always a candidate")
+
+
+def resolve_invocation_plan(
+    step: StepMemory,
+    layer_passes: Sequence[int],
+    budget_bytes: int,
+    *,
+    min_checkpointed_invocations: int = 0,
+    measured_tokens: int | None = None,
+    max_tokens: int | None = None,
+    static_bytes: int | None = None,
+) -> InvocationCheckpointingPlan:
+    """Resolve the fewest checkpointed forward invocations (at least ``min_checkpointed_invocations``) whose predicted
+    peak fits ``budget_bytes``. Keeps the latest invocations uncheckpointed so backward frees their activations before
+    recomputing earlier checkpointed calls; falls back to full checkpointing when nothing lighter fits."""
+    validated = _validate_layer_passes(layer_passes)
+    total = sum(validated)
+    if min_checkpointed_invocations < 0:
+        raise ValueError(f"min_checkpointed_invocations must be non-negative, got {min_checkpointed_invocations}.")
+    if (measured_tokens is None) != (max_tokens is None):
+        raise ValueError("measured_tokens and max_tokens must either both be set or both be None.")
+    effective_step = (
+        scale_step_memory_for_tokens(
+            step,
+            measured_tokens=measured_tokens,
+            max_tokens=max_tokens,
+            static_bytes=static_bytes,
+        )
+        if measured_tokens is not None and max_tokens is not None
+        else step
+    )
+    floor = min(min_checkpointed_invocations, total)
+    chosen = total
+    chosen_peak = predict_invocation_peak(effective_step, total, total)
+    for checkpointed in range(floor, total + 1):
+        predicted = predict_invocation_peak(effective_step, total, checkpointed)
+        if predicted <= budget_bytes or checkpointed == total:
+            chosen = checkpointed
+            chosen_peak = predicted
+            break
+    # Checkpointing the earliest ``chosen`` invocations leaves the latest ``total - chosen`` uncheckpointed, so
+    # backward frees tail activations before any earlier invocation recomputes.
+    invocation_checkpoints = (True,) * chosen + (False,) * (total - chosen)
+    return InvocationCheckpointingPlan(
+        layer_passes=validated,
+        invocation_checkpoints=invocation_checkpoints,
+        predicted_peak_bytes=chosen_peak,
+        budget_bytes=budget_bytes,
+    )
 
 
 def fingerprint_mismatches(saved: dict[str, Any], live: dict[str, Any]) -> list[str]:
@@ -188,12 +465,45 @@ def recompute_floor_index(
     return min(policies.index(record.every_n_layers) + 1, len(policies) - 1)
 
 
+def invocation_recompute_floor(
+    record: GradientCheckpointingPlan | None, fingerprint: dict[str, Any], total_invocations: int
+) -> int:
+    """Minimum checkpointed invocations enforced after an unfinished run with the same fingerprint. Steps up by at
+    least one eighth of the invocations (clamped to full checkpointing) so a relaunch never replays an OOM."""
+    if total_invocations <= 0:
+        raise ValueError(f"total_invocations must be positive, got {total_invocations}.")
+    if (
+        record is None
+        or record.finished
+        or record.checkpointed_invocations is None
+        or fingerprint_mismatches(record.fingerprint, fingerprint)
+    ):
+        return 0
+    if not 0 <= record.checkpointed_invocations <= total_invocations:
+        raise ValueError(
+            f"The checkpointing plan record names checkpointed_invocations={record.checkpointed_invocations}, "
+            f"outside [0, {total_invocations}]."
+        )
+    step = max(1, total_invocations // 8)
+    return min(record.checkpointed_invocations + step, total_invocations)
+
+
 def plan_layers(model: torch.nn.Module) -> list[GradientCheckpointingLayer]:
     """The text decoder list, or none when its layers are not all ``GradientCheckpointingLayer``. A multimodal
     checkpoint's vision blocks keep their flags, as a text run never calls them."""
     backbone = backbone_with_layers(base_transformers_model(model))
     layers = list(decoder_layers(backbone)) if backbone is not None else []
     return layers if all(isinstance(layer, GradientCheckpointingLayer) for layer in layers) else []
+
+
+def resolve_layer_passes(model: torch.nn.Module) -> tuple[int, ...]:
+    """Per-decoder-layer forward call counts for ``model``: read from its config when declared, else 1 per layer."""
+    layers = plan_layers(model)
+    if not layers:
+        return ()
+    config = getattr(base_transformers_model(model), "config", None)
+    passes = config_layer_passes(config) if config is not None else ()
+    return passes if len(passes) == len(layers) else (1,) * len(layers)
 
 
 def apply_checkpointing_policy(model: torch.nn.Module, every_n_layers: int) -> int:
@@ -204,6 +514,54 @@ def apply_checkpointing_policy(model: torch.nn.Module, every_n_layers: int) -> i
         raise RuntimeError(
             f"{type(model).__name__} has no text decoder GradientCheckpointingLayer to set a policy on."
         )
+    _clear_invocation_wrappers(model, layers)
     for index, layer in enumerate(layers):
         layer.gradient_checkpointing = every_n_layers != CHECKPOINTING_OFF and index % every_n_layers == 0
     return sum(layer.gradient_checkpointing for layer in layers)
+
+
+def apply_invocation_plan(model: torch.nn.Module, plan: InvocationCheckpointingPlan) -> int:
+    """Apply a per-invocation checkpointing schedule idempotently without replacing installed scoped checkpoint
+    functions. Uniform layers move only ``gradient_checkpointing``; layers with mixed checkpoint/keep passes wrap
+    their installed ``_gradient_checkpointing_func`` and reset cursors before each backbone forward. Returns the
+    total number of checkpointed invocations per forward."""
+    layers = plan_layers(model)
+    if not layers:
+        raise RuntimeError(
+            f"{type(model).__name__} has no text decoder GradientCheckpointingLayer to set a policy on."
+        )
+    if len(layers) != len(plan.layer_passes):
+        raise ValueError(
+            f"{type(model).__name__} has {len(layers)} text decoder layers, but plan.layer_passes has "
+            f"{len(plan.layer_passes)} entries."
+        )
+    schedules = build_per_layer_schedules(plan.layer_passes, plan.invocation_checkpoints)
+    _clear_invocation_wrappers(model, layers)
+    cursors: list[_InvocationCursor] = []
+    for layer, schedule in zip(layers, schedules, strict=True):
+        if all(schedule):
+            layer.gradient_checkpointing = True
+        elif not any(schedule):
+            layer.gradient_checkpointing = False
+        else:
+            base_func = getattr(layer, "_gradient_checkpointing_func", None)
+            if base_func is None:
+                raise RuntimeError(
+                    f"{type(layer).__name__} has no _gradient_checkpointing_func installed; enable gradient "
+                    "checkpointing before applying a mixed per-invocation plan."
+                )
+            cursor = _InvocationCursor()
+            cursors.append(cursor)
+            layer._gradient_checkpointing_func = _wrap_invocation_checkpoint(base_func, schedule, cursor)
+            layer.gradient_checkpointing = True
+    if cursors:
+        backbone = backbone_with_layers(base_transformers_model(model))
+        if backbone is not None:
+
+            def _reset_cursors(_module, _args) -> None:
+                if not in_backward_pass():
+                    for cursor in cursors:
+                        cursor.index = 0
+
+            setattr(backbone, _INVOCATION_RESET_HOOK_ATTR, backbone.register_forward_pre_hook(_reset_cursors))
+    return plan.checkpointed_invocations
