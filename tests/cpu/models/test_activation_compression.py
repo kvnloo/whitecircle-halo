@@ -17,6 +17,9 @@ from transformers.models.inkling2_loop.configuration_inkling2_loop import Inklin
 from transformers.models.inkling2_loop.modeling_inkling2_loop import Inkling2LoopForCausalLM, Inkling2LoopTextModel
 
 from halo.callbacks.gradient_checkpointing_plan import MemoryReader, StepMemoryProbe
+from halo.kernels.lowp.frozen_bank import FrozenExpertBank, register_frozen_banks_order
+from halo.kernels.sm120_nvfp4_grouped_mm import _is_boundary_exact_bank
+from halo.models import activation_compression as ac
 from halo.models.activation_compression import (
     ActivationCompressionConfig,
     activation_compression_context_from_config,
@@ -156,23 +159,25 @@ from halo.models.activation_compression import (
     pack_flat_tensor, unpack_flat_tensor,
 )
 torch.manual_seed(42)
-x = torch.randn(531, dtype=torch.bfloat16)
-x[17] = -33.5
-x[128:256] = 0.0
 mode = {mode!r}
-q_tri, s_tri = pack_flat_tensor(x, mode=mode, fp8_group_size=128)
-y_tri = unpack_flat_tensor(q_tri, s_tri, x.numel(), x.dtype, mode=mode, fp8_group_size=128)
-if mode == "fp8":
-    q_ref, s_ref = _pack_fp8_cpu(x, 128)
-    y_ref = _unpack_fp8_cpu(q_ref, s_ref, x.numel(), 128, x.dtype)
-    assert torch.allclose(s_tri.float(), s_ref.float(), rtol=1e-5, atol=1e-7)
-else:
-    q_ref, s_ref = _pack_nvfp4_cpu(x)
-    y_ref = _unpack_nvfp4_cpu(q_ref, s_ref, x.numel(), x.dtype)
-    assert torch.allclose(s_tri.float(), s_ref.float(), rtol=2e-2, atol=1e-5)
-assert torch.all(y_tri[128:256] == 0.0)
-cos = torch.nn.functional.cosine_similarity(y_tri.float(), y_ref.float(), dim=0).item()
-assert cos > 0.998, cos
+for numel, dtype in ((531, torch.bfloat16), (4096, torch.bfloat16), (4096, torch.float32)):
+    x = torch.randn(numel, dtype=dtype)
+    x[17] = -33.5
+    x[128:256] = 0.0
+    q_tri, s_tri = pack_flat_tensor(x, mode=mode, fp8_group_size=128)
+    y_tri = unpack_flat_tensor(q_tri, s_tri, x.numel(), x.dtype, mode=mode, fp8_group_size=128)
+    if mode == "fp8":
+        q_ref, s_ref = _pack_fp8_cpu(x, 128)
+        y_ref = _unpack_fp8_cpu(q_ref, s_ref, x.numel(), 128, x.dtype)
+        assert torch.allclose(s_tri.float(), s_ref.float(), rtol=1e-5, atol=1e-7)
+    else:
+        q_ref, s_ref = _pack_nvfp4_cpu(x)
+        y_ref = _unpack_nvfp4_cpu(q_ref, s_ref, x.numel(), x.dtype)
+        assert torch.allclose(s_tri.float(), s_ref.float(), rtol=2e-2, atol=1e-5)
+    assert y_tri.dtype == dtype
+    assert torch.all(y_tri[128:256] == 0.0)
+    cos = torch.nn.functional.cosine_similarity(y_tri.float(), y_ref.float(), dim=0).item()
+    assert cos > 0.998, (numel, dtype, cos)
 """
     env = {**os.environ, "TRITON_INTERPRET": "1", "CUDA_VISIBLE_DEVICES": ""}
     res = subprocess.run([sys.executable, "-c", code], env=env, capture_output=True, text=True, check=False)
@@ -581,6 +586,108 @@ def test_compacted_ce_grad_enabled_flag_and_causal_lm_grad_norm():
     with torch.no_grad():
         out_eval = lm(input_ids=ids, labels=labels, skip_logits=True, return_token_accuracy=True, use_cache=False)
     assert torch.isfinite(out_eval.loss) and all(p.grad is None for p in lm.parameters())
+
+
+def test_same_layer_base_view_unpack_dedup_and_distant_no_hold(monkeypatch):
+    """Adjacent views of one shared base unpack ONCE (eliminating redundant full-base unpacks), release their cache
+    after the last view, stay safe under retain_graph=True, and never hold buffers across distant layers."""
+    pack_calls = 0
+    unpack_calls = 0
+    orig_pack = ac.pack_flat_tensor
+    orig_unpack = ac.unpack_flat_tensor
+
+    def _counting_pack(*args, **kwargs):
+        nonlocal pack_calls
+        pack_calls += 1
+        return orig_pack(*args, **kwargs)
+
+    def _counting_unpack(*args, **kwargs):
+        nonlocal unpack_calls
+        unpack_calls += 1
+        return orig_unpack(*args, **kwargs)
+
+    monkeypatch.setattr(ac, "pack_flat_tensor", _counting_pack)
+    monkeypatch.setattr(ac, "unpack_flat_tensor", _counting_unpack)
+
+    class _SaveFourViews(torch.autograd.Function):
+        @staticmethod
+        def forward(ctx, x):
+            v0, v1, v2, v3 = x[:, :, 0, :], x[:, :, 1, :], x[:, :, 2, :], x[:, :, 3, :]
+            ctx.save_for_backward(v0, v1, v2, v3)
+            return (v0 + v1 + v2 + v3).sum()
+
+        @staticmethod
+        def backward(ctx, grad_out):
+            v0, v1, v2, v3 = ctx.saved_tensors
+            # Exact non-contiguous strides preserved on all 4 views.
+            for v in (v0, v1, v2, v3):
+                assert v.stride() == (64 * 4 * 32, 4 * 32, 1)
+            return torch.stack((v0, v1, v2, v3), dim=2) * grad_out
+
+    cfg = ActivationCompressionConfig(
+        mode="fp8",
+        fp8_group_size=128,
+        min_bytes_bf16=1024,
+        min_bytes_fp32=1024,
+        compress_fp32=True,
+        skip_ptrs=frozenset(),
+        allow_cpu=True,
+    )
+    torch.manual_seed(9)
+    x = torch.randn(1, 64, 4, 32, dtype=torch.bfloat16, requires_grad=True)
+    with activation_compression_context_from_config(cfg):
+        loss = _SaveFourViews.apply(x)
+    assert pack_calls == 1
+    loss.backward(retain_graph=True)
+    assert unpack_calls == 1
+    # Second backward under retain_graph=True still succeeds cleanly.
+    loss.backward()
+    assert unpack_calls == 2
+    assert x.grad is not None and torch.isfinite(x.grad).all()
+
+    # Distant reuse (> _MAX_UNPACK_REUSE_SPAN saves apart) must NOT hold cached_flat across layers.
+    class _SaveOne(torch.autograd.Function):
+        @staticmethod
+        def forward(ctx, t):
+            ctx.save_for_backward(t)
+            return t.sum()
+
+        @staticmethod
+        def backward(ctx, g):
+            (t,) = ctx.saved_tensors
+            return t * g
+
+    pack_calls = 0
+    unpack_calls = 0
+    shared = torch.randn(1, 64, 32, dtype=torch.bfloat16, requires_grad=True)
+    fillers = [torch.randn(1, 64, 32, dtype=torch.bfloat16, requires_grad=True) for _ in range(40)]
+    with activation_compression_context_from_config(cfg):
+        acc = _SaveOne.apply(shared)
+        for f in fillers:
+            acc = acc + _SaveOne.apply(f)
+        acc = acc + _SaveOne.apply(shared)
+    assert pack_calls == 41  # 1 shared + 40 fillers
+    acc.backward()
+    assert unpack_calls == 42  # shared unpacked twice (never held across 40 saves!)
+
+
+def test_frozen_bank_boundary_registration_default_one(monkeypatch):
+    """Default HALO_NVFP4_EXACT_BOUNDARY_LAYERS=1 protects only L0 and L(N-1) once banks are registered."""
+    monkeypatch.delenv("HALO_NVFP4_EXACT_BOUNDARY_LAYERS", raising=False)
+    banks = [
+        FrozenExpertBank(
+            "nvfp4",
+            torch.zeros((4, 64, 32), dtype=torch.uint8),
+            torch.ones((4, 64, 4), dtype=torch.uint8),
+            torch.ones((4,), dtype=torch.float32),
+        )
+        for _ in range(20)
+    ]
+    register_frozen_banks_order(banks)
+    flags = [_is_boundary_exact_bank(b.data) for b in banks]
+    assert flags[0] is True
+    assert flags[19] is True
+    assert not any(flags[1:19])
 
 
 if __name__ == "__main__":

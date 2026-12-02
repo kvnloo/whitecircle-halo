@@ -19,6 +19,7 @@ from halo.callbacks.gradient_checkpointing_plan import (
 from halo.distributed.context_parallel.sequence_chunks import cp_local_targets, cp_shift_against_full_labels
 from halo.env import env_flag
 from halo.kernels.logprobs import LABEL_IGNORE_INDEX
+from halo.kernels.lowp.frozen_bank import register_frozen_banks_order
 from halo.model_loading.tokenizer_setup import resolve_tokenizer
 from halo.models.attention.tree_plan import TREE_ATTENTION_KEY
 from halo.models.gradient_checkpointing_plan import plan_layers
@@ -211,6 +212,15 @@ class DistributedSFTTrainer(DistributedTrainerMixin, SFTTrainer):
             dict(getattr(args_obj, "gradient_checkpointing_kwargs", None) or {}) if args_obj is not None else {}
         )
         self._configure_distributed_modes()
+        if self.model is not None:
+            # Re-register frozen-bank layer order on the model's final device after Trainer placement so single-GPU
+            # CPU->CUDA .to(device) buffer identities match at Step 1 forward.
+            register_frozen_banks_order(
+                bank
+                for mod in self.model.modules()
+                if hasattr(mod, "frozen_expert_banks")
+                for bank in mod.frozen_expert_banks()
+            )
         self._dynamic_ckpt_callback = self._maybe_attach_dynamic_checkpointing(gc_enabled_initial, gc_kwargs_initial)
 
         self._loss_metrics = {"train": WorldMetrics(), "eval": WorldMetrics()}

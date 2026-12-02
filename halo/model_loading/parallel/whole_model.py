@@ -15,7 +15,7 @@ from halo.distributed.expert_parallel.moe_layer.layer import named_ep_layers
 from halo.distributed.expert_parallel.parallelize import ep_claimed_blocks
 from halo.distributed.parallelism_config import ParallelismConfig
 from halo.hardware import current_device
-from halo.kernels.lowp.frozen_bank import warm_fused_dequant_kernels
+from halo.kernels.lowp.frozen_bank import register_frozen_banks_order, warm_fused_dequant_kernels
 from halo.model_loading.checkpoint_coverage import from_pretrained_verified
 from halo.model_loading.dtype import cast_parameters_to_run_dtype, normalize_model_init_dtype
 from halo.model_loading.finalization import finalize_loaded_model
@@ -197,6 +197,8 @@ def warm_attention_kernels(model: PreTrainedModel, *, dtype: torch.dtype) -> Non
     """COLLECTIVE: pre-compile FA4, FlexAttention or masked matmul kernels and the fused dequant of frozen expert
     banks, joined. A failed FA4 warm-up only warns, and that rank compiles at first use; any other failure reaches the
     join and raises on every rank."""
+    # Always record frozen-bank layer order (even on world_size == 1 where _warm_then_join is a no-op).
+    register_frozen_banks_order(bank for _name, layer in named_ep_layers(model) for bank in layer.frozen_expert_banks())
     _warm_then_join(
         partial(warm_fa4_kernels, model, dtype=dtype),
         partial(warm_flex_sliding_kernels, model, dtype=dtype),

@@ -448,6 +448,10 @@ class DynamicCheckpointingControllerCallback(TrainerCallback):
             invalidate_static_storage_ptrs(model)
             layers = plan_layers(model)
             if layers and all(layer.gradient_checkpointing for layer in layers):
+                # Drop Step-1 warmup/compile fragmentation before resetting peak stats so reserved/peak reflects
+                # steady-state Step 2 instead of Step 1's oversized caching-allocator segments.
+                if self.reader is CUDA_MEMORY and torch.cuda.is_available():
+                    torch.cuda.empty_cache()
                 self._probe = StepMemoryProbe(model, self.reader)
 
     def on_pre_optimizer_step(self, args, state, control, **kwargs):

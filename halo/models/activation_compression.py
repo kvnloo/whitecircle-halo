@@ -182,21 +182,33 @@ def _pack_fp8_e4m3_kernel(
     n_groups,
     GROUP_SIZE: tl.constexpr,
     BLOCK_GROUPS: tl.constexpr,
+    EVEN_N: tl.constexpr,
 ):
     pid = tl.program_id(0).to(tl.int64)
-    g_offs = pid * BLOCK_GROUPS + tl.arange(0, BLOCK_GROUPS).to(tl.int64)
-    e_offs = tl.arange(0, GROUP_SIZE).to(tl.int64)
-    offs = g_offs[:, None] * GROUP_SIZE + e_offs[None, :]
-    mask = offs < n_elements
-
-    x = tl.load(x_ptr + offs, mask=mask, other=0.0).to(tl.float32)
-    amax = tl.max(tl.abs(x), axis=1)
-    scale = tl.maximum(amax * (1.0 / 448.0), 1e-30)
-    inv_scale = tl.where(amax > 0.0, 1.0 / scale, 0.0)
-    q = tl.clamp(x * inv_scale[:, None], -448.0, 448.0).to(tl.float8e4nv)
-
-    tl.store(q_ptr + offs, q, mask=mask)
-    tl.store(s_ptr + g_offs, scale, mask=g_offs < n_groups)
+    g_base = pid * BLOCK_GROUPS
+    e_base = g_base * GROUP_SIZE
+    local_g = tl.arange(0, BLOCK_GROUPS)
+    local_e = tl.arange(0, GROUP_SIZE)
+    local_offs = local_g[:, None] * GROUP_SIZE + local_e[None, :]
+    if EVEN_N:
+        x = tl.load(x_ptr + e_base + local_offs, eviction_policy="evict_first").to(tl.float32)
+        amax = tl.max(tl.abs(x), axis=1)
+        scale = tl.maximum(amax * (1.0 / 448.0), 1e-30)
+        inv_scale = tl.where(amax > 0.0, 1.0 / scale, 0.0)
+        q = tl.clamp(x * inv_scale[:, None], -448.0, 448.0).to(tl.float8e4nv)
+        tl.store(q_ptr + e_base + local_offs, q)
+        tl.store(s_ptr + g_base + local_g, scale)
+    else:
+        offs = e_base + local_offs.to(tl.int64)
+        mask = offs < n_elements
+        g_offs = g_base + local_g.to(tl.int64)
+        x = tl.load(x_ptr + offs, mask=mask, other=0.0, eviction_policy="evict_first").to(tl.float32)
+        amax = tl.max(tl.abs(x), axis=1)
+        scale = tl.maximum(amax * (1.0 / 448.0), 1e-30)
+        inv_scale = tl.where(amax > 0.0, 1.0 / scale, 0.0)
+        q = tl.clamp(x * inv_scale[:, None], -448.0, 448.0).to(tl.float8e4nv)
+        tl.store(q_ptr + offs, q, mask=mask)
+        tl.store(s_ptr + g_offs, scale, mask=g_offs < n_groups)
 
 
 @triton.jit(do_not_specialize=["n_elements", "n_groups"])
@@ -208,17 +220,27 @@ def _unpack_fp8_e4m3_kernel(
     n_groups,
     GROUP_SIZE: tl.constexpr,
     BLOCK_GROUPS: tl.constexpr,
+    EVEN_N: tl.constexpr,
 ):
     pid = tl.program_id(0).to(tl.int64)
-    g_offs = pid * BLOCK_GROUPS + tl.arange(0, BLOCK_GROUPS).to(tl.int64)
-    e_offs = tl.arange(0, GROUP_SIZE).to(tl.int64)
-    offs = g_offs[:, None] * GROUP_SIZE + e_offs[None, :]
-    mask = offs < n_elements
-
-    q = tl.load(q_ptr + offs, mask=mask, other=0.0).to(tl.float32)
-    scale = tl.load(s_ptr + g_offs, mask=g_offs < n_groups, other=0.0)
-    y = q * scale[:, None]
-    tl.store(out_ptr + offs, y, mask=mask)
+    g_base = pid * BLOCK_GROUPS
+    e_base = g_base * GROUP_SIZE
+    local_g = tl.arange(0, BLOCK_GROUPS)
+    local_e = tl.arange(0, GROUP_SIZE)
+    local_offs = local_g[:, None] * GROUP_SIZE + local_e[None, :]
+    if EVEN_N:
+        q = tl.load(q_ptr + e_base + local_offs, eviction_policy="evict_first").to(tl.float32)
+        scale = tl.load(s_ptr + g_base + local_g, eviction_policy="evict_first")
+        y = (q * scale[:, None]).to(out_ptr.dtype.element_ty)
+        tl.store(out_ptr + e_base + local_offs, y)
+    else:
+        offs = e_base + local_offs.to(tl.int64)
+        mask = offs < n_elements
+        g_offs = g_base + local_g.to(tl.int64)
+        q = tl.load(q_ptr + offs, mask=mask, other=0.0, eviction_policy="evict_first").to(tl.float32)
+        scale = tl.load(s_ptr + g_offs, mask=g_offs < n_groups, other=0.0, eviction_policy="evict_first")
+        y = (q * scale[:, None]).to(out_ptr.dtype.element_ty)
+        tl.store(out_ptr + offs, y, mask=mask)
 
 
 # ---------------------------------------------------------------------------
@@ -425,7 +447,8 @@ def pack_flat_tensor(
             n_groups = (n + fp8_group_size - 1) // fp8_group_size
             q = torch.empty((n,), dtype=torch.float8_e4m3fn, device=flat.device)
             scales = torch.empty((n_groups,), dtype=torch.float32, device=flat.device)
-            block_groups = max(1, 2048 // fp8_group_size)
+            block_groups = max(1, 4096 // fp8_group_size)
+            even_n = (n % (block_groups * fp8_group_size)) == 0
             grid = (triton.cdiv(n_groups, block_groups),)
             _pack_fp8_e4m3_kernel[grid](
                 flat,
@@ -435,7 +458,8 @@ def pack_flat_tensor(
                 n_groups,
                 GROUP_SIZE=fp8_group_size,
                 BLOCK_GROUPS=block_groups,
-                num_warps=8 if block_groups * fp8_group_size >= 2048 else 4,
+                EVEN_N=even_n,
+                num_warps=4,
             )
             return q, scales
         return _pack_fp8_cpu(flat, fp8_group_size)
@@ -475,7 +499,8 @@ def unpack_flat_tensor(
         if q.is_cuda or os.environ.get("TRITON_INTERPRET") == "1":
             n_groups = scales.numel()
             out = torch.empty((numel,), dtype=out_dtype, device=q.device)
-            block_groups = max(1, 2048 // fp8_group_size)
+            block_groups = max(1, 4096 // fp8_group_size)
+            even_n = (numel % (block_groups * fp8_group_size)) == 0
             grid = (triton.cdiv(n_groups, block_groups),)
             _unpack_fp8_e4m3_kernel[grid](
                 q,
@@ -485,7 +510,8 @@ def unpack_flat_tensor(
                 n_groups,
                 GROUP_SIZE=fp8_group_size,
                 BLOCK_GROUPS=block_groups,
-                num_warps=8 if block_groups * fp8_group_size >= 2048 else 4,
+                EVEN_N=even_n,
+                num_warps=4,
             )
             return out
         return _unpack_fp8_cpu(q, scales, numel, fp8_group_size, out_dtype)
@@ -516,10 +542,28 @@ def unpack_flat_tensor(
 # ---------------------------------------------------------------------------
 
 
+# Maximum distance (in packed saves) between shared-payload views eligible for unpack-buffer reuse.
+# Bounds reuse strictly to same-layer / adjacent views (e.g. qkv_messages[..., 0..3, :]) with zero cross-layer VRAM hold.
+_MAX_UNPACK_REUSE_SPAN = 32
+
+
 class _PackedPayload:
     """Shared compressed storage payload (referenced by one or more views of the same saved tensor)."""
 
-    __slots__ = ("q", "scales", "numel", "orig_dtype", "mode", "fp8_group_size")
+    __slots__ = (
+        "q",
+        "scales",
+        "numel",
+        "orig_dtype",
+        "mode",
+        "fp8_group_size",
+        "use_count",
+        "remaining_uses",
+        "first_pack_seq",
+        "last_pack_seq",
+        "reuse_unpack",
+        "cached_flat",
+    )
 
     def __init__(
         self,
@@ -529,6 +573,7 @@ class _PackedPayload:
         orig_dtype: torch.dtype,
         mode: str,
         fp8_group_size: int,
+        pack_seq: int = 0,
     ):
         self.q = q
         self.scales = scales
@@ -536,6 +581,12 @@ class _PackedPayload:
         self.orig_dtype = orig_dtype
         self.mode = mode
         self.fp8_group_size = fp8_group_size
+        self.use_count = 1
+        self.remaining_uses = 0
+        self.first_pack_seq = pack_seq
+        self.last_pack_seq = pack_seq
+        self.reuse_unpack = False
+        self.cached_flat: torch.Tensor | None = None
 
 
 class _PackedActivation:
@@ -598,7 +649,18 @@ def _unpack_activation(packed: _PackedActivation | torch.Tensor) -> torch.Tensor
     if not isinstance(packed, _PackedActivation):
         return packed
     p = packed.payload
-    flat = unpack_flat_tensor(p.q, p.scales, p.numel, p.orig_dtype, p.mode, p.fp8_group_size)
+    if p.reuse_unpack:
+        flat = p.cached_flat
+        if flat is None:
+            flat = unpack_flat_tensor(p.q, p.scales, p.numel, p.orig_dtype, p.mode, p.fp8_group_size)
+            if p.remaining_uses > 1:
+                p.cached_flat = flat
+        p.remaining_uses -= 1
+        if p.remaining_uses <= 0:
+            p.cached_flat = None
+            p.remaining_uses = p.use_count
+    else:
+        flat = unpack_flat_tensor(p.q, p.scales, p.numel, p.orig_dtype, p.mode, p.fp8_group_size)
     layout = packed.layout
     if layout == _LAYOUT_CONTIG:
         return flat.view(packed.shape)
@@ -621,15 +683,24 @@ def activation_compression_context_from_config(
     # Per-forward storage deduplication table: maps root tensor key -> (weakref(root), _PackedPayload).
     # Cleared unconditionally in `finally` so no references to graph-pool tensors ever survive exit.
     dedup: dict[tuple, tuple[weakref.ref[torch.Tensor], _PackedPayload]] = {}
+    pack_seq = 0
 
     def _pack_with_dedup(base_tensor: torch.Tensor) -> _PackedPayload:
+        nonlocal pack_seq
+        seq = pack_seq
+        pack_seq += 1
         root = base_tensor._base if base_tensor._base is not None else base_tensor
         key = (id(root), root._version, base_tensor.storage_offset(), base_tensor.numel(), base_tensor.dtype)
         hit = dedup.get(key)
         if hit is not None and hit[0]() is root:
-            return hit[1]
+            payload = hit[1]
+            payload.use_count += 1
+            payload.last_pack_seq = seq
+            return payload
         q, scales = pack_flat_tensor(base_tensor.reshape(-1), cfg.mode, cfg.fp8_group_size)
-        payload = _PackedPayload(q, scales, base_tensor.numel(), base_tensor.dtype, cfg.mode, cfg.fp8_group_size)
+        payload = _PackedPayload(
+            q, scales, base_tensor.numel(), base_tensor.dtype, cfg.mode, cfg.fp8_group_size, pack_seq=seq
+        )
         dedup[key] = (weakref.ref(root), payload)
         return payload
 
@@ -673,6 +744,10 @@ def activation_compression_context_from_config(
         with torch.autograd.graph.saved_tensors_hooks(pack_hook, _unpack_activation):
             yield
     finally:
+        for _ref, payload in dedup.values():
+            if payload.use_count > 1 and (payload.last_pack_seq - payload.first_pack_seq) <= _MAX_UNPACK_REUSE_SPAN:
+                payload.reuse_unpack = True
+                payload.remaining_uses = payload.use_count
         dedup.clear()
         stack.pop()
 

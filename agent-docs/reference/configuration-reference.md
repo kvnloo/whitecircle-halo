@@ -195,7 +195,7 @@ Read from the environment (not the YAML); set in the launch command / `.env`. To
 | `HALO_MXFP8_W8A8` | on | `0` disables native SM120 MXFP8 W8A8 grouped GEMMs on MXFP8 frozen expert banks (`halo/kernels/sm120_nvfp4_grouped_mm.py`). |
 | `HALO_MXFP8_W8A8_FWD` | `gate_up` | Selects which MXFP8 expert projections run native W8A8 forward: `gate_up` (default), `full`, or `off`. |
 | `HALO_NVFP4_BWD_MODE` | `philox_sr` | Backward activation quantization mode for SM120 NVFP4 W4A4 grouped GEMMs: `philox_sr` (exact E4M3-ceil stochastic rounding) or `ms_eden`. |
-| `HALO_NVFP4_EXACT_BOUNDARY_LAYERS` | `2` | Number of entry and exit MoE layers kept on exact W4A16 forward while interior layers run Quartet II NVFP4 W4A4 (`0` disables boundary protection). |
+| `HALO_NVFP4_EXACT_BOUNDARY_LAYERS` | `1` | Number of entry and exit MoE layers kept on exact W4A16 forward while interior layers run Quartet II NVFP4 W4A4 (`0` disables boundary protection). |
 | `HALO_NVFP4_FOUR_OVER_SIX` | on | `0` disables Four-over-Six adaptive MSE block scaling in SM120 NVFP4 W4A4 quantization. |
 | `HALO_NVFP4_FWD_EDEN` | off | Legacy boolean fallback selecting EDEN (`yy / yq`) forward post-scaling when `HALO_NVFP4_FWD_SCALE_MODE` is unset. |
 | `HALO_NVFP4_FWD_SCALE_MODE` | `norm` | Forward Four-over-Six post-scaling mode for NVFP4 W4A4: `norm` (L2-norm preserving), `eden`, or `off` (pure 4/6). |
