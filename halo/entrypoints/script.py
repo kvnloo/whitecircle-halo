@@ -4,6 +4,7 @@ import asyncio
 import functools
 import inspect
 import logging
+import os
 from collections.abc import Callable, Sequence
 from datetime import timedelta
 from typing import Any, NamedTuple
@@ -30,6 +31,7 @@ from halo.distributed.rank_uniform_env import agree_rank_uniform_env
 from halo.entrypoints.data_setup import carry_image_refusal_above_adapters
 from halo.entrypoints.run_setup import configure_training_run, install_log_tee, prepare_distributed_resume
 from halo.env import nccl_timeout
+from halo.kernels.sm120_nvfp4_grouped_mm import is_blackwell_cuda_device
 from halo.log import configure_training_logging
 from halo.model_loading.parallel.peft_setup import split_expert_lora_targets
 from halo.models.attention.selection import effective_attn_implementation, enable_flash_attention_deterministic
@@ -124,6 +126,37 @@ def _pin_single_process_to_bound_gpu(training_config) -> None:
     training_config._n_gpu = 1
 
 
+def _should_auto_enable_frozen_experts(dist_args, model_config, pc: ParallelismConfig) -> bool:
+    """Whether a Blackwell LoRA run should auto-keep packed NVFP4/MXFP8 expert banks frozen on load (zero YAML edits).
+
+    Respects explicit ``frozen_quantized_experts: false`` and ``HALO_AUTO_FROZEN_EXPERTS=0``. The checkpoint itself is
+    probed in ``load_distributed_model`` so BF16 or unsupported checkpoints stay untouched."""
+    if pc.frozen_quantized_experts:
+        return False
+    if differs_from_default(dist_args, "frozen_quantized_experts"):
+        return False
+    if os.environ.get("HALO_AUTO_FROZEN_EXPERTS", "1").strip() == "0":
+        return False
+    if not is_blackwell_cuda_device():
+        return False
+    if not getattr(model_config, "use_peft", False):
+        return False
+    if getattr(dist_args, "init_from_scratch", False):
+        return False
+    if pc.merge_expert_lora_on_save or not pc.ep_lazy_loading or pc.expert_tp_size != 1:
+        return False
+    if not pc.needs_ep_layers:
+        return False
+    if pc.lowp.enabled and pc.lowp.apply_moe_experts:
+        return False
+    if pc.is_pp_mode or pc.is_tp_mode or pc.is_cp_mode:
+        return False
+    # After ``split_expert_lora_targets`` peels expert targets, a non-empty (or default None) target means PEFT wraps
+    # non-expert modules (e.g. attention LoRA), matching ``reject_frozen_experts_without_peft_adapters``.
+    targets = getattr(model_config, "lora_target_modules", None)
+    return targets is None or bool(targets)
+
+
 def init_training_script(
     args,
     training_config,
@@ -161,6 +194,8 @@ def init_training_script(
         supports_init_from_scratch=supports_init_from_scratch,
         row_sources=row_sources,
     )
+    if _should_auto_enable_frozen_experts(dist_args, model_config, parallelism_config):
+        parallelism_config.auto_frozen_quantized_experts = True
 
     # Before the resume resolves, the run reads its weights from the base.
     context = ScriptContext(parallelism_config, local_rank, None, model_config.model_name_or_path, trainer_cls)

@@ -16,10 +16,16 @@ import torch.nn as nn
 import torch.nn.functional as F
 from torch.autograd import Function
 
-from halo.kernels.grouped_mm import grouped_mm_grads
+from halo.kernels.grouped_mm import grouped_mm_forward, grouped_mm_grads
 from halo.kernels.lowp.dequant_triton import FUSED_DEQUANT_BLOCK, dequantize_bank_triton, supports_fused_dequant
 from halo.kernels.lowp.quantization import FORMAT_BLOCK_SIZE, BlockScaledTensor, dequantize
 from halo.kernels.lowp.spec import QuantFormat
+from halo.kernels.moe_permute import gather_reduce_rows
+from halo.kernels.sm120_nvfp4_grouped_mm import (
+    sm120_frozen_grouped_mm_bwd,
+    sm120_frozen_grouped_mm_fwd,
+    supports_sm120_frozen_grouped_mm,
+)
 from halo.log import warn_once
 
 logger = logging.getLogger(__name__)
@@ -146,16 +152,79 @@ class _FrozenBankGroupedMM(Function):
         offs = None if offs is None else offs.to(torch.int32)
         ctx.bank = bank
         ctx.save_for_backward(offs)
-        return F.grouped_mm(mat_a, bank.dequantize_linear().to(mat_a.dtype).transpose(1, 2), offs=offs)
+        if supports_sm120_frozen_grouped_mm(mat_a, offs, bank.quant_format, bank.out_features, bank.in_features):
+            return sm120_frozen_grouped_mm_fwd(
+                mat_a, bank.data, bank.scales, bank.global_scale, offs, bank.quant_format
+            )
+        return grouped_mm_forward(mat_a, bank.dequantize_linear().to(mat_a.dtype).transpose(1, 2), offs=offs)
 
     @staticmethod
     def backward(ctx, grad_output: torch.Tensor):
+        if not ctx.needs_input_grad[0]:
+            return None, None, None
         (offs,) = ctx.saved_tensors
-        weight = ctx.bank.dequantize_linear().to(grad_output.dtype).transpose(1, 2)
-        grad_a, _ = grouped_mm_grads(None, weight, grad_output, offs, needs_a=ctx.needs_input_grad[0], needs_b=False)
+        bank = ctx.bank
+        if supports_sm120_frozen_grouped_mm(grad_output, offs, bank.quant_format, bank.out_features, bank.in_features):
+            grad_a = sm120_frozen_grouped_mm_bwd(
+                grad_output, bank.data, bank.scales, bank.global_scale, offs, bank.quant_format
+            )
+            return grad_a, None, None
+        weight = bank.dequantize_linear().to(grad_output.dtype).transpose(1, 2)
+        grad_a, _ = grouped_mm_grads(None, weight, grad_output, offs, needs_a=True, needs_b=False)
         return grad_a, None, None
+
+
+class _FrozenBankGatherGroupedMM(Function):
+    """Fused token gather (``tokens[a_idx]``) + on-the-fly NVFP4/MXFP8 grouped GEMM without materializing
+    ``sorted_tokens`` in HBM; backward runs dgrad on the same packed bank followed by atomic-free ``inv_map`` reduce."""
+
+    @staticmethod
+    def forward(
+        ctx,
+        tokens: torch.Tensor,
+        a_idx: torch.Tensor,
+        inv_map: torch.Tensor,
+        offs: torch.Tensor | None,
+        bank: FrozenExpertBank,
+    ) -> torch.Tensor:
+        offs = None if offs is None else offs.to(torch.int32)
+        ctx.bank = bank
+        ctx.save_for_backward(offs, inv_map)
+        if supports_sm120_frozen_grouped_mm(tokens, offs, bank.quant_format, bank.out_features, bank.in_features):
+            return sm120_frozen_grouped_mm_fwd(
+                tokens, bank.data, bank.scales, bank.global_scale, offs, bank.quant_format, a_idx=a_idx
+            )
+        sorted_tokens = tokens.index_select(0, a_idx)
+        return grouped_mm_forward(sorted_tokens, bank.dequantize_linear().to(tokens.dtype).transpose(1, 2), offs=offs)
+
+    @staticmethod
+    def backward(ctx, grad_output: torch.Tensor):
+        if not ctx.needs_input_grad[0]:
+            return None, None, None, None, None
+        offs, inv_map = ctx.saved_tensors
+        bank = ctx.bank
+        if supports_sm120_frozen_grouped_mm(grad_output, offs, bank.quant_format, bank.out_features, bank.in_features):
+            grad_sorted = sm120_frozen_grouped_mm_bwd(
+                grad_output, bank.data, bank.scales, bank.global_scale, offs, bank.quant_format
+            )
+        else:
+            weight = bank.dequantize_linear().to(grad_output.dtype).transpose(1, 2)
+            grad_sorted, _ = grouped_mm_grads(None, weight, grad_output, offs, needs_a=True, needs_b=False)
+        return gather_reduce_rows(grad_sorted, inv_map), None, None, None, None
 
 
 def frozen_bank_grouped_mm(mat_a: torch.Tensor, bank: FrozenExpertBank, *, offs: torch.Tensor | None) -> torch.Tensor:
     """``[total_tokens, K]`` activations stacked by expert times the bank's ``[E, K, N]`` weights."""
     return _FrozenBankGroupedMM.apply(mat_a, offs, bank)
+
+
+def frozen_bank_gather_grouped_mm(
+    tokens: torch.Tensor,
+    bank: FrozenExpertBank,
+    *,
+    offs: torch.Tensor | None,
+    a_idx: torch.Tensor,
+    inv_map: torch.Tensor,
+) -> torch.Tensor:
+    """Unsorted ``[T, K]`` tokens gathered via ``a_idx`` inside the bank's fused grouped GEMM."""
+    return _FrozenBankGatherGroupedMM.apply(tokens, a_idx, inv_map, offs, bank)

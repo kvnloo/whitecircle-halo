@@ -96,6 +96,9 @@ class ParallelismConfig:
 
     _ep_config: Optional["EPConfig"] = field(default=None, init=False, repr=False)
     _cp_config: Optional["CPConfig"] = field(default=None, init=False, repr=False)
+    # Set by ``init_training_script`` on Blackwell LoRA runs so ``load_distributed_model`` can auto-enable
+    # ``frozen_quantized_experts`` when the checkpoint carries packed NVFP4/MXFP8 expert banks.
+    auto_frozen_quantized_experts: bool = field(default=False, init=False, repr=False)
 
     def __post_init__(self):
         """COLLECTIVE. Resolve and validate, then raise one world-uniform ValueError on any rank's failure. Two inputs
@@ -158,7 +161,7 @@ class ParallelismConfig:
             )
         if self.frozen_quantized_experts:
             needs = {
-                "expert_parallel_size >= 2": self.ep_size >= 2,
+                "expert_parallel_size >= 2": self.ep_size >= 2 or (self.world_size == 1 and self.use_grouped_gemm),
                 # A bank is sliced on the expert axis only, so every expert-TP rank would hold the full FFN width.
                 "expert_tensor_parallel_size: 1": self.expert_tp_size == 1,
                 "ep_lazy_loading: true": self.ep_lazy_loading,

@@ -9,8 +9,10 @@ import os
 from collections.abc import Callable
 
 import torch
+from safetensors import safe_open
 from transformers import AutoConfig, AutoModelForCausalLM, AutoTokenizer, PreTrainedModel, PreTrainedTokenizer
 
+from halo.checkpoint.reading import has_whole_model_weight_file, resolve_checkpoint_weights
 from halo.checkpoint.weights_source import LOADED_WEIGHTS_FROM_ATTR, LOADED_WEIGHTS_REVISION_ATTR
 from halo.distributed.expert_parallel.parallelize import apply_ep_layers
 from halo.distributed.parallelism_config import ParallelismConfig
@@ -26,6 +28,8 @@ from halo.model_loading.model_preparation import (
 )
 from halo.model_loading.parallel.cp import load_cp_model, load_ep_cp_model
 from halo.model_loading.parallel.ep import load_ep_model
+from halo.model_loading.parallel.frozen_experts import supports_frozen_experts
+from halo.model_loading.parallel.lazy_plan import is_lazy_loadable
 from halo.model_loading.parallel.load_rules import (
     reject_ep_without_family,
     reject_random_init_tables,
@@ -58,6 +62,7 @@ from halo.models.attention.selection import (
 from halo.models.introspection.config_access import apply_config_overrides, text_config
 from halo.models.moe import family_specs
 from halo.models.mtp.spec import MtpHeadRequest
+from halo.runtime.collectives import broadcast_from_rank0
 from halo.runtime.ranks import get_local_rank, is_global_main_process
 
 logger = logging.getLogger(__name__)
@@ -243,12 +248,15 @@ def _dispatch_model_loading(
         if is_global_main_process():
             logger.info(f"Model loaded with EP+CP (ep={pc.ep_size}, cp={pc.cp_size})")
         return model
-    if pc.has_ep_group:
+    if pc.has_ep_group or (pc.frozen_quantized_experts and wraps_experts):
         model = load_ep_model(*rung, preserve_checkpoint_precision=preserve_checkpoint_precision)
         if is_global_main_process():
-            logger.info(
-                f"Model loaded with EP (ep_size={pc.ep_size}, {'node-local' if pc.ep_scope == 'node' else 'cross-node'})"
-            )
+            if pc.has_ep_group:
+                logger.info(
+                    f"Model loaded with EP (ep_size={pc.ep_size}, {'node-local' if pc.ep_scope == 'node' else 'cross-node'})"
+                )
+            else:
+                logger.info("Model loaded with lazy frozen quantized experts (ep_size=1, grouped GEMM)")
         return model
     if pc.is_cp_mode:
         model = load_cp_model(
@@ -260,6 +268,34 @@ def _dispatch_model_loading(
     return _load_undistributed_model(
         *rung, preserve_checkpoint_precision=preserve_checkpoint_precision, wraps_experts=wraps_experts
     )
+
+
+def _checkpoint_has_packed_frozen_experts(local_dir: str, model_config) -> bool:
+    """Fast header-only probe (<1 ms) checking whether ``local_dir`` holds packed NVFP4/MXFP8 expert weights for a
+    family that supports ``frozen_quantized_experts``."""
+    spec = family_specs.find_moe_family_spec_for_config(model_config)
+    if spec is None or not supports_frozen_experts(spec) or not spec.frozen_expert_slots:
+        return False
+    if not has_whole_model_weight_file(local_dir, safetensors_only=True):
+        return False
+    if not is_lazy_loadable(local_dir, frozen_quantized_experts=True):
+        return False
+    try:
+        weights = resolve_checkpoint_weights(local_dir).require_safetensors("checkpoint")
+    except (FileNotFoundError, KeyError, OSError, ValueError):
+        return False
+    suffixes = tuple(
+        f".{attr}" for slot in spec.frozen_expert_slots for attr in (slot.hub_stem, slot.weight) if attr
+    )
+    sample_key = next((k for k in weights.weight_map if k.endswith(suffixes)), None)
+    if sample_key is None:
+        return False
+    try:
+        with safe_open(weights.path(weights.weight_map[sample_key]), framework="pt") as handle:
+            dtype_name = handle.get_slice(sample_key).get_dtype()
+    except (OSError, ValueError, KeyError):
+        return False
+    return dtype_name in ("U8", "F8_E4M3")
 
 
 def _resolve_run_config(
@@ -287,6 +323,20 @@ def _resolve_run_config(
     )
     apply_config_overrides(model_config, model_config_overrides)
     wraps_experts = family_specs.wraps_experts(model_config, ep_layers_requested=pc.needs_ep_layers)
+    if (
+        pc.auto_frozen_quantized_experts
+        and not pc.frozen_quantized_experts
+        and wraps_experts
+        and quantization_config is None
+        and not init_from_scratch
+        and broadcast_from_rank0(_checkpoint_has_packed_frozen_experts(source.local_dir, model_config))
+    ):
+        pc.frozen_quantized_experts = True
+        if is_global_main_process():
+            logger.info(
+                "Auto-enabled frozen_quantized_experts for packed NVFP4/MXFP8 LoRA checkpoint "
+                "(set HALO_AUTO_FROZEN_EXPERTS=0 or frozen_quantized_experts: false to disable)."
+            )
     reject_unsupported_model(pc, model_config, sinks_policy=sinks_policy, wraps_experts=wraps_experts)
     reject_unsupported_load(
         pc,

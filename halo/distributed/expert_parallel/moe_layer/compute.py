@@ -14,10 +14,11 @@ from halo.kernels.expert_gemm import expert_gemm
 from halo.kernels.fused_glu import GluCombine, fused_glu_enabled, resolve_fused_glu_mul
 from halo.kernels.grouped_mm import GROUPED_MM_SMALL_TILE_DIM
 from halo.kernels.lowp.deepgemm import warm_fp8_wgrad
-from halo.kernels.lowp.frozen_bank import FrozenExpertBank
+from halo.kernels.lowp.frozen_bank import FrozenExpertBank, frozen_bank_gather_grouped_mm
 from halo.kernels.lowp.spec import LowpSpec
-from halo.kernels.moe_permute import MoEGatherPermute, MoEWeightedUnpermute, warm_permute_kernels
+from halo.kernels.moe_permute import MoEGatherPermute, MoEWeightedUnpermute, build_inv_map, warm_permute_kernels
 from halo.kernels.moe_route_sort import RECEIVE_COUNTS_DISAGREE, sort_routing_by_expert, warm_route_sort_kernels
+from halo.kernels.sm120_nvfp4_grouped_mm import supports_sm120_frozen_grouped_mm
 from halo.models.moe.expert_layout import ExpertLayoutKind
 from halo.runtime.ranks import is_global_main_process
 
@@ -26,6 +27,8 @@ logger = logging.getLogger(__name__)
 # Tokens the expert-kernel warmup runs. The kernels do not specialize on their row count
 # (``do_not_specialize``), so one count compiles the binary every dispatch size runs.
 _WARMUP_TOKENS = 16
+# Unique (quant_format, num_experts, out_features, in_features, fused_gather) already warmed on this process.
+_WARMED_FROZEN_BANK_SHAPES: set[tuple[str, int, int, int, bool]] = set()
 
 
 class EPExpertComputeMixin:
@@ -183,6 +186,21 @@ class EPExpertComputeMixin:
         """This rank's expert FFN width ``M``: ``down_proj`` is ``[E, M, H]`` on every layout, ETP included."""
         return self.down_proj.shape[1]
 
+    def _can_fuse_frozen_bank_gather(self, tokens: torch.Tensor, output_dtype: torch.dtype) -> bool:
+        """Whether ``gate_up_proj`` can fuse ``MoEGatherPermute`` (``A_idx``) into the SM120 frozen-bank kernel."""
+        if not (
+            self._stores_fused_glu
+            and getattr(self, "has_frozen_banks", False)
+            and not (self._expert_adapters_enabled and "gate_up_proj" in self._expert_lora_attrs)
+            and tokens.is_cuda
+            and output_dtype == torch.bfloat16
+        ):
+            return False
+        bank = self.build_frozen_bank("gate_up_proj")
+        return supports_sm120_frozen_grouped_mm(
+            tokens, tokens, bank.quant_format, bank.out_features, bank.in_features
+        )
+
     def _warm_expert_gemm(self, device: torch.device, dtype: torch.dtype, hidden: int) -> None:
         """Run :meth:`_grouped_expert_ffn`, forward and backward, over zero tokens at one row per local expert and at
         one past :data:`GROUPED_MM_SMALL_TILE_DIM`: torch's bf16 grouped GEMM picks its tile by mean rows per group,
@@ -191,6 +209,44 @@ class EPExpertComputeMixin:
         forward has them off, as training does. Under the native fp8 backward each trainable bank's weight gradient
         also has a kernel for long groups, which these few rows per expert never reach."""
         experts, adapters_enabled = self.experts_per_rank, self._expert_adapters_enabled
+        if getattr(self, "has_frozen_banks", False) and not self._expert_lora_attrs:
+            banks = self.frozen_expert_banks()
+            if banks and all(
+                supports_sm120_frozen_grouped_mm(
+                    torch.empty((1, bank.in_features), device=device, dtype=dtype),
+                    torch.empty((1,), device=device, dtype=torch.int32),
+                    bank.quant_format,
+                    bank.out_features,
+                    bank.in_features,
+                )
+                for bank in banks
+            ):
+                fuse_gather = self._stores_fused_glu and dtype == torch.bfloat16 and device.type == "cuda"
+                keys = [
+                    (b.quant_format, b.num_experts, b.out_features, b.in_features, fuse_gather and i == 0)
+                    for i, b in enumerate(banks)
+                ]
+                if all(k in _WARMED_FROZEN_BANK_SHAPES for k in keys):
+                    return
+                with torch.random.fork_rng(devices=[device] if device.type == "cuda" else []):
+                    rows = experts
+                    tokens = torch.zeros((rows, hidden), device=device, dtype=dtype, requires_grad=True)
+                    offs = torch.arange(1, experts + 1, device=device, dtype=torch.int32)
+                    expert_ids = torch.arange(rows, device=device)
+                    with torch.amp.autocast("cuda", dtype=dtype):
+                        if fuse_gather:
+                            a_idx = torch.arange(rows, device=device, dtype=torch.int64)
+                            inv_map = build_inv_map(a_idx, rows, 1)
+                            gate_up = frozen_bank_gather_grouped_mm(
+                                tokens, self.build_frozen_bank("gate_up_proj"), offs=offs, a_idx=a_idx, inv_map=inv_map
+                            )
+                            out = self._expert_proj(self._glu_combine_packed(gate_up), "down_proj", offs, dtype)
+                        else:
+                            out = self._grouped_expert_ffn(tokens, offs, expert_ids, dtype)
+                    torch.autograd.grad(out.sum(), [tokens], allow_unused=True)
+                _WARMED_FROZEN_BANK_SHAPES.update(keys)
+                return
+
         self._expert_adapters_enabled = True
         try:
             trainable = [param for _, param in self.expert_named_params() if param.requires_grad]
@@ -244,6 +300,24 @@ class EPExpertComputeMixin:
     ) -> torch.Tensor:
         """Sort -> :meth:`_grouped_expert_ffn` under autocast -> weighted unpermute. ``F.grouped_mm`` does not autocast,
         so the FFN casts its weights to ``output_dtype``."""
+        if self._can_fuse_frozen_bank_gather(tokens, output_dtype):
+            counts = self._require_recv_counts(recv_counts) if self.ep_size > 1 else None
+            sorted_token_idx, sorted_weights, _sorted_expert_ids, offs, inv_map = sort_routing_by_expert(
+                experts, weights, self.experts_per_rank, counts
+            )
+            with torch.amp.autocast("cuda", dtype=output_dtype):
+                gate_up = frozen_bank_gather_grouped_mm(
+                    tokens.to(output_dtype),
+                    self.build_frozen_bank("gate_up_proj"),
+                    offs=offs,
+                    a_idx=sorted_token_idx,
+                    inv_map=inv_map,
+                )
+                expert_out = self._expert_proj(self._glu_combine_packed(gate_up), "down_proj", offs, output_dtype)
+            return MoEWeightedUnpermute.apply(
+                expert_out.to(output_dtype).contiguous(), sorted_weights.to(output_dtype), sorted_token_idx, inv_map
+            )
+
         sorted_tokens, offs, sorted_token_idx, sorted_weights, sorted_expert_ids, inv_map = (
             self._sort_tokens_for_grouped_mm(tokens, experts, weights, recv_counts=recv_counts)
         )
