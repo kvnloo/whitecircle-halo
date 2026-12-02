@@ -28,7 +28,10 @@ from halo.models.upstream.upstream_guard import takes_legacy_cache_names, verify
 _TOPK_WEIGHT_NORM_EPS = 1e-20
 _FUSED_BLOCK_RES_ENABLED = env_flag("HALO_FUSED_BLOCK_RES", True)
 _FUSED_L2_CLIP_ENABLED = env_flag("HALO_FUSED_L2_CLIP", True)
+_COMPACTED_FP32_CE_ENABLED = env_flag("HALO_COMPACTED_FP32_CE", True)
+_COMPACTED_CE_CHUNK_ROWS = 512
 _L2_CLIP_EPS = 1e-6
+_LOSS_ONLY_KWARGS = ("return_token_accuracy", "use_token_scaling", "num_items_in_batch", "ignore_index")
 # Kept for the parity tests: this module is the only one that replaces them.
 UPSTREAM_GET_RELATIVE_DISTANCE = inkling2_modeling.get_relative_distance
 UPSTREAM_BLOCK_ATTENTION_RESIDUAL_FORWARD = inkling2_modeling.Inkling2BlockAttentionResidual.forward
@@ -40,6 +43,7 @@ UPSTREAM_MESSAGE_ATTENTION_RESIDUAL_FORWARD = inkling2_loop_modeling.Inkling2Loo
 _CROSSING_TAPS_CACHE: dict[int, tuple[weakref.ref[torch.Tensor], dict[int, tuple[tuple[int, torch.Tensor], ...]]]] = {}
 _RESTARTS_CACHE: dict[int, tuple[weakref.ref[torch.Tensor], bool]] = {}
 _SEQ_IDX_CACHE: dict[int, tuple[weakref.ref[torch.Tensor], torch.Tensor]] = {}
+_CONV_WINDOW_MASK_CACHE: dict[int, tuple[weakref.ref[torch.Tensor], dict[int, torch.Tensor]]] = {}
 
 
 def _tensor_cache_get(cache: dict, tensor: torch.Tensor):
@@ -1218,12 +1222,48 @@ def _short_convolution_forward(upstream):
     return forward
 
 
+def _document_conv_window_mask(position_ids: torch.Tensor, kernel_size: int) -> torch.Tensor:
+    """``[1, S, 1, 1, K]`` boolean mask zeroing dynamic-conv taps that cross document boundaries, computed once per
+    ``(position_ids, kernel_size)`` with zero D2H syncs."""
+    cache = _tensor_cache_get(_CONV_WINDOW_MASK_CACHE, position_ids)
+    if cache is None:
+        cache = {}
+        _tensor_cache_set(_CONV_WINDOW_MASK_CACHE, position_ids, cache)
+    mask = cache.get(kernel_size)
+    if mask is None:
+        seq_idx = _document_seq_idx(position_ids)
+        context_seq_idx = torch.cat([seq_idx[:, :1].expand(-1, kernel_size - 1), seq_idx], dim=1)
+        window_seq_idx = context_seq_idx.unfold(-1, kernel_size, 1).flip(-1)
+        mask = (window_seq_idx == seq_idx[..., None])[:, :, None, None, :]
+        cache[kernel_size] = mask
+    return mask
+
+
 def _dynamic_short_convolution_forward(upstream):
-    """On a packed row, the upstream convolution with each tap's weight zeroed where it reaches into the previous
-    document; a row holding one document runs the upstream forward."""
+    """On CUDA ``[1, S]`` rows, masks document-crossing taps via a cached ``seq_idx`` window mask (zero D2H syncs /
+    CUDA-Graph safe). Elsewhere, keeps the upstream forward on single-document rows and zeros crossing taps on packed
+    rows."""
 
     @takes_legacy_cache_names
     def forward(self, hidden_states, dynamic_input, cache=None, conv_mask=None, cache_offset=0, **kwargs):
+        if cache is None and hidden_states.is_cuda:
+            positions = getattr(self, "document_positions", None)
+            if positions is not None and positions.dim() == 2 and positions.shape[0] == 1 and hidden_states.shape[0] == 1:
+                kernel_size = self.conv_kernel_size
+                input_dtype = hidden_states.dtype
+                batch_size, seq_len, hidden_size = hidden_states.shape
+                dynamic_weights = self.weight_proj(dynamic_input).float()
+                dynamic_weights = dynamic_weights.view(batch_size, seq_len, self.num_heads, 1, kernel_size)
+                weights = self.static_weight.float().T.view(self.num_heads, -1, kernel_size) + dynamic_weights
+                weights = weights * _document_conv_window_mask(positions, kernel_size)
+
+                residual = hidden_states.float()
+                context = inkling2_modeling.apply_mask_to_padding_states(residual, conv_mask).transpose(1, 2)
+                context = F.pad(context, (kernel_size - 1, 0))
+                windows = context.unfold(-1, kernel_size, 1).flip(-1).transpose(1, 2)
+                windows = windows.reshape(batch_size, seq_len, self.num_heads, -1, kernel_size)
+                out = (windows * weights).sum(-1).reshape(batch_size, seq_len, hidden_size)
+                return ((out + residual) / math.sqrt(2 * kernel_size + 1)).to(input_dtype)
         taps = () if cache is not None else _layer_crossing_taps(self, hidden_states)
         if not taps:
             return upstream(
@@ -1253,6 +1293,310 @@ def _dynamic_short_convolution_forward(upstream):
         out = (windows * weights).sum(-1).reshape(batch_size, seq_len, hidden_size)
         return ((out + residual) / math.sqrt(2 * kernel_size + 1)).to(input_dtype)
 
+    return forward
+
+
+# ---------------------------------------------------------------------------
+# Exact-FP32 Compacted Chunked Softcapped lm_head + Cross-Entropy (Tier 4a)
+# ---------------------------------------------------------------------------
+
+
+@triton.jit
+def _pure_tanh(x):
+    return 2.0 * tl.sigmoid(2.0 * x) - 1.0
+
+
+@triton.jit(do_not_specialize=["n_rows", "n_cols"])
+def _softcap_ce_inplace_kernel(
+    x_ptr,
+    y_ptr,
+    loss_ptr,
+    hit_ptr,
+    stride_x_row,
+    n_rows,
+    n_cols,
+    inv_denom,
+    softcap,
+    HAS_SOFTCAP: tl.constexpr,
+    COMPUTE_GRAD: tl.constexpr,
+    RETURN_HITS: tl.constexpr,
+    BLOCK_SIZE: tl.constexpr,
+):
+    row = tl.program_id(0).to(tl.int64)
+    row_ptr = x_ptr + row * stride_x_row
+    y = tl.load(y_ptr + row).to(tl.int64)
+
+    target_val = tl.load(row_ptr + y).to(tl.float32)
+    if HAS_SOFTCAP:
+        target_logit = softcap * _pure_tanh(target_val / softcap)
+    else:
+        target_logit = target_val
+
+    m = float("-inf")
+    d = 0.0
+    argmax_idx = tl.zeros((), dtype=tl.int64)
+    for col0 in range(0, n_cols, BLOCK_SIZE):
+        offs = col0 + tl.arange(0, BLOCK_SIZE)
+        mask = offs < n_cols
+        x = tl.load(row_ptr + offs, mask=mask, other=0.0).to(tl.float32)
+        if HAS_SOFTCAP:
+            x = softcap * _pure_tanh(x / softcap)
+        x = tl.where(mask, x, float("-inf"))
+        block_max = tl.max(x, axis=0)
+        if RETURN_HITS:
+            is_max = x == block_max
+            first_idx = tl.min(tl.where(is_max, offs, n_cols), axis=0).to(tl.int64)
+            argmax_idx = tl.where(block_max > m, first_idx, argmax_idx)
+        m_new = tl.maximum(m, block_max)
+        d = d * tl.exp(m - m_new) + tl.sum(tl.exp(x - m_new), axis=0)
+        m = m_new
+
+    lse = m + tl.log(d)
+    tl.store(loss_ptr + row, lse - target_logit)
+    if RETURN_HITS:
+        tl.store(hit_ptr + row, (argmax_idx == y).to(tl.float32))
+
+    if COMPUTE_GRAD:
+        for col0 in range(0, n_cols, BLOCK_SIZE):
+            offs = col0 + tl.arange(0, BLOCK_SIZE)
+            mask = offs < n_cols
+            x_raw = tl.load(row_ptr + offs, mask=mask, other=0.0).to(tl.float32)
+            if HAS_SOFTCAP:
+                t = _pure_tanh(x_raw / softcap)
+                logit = softcap * t
+            else:
+                logit = x_raw
+            prob = tl.exp(logit - lse)
+            dx = tl.where(offs.to(tl.int64) == y, prob - 1.0, prob) * inv_denom
+            if HAS_SOFTCAP:
+                dx = dx * (1.0 - t * t)
+            tl.store(row_ptr + offs, dx, mask=mask)
+
+
+class _CompactedChunkedSoftcapCE(torch.autograd.Function):
+    """Exact-FP32 chunked lm_head + softcap + CE over active (non-ignored) tokens. Peak logits VRAM is bounded by
+    ``chunk_rows * vocab_size * 2`` bytes (~206 MiB at V=201k, chunk_rows=512) regardless of sequence length."""
+
+    @staticmethod
+    def forward(
+        ctx,
+        active_hidden: torch.Tensor,
+        weight: torch.Tensor,
+        bias: torch.Tensor | None,
+        active_labels: torch.Tensor,
+        inv_denom: float,
+        softcap: float | None,
+        return_token_accuracy: bool,
+        chunk_rows: int,
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        n_active = active_hidden.shape[0]
+        vocab_size = weight.shape[0]
+        device = active_hidden.device
+        need_dh = active_hidden.requires_grad
+        need_dw = weight.requires_grad
+        need_db = bias is not None and bias.requires_grad
+        compute_grad = need_dh or need_dw or need_db
+
+        grad_hidden = torch.empty_like(active_hidden) if need_dh else None
+        grad_weight = torch.zeros_like(weight, dtype=torch.float32) if need_dw else None
+        grad_bias = torch.zeros_like(bias, dtype=torch.float32) if need_db else None
+
+        total_loss = torch.zeros((), device=device, dtype=torch.float32)
+        total_hits = torch.zeros((), device=device, dtype=torch.float32)
+
+        has_softcap = softcap is not None
+        softcap_f = float(softcap) if has_softcap else 0.0
+        block_size = min(4096, max(128, triton.next_power_of_2(vocab_size)))
+        num_warps = 8 if block_size >= 2048 else 4
+
+        h_w = active_hidden if active_hidden.dtype == weight.dtype else active_hidden.to(weight.dtype)
+
+        for start in range(0, n_active, chunk_rows):
+            end = min(start + chunk_rows, n_active)
+            m_rows = end - start
+            h_c = h_w[start:end]
+            y_c = active_labels[start:end].contiguous()
+
+            raw = F.linear(h_c, weight, bias)
+            if raw.stride(-1) != 1:
+                raw = raw.contiguous()
+
+            loss_1d = torch.empty((m_rows,), device=device, dtype=torch.float32)
+            hit_1d = torch.empty((m_rows,), device=device, dtype=torch.float32) if return_token_accuracy else loss_1d
+
+            _softcap_ce_inplace_kernel[(m_rows,)](
+                raw,
+                y_c,
+                loss_1d,
+                hit_1d,
+                raw.stride(0),
+                m_rows,
+                vocab_size,
+                inv_denom,
+                softcap_f,
+                HAS_SOFTCAP=has_softcap,
+                COMPUTE_GRAD=compute_grad,
+                RETURN_HITS=return_token_accuracy,
+                BLOCK_SIZE=block_size,
+                num_warps=num_warps,
+            )
+
+            total_loss = total_loss + loss_1d.sum()
+            if return_token_accuracy:
+                total_hits = total_hits + hit_1d.sum()
+
+            if need_dh:
+                dh_c = raw @ weight
+                grad_hidden[start:end] = dh_c if dh_c.dtype == grad_hidden.dtype else dh_c.to(grad_hidden.dtype)
+            if need_dw:
+                grad_weight.add_(raw.T @ h_c)
+            if need_db:
+                grad_bias.add_(raw.float().sum(dim=0))
+
+        loss = total_loss * inv_denom
+        token_accuracy = total_hits / float(n_active) if return_token_accuracy else total_hits
+        ctx.save_for_backward(
+            grad_hidden if grad_hidden is not None else torch.empty(0, device=device),
+            grad_weight if grad_weight is not None else torch.empty(0, device=device),
+            grad_bias if grad_bias is not None else torch.empty(0, device=device),
+        )
+        ctx.flags = (need_dh, need_dw, need_db, weight.dtype, bias.dtype if bias is not None else None)
+        return loss, token_accuracy
+
+    @staticmethod
+    def backward(ctx, grad_loss: torch.Tensor, _grad_acc: torch.Tensor | None):
+        grad_hidden, grad_weight, grad_bias = ctx.saved_tensors
+        need_dh, need_dw, need_db, w_dtype, b_dtype = ctx.flags
+        scale_f = grad_loss.float()
+        dh = (grad_hidden * scale_f.to(grad_hidden.dtype)) if need_dh else None
+        dw = (grad_weight * scale_f).to(w_dtype) if need_dw else None
+        db = (grad_bias * scale_f).to(b_dtype) if need_db else None
+        return dh, dw, db, None, None, None, None, None
+
+
+def _compacted_chunked_softcap_ce(
+    hidden_states: torch.Tensor,
+    lm_head: nn.Linear,
+    labels: torch.Tensor | None,
+    *,
+    shift_labels: torch.Tensor | None = None,
+    softcap: float | None = None,
+    ignore_index: int = -100,
+    num_items_in_batch: torch.Tensor | int | float | None = None,
+    return_token_accuracy: bool = False,
+    chunk_rows: int = _COMPACTED_CE_CHUNK_ROWS,
+) -> tuple[torch.Tensor, torch.Tensor | None]:
+    hidden_size = lm_head.weight.shape[-1]
+    if shift_labels is None:
+        if labels is None:
+            raise ValueError("Either labels or shift_labels must be provided")
+        if hidden_states.dim() >= 3 and hidden_states.shape[:-1] == labels.shape:
+            flat_hidden = hidden_states[..., :-1, :].reshape(-1, hidden_size)
+            flat_labels = labels[..., 1:].reshape(-1)
+        else:
+            padded = F.pad(labels, (0, 1), value=ignore_index)
+            flat_hidden = hidden_states.reshape(-1, hidden_size)
+            flat_labels = padded[..., 1:].reshape(-1)
+    else:
+        flat_hidden = hidden_states.reshape(-1, hidden_size)
+        flat_labels = shift_labels.reshape(-1)
+
+    flat_labels = flat_labels.to(flat_hidden.device)
+    valid_mask = flat_labels != ignore_index
+    active_hidden = flat_hidden[valid_mask]
+    active_labels = flat_labels[valid_mask]
+    n_active = active_labels.shape[0]
+    if n_active == 0:
+        zero_loss = hidden_states.sum().float() * 0.0
+        zero_acc = hidden_states.new_zeros((), dtype=torch.float32) if return_token_accuracy else None
+        return zero_loss, zero_acc
+
+    if num_items_in_batch is not None:
+        denom = float(num_items_in_batch.item() if isinstance(num_items_in_batch, torch.Tensor) else num_items_in_batch)
+    else:
+        denom = float(n_active)
+    inv_denom = 1.0 / max(denom, 1.0)
+
+    if active_hidden.is_cuda:
+        loss, acc = _CompactedChunkedSoftcapCE.apply(
+            active_hidden,
+            lm_head.weight,
+            lm_head.bias,
+            active_labels,
+            inv_denom,
+            softcap,
+            return_token_accuracy,
+            chunk_rows,
+        )
+        return loss, (acc if return_token_accuracy else None)
+
+    # Pure-PyTorch CPU fallback (same exact FP32 math & compaction).
+    logits = F.linear(active_hidden, lm_head.weight, lm_head.bias).float()
+    if softcap is not None:
+        logits = torch.tanh(logits / softcap) * softcap
+    loss = F.cross_entropy(logits, active_labels, ignore_index=ignore_index, reduction="sum") * inv_denom
+    acc = (logits.argmax(dim=-1) == active_labels).float().mean() if return_token_accuracy else None
+    return loss, acc
+
+
+def _compacted_causal_lm_forward(upstream, *, has_mm_outputs: bool):
+    """Exact-FP32 compacted chunked lm_head + softcap + CE when ``skip_logits=True`` (used by SFT training and
+    loss-only eval). Skips masked prompt tokens, bounds logits VRAM to ~206 MiB across all sequence lengths, and
+    avoids ``entropy_from_logits`` materialization while keeping unfused/eval/probe paths untouched."""
+
+    def forward(self, *args, labels=None, logits_to_keep=0, skip_logits=None, **kwargs):
+        shift_labels = kwargs.get("shift_labels", None)
+        use_token_scaling = bool(kwargs.get("use_token_scaling", False))
+        lm_head = getattr(self, "lm_head", None)
+        can_use_compacted = (
+            _COMPACTED_FP32_CE_ENABLED
+            and bool(skip_logits)
+            and (labels is not None or shift_labels is not None)
+            and not use_token_scaling
+            and kwargs.get("return_dict", True) is not False
+            and isinstance(lm_head, nn.Linear)
+            and type(lm_head).forward is nn.Linear.forward
+            and not hasattr(lm_head.weight, "_local_tensor")
+            and not torch.compiler.is_compiling()
+            and not (lm_head.weight.is_cuda and torch.cuda.is_current_stream_capturing())
+        )
+        if not can_use_compacted:
+            return upstream(self, *args, labels=labels, logits_to_keep=logits_to_keep, **kwargs)
+
+        shift_labels = kwargs.pop("shift_labels", None)
+        loss_only = {k: kwargs.pop(k) for k in _LOSS_ONLY_KWARGS if k in kwargs}
+        outputs = self.model(*args, **kwargs)
+        hidden_states = inkling2_loop_modeling.slice_logits_to_keep(outputs.last_hidden_state, logits_to_keep)
+        softcap = getattr(getattr(self, "logit_softcap", None), "softcap", None)
+        loss, token_accuracy = _compacted_chunked_softcap_ce(
+            hidden_states,
+            lm_head,
+            labels,
+            shift_labels=shift_labels,
+            softcap=softcap,
+            ignore_index=loss_only.get("ignore_index", -100),
+            num_items_in_batch=loss_only.get("num_items_in_batch", None),
+            return_token_accuracy=bool(loss_only.get("return_token_accuracy", False)),
+        )
+        out_kwargs = {
+            "loss": loss,
+            "logits": None,
+            "cache": outputs.cache,
+            "hidden_states": outputs.hidden_states,
+            "attentions": outputs.attentions,
+            "router_logits": outputs.router_logits,
+        }
+        if has_mm_outputs:
+            out_kwargs["image_outputs"] = outputs.image_outputs
+            out_kwargs["video_outputs"] = outputs.video_outputs
+        out = inkling2_loop_modeling.Inkling2LoopCausalLMOutputWithPast(**out_kwargs)
+        if token_accuracy is not None:
+            out.token_accuracy = token_accuracy
+        return out
+
+    forward.__name__ = upstream.__name__
+    forward.__qualname__ = upstream.__qualname__
+    forward.__doc__ = upstream.__doc__
     return forward
 
 
@@ -1347,5 +1691,14 @@ def apply_inkling2_patches() -> None:
     if message_residual.forward is not _message_attention_residual_forward:
         patch_layer_forward(message_residual, _message_attention_residual_forward)
         patch_layer_forward(message_gate, _message_gate_forward)
+    for cls_name, has_mm in (
+        ("Inkling2LoopForCausalLM", False),
+        ("Inkling2LoopForConditionalGeneration", True),
+    ):
+        lm_cls = getattr(inkling2_loop_modeling, cls_name, None)
+        if lm_cls is not None and not getattr(lm_cls.forward, "_halo_compacted_fp32_ce", False):
+            wrapped = _compacted_causal_lm_forward(lm_cls.forward, has_mm_outputs=has_mm)
+            wrapped._halo_compacted_fp32_ce = True
+            lm_cls.forward = wrapped
     for name in ("SlidingLoopDecoderLayer", "FullLoopDecoderLayer"):
         setattr(getattr(inkling2_loop_modeling, f"Inkling2Loop{name}"), FP32_INTERLAYER_RESIDUAL_ATTR, True)

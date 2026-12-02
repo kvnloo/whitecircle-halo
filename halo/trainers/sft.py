@@ -228,12 +228,24 @@ class DistributedSFTTrainer(DistributedTrainerMixin, SFTTrainer):
         )
         return (loss, outputs) if return_outputs else loss
 
+    @property
+    def _has_compacted_fp32_ce(self) -> bool:
+        """Whether the wrapped model installs Halo's exact-FP32 compacted chunked LM head (which consumes
+        ``skip_logits``/``return_token_accuracy`` without enabling Liger's BF16 FLCE)."""
+        if not env_flag("HALO_COMPACTED_FP32_CE", True):
+            return False
+        model = getattr(self, "model", None)
+        if not isinstance(model, torch.nn.Module):
+            return False
+        base = base_transformers_model(model)
+        return bool(getattr(getattr(base, "forward", None), "_halo_compacted_fp32_ce", False))
+
     def _add_trl_forward_inputs(self, inputs, prediction_loss_only: bool | None) -> None:
         """The forward inputs ``SFTTrainer.compute_loss`` adds: router logits where TRL weighs the aux loss and, under
-        Liger, the skip-logits verdict, token accuracy and DFT's token scaling."""
+        Liger or Halo's exact-FP32 compacted head, the skip-logits verdict, token accuracy and DFT's token scaling."""
         if self.aux_loss_enabled:
             inputs["output_router_logits"] = True
-        if self.args.use_liger_kernel:
+        if self.args.use_liger_kernel or (not self.LOSS_READS_LOGITS and self._has_compacted_fp32_ce):
             inputs["skip_logits"] = (
                 self.model.training
                 or self.args.prediction_loss_only
@@ -324,10 +336,10 @@ class DistributedSFTTrainer(DistributedTrainerMixin, SFTTrainer):
             prediction_loss_only
             and not self.LOSS_READS_LOGITS
             and not self.parallelism_config.is_cp_mode
-            and self.args.use_liger_kernel
+            and (self.args.use_liger_kernel or self._has_compacted_fp32_ce)
             and "skip_logits" not in inputs
             and inputs.get("labels") is not None
-            and self._forward_accepts_skip_logits
+            and (self._forward_accepts_skip_logits or self._has_compacted_fp32_ce)
         ):
             inputs = {**inputs, "skip_logits": True}
         return super().prediction_step(model, inputs, prediction_loss_only, ignore_keys=ignore_keys)
