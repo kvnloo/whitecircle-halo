@@ -155,11 +155,11 @@ if _HAS_TRITON:
 
         x = tl.load(x_ptr + e_offs, mask=g_mask[:, None], other=0.0).to(tl.float32)
         amax = tl.max(tl.abs(x), axis=1)
-        scale = tl.maximum(amax * (1.0 / COAT_FP8_MAX), COAT_SCALE_MIN)
+        scale = tl.maximum(amax * (1.0 / 448.0), 1e-12)
         inv_scale = 1.0 / scale
         q_f = x * inv_scale[:, None]
         # Explicit inequality clamp preserves NaN (both comparisons are False on NaN) and propagates Inf -> NaN.
-        q_f = tl.where(q_f > COAT_FP8_MAX, COAT_FP8_MAX, tl.where(q_f < -COAT_FP8_MAX, -COAT_FP8_MAX, q_f))
+        q_f = tl.where(q_f > 448.0, 448.0, tl.where(q_f < -448.0, -448.0, q_f))
         q = q_f.to(tl.float8e4nv)
 
         tl.store(q_ptr + e_offs, q, mask=g_mask[:, None])
@@ -269,10 +269,14 @@ def collect_protected_storage_ptrs(
     if model is not None:
         for param in model.parameters():
             if param.device.type != "meta":
-                ptrs.add(param.untyped_storage().data_ptr())
+                storage = param.untyped_storage()
+                if storage.nbytes() > 0:
+                    ptrs.add(storage.data_ptr())
         for buf in model.buffers():
             if buf.device.type != "meta":
-                ptrs.add(buf.untyped_storage().data_ptr())
+                storage = buf.untyped_storage()
+                if storage.nbytes() > 0:
+                    ptrs.add(storage.data_ptr())
     return frozenset(ptrs)
 
 

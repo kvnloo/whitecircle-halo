@@ -42,25 +42,47 @@ if "liger_kernel" not in sys.modules and importlib.util.find_spec("liger_kernel"
         raise RuntimeError("liger_fused_linear_cross_entropy requires CUDA and liger_kernel")
 
     _liger_root = types.ModuleType("liger_kernel")
+    _liger_root.__path__ = []
     _liger_tf = types.ModuleType("liger_kernel.transformers")
+    _liger_tf.__path__ = []
     _liger_tf.LigerCrossEntropyLoss = object
+    _liger_tf.LigerRMSNorm = type("LigerRMSNorm", (nn.Module,), {})
+    def _shim_noop(*_a, **_k):
+        return None
+
+    class _ShimLigerRegistry(dict):
+        def get(self, _key, _default=None):
+            return _shim_noop
+
+    _liger_auto = types.ModuleType("liger_kernel.transformers.auto_model")
+    _liger_auto.MODEL_TYPE_TO_APPLY_LIGER_FN = _ShimLigerRegistry()
+    _liger_rope = types.ModuleType("liger_kernel.transformers.rope")
+    _liger_rope.liger_rotary_pos_emb = lambda *a, **k: None
     _liger_func = types.ModuleType("liger_kernel.transformers.functional")
     _liger_func.CrossEntropyOutput = _ShimCrossEntropyOutput
     _liger_func.liger_fused_linear_cross_entropy = _shim_liger_flce
     _liger_model = types.ModuleType("liger_kernel.transformers.model")
+    _liger_model.__path__ = []
     _liger_loss = types.ModuleType("liger_kernel.transformers.model.loss_utils")
     _liger_loss.LigerForCausalLMLoss = _shim_liger_flce
     _liger_loss.unpack_cross_entropy_result = lambda result: (result, None, None, None)
     _liger_out = types.ModuleType("liger_kernel.transformers.model.output_classes")
+    _liger_out.LigerCausalLMOutputWithPast = _ShimMoeOutput
     _liger_out.LigerMoeCausalLMOutputWithPast = _ShimMoeOutput
+    _liger_smolvlm = types.ModuleType("liger_kernel.transformers.model.smolvlm")
+    _liger_model.output_classes = _liger_out
+    _liger_model.smolvlm = _liger_smolvlm
 
     for _name, _mod in (
         ("liger_kernel", _liger_root),
         ("liger_kernel.transformers", _liger_tf),
+        ("liger_kernel.transformers.auto_model", _liger_auto),
+        ("liger_kernel.transformers.rope", _liger_rope),
         ("liger_kernel.transformers.functional", _liger_func),
         ("liger_kernel.transformers.model", _liger_model),
         ("liger_kernel.transformers.model.loss_utils", _liger_loss),
         ("liger_kernel.transformers.model.output_classes", _liger_out),
+        ("liger_kernel.transformers.model.smolvlm", _liger_smolvlm),
     ):
         _mod.__spec__ = importlib.machinery.ModuleSpec(_name, loader=None)
         sys.modules.setdefault(_name, _mod)
@@ -368,7 +390,48 @@ def test_zero_sync_chunked_linear_ce_empty_rows():
 def test_zero_sync_triton_kernel_avoids_scalar_int_to_calls():
     """Guard against Triton ``equal_to_1`` specialization crashes where scalar int params lack ``.to()``."""
     src = inspect.getsource(zero_sync_ce_mod)
-    assert "stride_x_row.to(" not in src
-    assert "n_rows.to(" not in src
-    assert "n_cols.to(" not in src
-    assert "ignore_index.to(" not in src
+    for arg in (
+        "stride_x_row",
+        "n_rows",
+        "n_cols",
+        "ignore_index",
+        "m_rows",
+        "n_out",
+        "k_dim",
+        "n_pad",
+        "k_pad",
+        "rk_total",
+        "row_offset",
+        "stride_am",
+        "stride_ak",
+        "stride_bk",
+        "stride_bn",
+        "stride_cm",
+        "stride_cn",
+    ):
+        assert f"{arg}.to(" not in src, f"scalar Triton arg {arg}.to(...) risks equal_to_1 failure"
+
+
+@pytest.mark.parametrize("valid_frac", [0.0, 0.25, 0.5, 1.0])
+def test_compact_indices_pytorch_deterministic_order_and_zero_tail(valid_frac):
+    torch.manual_seed(23)
+    n = 64
+    labels = torch.randint(0, 100, (n,), dtype=torch.long)
+    if valid_frac == 0.0:
+        labels.fill_(LABEL_IGNORE_INDEX)
+    elif valid_frac < 1.0:
+        mask = torch.rand(n) >= valid_frac
+        labels[mask] = LABEL_IGNORE_INDEX
+
+    src_idx, compact_lbls, n_valid = zero_sync_ce_mod._compact_indices_pytorch(labels, LABEL_IGNORE_INDEX)
+    expected_pos = torch.nonzero(labels != LABEL_IGNORE_INDEX, as_tuple=False).squeeze(-1)
+    assert int(n_valid.item()) == expected_pos.numel()
+    nv = int(n_valid.item())
+    assert torch.equal(src_idx[:nv], expected_pos)
+    assert torch.equal(compact_lbls[:nv], labels[expected_pos])
+    assert torch.equal(src_idx[nv:], torch.zeros(n - nv, dtype=torch.long))
+    assert torch.equal(compact_lbls[nv:], torch.zeros(n - nv, dtype=torch.long))
+
+
+if __name__ == "__main__":
+    raise SystemExit(pytest.main([__file__, "-v"]))

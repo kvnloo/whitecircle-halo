@@ -426,5 +426,53 @@ def test_fp32_autocast_weight_copies_are_not_quantized_while_activations_are(mon
     assert packed_tensors == [((128, 256), True)]
 
 
+def test_triton_jit_kernels_avoid_non_constexpr_module_globals():
+    """Guard against Triton ``NameError: Cannot access global variable ...`` inside ``@triton.jit`` kernels."""
+    import ast  # noqa: PLC0415
+    import inspect  # noqa: PLC0415
+
+    import halo.kernels.sm120_dense_lowp as lowp_mod  # noqa: PLC0415
+    import halo.kernels.zero_sync_ce as zce_mod  # noqa: PLC0415
+
+    forbidden_by_mod = [
+        (coat_mod, {"COAT_FP8_MAX", "COAT_SCALE_MIN", "COAT_DEFAULT_GROUP_SIZE", "COAT_FALLBACK_GROUP_SIZE"}),
+        (
+            lowp_mod,
+            {
+                "_FP8_E4M3_MAX",
+                "_NVFP4_FOUR_SIX_E4M3_MAX",
+                "_FP4_E2M1_MAX",
+                "_FP4_E2M1_ALT_MAX",
+                "_NVFP4_MIN_SCALE",
+                "_NVFP4_PTS_MIN",
+            },
+        ),
+        (zce_mod, {"_HAS_TRITON", "_scope_state", "_warmed_ce_variants"}),
+    ]
+    for mod, forbidden in forbidden_by_mod:
+        tree = ast.parse(inspect.getsource(mod))
+        for node in ast.walk(tree):
+            if not isinstance(node, ast.FunctionDef):
+                continue
+            is_jit = any(
+                (isinstance(d, ast.Attribute) and d.attr == "jit")
+                or (isinstance(d, ast.Call) and isinstance(d.func, ast.Attribute) and d.func.attr == "jit")
+                for d in node.decorator_list
+            )
+            if not is_jit:
+                continue
+            loaded = {n.id for n in ast.walk(node) if isinstance(n, ast.Name) and isinstance(n.ctx, ast.Load)}
+            hits = loaded & forbidden
+            assert not hits, f"{mod.__name__}.{node.name} references forbidden module global(s): {sorted(hits)}"
+
+
+def test_collect_protected_storage_ptrs_skips_zero_byte_offloaded_storages():
+    model = nn.Sequential(nn.Linear(128, 128, bias=False).to(torch.bfloat16))
+    with torch.no_grad():
+        model[0].weight.untyped_storage().resize_(0)
+    ptrs = collect_protected_storage_ptrs(model)
+    assert 0 not in ptrs
+
+
 if __name__ == "__main__":
     raise SystemExit(pytest.main([__file__, "-v"]))

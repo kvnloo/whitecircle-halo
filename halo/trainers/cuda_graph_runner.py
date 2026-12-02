@@ -68,7 +68,7 @@ _REGIONAL_COMPILE_SUFFIXES = (
 _REGIONAL_COMPILE_SKIP_PREFIXES = ("Liger",)
 # Reusable pinned staging slots and scalar count for 1-step deferred metric logging.
 _PINNED_LOG_SLOTS = 4
-_DEFERRED_SCALAR_COUNT = 4  # [tr_loss, grad_norm, acc_num, acc_den]
+_DEFERRED_SCALAR_COUNT = 6  # [tr_loss, grad_norm, acc_num, acc_den, input_tokens_delta, output_tokens_delta]
 
 
 def cuda_graph_sft_enabled() -> bool:
@@ -162,12 +162,24 @@ class _PendingDeferredLog:
     has_grad_norm: bool
     has_token_acc: bool
     attended_tokens: int
-    input_tokens_delta: int
-    output_tokens_delta: int
     flos_delta: float
     pinned_scalars: torch.Tensor
     copied_event: torch.cuda.Event | None
     settle_verdict: tuple[int, Any] | None
+
+
+def _to_f64_scalar(
+    value: torch.Tensor | int | float | None,
+    *,
+    device: torch.device,
+    zero: torch.Tensor,
+    present: bool = True,
+) -> torch.Tensor:
+    if not present or value is None:
+        return zero
+    if isinstance(value, torch.Tensor):
+        return value.detach().reshape(()).to(device=device, dtype=torch.float64)
+    return torch.tensor(float(value), device=device, dtype=torch.float64)
 
 
 class DeferredScalarLogger:
@@ -175,7 +187,7 @@ class DeferredScalarLogger:
 
     Eliminates per-step ``.item()`` / ``cudaStreamSynchronize`` stalls between ``optimizer.step()`` and the next
     step's graph launch while preserving exact ``step``, ``epoch``, ``loss``, ``grad_norm``, ``total_loss_scalar``,
-    and ``NonFiniteStepGuardMixin`` semantics.
+    token counter deltas, and ``NonFiniteStepGuardMixin`` semantics.
     """
 
     def __init__(self, *, max_depth: int = 1) -> None:
@@ -214,8 +226,8 @@ class DeferredScalarLogger:
         learning_rate: float | None,
         start_time: float | None,
         attended_tokens: int,
-        input_tokens_delta: int,
-        output_tokens_delta: int,
+        input_tokens_delta: torch.Tensor | int,
+        output_tokens_delta: torch.Tensor | int,
         flos_delta: float,
         settle_verdict: tuple[int, Any] | None = None,
     ) -> None:
@@ -226,23 +238,13 @@ class DeferredScalarLogger:
         has_token_acc = token_acc_num is not None and token_acc_den is not None
 
         zero = torch.zeros((), device=device, dtype=torch.float64)
-        loss_t = tr_loss.detach().reshape(()).to(device=device, dtype=torch.float64)
-        gn_t = (
-            grad_norm.detach().reshape(()).to(device=device, dtype=torch.float64)
-            if isinstance(grad_norm, torch.Tensor)
-            else (torch.tensor(float(grad_norm), device=device, dtype=torch.float64) if has_grad_norm else zero)
-        )
-        acc_n_t = (
-            token_acc_num.detach().reshape(()).to(device=device, dtype=torch.float64)
-            if isinstance(token_acc_num, torch.Tensor)
-            else (torch.tensor(float(token_acc_num), device=device, dtype=torch.float64) if has_token_acc else zero)
-        )
-        acc_d_t = (
-            token_acc_den.detach().reshape(()).to(device=device, dtype=torch.float64)
-            if isinstance(token_acc_den, torch.Tensor)
-            else (torch.tensor(float(token_acc_den), device=device, dtype=torch.float64) if has_token_acc else zero)
-        )
-        packed = torch.stack((loss_t, gn_t, acc_n_t, acc_d_t))
+        loss_t = _to_f64_scalar(tr_loss, device=device, zero=zero)
+        gn_t = _to_f64_scalar(grad_norm, device=device, zero=zero, present=has_grad_norm)
+        acc_n_t = _to_f64_scalar(token_acc_num, device=device, zero=zero, present=has_token_acc)
+        acc_d_t = _to_f64_scalar(token_acc_den, device=device, zero=zero, present=has_token_acc)
+        in_tok_t = _to_f64_scalar(input_tokens_delta, device=device, zero=zero)
+        out_tok_t = _to_f64_scalar(output_tokens_delta, device=device, zero=zero)
+        packed = torch.stack((loss_t, gn_t, acc_n_t, acc_d_t, in_tok_t, out_tok_t))
         pinned = self._acquire_pinned(use_cuda)
         pinned.copy_(packed, non_blocking=use_cuda)
 
@@ -263,8 +265,6 @@ class DeferredScalarLogger:
                 has_grad_norm=has_grad_norm,
                 has_token_acc=has_token_acc,
                 attended_tokens=attended_tokens,
-                input_tokens_delta=input_tokens_delta,
-                output_tokens_delta=output_tokens_delta,
                 flos_delta=flos_delta,
                 pinned_scalars=pinned,
                 copied_event=copied_event,
@@ -314,7 +314,7 @@ class DeferredScalarLogger:
         vals = entry.pinned_scalars.tolist()
         self._release_pinned(entry.pinned_scalars)
 
-        tr_loss_scalar, grad_norm_scalar, acc_num, acc_den = vals
+        tr_loss_scalar, grad_norm_scalar, acc_num, acc_den, input_tokens_delta, output_tokens_delta = vals
         payload = {
             "step": entry.step,
             "epoch": entry.epoch,
@@ -327,8 +327,8 @@ class DeferredScalarLogger:
             if entry.has_token_acc
             else None,
             "attended_tokens": entry.attended_tokens,
-            "input_tokens_delta": entry.input_tokens_delta,
-            "output_tokens_delta": entry.output_tokens_delta,
+            "input_tokens_delta": round(float(input_tokens_delta)),
+            "output_tokens_delta": round(float(output_tokens_delta)),
             "flos_delta": entry.flos_delta,
             "settle_verdict": entry.settle_verdict,
         }

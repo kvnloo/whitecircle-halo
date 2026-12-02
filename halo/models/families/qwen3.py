@@ -30,6 +30,8 @@ from halo.kernels.fused_transformer import (
     fused_swiglu_down_proj,
     warm_fused_transformer_kernels,
 )
+from halo.kernels.sm120_dense_lowp import RESTORE_HOOK_ATTR
+from halo.kernels.zero_sync_ce import warm_zero_sync_ce_kernels
 from halo.models.gradient_checkpointing import patch_layer_forward
 from halo.models.kernel_warmups import register_kernel_warmup
 from halo.models.upstream.upstream_guard import takes_legacy_cache_names, verify_upstream_parameters
@@ -45,8 +47,9 @@ _silu_mlp_cache: weakref.WeakKeyDictionary[nn.Module, bool] = weakref.WeakKeyDic
 
 
 def _has_hooks(module: nn.Module) -> bool:
+    has_user_pre_hooks = any(not getattr(hook, RESTORE_HOOK_ATTR, False) for hook in module._forward_pre_hooks.values())
     return bool(
-        module._forward_pre_hooks or module._forward_hooks or module._backward_pre_hooks or module._backward_hooks
+        has_user_pre_hooks or module._forward_hooks or module._backward_pre_hooks or module._backward_hooks
     )
 
 
@@ -197,6 +200,14 @@ def warm_qwen3_kernels(model: nn.Module) -> None:
             eps=float(module.input_layernorm.variance_epsilon),
         )
     warm_sm120_dense_lora_model(model)
+    lm_head = getattr(model, "lm_head", None)
+    if isinstance(lm_head, nn.Linear) and lm_head.weight.is_cuda:
+        warm_zero_sync_ce_kernels(
+            lm_head.weight.device,
+            lm_head.weight.dtype,
+            has_bias=lm_head.bias is not None,
+            use_mxfp8=not lm_head.weight.requires_grad,
+        )
 
 
 def patch_qwen3_fused_forwards() -> None:

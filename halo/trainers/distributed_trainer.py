@@ -744,21 +744,16 @@ class DistributedTrainerMixin(
             return False
         if not self._get_deferred_scalar_logger().can_defer(self, tr_loss):
             return False
-        unsummed = getattr(self, "_unsummed_input_tokens", 0)
-        if isinstance(unsummed, torch.Tensor) and unsummed.is_cuda:
-            return False
-        unmasked = getattr(self, "_local_unmasked_token_accum", None)
-        if isinstance(unmasked, torch.Tensor) and unmasked.is_cuda:
-            return False
         loss_metrics = getattr(self, "_loss_metrics", None)
         return not (loss_metrics is not None and loss_metrics["train"]._records)
 
-    def _snapshot_cpu_token_deltas(self) -> tuple[int, int, float]:
+    def _snapshot_token_deltas_no_sync(self) -> tuple[torch.Tensor | int, torch.Tensor | int, float]:
+        """Detach and reset per-window token/FLOPs accumulators without triggering a CUDA host sync."""
         unsummed = getattr(self, "_unsummed_input_tokens", 0)
-        input_delta = int(unsummed.item()) if isinstance(unsummed, torch.Tensor) else int(unsummed)
+        input_delta: torch.Tensor | int = unsummed.detach() if isinstance(unsummed, torch.Tensor) else int(unsummed)
         self._unsummed_input_tokens = 0
         accum = getattr(self, "_local_unmasked_token_accum", None)
-        output_delta = int(accum.item()) if isinstance(accum, torch.Tensor) else int(accum or 0)
+        output_delta: torch.Tensor | int = accum.detach() if isinstance(accum, torch.Tensor) else int(accum or 0)
         self._local_unmasked_token_accum = None
         flos_delta = float(getattr(self, "current_flos", 0.0))
         self.current_flos = 0
@@ -869,7 +864,7 @@ class DistributedTrainerMixin(
                 self._fullstep_window_metrics = None
                 self._flush_deferred_logs(if_full=True)
                 unread_verdict, self._unread_verdict = self._unread_verdict, None
-                input_delta, output_delta, flos_delta = self._snapshot_cpu_token_deltas()
+                input_delta, output_delta, flos_delta = self._snapshot_token_deltas_no_sync()
                 lr = learning_rate if learning_rate is not None else self._get_learning_rate()
                 self._get_deferred_scalar_logger().enqueue(
                     tr_loss=tr_loss,

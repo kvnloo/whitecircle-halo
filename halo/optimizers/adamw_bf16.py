@@ -518,6 +518,7 @@ class AdamWBF16GraphPlan:
         self._neg_zero = torch.full((), -0.0, dtype=torch.float32, device=device) if fp32_params else None
         self._one = torch.ones((), dtype=torch.float32, device=device) if fp32_params else None
         self._inf = torch.full((), math.inf, dtype=torch.float32, device=device) if fp32_params else None
+        self._last_group_hparams: tuple[tuple[float, float, float, float, float], ...] | None = None
 
     @property
     def num_active_params(self) -> int:
@@ -560,7 +561,23 @@ class AdamWBF16GraphPlan:
         dst_hparams[_ROW_ONE_MINUS_BETA2.value].copy_(one_minus_beta2.to(torch.float32))
 
     def prepare_next_step(self) -> None:
-        """Copy live step-independent schedule hyperparameters (lr, betas, eps, wd) into static device buffers async."""
+        """Copy live step-independent schedule hyperparameters (lr, betas, eps, wd) into static device buffers async.
+
+        Skips host tensor construction and H2D copies completely when every parameter group's hyperparameters match
+        the last copied snapshot (e.g. constant learning-rate schedules).
+        """
+        snapshot = tuple(
+            (
+                float(group["lr"]),
+                float(group["betas"][0]),
+                float(group["betas"][1]),
+                float(group["eps"]),
+                float(group["weight_decay"]),
+            )
+            for group in self.optimizer.param_groups
+        )
+        if snapshot == self._last_group_hparams:
+            return
         for launch in self.fused_launches:
             rows = [
                 (
@@ -588,6 +605,7 @@ class AdamWBF16GraphPlan:
             ]
             fp32_base_host = torch.tensor(list(zip(*fp32_rows, strict=True)), dtype=torch.float64)
             _copy_into_device_pinned(fp32_base_host, self.fp32_base_hparams_dev)
+        self._last_group_hparams = snapshot
 
     @torch.no_grad()
     def record_step(self, *, skip_override: Tensor | None = None) -> None:

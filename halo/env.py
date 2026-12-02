@@ -202,6 +202,21 @@ def sm120_dense_lowp_bwd_sr() -> bool:
     return env_flag("HALO_SM120_DENSE_LOWP_BWD_SR", default=True)
 
 
+def sm120_dense_lowp_four_six() -> bool:
+    """Adaptive 4/6 block-16 MSE scaling (256 global E4M3 ceiling) for RTNE NVFP4 quantization on ``sm_120``."""
+    return env_flag("HALO_SM120_DENSE_LOWP_FOUR_SIX", default=True)
+
+
+def sm120_dense_lowp_lm_head_enabled() -> bool:
+    """Device-predicated ``SWIZZLE_32_4_4`` MXFP8 weight cache for frozen BF16 ``lm_head`` projections on ``sm_120``."""
+    return env_flag("HALO_SM120_DENSE_LOWP_LM_HEAD", default=True)
+
+
+def sm120_dense_lowp_offload_bf16_enabled() -> bool:
+    """Offload exclusive (non-tied) frozen BF16 base weight storages to CPU once cached in SM120 block-scaled format."""
+    return env_flag("HALO_SM120_DENSE_LOWP_OFFLOAD_BF16", default=True)
+
+
 def sm120_dense_lowp_min_free_gb() -> float:
     """Minimum free GPU memory (decimal GB) preserved after caching a quantized frozen dense base weight."""
     return env_non_negative_float("HALO_SM120_DENSE_LOWP_MIN_FREE_GB", 8.0)

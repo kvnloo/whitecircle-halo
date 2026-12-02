@@ -13,7 +13,12 @@ from liger_kernel.transformers import LigerCrossEntropyLoss
 from torch.utils.checkpoint import checkpoint
 
 from halo.kernels.logprobs import LABEL_IGNORE_INDEX
-from halo.kernels.zero_sync_ce import is_zero_sync_ce_active, zero_sync_chunked_linear_ce
+from halo.kernels.sm120_dense_lowp import (
+    get_or_build_sm120_mxfp8_weight,
+    restore_offloaded_sm120_weight,
+    supports_sm120_mxfp8_lm_head,
+)
+from halo.kernels.zero_sync_ce import is_zero_sync_ce_active, sm120_mxfp8_w8a16_mm, zero_sync_chunked_linear_ce
 from halo.models.head_transform import HeadTransform
 
 # Captured before any scoped CE override so CPU and DFT paths cannot recurse.
@@ -137,8 +142,21 @@ class _CompactedChunkedLinearCE(torch.autograd.Function):
         need_grad = need_hidden_grad or need_weight_grad or need_bias_grad
         use_liger_ce = active_hidden.is_cuda and not use_token_scaling
 
-        w_compute = weight if weight.dtype == compute_dtype else weight.to(compute_dtype)
+        frozen_mxfp8 = None
+        if (
+            active_hidden.is_cuda
+            and not need_weight_grad
+            and weight.dtype == compute_dtype
+            and supports_sm120_mxfp8_lm_head(active_hidden[:1].to(compute_dtype), weight)
+        ):
+            frozen_mxfp8 = get_or_build_sm120_mxfp8_weight(weight)
+        if frozen_mxfp8 is None and weight.untyped_storage().nbytes() == 0:
+            restore_offloaded_sm120_weight(weight)
+
+        w_compute = None if frozen_mxfp8 is not None else (weight if weight.dtype == compute_dtype else weight.to(compute_dtype))
         b_compute = None if bias is None else (bias if bias.dtype == compute_dtype else bias.to(compute_dtype))
+        vocab_size = weight.shape[0]
+        hidden_size = weight.shape[1]
 
         grad_hidden = (
             torch.empty(active_hidden.shape, device=active_hidden.device, dtype=compute_dtype)
@@ -164,7 +182,12 @@ class _CompactedChunkedLinearCE(torch.autograd.Function):
                 c_hidden = c_hidden.to(compute_dtype)
             c_targets = active_targets[start:end]
 
-            chunk_logits = F.linear(c_hidden, w_compute, b_compute)
+            if frozen_mxfp8 is not None:
+                chunk_logits = sm120_mxfp8_w8a16_mm(
+                    c_hidden, frozen_mxfp8.fwd.qdata, frozen_mxfp8.fwd.scale, vocab_size, bias=b_compute
+                )
+            else:
+                chunk_logits = F.linear(c_hidden, w_compute, b_compute)
             if correct_tokens is not None:
                 correct_tokens = correct_tokens + (chunk_logits.argmax(dim=-1) == c_targets).sum()
 
@@ -182,7 +205,16 @@ class _CompactedChunkedLinearCE(torch.autograd.Function):
                 if d_logits.dtype != compute_dtype:
                     d_logits = d_logits.to(compute_dtype)
                 if grad_hidden is not None:
-                    torch.mm(d_logits, w_compute, out=grad_hidden[start:end])
+                    if frozen_mxfp8 is not None:
+                        sm120_mxfp8_w8a16_mm(
+                            d_logits,
+                            frozen_mxfp8.bwd_t.qdata,
+                            frozen_mxfp8.bwd_t.scale,
+                            hidden_size,
+                            out=grad_hidden[start:end],
+                        )
+                    else:
+                        torch.mm(d_logits, w_compute, out=grad_hidden[start:end])
                 if need_weight_grad:
                     chunk_dw = torch.mm(d_logits.t(), c_hidden)
                     if grad_weight is None:

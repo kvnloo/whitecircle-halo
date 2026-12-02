@@ -7,16 +7,21 @@ from __future__ import annotations
 import functools
 import logging
 import weakref
+from collections.abc import Callable, Sequence
 from dataclasses import dataclass
 
 import torch
+import torch.nn as nn
 import torch.nn.functional as F
 
 from halo.env import (
     sm120_dense_lowp_bwd_sr,
+    sm120_dense_lowp_four_six,
+    sm120_dense_lowp_lm_head_enabled,
     sm120_dense_lowp_min_free_gb,
     sm120_dense_lowp_min_rows,
     sm120_dense_lowp_mode,
+    sm120_dense_lowp_offload_bf16_enabled,
 )
 
 try:
@@ -38,12 +43,15 @@ _MXFP8_K_ALIGN = 128
 _NVFP4_K_ALIGN = 64
 _OUT_ALIGN = 128
 _FP8_E4M3_MAX = 448.0
+_NVFP4_FOUR_SIX_E4M3_MAX = 256.0
 _FP4_E2M1_MAX = 6.0
+_FP4_E2M1_ALT_MAX = 4.0
 _NVFP4_MIN_SCALE = 0.001953125
 _NVFP4_PTS_MIN = 1e-12
 _DECIMAL_GB = 1_000_000_000
 _NVFP4_MAG_LEVELS = (0.0, 0.5, 1.0, 1.5, 2.0, 3.0, 4.0, 6.0)
 _NVFP4_RN_THRESHOLDS = (0.25, 0.75, 1.25, 1.75, 2.5, 3.5, 5.0)
+RESTORE_HOOK_ATTR = "_halo_sm120_restore_hook"
 _MODE_FORMATS: dict[str, tuple[str, str]] = {
     "hybrid": ("mxfp8", "nvfp4"),
     "mxfp8": ("mxfp8", "mxfp8"),
@@ -52,8 +60,12 @@ _MODE_FORMATS: dict[str, tuple[str, str]] = {
 
 # Weakref-finalized frozen weight caches keyed by id(weight) -> (fingerprint, entry_or_none); never alters state_dict.
 _dense_weight_cache: dict[int, tuple[tuple, _CachedDenseWeight | None]] = {}
+# CPU BF16 backups for exclusive offloaded weights: id(owner_weight) -> (weakref(owner_weight), cpu_bf16_backup).
+_offloaded_bf16_backups: dict[int, tuple[weakref.ReferenceType[torch.Tensor], torch.Tensor]] = {}
+# Packed member slice mapping: id(member_weight) -> (weakref(packed_owner_weight), row_start, row_end).
+_packed_member_offloads: dict[int, tuple[weakref.ReferenceType[torch.Tensor], int, int]] = {}
 _sr_seed_counters: dict[int, torch.Tensor] = {}
-_warmed_gemm_variants: set[tuple[int, str, str, bool, bool]] = set()
+_warmed_gemm_variants: set[tuple[int, str, str, bool, bool, bool]] = set()
 
 
 @dataclass(frozen=True)
@@ -130,8 +142,18 @@ def _min_k_align(quant_format: str) -> int:
     return _MXFP8_K_ALIGN if quant_format == "mxfp8" else _NVFP4_K_ALIGN
 
 
-def _weight_fingerprint(weight: torch.Tensor, fwd_fmt: str, bwd_fmt: str) -> tuple:
-    return (weight.data_ptr(), weight._version, weight.dtype, weight.device, tuple(weight.shape), fwd_fmt, bwd_fmt)
+def _weight_fingerprint(weight: torch.Tensor, fwd_fmt: str, bwd_fmt: str, use_four_six: bool) -> tuple:
+    four_six_key = use_four_six if ("nvfp4" in (fwd_fmt, bwd_fmt)) else False
+    return (
+        weight.data_ptr(),
+        weight._version,
+        weight.dtype,
+        weight.device,
+        tuple(weight.shape),
+        fwd_fmt,
+        bwd_fmt,
+        four_six_key,
+    )
 
 
 def supports_sm120_dense_lowp_weight(weight: torch.Tensor, *, mode: str | None = None) -> bool:
@@ -281,29 +303,69 @@ def _sr_e2m1_f32_ref(x: torch.Tensor, rand_u: torch.Tensor) -> torch.Tensor:
     return torch.where(x < 0.0, -q_mag, q_mag)
 
 
+def _rtne_e2m1_mag_f32_ref(ax: torch.Tensor) -> torch.Tensor:
+    """Exact round-to-nearest-even magnitude quantization onto the E2M1 grid ``{0, 0.5, 1, 1.5, 2, 3, 4, 6}``."""
+    q = torch.where(ax > 0.25, 0.5, 0.0)
+    q = torch.where(ax >= 0.75, 1.0, q)
+    q = torch.where(ax > 1.25, 1.5, q)
+    q = torch.where(ax >= 1.75, 2.0, q)
+    q = torch.where(ax > 2.50, 3.0, q)
+    q = torch.where(ax >= 3.50, 4.0, q)
+    return torch.where(ax > 5.00, 6.0, q)
+
+
 def quantize_nvfp4_blocked_ref(
     x: torch.Tensor,
     *,
     use_sr: bool = False,
+    use_four_six: bool | None = None,
     generator: torch.Generator | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
-    """Bit-accurate reference NVFP4 (E2M1x2 packed uint8, block-16 E4M3 scales, fp32 per-tensor scale) quantizer."""
+    """Bit-accurate reference NVFP4 (E2M1x2 packed uint8, block-16 E4M3 scales, fp32 per-tensor scale) quantizer.
+
+    When ``use_four_six`` is enabled and ``use_sr`` is False, uses adaptive 4/6 block-16 MSE scaling with a ``256.0``
+    global E4M3 ceiling so blocks picking the ``4.0`` candidate never clip their E4M3 micro-scale.
+    """
     if x.ndim != 2 or x.shape[1] % _NVFP4_K_ALIGN != 0:
         raise ValueError(
             f"quantize_nvfp4_blocked_ref requires 2-D tensor with cols % {_NVFP4_K_ALIGN} == 0, got {tuple(x.shape)}"
         )
     rows, cols = x.shape
+    four_six = (sm120_dense_lowp_four_six() if use_four_six is None else bool(use_four_six)) and not use_sr
+    e4m3_cap = _NVFP4_FOUR_SIX_E4M3_MAX if four_six else _FP8_E4M3_MAX
     x_f32 = x.float()
-    pts = (x_f32.abs().amax() / (_FP8_E4M3_MAX * _FP4_E2M1_MAX)).clamp(min=_NVFP4_PTS_MIN).reshape(1)
+    pts = (x_f32.abs().amax() / (e4m3_cap * _FP4_E2M1_MAX)).clamp(min=_NVFP4_PTS_MIN).reshape(1)
     inv_pts = 1.0 / pts
     x_blk = x_f32.reshape(rows, cols // _NVFP4_BLOCK_SIZE, _NVFP4_BLOCK_SIZE)
     amax = x_blk.abs().amax(dim=-1)
-    sc_fp8 = (amax * (inv_pts / _FP4_E2M1_MAX)).clamp(min=_NVFP4_MIN_SCALE, max=_FP8_E4M3_MAX).to(torch.float8_e4m3fn)
-    inv_sc = inv_pts / sc_fp8.float()
-    x_scaled = (x_blk * inv_sc.unsqueeze(-1)).reshape(rows, cols)
-    if use_sr:
-        rand_u = torch.rand(x_scaled.shape, dtype=torch.float32, device=x.device, generator=generator)
-        x_scaled = _sr_e2m1_f32_ref(x_scaled, rand_u)
+
+    if four_six:
+        ax_norm = x_blk.abs() * inv_pts
+        sc6_fp8 = (amax * (inv_pts / _FP4_E2M1_MAX)).clamp(min=_NVFP4_MIN_SCALE, max=_FP8_E4M3_MAX).to(torch.float8_e4m3fn)
+        sc6_f32 = sc6_fp8.float()
+        x_s6 = x_blk * (inv_pts / sc6_f32).unsqueeze(-1)
+        d6 = ax_norm - _rtne_e2m1_mag_f32_ref(x_s6.abs()) * sc6_f32.unsqueeze(-1)
+        err6 = (d6 * d6).sum(dim=-1)
+
+        sc4_fp8 = (amax * (inv_pts / _FP4_E2M1_ALT_MAX)).clamp(min=_NVFP4_MIN_SCALE, max=_FP8_E4M3_MAX).to(
+            torch.float8_e4m3fn
+        )
+        sc4_f32 = sc4_fp8.float()
+        x_s4 = x_blk * (inv_pts / sc4_f32).unsqueeze(-1)
+        d4 = ax_norm - _rtne_e2m1_mag_f32_ref(x_s4.abs()) * sc4_f32.unsqueeze(-1)
+        err4 = (d4 * d4).sum(dim=-1)
+
+        pick4 = err4 < err6
+        sc_fp8 = torch.where(pick4, sc4_fp8, sc6_fp8)
+        x_scaled = torch.where(pick4.unsqueeze(-1), x_s4, x_s6).reshape(rows, cols)
+    else:
+        sc_fp8 = (amax * (inv_pts / _FP4_E2M1_MAX)).clamp(min=_NVFP4_MIN_SCALE, max=_FP8_E4M3_MAX).to(torch.float8_e4m3fn)
+        inv_sc = inv_pts / sc_fp8.float()
+        x_scaled = (x_blk * inv_sc.unsqueeze(-1)).reshape(rows, cols)
+        if use_sr:
+            rand_u = torch.rand(x_scaled.shape, dtype=torch.float32, device=x.device, generator=generator)
+            x_scaled = _sr_e2m1_f32_ref(x_scaled, rand_u)
+
     nibbles = _encode_e2m1_nibbles_ref(x_scaled).reshape(rows, cols // 2, 2)
     q_u8 = (nibbles[:, :, 0] | (nibbles[:, :, 1] << 4)).contiguous()
     sf_blocked = pack_blocked_scales_2d(sc_fp8)
@@ -332,6 +394,7 @@ def sm120_dense_linear_fwd_ref(
     bias: torch.Tensor | None = None,
     *,
     quant_format: str = "mxfp8",
+    use_four_six: bool | None = None,
 ) -> torch.Tensor:
     """Exact CPU/CUDA numerical reference matching SM120 ``MmaMXF8Op`` or ``MmaMXF4NVF4Op`` forward GEMM."""
     if quant_format == "mxfp8":
@@ -339,8 +402,8 @@ def sm120_dense_linear_fwd_ref(
         qw, sfw = quantize_mxfp8_blocked_ref(weight)
         out = torch.mm(dequantize_mxfp8_blocked_ref(qa, sfa), dequantize_mxfp8_blocked_ref(qw, sfw).t())
     elif quant_format == "nvfp4":
-        qa, sfa, pts_a = quantize_nvfp4_blocked_ref(x_2d, use_sr=False)
-        qw, sfw, pts_w = quantize_nvfp4_blocked_ref(weight, use_sr=False)
+        qa, sfa, pts_a = quantize_nvfp4_blocked_ref(x_2d, use_sr=False, use_four_six=use_four_six)
+        qw, sfw, pts_w = quantize_nvfp4_blocked_ref(weight, use_sr=False, use_four_six=use_four_six)
         out = torch.mm(
             dequantize_nvfp4_blocked_ref(qa, sfa, pts_a),
             dequantize_nvfp4_blocked_ref(qw, sfw, pts_w).t(),
@@ -358,6 +421,7 @@ def sm120_dense_linear_bwd_dx_ref(
     *,
     quant_format: str = "nvfp4",
     use_sr: bool = True,
+    use_four_six: bool | None = None,
     generator: torch.Generator | None = None,
 ) -> torch.Tensor:
     """Exact CPU/CUDA numerical reference matching SM120 ``MmaMXF8Op`` or SR ``MmaMXF4NVF4Op`` backward ``dX``."""
@@ -367,8 +431,10 @@ def sm120_dense_linear_bwd_dx_ref(
         qwt, sfwt = quantize_mxfp8_blocked_ref(wt)
         dx = torch.mm(dequantize_mxfp8_blocked_ref(qdy, sfdy), dequantize_mxfp8_blocked_ref(qwt, sfwt).t())
     elif quant_format == "nvfp4":
-        qdy, sfdy, pts_dy = quantize_nvfp4_blocked_ref(grad_out_2d, use_sr=use_sr, generator=generator)
-        qwt, sfwt, pts_wt = quantize_nvfp4_blocked_ref(wt, use_sr=False)
+        qdy, sfdy, pts_dy = quantize_nvfp4_blocked_ref(
+            grad_out_2d, use_sr=use_sr, use_four_six=(False if use_sr else use_four_six), generator=generator
+        )
+        qwt, sfwt, pts_wt = quantize_nvfp4_blocked_ref(wt, use_sr=False, use_four_six=use_four_six)
         dx = torch.mm(
             dequantize_nvfp4_blocked_ref(qdy, sfdy, pts_dy),
             dequantize_nvfp4_blocked_ref(qwt, sfwt, pts_wt).t(),
@@ -400,6 +466,17 @@ if _HAS_TRITON:
             pack=1,
         )
         return packed_u32.to(tl.uint8)
+
+    @triton.jit
+    def _rtne_e2m1_mag_f32(ax):
+        """Exact round-to-nearest-even magnitude quantization onto the E2M1 grid ``{0, 0.5, 1, 1.5, 2, 3, 4, 6}``."""
+        q = tl.where(ax > 0.25, 0.5, 0.0)
+        q = tl.where(ax >= 0.75, 1.0, q)
+        q = tl.where(ax > 1.25, 1.5, q)
+        q = tl.where(ax >= 1.75, 2.0, q)
+        q = tl.where(ax > 2.50, 3.0, q)
+        q = tl.where(ax >= 3.50, 4.0, q)
+        return tl.where(ax > 5.00, 6.0, q)
 
     @triton.jit
     def _sr_e2m1_f32(x, rand_u):
@@ -478,6 +555,7 @@ if _HAS_TRITON:
         K,
         RK,
         USE_SR: tl.constexpr,
+        USE_FOUR_SIX: tl.constexpr,
     ):
         """Quantize ``[M, K]`` bf16 directly into NVFP4 e2m1x2 + ``sm_120`` ``(rm, rk, 32, 4, 4)`` E4M3 SF.
         Writes every byte of the blocked SF buffer including M-padding rows so callers allocate with ``torch.empty``."""
@@ -505,21 +583,40 @@ if _HAS_TRITON:
 
         x_blk = tl.reshape(x, [32, 4, 16])
         amax = tl.max(tl.abs(x_blk), axis=2)
-        sc_raw = amax * (inv_pts / 6.0)
-        sc_clamped = tl.minimum(tl.maximum(sc_raw, 0.001953125), 448.0)
-        sc_fp8 = sc_clamped.to(tl.float8e4nv)
-        inv_sc = inv_pts / sc_fp8.to(tl.float32)
-        x_scaled = x_blk * inv_sc[:, :, None]
 
-        if USE_SR:
-            elem_id64 = rows_i64[:, None] * k_i64 + cols_i64[None, :]
-            lo32 = elem_id64.to(tl.uint32)
-            hi32 = (elem_id64 >> 32).to(tl.uint32)
-            elem_id = (lo32 ^ (hi32 * 0x9E3779B9)).to(tl.int32)
-            u = tl.rand(sr_seed, elem_id)
-            x_scaled = _sr_e2m1_f32(tl.reshape(x_scaled, [32, 64]), u)
+        if USE_FOUR_SIX and not USE_SR:
+            ax_norm = tl.abs(x_blk) * inv_pts
+            sc6_fp8 = tl.minimum(tl.maximum(amax * (inv_pts / 6.0), 0.001953125), 448.0).to(tl.float8e4nv)
+            sc6_f32 = sc6_fp8.to(tl.float32)
+            x_s6 = x_blk * (inv_pts / sc6_f32)[:, :, None]
+            d6 = ax_norm - _rtne_e2m1_mag_f32(tl.abs(x_s6)) * sc6_f32[:, :, None]
+            err6 = tl.sum(d6 * d6, axis=2)
+
+            sc4_fp8 = tl.minimum(tl.maximum(amax * (inv_pts / 4.0), 0.001953125), 448.0).to(tl.float8e4nv)
+            sc4_f32 = sc4_fp8.to(tl.float32)
+            x_s4 = x_blk * (inv_pts / sc4_f32)[:, :, None]
+            d4 = ax_norm - _rtne_e2m1_mag_f32(tl.abs(x_s4)) * sc4_f32[:, :, None]
+            err4 = tl.sum(d4 * d4, axis=2)
+
+            pick4 = err4 < err6
+            sc_fp8 = tl.where(pick4, sc4_fp8, sc6_fp8)
+            x_scaled = tl.reshape(tl.where(pick4[:, :, None], x_s4, x_s6), [32, 64])
         else:
-            x_scaled = tl.reshape(x_scaled, [32, 64])
+            sc_raw = amax * (inv_pts / 6.0)
+            sc_clamped = tl.minimum(tl.maximum(sc_raw, 0.001953125), 448.0)
+            sc_fp8 = sc_clamped.to(tl.float8e4nv)
+            inv_sc = inv_pts / sc_fp8.to(tl.float32)
+            x_scaled = x_blk * inv_sc[:, :, None]
+
+            if USE_SR:
+                elem_id64 = rows_i64[:, None] * k_i64 + cols_i64[None, :]
+                lo32 = elem_id64.to(tl.uint32)
+                hi32 = (elem_id64 >> 32).to(tl.uint32)
+                elem_id = (lo32 ^ (hi32 * 0x9E3779B9)).to(tl.int32)
+                u = tl.rand(sr_seed, elem_id)
+                x_scaled = _sr_e2m1_f32(tl.reshape(x_scaled, [32, 64]), u)
+            else:
+                x_scaled = tl.reshape(x_scaled, [32, 64])
 
         x_pairs = tl.reshape(x_scaled, [32, 32, 2])
         lo, hi = tl.split(x_pairs)
@@ -550,7 +647,13 @@ def _get_sr_seed_counter(device: torch.device) -> torch.Tensor:
     return counter
 
 
-def _quantize_2d_cuda(x_2d: torch.Tensor, quant_format: str, *, use_sr: bool = False) -> _QuantizedMatrix:
+def _quantize_2d_cuda(
+    x_2d: torch.Tensor,
+    quant_format: str,
+    *,
+    use_sr: bool = False,
+    use_four_six: bool | None = None,
+) -> _QuantizedMatrix:
     """Quantize contiguous ``[M, K]`` bf16 CUDA tensor directly into ``sm_120`` blocked-SF format."""
     x_c = x_2d.contiguous()
     rows, cols = x_c.shape
@@ -571,8 +674,10 @@ def _quantize_2d_cuda(x_2d: torch.Tensor, quant_format: str, *, use_sr: bool = F
         )
         return _QuantizedMatrix(qdata=q_f8, scale=sf_u8.view(torch.float8_e8m0fnu), quant_format="mxfp8")
 
+    four_six = (sm120_dense_lowp_four_six() if use_four_six is None else bool(use_four_six)) and not use_sr
+    e4m3_cap = _NVFP4_FOUR_SIX_E4M3_MAX if four_six else _FP8_E4M3_MAX
     rk = cols // _NVFP4_K_ALIGN
-    pts = (x_c.abs().amax().float() / (_FP8_E4M3_MAX * _FP4_E2M1_MAX)).clamp(min=_NVFP4_PTS_MIN).reshape(1)
+    pts = (x_c.abs().amax().float() / (e4m3_cap * _FP4_E2M1_MAX)).clamp(min=_NVFP4_PTS_MIN).reshape(1)
     q_u8 = torch.empty((rows, cols // 2), dtype=torch.uint8, device=x_c.device)
     sf_fp8 = torch.empty((rm, rk, 32, 4, 4), dtype=torch.float8_e4m3fn, device=x_c.device)
     seed_counter = _get_sr_seed_counter(x_c.device)
@@ -588,10 +693,200 @@ def _quantize_2d_cuda(x_2d: torch.Tensor, quant_format: str, *, use_sr: bool = F
         cols,
         rk,
         USE_SR=use_sr,
+        USE_FOUR_SIX=four_six,
         num_warps=4,
         num_stages=2,
     )
     return _QuantizedMatrix(qdata=q_u8, scale=sf_fp8, quant_format="nvfp4", per_tensor_scale=pts)
+
+
+# ---------------------------------------------------------------------------
+# Exclusive Frozen BF16 Storage Offload (CPU Backup + Transparent Restore)
+# ---------------------------------------------------------------------------
+
+
+def _evict_offloaded_backup(weight_id: int) -> None:
+    _offloaded_bf16_backups.pop(weight_id, None)
+
+
+def _evict_packed_member(member_id: int) -> None:
+    _packed_member_offloads.pop(member_id, None)
+
+
+def compute_storage_refcounts(model: nn.Module) -> dict[int, int]:
+    """Count parameter/buffer references per storage pointer (``remove_duplicate=False`` catches tied embeddings)."""
+    refcounts: dict[int, int] = {}
+    for _, param in model.named_parameters(remove_duplicate=False):
+        if param.device.type == "meta":
+            continue
+        storage = param.untyped_storage()
+        if storage.nbytes() > 0:
+            ptr = storage.data_ptr()
+            refcounts[ptr] = refcounts.get(ptr, 0) + 1
+    for _, buf in model.named_buffers(remove_duplicate=False):
+        if buf.device.type == "meta":
+            continue
+        storage = buf.untyped_storage()
+        if storage.nbytes() > 0:
+            ptr = storage.data_ptr()
+            refcounts[ptr] = refcounts.get(ptr, 0) + 1
+    return refcounts
+
+
+def _resolve_offloaded_owner(weight: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor, int, int] | None:
+    """Return ``(owner_weight, cpu_backup, row_start, row_end)`` if ``weight`` (or its packed owner) is offloaded."""
+    direct = _offloaded_bf16_backups.get(id(weight))
+    if direct is not None:
+        owner = direct[0]()
+        if owner is weight:
+            return owner, direct[1], 0, int(weight.shape[0])
+        _offloaded_bf16_backups.pop(id(weight), None)
+    member = _packed_member_offloads.get(id(weight))
+    if member is not None:
+        owner_ref, row_start, row_end = member
+        owner = owner_ref()
+        if owner is not None:
+            owner_rec = _offloaded_bf16_backups.get(id(owner))
+            if owner_rec is not None and owner_rec[0]() is owner:
+                return owner, owner_rec[1], row_start, row_end
+    return None
+
+
+def _rekey_cached_weight_entry(owner_weight: torch.Tensor) -> None:
+    """Update ``_dense_weight_cache`` fingerprint after storage resize (offload or restore) without re-quantizing."""
+    key = id(owner_weight)
+    record = _dense_weight_cache.get(key)
+    if record is None or record[1] is None:
+        return
+    entry = record[1]
+    four_six = record[0][7]
+    new_fp = _weight_fingerprint(owner_weight, entry.fwd.quant_format, entry.bwd_t.quant_format, four_six)
+    _dense_weight_cache[key] = (
+        new_fp,
+        _CachedDenseWeight(fingerprint=new_fp, fwd=entry.fwd, bwd_t=entry.bwd_t),
+    )
+
+
+def restore_offloaded_sm120_weight(weight: torch.Tensor) -> bool:
+    """Restore an offloaded frozen BF16 weight (or its packed group owner) from its CPU backup back to GPU/device."""
+    resolved = _resolve_offloaded_owner(weight)
+    if resolved is None:
+        return False
+    owner, cpu_backup, _, _ = resolved
+    with torch.no_grad():
+        storage = owner.untyped_storage()
+        expected_bytes = cpu_backup.numel() * cpu_backup.element_size()
+        if storage.nbytes() != expected_bytes:
+            storage.resize_(expected_bytes)
+        owner.copy_(cpu_backup.to(device=owner.device, non_blocking=False))
+    _offloaded_bf16_backups.pop(id(owner), None)
+    _rekey_cached_weight_entry(owner)
+    return True
+
+
+def _install_offload_hooks(linear: nn.Linear) -> None:
+    """Attach idempotent ``state_dict``, ``load_state_dict``, and fallback-forward restore hooks on ``linear``."""
+    if getattr(linear, "_halo_sm120_offload_hooks_installed", False):
+        return
+
+    def _state_dict_hook(mod: nn.Linear, destination: dict, prefix: str, _local_metadata: dict) -> None:
+        weight = getattr(mod, "weight", None)
+        if weight is None or weight.untyped_storage().nbytes() != 0:
+            return
+        resolved = _resolve_offloaded_owner(weight)
+        if resolved is not None:
+            _, cpu_backup, row_start, row_end = resolved
+            destination[prefix + "weight"] = cpu_backup[row_start:row_end].detach().clone()
+
+    def _load_state_dict_pre_hook(
+        mod: nn.Linear,
+        state_dict: dict,
+        prefix: str,
+        _local_metadata: dict,
+        _strict: bool,
+        _missing_keys: list[str],
+        _unexpected_keys: list[str],
+        _error_msgs: list[str],
+    ) -> None:
+        weight = getattr(mod, "weight", None)
+        if weight is None or (prefix + "weight") not in state_dict:
+            return
+        if weight.untyped_storage().nbytes() == 0:
+            resolved = _resolve_offloaded_owner(weight)
+            owner = resolved[0] if resolved is not None else weight
+            restore_offloaded_sm120_weight(weight)
+            _dense_weight_cache.pop(id(owner), None)
+
+    def _restore_forward_pre_hook(mod: nn.Linear, _args: tuple) -> None:
+        weight = getattr(mod, "weight", None)
+        if weight is not None and weight.untyped_storage().nbytes() == 0:
+            restore_offloaded_sm120_weight(weight)
+
+    setattr(_restore_forward_pre_hook, RESTORE_HOOK_ATTR, True)
+    linear._register_state_dict_hook(_state_dict_hook)
+    linear._register_load_state_dict_pre_hook(_load_state_dict_pre_hook, with_module=True)
+    linear.register_forward_pre_hook(_restore_forward_pre_hook)
+    linear._halo_sm120_offload_hooks_installed = True
+
+
+def offload_frozen_bf16_weight(
+    owner_weight: torch.Tensor,
+    member_linears: Sequence[tuple[nn.Linear, int, int]],
+    storage_refcounts: dict[int, int],
+    *,
+    allow_cpu: bool = False,
+) -> bool:
+    """Move an exclusive frozen BF16 base weight storage (standalone or grouped-packed) to CPU backup.
+
+    Strictly skips any storage shared with external parameters/buffers (such as tied ``embed_tokens`` / ``lm_head``)
+    by verifying ``storage_refcounts[data_ptr] == len(member_linears)``.
+    """
+    if not sm120_dense_lowp_offload_bf16_enabled() or not member_linears:
+        return False
+    if not allow_cpu and owner_weight.device.type != "cuda":
+        return False
+    if owner_weight.device.type == "cuda" and torch.cuda.is_current_stream_capturing():
+        return False
+    if (
+        owner_weight.requires_grad
+        or hasattr(owner_weight, "_local_tensor")
+        or owner_weight.dtype != torch.bfloat16
+        or not owner_weight.is_contiguous()
+        or owner_weight.storage_offset() != 0
+    ):
+        return False
+    storage = owner_weight.untyped_storage()
+    expected_bytes = owner_weight.numel() * owner_weight.element_size()
+    if expected_bytes == 0 or storage.nbytes() != expected_bytes:
+        return False
+    if storage_refcounts.get(storage.data_ptr(), 0) != len(member_linears):
+        return False
+    for lin, _, _ in member_linears:
+        if lin.weight.requires_grad or lin.weight.untyped_storage().data_ptr() != storage.data_ptr():
+            return False
+
+    cpu_backup = owner_weight.detach().to(device="cpu", copy=True).contiguous()
+    owner_id = id(owner_weight)
+    _offloaded_bf16_backups[owner_id] = (weakref.ref(owner_weight), cpu_backup)
+    weakref.finalize(owner_weight, _evict_offloaded_backup, owner_id)
+
+    for lin, row_start, row_end in member_linears:
+        if lin.weight is not owner_weight:
+            member_id = id(lin.weight)
+            _packed_member_offloads[member_id] = (weakref.ref(owner_weight), row_start, row_end)
+            weakref.finalize(lin.weight, _evict_packed_member, member_id)
+        _install_offload_hooks(lin)
+
+    with torch.no_grad():
+        storage.resize_(0)
+    _rekey_cached_weight_entry(owner_weight)
+    return True
+
+
+def offloaded_bf16_weight_stats() -> tuple[int, int]:
+    """Return ``(offloaded_owner_count, total_backup_bytes)`` across live offloaded frozen BF16 base weights."""
+    live = [buf for ref, buf in _offloaded_bf16_backups.values() if ref() is not None]
+    return len(live), sum(buf.numel() * buf.element_size() for buf in live)
 
 
 def _estimated_cache_bytes(out_features: int, in_features: int, fwd_fmt: str, bwd_fmt: str) -> int:
@@ -616,8 +911,9 @@ def get_or_build_sm120_dense_weight_cache(
     if formats is None:
         return None
     fwd_fmt, bwd_fmt = formats
+    four_six = sm120_dense_lowp_four_six()
     key = id(weight)
-    fp = _weight_fingerprint(weight, fwd_fmt, bwd_fmt)
+    fp = _weight_fingerprint(weight, fwd_fmt, bwd_fmt, four_six)
     record = _dense_weight_cache.get(key)
     if record is not None and record[0] == fp:
         return record[1]
@@ -625,6 +921,10 @@ def get_or_build_sm120_dense_weight_cache(
         return None
     if torch.cuda.is_current_stream_capturing():
         return None
+    if weight.untyped_storage().nbytes() == 0:
+        if not restore_offloaded_sm120_weight(weight):
+            return None
+        fp = _weight_fingerprint(weight, fwd_fmt, bwd_fmt, four_six)
 
     needed = _estimated_cache_bytes(weight.shape[0], weight.shape[1], fwd_fmt, bwd_fmt)
     min_free = int(sm120_dense_lowp_min_free_gb() * _DECIMAL_GB)
@@ -636,14 +936,30 @@ def get_or_build_sm120_dense_weight_cache(
         return None
 
     with torch.no_grad():
-        w_fwd = _quantize_2d_cuda(weight.detach(), fwd_fmt, use_sr=False)
+        w_fwd = _quantize_2d_cuda(weight.detach(), fwd_fmt, use_sr=False, use_four_six=four_six)
         wt_bf16 = weight.detach().t().contiguous()
-        w_bwd_t = _quantize_2d_cuda(wt_bf16, bwd_fmt, use_sr=False)
+        w_bwd_t = _quantize_2d_cuda(wt_bf16, bwd_fmt, use_sr=False, use_four_six=four_six)
         del wt_bf16
     entry = _CachedDenseWeight(fingerprint=fp, fwd=w_fwd, bwd_t=w_bwd_t)
     _dense_weight_cache[key] = (fp, entry)
     weakref.finalize(weight, _dense_weight_cache.pop, key, None)
     return entry
+
+
+def supports_sm120_mxfp8_lm_head(x_2d: torch.Tensor, weight: torch.Tensor) -> bool:
+    """Whether frozen BF16 ``lm_head`` qualifies for device-predicated ``SWIZZLE_32_4_4`` MXFP8 execution."""
+    if not sm120_dense_lowp_lm_head_enabled() or sm120_dense_lowp_mode() == "off":
+        return False
+    if x_2d.ndim != 2 or not x_2d.is_cuda or x_2d.dtype != torch.bfloat16:
+        return False
+    return supports_sm120_dense_lowp_weight(weight, mode="mxfp8")
+
+
+def get_or_build_sm120_mxfp8_weight(weight: torch.Tensor) -> _CachedDenseWeight | None:
+    """Return cached ``SWIZZLE_32_4_4`` MXFP8 forward/backward weight entry for frozen ``lm_head`` (O(1) on hit)."""
+    if not sm120_dense_lowp_lm_head_enabled() or sm120_dense_lowp_mode() == "off":
+        return None
+    return get_or_build_sm120_dense_weight_cache(weight, mode="mxfp8")
 
 
 def clear_sm120_dense_weight_cache(weight: torch.Tensor | None = None) -> None:
@@ -703,8 +1019,12 @@ def sm120_dense_linear_fwd(
     if supports_sm120_dense_lowp(x_2d, weight, bias):
         cached = get_or_build_sm120_dense_weight_cache(weight)
         if cached is not None:
-            a_q = _quantize_2d_cuda(x_2d, cached.fwd.quant_format, use_sr=False)
+            a_q = _quantize_2d_cuda(
+                x_2d, cached.fwd.quant_format, use_sr=False, use_four_six=sm120_dense_lowp_four_six()
+            )
             return _quack_blockscaled_mm(a_q, cached.fwd, out_dtype=x_2d.dtype, bias=bias)
+    if weight.untyped_storage().nbytes() == 0:
+        restore_offloaded_sm120_weight(weight)
     return F.linear(x_2d, weight, bias)
 
 
@@ -714,8 +1034,15 @@ def sm120_dense_linear_bwd_dx(grad_out_2d: torch.Tensor, weight: torch.Tensor) -
         cached = get_or_build_sm120_dense_weight_cache(weight)
         if cached is not None:
             use_sr = cached.bwd_t.quant_format == "nvfp4" and sm120_dense_lowp_bwd_sr()
-            dy_q = _quantize_2d_cuda(grad_out_2d, cached.bwd_t.quant_format, use_sr=use_sr)
+            dy_q = _quantize_2d_cuda(
+                grad_out_2d,
+                cached.bwd_t.quant_format,
+                use_sr=use_sr,
+                use_four_six=(not use_sr and sm120_dense_lowp_four_six()),
+            )
             return _quack_blockscaled_mm(dy_q, cached.bwd_t, out_dtype=grad_out_2d.dtype)
+    if weight.untyped_storage().nbytes() == 0:
+        restore_offloaded_sm120_weight(weight)
     return torch.mm(grad_out_2d, weight)
 
 
@@ -760,18 +1087,19 @@ def _warm_sm120_dense_kernels(device: torch.device, fwd_fmt: str, bwd_fmt: str, 
     """Precompile shape-polymorphic Triton quantizers and CuTeDSL ``GemmDefaultSm120`` kernels on tiny 128x128 tiles."""
     dev_idx = device.index if device.index is not None else torch.cuda.current_device()
     use_sr = bwd_fmt == "nvfp4" and sm120_dense_lowp_bwd_sr()
-    sig = (dev_idx, fwd_fmt, bwd_fmt, has_bias, use_sr)
+    four_six = sm120_dense_lowp_four_six()
+    sig = (dev_idx, fwd_fmt, bwd_fmt, has_bias, use_sr, four_six)
     if sig in _warmed_gemm_variants or torch.cuda.is_current_stream_capturing():
         return
     with torch.no_grad():
         x = torch.randn((_SF_ROW_TILE, _OUT_ALIGN), dtype=torch.bfloat16, device=device)
         w = torch.randn((_OUT_ALIGN, _OUT_ALIGN), dtype=torch.bfloat16, device=device)
         b = torch.zeros((_OUT_ALIGN,), dtype=torch.bfloat16, device=device) if has_bias else None
-        a_q = _quantize_2d_cuda(x, fwd_fmt, use_sr=False)
-        w_q = _quantize_2d_cuda(w, fwd_fmt, use_sr=False)
+        a_q = _quantize_2d_cuda(x, fwd_fmt, use_sr=False, use_four_six=four_six)
+        w_q = _quantize_2d_cuda(w, fwd_fmt, use_sr=False, use_four_six=four_six)
         _quack_blockscaled_mm(a_q, w_q, out_dtype=torch.bfloat16, bias=b)
-        dy_q = _quantize_2d_cuda(x, bwd_fmt, use_sr=use_sr)
-        wt_q = _quantize_2d_cuda(w, bwd_fmt, use_sr=False)
+        dy_q = _quantize_2d_cuda(x, bwd_fmt, use_sr=use_sr, use_four_six=(not use_sr and four_six))
+        wt_q = _quantize_2d_cuda(w, bwd_fmt, use_sr=False, use_four_six=four_six)
         _quack_blockscaled_mm(dy_q, wt_q, out_dtype=torch.bfloat16, bias=None)
     _warmed_gemm_variants.add(sig)
 
@@ -780,8 +1108,12 @@ def warm_sm120_dense_lowp_weights(
     weights: list[tuple[torch.Tensor, bool]],
     *,
     mode: str | None = None,
+    offload_members: dict[int, Sequence[tuple[nn.Linear, int, int]]] | None = None,
+    storage_refcounts: dict[int, int] | None = None,
+    on_offloaded: dict[int, Callable[[], None]] | None = None,
 ) -> tuple[int, int]:
-    """Pre-quantize frozen dense ``(weight, has_bias)`` pairs and precompile SM120 kernels before training or capture.
+    """Pre-quantize frozen dense ``(weight, has_bias)`` pairs, optionally offload exclusive BF16 storages to CPU
+    backups layer-by-layer, and precompile SM120 kernels before training or capture.
     Returns ``(newly_or_already_cached_count, total_cached_bytes)``."""
     formats = _resolve_formats(mode)
     if formats is None or not _HAS_TRITON or not _has_quack_blockscaled():
@@ -790,6 +1122,7 @@ def warm_sm120_dense_lowp_weights(
     seen_ids: set[int] = set()
     cached_count = 0
     cached_bytes = 0
+    offloaded_any = False
     devices_with_bias: dict[torch.device, set[bool]] = {}
     for weight, has_bias in weights:
         wid = id(weight)
@@ -803,6 +1136,17 @@ def warm_sm120_dense_lowp_weights(
             cached_count += 1
             cached_bytes += entry.nbytes
             devices_with_bias.setdefault(weight.device, set()).add(has_bias)
+            if (
+                offload_members is not None
+                and storage_refcounts is not None
+                and wid in offload_members
+                and offload_frozen_bf16_weight(weight, offload_members[wid], storage_refcounts)
+            ):
+                offloaded_any = True
+                if on_offloaded is not None and wid in on_offloaded:
+                    on_offloaded[wid]()
+    if offloaded_any and torch.cuda.is_available() and not torch.cuda.is_current_stream_capturing():
+        torch.cuda.empty_cache()
     for device, bias_flags in devices_with_bias.items():
         for flag in bias_flags:
             _warm_sm120_dense_kernels(device, fwd_fmt, bwd_fmt, has_bias=flag)

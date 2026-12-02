@@ -558,7 +558,7 @@ def test_three_step_metric_window_accumulation_and_deferred_flush():
     # Enqueue directly into DeferredScalarLogger (simulating CUDA deferred log at step 3) and flush.
     wm = trainer._fullstep_window_metrics
     trainer._fullstep_window_metrics = None
-    in_d, out_d, flos_d = trainer._snapshot_cpu_token_deltas()
+    in_d, out_d, flos_d = trainer._snapshot_token_deltas_no_sync()
     deferred = trainer._get_deferred_scalar_logger()
     deferred.enqueue(
         tr_loss=trainer._tr_loss,
@@ -945,6 +945,87 @@ def test_alternating_cached_shapes_share_monotonic_opt_step_and_match_eager():
             assert torch.allclose(
                 opt_graph.state[pg]["exp_avg_sq"], opt_eager.state[pe]["exp_avg_sq"], atol=1e-6, rtol=1e-5
             )
+
+
+def test_deferred_scalar_logger_accepts_tensor_token_deltas_without_item_sync(monkeypatch):
+    """6-scalar DeferredScalarLogger packs tensor input/output token deltas without calling ``.item()`` on enqueue."""
+    logger = DeferredScalarLogger(max_depth=2)
+    emitted: list[dict] = []
+
+    def _forbid_item(self):
+        raise AssertionError("enqueue must never call Tensor.item()")
+
+    tr_loss = torch.tensor(2.5, dtype=torch.float32)
+    grad_norm = torch.tensor(0.75, dtype=torch.float32)
+    acc_num = torch.tensor(30.0, dtype=torch.float32)
+    acc_den = torch.tensor(40.0, dtype=torch.float32)
+    in_tok = torch.tensor(1024, dtype=torch.int64)
+    out_tok = torch.tensor(412, dtype=torch.int64)
+
+    with monkeypatch.context() as mp:
+        mp.setattr(torch.Tensor, "item", _forbid_item)
+        logger.enqueue(
+            tr_loss=tr_loss,
+            grad_norm=grad_norm,
+            token_acc_num=acc_num,
+            token_acc_den=acc_den,
+            step=3,
+            epoch=0.25,
+            window_steps=1,
+            learning_rate=1e-4,
+            start_time=0.0,
+            attended_tokens=1024,
+            input_tokens_delta=in_tok,
+            output_tokens_delta=out_tok,
+            flos_delta=1234.0,
+        )
+
+    assert tr_loss.item() == 0.0
+    assert logger.flush_all(emitted.append) == 1
+    assert emitted[0]["input_tokens_delta"] == 1024
+    assert emitted[0]["output_tokens_delta"] == 412
+    assert emitted[0]["tr_loss_scalar"] == pytest.approx(2.5)
+    assert emitted[0]["grad_norm"] == pytest.approx(0.75)
+    assert emitted[0]["mean_token_accuracy"] == pytest.approx(0.75)
+
+
+def test_adamw_bf16_graph_plan_skips_redundant_copy_when_lr_constant(monkeypatch):
+    """``prepare_next_step()`` skips host tensor building and copy when schedule hparams are unchanged, and copies
+    immediately when ``group['lr']`` changes."""
+    import halo.optimizers.adamw_bf16 as adamw_mod  # noqa: PLC0415
+
+    torch.manual_seed(19)
+    model = _TinyQwen3LoRALM()
+    opt = _make_adamw_bf16(model, lr=1e-3, weight_decay=0.01)
+    for p in model.parameters():
+        if p.requires_grad:
+            p.grad = torch.ones_like(p)
+    plan = opt.build_cuda_graph_plan(grad_scale_buf=torch.ones(()), skip_buf=torch.zeros((), dtype=torch.bool))
+    assert plan is not None
+
+    copy_calls = {"count": 0}
+    orig_copy = adamw_mod._copy_into_device_pinned
+
+    def _spy_copy(host_tensor, dst_dev):
+        copy_calls["count"] += 1
+        return orig_copy(host_tensor, dst_dev)
+
+    monkeypatch.setattr(adamw_mod, "_copy_into_device_pinned", _spy_copy)
+
+    # Constant LR: repeated prepare_next_step() performs ZERO copies.
+    plan.prepare_next_step()
+    plan.prepare_next_step()
+    assert copy_calls["count"] == 0
+
+    # Changing LR immediately triggers one copy and updates base_hparams_dev.
+    opt.param_groups[0]["lr"] = 5e-4
+    plan.prepare_next_step()
+    assert copy_calls["count"] == 1
+    assert plan.fp32_base_hparams_dev[0, 0].item() == pytest.approx(5e-4)
+
+    # Subsequent calls at the new constant LR skip again.
+    plan.prepare_next_step()
+    assert copy_calls["count"] == 1
 
 
 if __name__ == "__main__":

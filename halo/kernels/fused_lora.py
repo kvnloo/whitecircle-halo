@@ -6,7 +6,7 @@ from __future__ import annotations
 
 import functools
 import weakref
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
 from typing import Any
 
 import torch
@@ -14,8 +14,15 @@ import torch.nn as nn
 import torch.nn.functional as F
 from peft.tuners.lora.layer import Linear as PeftLoraLinear
 
-from halo.env import qwen3_fused_ops_enabled, qwen3_fused_weights_enabled
+from halo.env import (
+    qwen3_fused_ops_enabled,
+    qwen3_fused_weights_enabled,
+    sm120_dense_lowp_lm_head_enabled,
+    sm120_dense_lowp_mode,
+)
 from halo.kernels.sm120_dense_lowp import (
+    RESTORE_HOOK_ATTR,
+    compute_storage_refcounts,
     sm120_dense_linear_bwd_dx,
     sm120_dense_linear_fwd,
     sm120_frozen_linear,
@@ -31,8 +38,9 @@ _packed_weight_cache: weakref.WeakKeyDictionary[
 
 
 def _has_module_hooks(module: nn.Module) -> bool:
+    has_user_pre_hooks = any(not getattr(hook, RESTORE_HOOK_ATTR, False) for hook in module._forward_pre_hooks.values())
     return bool(
-        module._forward_pre_hooks or module._forward_hooks or module._backward_pre_hooks or module._backward_hooks
+        has_user_pre_hooks or module._forward_hooks or module._backward_pre_hooks or module._backward_hooks
     )
 
 
@@ -473,9 +481,13 @@ def packed_weight_storage_ptrs() -> frozenset[int]:
     for per_owner in _packed_weight_cache.values():
         for _, packed_w, packed_b in per_owner.values():
             if packed_w.device.type != "meta":
-                ptrs.add(packed_w.untyped_storage().data_ptr())
+                storage = packed_w.untyped_storage()
+                if storage.nbytes() > 0:
+                    ptrs.add(storage.data_ptr())
             if packed_b is not None and packed_b.device.type != "meta":
-                ptrs.add(packed_b.untyped_storage().data_ptr())
+                storage_b = packed_b.untyped_storage()
+                if storage_b.nbytes() > 0:
+                    ptrs.add(storage_b.data_ptr())
     return frozenset(ptrs)
 
 
@@ -802,11 +814,58 @@ def _frozen_base_layer(layer: nn.Module) -> nn.Linear | None:
     return base
 
 
+def _refresh_packed_cache_key(
+    owner: nn.Module,
+    group_key: str,
+    weights: Sequence[torch.Tensor],
+    biases: Sequence[torch.Tensor | None],
+    packed_w: torch.Tensor,
+    packed_b: torch.Tensor | None,
+) -> None:
+    """Refresh a packed cache entry's fingerprint after offloading ``packed_w`` (whose ``data_ptr`` becomes ``0``)."""
+    per_owner = _packed_weight_cache.get(owner)
+    if per_owner is not None:
+        key = tuple((_tensor_fingerprint(w), _tensor_fingerprint(b)) for w, b in zip(weights, biases, strict=True))
+        per_owner[group_key] = (key, packed_w, packed_b)
+
+
+def _find_frozen_lm_head_linear(model: nn.Module) -> nn.Linear | None:
+    """Locate a plain frozen ``nn.Linear`` ``lm_head`` on ``model`` (if any) for MXFP8 caching."""
+    candidates: list[nn.Module | None] = [getattr(model, "lm_head", None)]
+    if hasattr(model, "get_output_embeddings"):
+        candidates.append(model.get_output_embeddings())
+    for candidate in candidates:
+        if (
+            type(candidate) is nn.Linear
+            and not _has_module_hooks(candidate)
+            and _is_plain_tensor_param(candidate.weight)
+            and _is_plain_tensor_param(candidate.bias)
+            and not candidate.weight.requires_grad
+            and (candidate.bias is None or not candidate.bias.requires_grad)
+        ):
+            return candidate
+    for module in model.modules():
+        candidate = getattr(module, "lm_head", None)
+        if (
+            type(candidate) is nn.Linear
+            and not _has_module_hooks(candidate)
+            and _is_plain_tensor_param(candidate.weight)
+            and _is_plain_tensor_param(candidate.bias)
+            and not candidate.weight.requires_grad
+            and (candidate.bias is None or not candidate.bias.requires_grad)
+        ):
+            return candidate
+    return None
+
+
 def warm_sm120_dense_lora_model(model: nn.Module) -> tuple[int, int]:
     """Pre-pack grouped frozen base weights (QKV, Gate+Up), pre-quantize all eligible frozen dense LoRA base weights
-    into ``sm_120`` MXFP8/NVFP4 caches, and precompile Triton+CuTeDSL kernels before training or CUDA Graph capture.
+    and frozen ``lm_head`` into ``sm_120`` MXFP8/NVFP4 caches, offload exclusive BF16 base storages to CPU backups,
+    and precompile Triton+CuTeDSL kernels before training or CUDA Graph capture.
     Returns ``(cached_projection_count, total_cached_bytes)``."""
     to_warm: list[tuple[torch.Tensor, bool]] = []
+    offload_members: dict[int, list[tuple[nn.Linear, int, int]]] = {}
+    on_offloaded: dict[int, Callable[[], None]] = {}
     grouped_weight_ids: set[int] = set()
 
     if qwen3_fused_ops_enabled() and qwen3_fused_weights_enabled():
@@ -827,8 +886,9 @@ def warm_sm120_dense_lora_model(model: nn.Module) -> tuple[int, int]:
                 bases = [_frozen_base_layer(child) for child in children]
                 if any(b is None for b in bases):
                     continue
-                weights = [b.weight for b in bases if b is not None]
-                biases = [b.bias for b in bases if b is not None]
+                typed_bases = [b for b in bases if b is not None]
+                weights = [b.weight for b in typed_bases]
+                biases = [b.bias for b in typed_bases]
                 if (
                     len({w.dtype for w in weights}) != 1
                     or len({w.device for w in weights}) != 1
@@ -837,13 +897,43 @@ def warm_sm120_dense_lora_model(model: nn.Module) -> tuple[int, int]:
                     continue
                 packed_w, packed_b = _cached_packed_weights(owner, group_key, weights, biases)
                 to_warm.append((packed_w, packed_b is not None))
-                for w in weights:
-                    grouped_weight_ids.add(id(w))
+                slices: list[tuple[nn.Linear, int, int]] = []
+                row_offset = 0
+                for base_lin in typed_bases:
+                    rows = int(base_lin.weight.shape[0])
+                    slices.append((base_lin, row_offset, row_offset + rows))
+                    row_offset += rows
+                    grouped_weight_ids.add(id(base_lin.weight))
+                offload_members[id(packed_w)] = slices
+                on_offloaded[id(packed_w)] = functools.partial(
+                    _refresh_packed_cache_key, owner, group_key, weights, biases, packed_w, packed_b
+                )
 
     for module in model.modules():
         base = _frozen_base_layer(module)
         if base is None or id(base.weight) in grouped_weight_ids:
             continue
         to_warm.append((base.weight, base.bias is not None))
+        offload_members[id(base.weight)] = [(base, 0, int(base.weight.shape[0]))]
 
-    return warm_sm120_dense_lowp_weights(to_warm)
+    storage_refcounts = compute_storage_refcounts(model)
+    cached_count, cached_bytes = warm_sm120_dense_lowp_weights(
+        to_warm,
+        offload_members=offload_members,
+        storage_refcounts=storage_refcounts,
+        on_offloaded=on_offloaded,
+    )
+
+    if sm120_dense_lowp_lm_head_enabled() and sm120_dense_lowp_mode() != "off":
+        lm_head = _find_frozen_lm_head_linear(model)
+        if lm_head is not None and id(lm_head.weight) not in grouped_weight_ids:
+            lm_count, lm_bytes = warm_sm120_dense_lowp_weights(
+                [(lm_head.weight, lm_head.bias is not None)],
+                mode="mxfp8",
+                offload_members={id(lm_head.weight): [(lm_head, 0, int(lm_head.weight.shape[0]))]},
+                storage_refcounts=storage_refcounts,
+            )
+            cached_count += lm_count
+            cached_bytes += lm_bytes
+
+    return cached_count, cached_bytes

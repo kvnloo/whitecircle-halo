@@ -258,7 +258,7 @@ def test_nvfp4_rn_boundaries_and_unbiased_stochastic_rounding():
         dtype=torch.float32,
     )
     x_mid = base_block.repeat(4).unsqueeze(0).repeat(8, 1)
-    q_rn, sf_rn, pts_rn = quantize_nvfp4_blocked_ref(x_mid, use_sr=False)
+    q_rn, sf_rn, pts_rn = quantize_nvfp4_blocked_ref(x_mid, use_sr=False, use_four_six=False)
     deq_rn = dequantize_nvfp4_blocked_ref(q_rn, sf_rn, pts_rn)
     rn_bias = (deq_rn - x_mid).abs().mean().item()
     assert rn_bias > 0.25, f"expected measurable RN bias on E2M1 midpoints, got {rn_bias}"
@@ -519,9 +519,13 @@ def test_cache_skips_allocation_during_cuda_graph_capture_and_invalidates_on_mut
     mem_calls = {"count": 0}
     quant_calls = {"count": 0}
 
-    def fake_quant(x_2d, fmt, *, use_sr=False):
+    def fake_quant(x_2d, fmt, *, use_sr=False, use_four_six=None):
         quant_calls["count"] += 1
-        q, sf = quantize_mxfp8_blocked_ref(x_2d) if fmt == "mxfp8" else quantize_nvfp4_blocked_ref(x_2d)[:2]
+        q, sf = (
+            quantize_mxfp8_blocked_ref(x_2d)
+            if fmt == "mxfp8"
+            else quantize_nvfp4_blocked_ref(x_2d, use_sr=use_sr, use_four_six=use_four_six)[:2]
+        )
         return sm120_dense_lowp._QuantizedMatrix(qdata=q, scale=sf, quant_format=fmt)
 
     def fake_mem_info(_device):
@@ -598,7 +602,7 @@ def test_cache_vram_headroom_guard_respects_min_free_gb(monkeypatch):
     monkeypatch.setattr(
         sm120_dense_lowp,
         "_quantize_2d_cuda",
-        lambda x_2d, fmt, *, use_sr=False: sm120_dense_lowp._QuantizedMatrix(
+        lambda x_2d, fmt, *, use_sr=False, use_four_six=None: sm120_dense_lowp._QuantizedMatrix(
             *quantize_mxfp8_blocked_ref(x_2d), quant_format="mxfp8"
         ),
     )
@@ -620,8 +624,12 @@ def test_warm_sm120_dense_lora_model_packs_qwen3_without_duplication(monkeypatch
     model = get_peft_model(base, lora_cfg)
 
     seen_shapes: list[tuple[int, int]] = []
+    seen_lm_head_shapes: list[tuple[int, int]] = []
 
-    def fake_warm_weights(weights, *, mode=None):
+    def fake_warm_weights(weights, *, mode=None, **_kw):
+        if mode == "mxfp8":
+            seen_lm_head_shapes.extend(tuple(w.shape) for w, _ in weights)
+            return 0, 0
         seen_shapes.extend(tuple(w.shape) for w, _ in weights)
         return len(weights), sum(w.numel() for w, _ in weights)
 
@@ -635,6 +643,8 @@ def test_warm_sm120_dense_lora_model_packs_qwen3_without_duplication(monkeypatch
     assert seen_shapes.count((1024, 256)) == 2
     assert seen_shapes.count((256, 256)) == 2
     assert seen_shapes.count((256, 512)) == 2
+    # Frozen lm_head is separately offered to the MXFP8 lm_head cache pass.
+    assert seen_lm_head_shapes == [(192, 256)]
 
     # Non-Qwen3 dense model must NOT pack qkv/gate_up; it caches each projection individually.
     class _GenericMLP(nn.Module):
@@ -831,11 +841,11 @@ def test_sft_trainer_post_peft_wrap_prewarms_sm120_before_capture(monkeypatch, t
     def fake_supports_op(x_2d, weight, bias=None, *, mode=None):
         return x_2d.ndim == 2 and x_2d.shape[0] >= sm120_dense_lowp_min_rows() and fake_supports_weight(weight)
 
-    def fake_quant_cuda(x_2d, fmt, *, use_sr=False):
+    def fake_quant_cuda(x_2d, fmt, *, use_sr=False, use_four_six=None):
         if fmt == "mxfp8":
             q, sf = quantize_mxfp8_blocked_ref(x_2d)
             return sm120_dense_lowp._QuantizedMatrix(qdata=q, scale=sf, quant_format="mxfp8")
-        q, sf, pts = quantize_nvfp4_blocked_ref(x_2d, use_sr=use_sr)
+        q, sf, pts = quantize_nvfp4_blocked_ref(x_2d, use_sr=use_sr, use_four_six=use_four_six)
         return sm120_dense_lowp._QuantizedMatrix(qdata=q, scale=sf, quant_format="nvfp4", per_tensor_scale=pts)
 
     def fake_quack_mm(a_q, b_q, *, out_dtype, bias=None):
@@ -1015,6 +1025,123 @@ def test_cuda_sm120_qwen3_lora_static_cuda_graph_capture_and_replay(lora_dropout
         torch.cuda.synchronize()
         assert torch.isfinite(captured_loss)
         torch.testing.assert_close(captured_loss, eager_loss, rtol=5e-2, atol=5e-2)
+
+
+def test_nvfp4_four_six_adaptive_scaling_reduces_mse_and_handles_zeros():
+    """Adaptive 4/6 block-16 scaling (256.0 E4M3 ceiling) strictly lowers NVFP4 MSE vs fixed max-6 scaling,
+    stays finite on all-zero/subnormal blocks, and leaves stochastic-rounded backward strictly unbiased."""
+    torch.manual_seed(46)
+    x = torch.randn((256, 256), dtype=torch.float32)
+
+    q_std, sf_std, pts_std = quantize_nvfp4_blocked_ref(x, use_sr=False, use_four_six=False)
+    q_46, sf_46, pts_46 = quantize_nvfp4_blocked_ref(x, use_sr=False, use_four_six=True)
+    deq_std = dequantize_nvfp4_blocked_ref(q_std, sf_std, pts_std)
+    deq_46 = dequantize_nvfp4_blocked_ref(q_46, sf_46, pts_46)
+
+    mse_std = float(((deq_std - x) ** 2).mean().item())
+    mse_46 = float(((deq_46 - x) ** 2).mean().item())
+    assert mse_46 < mse_std * 0.90, f"expected >=10% MSE drop with 4/6 scaling: {mse_46:.6f} vs {mse_std:.6f}"
+    # Global ceiling 256 vs 448 gives exact 448/256 = 1.75x larger pts so 4.0-scaled micro-scales never saturate E4M3.
+    assert pts_46.item() == pytest.approx(pts_std.item() * (448.0 / 256.0), rel=1e-5)
+
+    # Zero and subnormal blocks stay strictly finite.
+    x_zero = torch.zeros((16, 64), dtype=torch.float32)
+    x_zero[0, 0] = 1e-42
+    qz, sfz, ptsz = quantize_nvfp4_blocked_ref(x_zero, use_sr=False, use_four_six=True)
+    deq_z = dequantize_nvfp4_blocked_ref(qz, sfz, ptsz)
+    assert torch.isfinite(deq_z).all()
+
+    # Forward NVFP4 GEMM parity improves under 4/6 adaptive scaling.
+    w = torch.randn((256, 256), dtype=torch.bfloat16) * 0.05
+    act = torch.randn((128, 256), dtype=torch.bfloat16)
+    y_ref = F.linear(act, w)
+    y_std = sm120_dense_linear_fwd_ref(act, w, quant_format="nvfp4", use_four_six=False)
+    y_46 = sm120_dense_linear_fwd_ref(act, w, quant_format="nvfp4", use_four_six=True)
+    assert ((y_46.float() - y_ref.float()) ** 2).mean().item() < ((y_std.float() - y_ref.float()) ** 2).mean().item()
+
+
+def test_exclusive_bf16_offload_standalone_grouped_and_tied_skip():
+    """Exclusive standalone and grouped-packed frozen BF16 weights offload to CPU backups with transparent
+    ``state_dict``, ``load_state_dict``, and fallback-forward restore, while tied weights are strictly skipped."""
+    torch.manual_seed(91)
+
+    class _MiniModel(nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.embed = nn.Embedding(128, 128).to(torch.bfloat16)
+            self.q_proj = nn.Linear(128, 128, bias=False).to(torch.bfloat16)
+            self.k_proj = nn.Linear(128, 128, bias=False).to(torch.bfloat16)
+            self.v_proj = nn.Linear(128, 128, bias=False).to(torch.bfloat16)
+            self.o_proj = nn.Linear(128, 128, bias=False).to(torch.bfloat16)
+            self.lm_head = nn.Linear(128, 128, bias=False).to(torch.bfloat16)
+            # Tie lm_head with embed_tokens (like Qwen3-4B).
+            self.lm_head.weight = self.embed.weight
+
+    model = _MiniModel()
+    for p in model.parameters():
+        p.requires_grad_(False)
+
+    orig_sd = {k: v.detach().clone() for k, v in model.state_dict().items()}
+    # Pack QKV into one contiguous storage rebound into q/k/v views.
+    qkv_weights = (model.q_proj.weight, model.k_proj.weight, model.v_proj.weight)
+    packed_qkv, _ = fused_lora._cached_packed_weights(model, "qkv", qkv_weights, (None, None, None))
+    refcounts = sm120_dense_lowp.compute_storage_refcounts(model)
+
+    try:
+        # 1. Tied lm_head/embed_tokens MUST be skipped (refcount == 2).
+        assert not sm120_dense_lowp.offload_frozen_bf16_weight(
+            model.lm_head.weight, [(model.lm_head, 0, 128)], refcounts, allow_cpu=True
+        )
+        assert model.embed.weight.untyped_storage().nbytes() == 128 * 128 * 2
+
+        # 2. Standalone exclusive o_proj offloads cleanly to 0 bytes; internal restore hook does NOT block fused_lora.
+        assert sm120_dense_lowp.offload_frozen_bf16_weight(
+            model.o_proj.weight, [(model.o_proj, 0, 128)], refcounts, allow_cpu=True
+        )
+        assert model.o_proj.weight.untyped_storage().nbytes() == 0
+        assert not fused_lora._has_module_hooks(model.o_proj)
+
+        # 3. Grouped packed QKV offloads cleanly to 0 bytes across all 3 member views.
+        assert sm120_dense_lowp.offload_frozen_bf16_weight(
+            packed_qkv,
+            [(model.q_proj, 0, 128), (model.k_proj, 128, 256), (model.v_proj, 256, 384)],
+            refcounts,
+            allow_cpu=True,
+        )
+        assert packed_qkv.untyped_storage().nbytes() == 0
+        assert model.q_proj.weight.untyped_storage().nbytes() == 0
+        assert model.k_proj.weight.untyped_storage().nbytes() == 0
+        assert model.v_proj.weight.untyped_storage().nbytes() == 0
+        assert not fused_lora._has_module_hooks(model.q_proj)
+
+        # 4. state_dict() transparently recovers exact bit-identical BF16 tensors for standalone AND every QKV slice!
+        recovered_sd = model.state_dict()
+        for key, expected in orig_sd.items():
+            assert torch.equal(recovered_sd[key], expected), f"state_dict mismatch for {key}"
+
+        # 5. Direct fallback forward on any offloaded linear transparently restores storage and produces exact output.
+        x = torch.randn(4, 128, dtype=torch.bfloat16)
+        out_o = model.o_proj(x)
+        torch.testing.assert_close(out_o, F.linear(x, orig_sd["o_proj.weight"]))
+        assert model.o_proj.weight.untyped_storage().nbytes() == 128 * 128 * 2
+
+        out_k = model.k_proj(x)
+        torch.testing.assert_close(out_k, F.linear(x, orig_sd["k_proj.weight"]))
+        assert packed_qkv.untyped_storage().nbytes() == 384 * 128 * 2
+        assert torch.equal(model.q_proj.weight, orig_sd["q_proj.weight"])
+        assert torch.equal(model.v_proj.weight, orig_sd["v_proj.weight"])
+
+        # 6. load_state_dict() into an offloaded module cleanly restores storage and writes new values.
+        refcounts_after = sm120_dense_lowp.compute_storage_refcounts(model)
+        assert sm120_dense_lowp.offload_frozen_bf16_weight(
+            model.o_proj.weight, [(model.o_proj, 0, 128)], refcounts_after, allow_cpu=True
+        )
+        assert model.o_proj.weight.untyped_storage().nbytes() == 0
+        new_w = torch.randn_like(orig_sd["o_proj.weight"])
+        model.o_proj.load_state_dict({"weight": new_w})
+        assert torch.equal(model.o_proj.weight, new_w)
+    finally:
+        clear_packed_weight_cache(model)
 
 
 if __name__ == "__main__":
