@@ -345,7 +345,8 @@ def resolve_pack_group_size(
     last_dim = tensor.shape[-1]
     if last_dim < min_last_dim:
         return None
-    if tensor.untyped_storage().data_ptr() in protected_storage_ptrs:
+    storage = tensor.untyped_storage()
+    if storage.nbytes() == 0 or storage.data_ptr() == 0 or storage.data_ptr() in protected_storage_ptrs:
         return None
     if _is_cast_or_view_of_protected_param(tensor, protected_storage_ptrs):
         return None

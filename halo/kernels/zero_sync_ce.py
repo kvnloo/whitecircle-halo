@@ -1,6 +1,7 @@
 """Zero-sync fixed-capacity compacted chunked linear cross-entropy for static-shape CUDA Graph capture and replay.
-Skips ignored padding rows on GPU via device-predicated BF16 and ``SWIZZLE_32_4_4`` MXFP8 W8A16 GEMMs while
-computing exact fp32 online softmax, optional softcap, optional DFT token scaling, and token accuracy."""
+Masks ignored padding rows on GPU for cuBLAS BF16/FP16 GEMMs (or opt-in device-predicated ``SWIZZLE_32_4_4`` MXFP8
+W8A16 GEMMs) while computing exact fp32 online softmax, optional softcap, optional DFT token scaling, and token
+accuracy."""
 
 from __future__ import annotations
 
@@ -249,101 +250,6 @@ if _HAS_TRITON:
             "m_rows",
             "n_out",
             "k_dim",
-            "row_offset",
-            "stride_am",
-            "stride_ak",
-            "stride_bk",
-            "stride_bn",
-            "stride_cm",
-            "stride_cn",
-        ]
-    )
-    def _predicated_bf16_mm_kernel(
-        a_ptr,
-        b_ptr,
-        bias_ptr,
-        c_ptr,
-        n_valid_ptr,
-        m_rows,
-        n_out,
-        k_dim,
-        row_offset,
-        stride_am,
-        stride_ak,
-        stride_bk,
-        stride_bn,
-        stride_cm,
-        stride_cn,
-        HAS_BIAS: tl.constexpr,
-        BLOCK_M: tl.constexpr,
-        BLOCK_N: tl.constexpr,
-        BLOCK_K: tl.constexpr,
-        GROUP_SIZE_M: tl.constexpr,
-    ):
-        """Device-predicated BF16/FP16 GEMM that returns immediately for M-tiles beyond ``*n_valid_ptr``."""
-        zero_i64 = tl.zeros((), dtype=tl.int64)
-        pid = tl.program_id(0).to(tl.int64)
-        m_i64 = zero_i64 + m_rows
-        n_i64 = zero_i64 + n_out
-        k_i64 = zero_i64 + k_dim
-        row_off_i64 = zero_i64 + row_offset
-
-        num_pid_m = (m_i64 + BLOCK_M - 1) // BLOCK_M
-        num_pid_n = (n_i64 + BLOCK_N - 1) // BLOCK_N
-        num_pid_in_group = GROUP_SIZE_M * num_pid_n
-        group_id = pid // num_pid_in_group
-        first_pid_m = group_id * GROUP_SIZE_M
-        group_size_m = tl.minimum(num_pid_m - first_pid_m, GROUP_SIZE_M)
-        pid_m = first_pid_m + ((pid % num_pid_in_group) % group_size_m)
-        pid_n = (pid % num_pid_in_group) // group_size_m
-
-        n_valid = tl.load(n_valid_ptr).to(tl.int64)
-        if row_off_i64 + pid_m * BLOCK_M >= n_valid:
-            return
-
-        offs_m = pid_m * BLOCK_M + tl.arange(0, BLOCK_M).to(tl.int64)
-        offs_n = pid_n * BLOCK_N + tl.arange(0, BLOCK_N).to(tl.int64)
-        m_mask = (offs_m < m_i64) & (row_off_i64 + offs_m < n_valid)
-        n_mask = offs_n < n_i64
-
-        sam = zero_i64 + stride_am
-        sak = zero_i64 + stride_ak
-        sbk = zero_i64 + stride_bk
-        sbn = zero_i64 + stride_bn
-        scm = zero_i64 + stride_cm
-        scn = zero_i64 + stride_cn
-
-        acc = tl.zeros((BLOCK_M, BLOCK_N), dtype=tl.float32)
-        for k0 in range(0, k_dim, BLOCK_K):
-            offs_k = (zero_i64 + k0) + tl.arange(0, BLOCK_K).to(tl.int64)
-            k_mask = offs_k < k_i64
-            a = tl.load(
-                a_ptr + offs_m[:, None] * sam + offs_k[None, :] * sak,
-                mask=m_mask[:, None] & k_mask[None, :],
-                other=0.0,
-            )
-            b = tl.load(
-                b_ptr + offs_k[:, None] * sbk + offs_n[None, :] * sbn,
-                mask=k_mask[:, None] & n_mask[None, :],
-                other=0.0,
-            )
-            acc = tl.dot(a, b, acc)
-
-        if HAS_BIAS:
-            bias_val = tl.load(bias_ptr + offs_n, mask=n_mask, other=0.0).to(tl.float32)
-            acc = acc + bias_val[None, :]
-
-        tl.store(
-            c_ptr + offs_m[:, None] * scm + offs_n[None, :] * scn,
-            acc.to(c_ptr.dtype.element_ty),
-            mask=m_mask[:, None] & n_mask[None, :],
-        )
-
-    @triton.jit(
-        do_not_specialize=[
-            "m_rows",
-            "n_out",
-            "k_dim",
             "n_pad",
             "k_pad",
             "rk_total",
@@ -462,53 +368,6 @@ if _HAS_TRITON:
             acc.to(c_ptr.dtype.element_ty),
             mask=m_mask[:, None] & n_mask[None, :],
         )
-
-
-def _predicated_bf16_mm(
-    a: torch.Tensor,
-    b: torch.Tensor,
-    *,
-    transpose_b: bool,
-    n_valid: torch.Tensor,
-    row_offset: int,
-    bias: torch.Tensor | None = None,
-) -> torch.Tensor:
-    """Launch ``_predicated_bf16_mm_kernel`` for ``a @ b^T (+ bias)`` or ``a @ b`` skipping rows ``>= n_valid``."""
-    m_rows, k_dim = a.shape
-    if transpose_b:
-        n_out = b.shape[0]
-        stride_bk, stride_bn = b.stride(1), b.stride(0)
-    else:
-        n_out = b.shape[1]
-        stride_bk, stride_bn = b.stride(0), b.stride(1)
-    out = torch.empty((m_rows, n_out), device=a.device, dtype=a.dtype)
-    block_m, block_n, block_k = 64, 128, 64
-    grid = (((m_rows + block_m - 1) // block_m) * ((n_out + block_n - 1) // block_n),)
-    _predicated_bf16_mm_kernel[grid](
-        a,
-        b,
-        bias if bias is not None else a,
-        out,
-        n_valid,
-        m_rows,
-        n_out,
-        k_dim,
-        row_offset,
-        a.stride(0),
-        a.stride(1),
-        stride_bk,
-        stride_bn,
-        out.stride(0),
-        out.stride(1),
-        HAS_BIAS=bias is not None,
-        BLOCK_M=block_m,
-        BLOCK_N=block_n,
-        BLOCK_K=block_k,
-        GROUP_SIZE_M=8,
-        num_warps=8,
-        num_stages=2,
-    )
-    return out
 
 
 def _predicated_mxfp8_mm(
@@ -660,6 +519,7 @@ def warm_zero_sync_ce_kernels(
         h_c_gather = torch.empty((4, block_h), device=device, dtype=dtype)
         labels_4 = torch.zeros((4,), device=device, dtype=torch.long)
         src_idx, compact_lbls, n_valid = _compact_indices_triton(labels_4, -100)
+        zero_tail_h = (not use_mxfp8) or zero_tail_raw
         _gather_chunk_hidden_kernel[(4,)](
             h_gather,
             src_idx,
@@ -669,7 +529,7 @@ def warm_zero_sync_ce_kernels(
             block_h,
             h_gather.stride(0),
             h_c_gather.stride(0),
-            ZERO_TAIL=zero_tail_raw,
+            ZERO_TAIL=zero_tail_h,
             BLOCK_H=block_h,
         )
         _scatter_chunk_grad_kernel[(4,)](
@@ -714,11 +574,12 @@ def warm_zero_sync_ce_kernels(
         h_mm = torch.zeros((128, 128), device=device, dtype=dtype)
         w_mm = torch.zeros((128, 128), device=device, dtype=dtype)
         b_mm = torch.zeros((128,), device=device, dtype=dtype) if has_bias else None
-        n_valid_mm = torch.tensor(128, device=device, dtype=torch.int64)
-        if dtype in (torch.bfloat16, torch.float16):
-            _predicated_bf16_mm(h_mm, w_mm, transpose_b=True, n_valid=n_valid_mm, row_offset=0, bias=b_mm)
-            _predicated_bf16_mm(h_mm, w_mm, transpose_b=False, n_valid=n_valid_mm, row_offset=0, bias=None)
+        if not use_mxfp8:
+            # Prime cuBLAS workspaces before static CUDA Graph capture.
+            _ = F.linear(h_mm, w_mm, b_mm)
+            _ = torch.mm(h_mm, w_mm)
         if use_mxfp8 and dtype == torch.bfloat16:
+            n_valid_mm = torch.tensor(128, device=device, dtype=torch.int64)
             q_w = torch.zeros((128, 128), device=device, dtype=torch.float8_e4m3fn)
             sf_w = torch.full((1, 1, 32, 4, 4), 127, device=device, dtype=torch.uint8)
             _predicated_mxfp8_mm(h_mm, q_w, sf_w, 128, n_valid=n_valid_mm, row_offset=0, bias=b_mm)
@@ -729,8 +590,8 @@ def warm_zero_sync_ce_kernels(
 
 
 class _ZeroSyncChunkedLinearCE(torch.autograd.Function):
-    """Static-shape zero-sync compacted chunked ``lm_head`` + masked cross-entropy sum with device-predicated
-    BF16 / ``SWIZZLE_32_4_4`` MXFP8 GEMMs and strict fp32 multi-chunk ``dW``/``dBias`` accumulation."""
+    """Static-shape zero-sync compacted chunked ``lm_head`` + masked cross-entropy sum with cuBLAS BF16/FP16 GEMMs
+    (or opt-in ``SWIZZLE_32_4_4`` MXFP8 GEMMs) and strict fp32 multi-chunk ``dW``/``dBias`` accumulation."""
 
     @staticmethod
     def forward(
@@ -811,10 +672,11 @@ class _ZeroSyncChunkedLinearCE(torch.autograd.Function):
             num_warps = 8 if block_size >= 2048 else 4
             block_h = min(1024, max(128, triton.next_power_of_2(hidden_size)))
             use_predicated_mxfp8 = use_mxfp8
-            use_predicated_bf16 = (not use_mxfp8) and compute_dtype in (torch.bfloat16, torch.float16)
-            use_predicated = use_predicated_mxfp8 or use_predicated_bf16
-            zero_tail_h = need_weight_grad or not use_predicated
-            zero_tail_raw = need_weight_grad or need_bias_grad or not use_predicated
+            # cuBLAS GEMMs read all chunk rows, so zero tail hidden rows inside the gather kernel itself
+            # (zero extra launches). Tail rows of raw d_logits only need zeroing when dW or dBias consumes them;
+            # dH scatter strictly skips rows >= n_valid.
+            zero_tail_h = need_weight_grad or not use_predicated_mxfp8
+            zero_tail_raw = need_weight_grad or need_bias_grad
 
             sf_fwd_u8 = frozen_mxfp8.fwd.scale.view(torch.uint8) if frozen_mxfp8 is not None else None
             sf_bwd_u8 = frozen_mxfp8.bwd_t.scale.view(torch.uint8) if frozen_mxfp8 is not None else None
@@ -844,15 +706,6 @@ class _ZeroSyncChunkedLinearCE(torch.autograd.Function):
                         frozen_mxfp8.fwd.qdata,
                         sf_fwd_u8,
                         vocab_size,
-                        n_valid=n_valid,
-                        row_offset=start,
-                        bias=b_compute,
-                    )
-                elif use_predicated_bf16 and w_compute is not None:
-                    raw = _predicated_bf16_mm(
-                        h_c,
-                        w_compute,
-                        transpose_b=True,
                         n_valid=n_valid,
                         row_offset=start,
                         bias=b_compute,
@@ -896,15 +749,6 @@ class _ZeroSyncChunkedLinearCE(torch.autograd.Function):
                             frozen_mxfp8.bwd_t.qdata,
                             sf_bwd_u8,
                             hidden_size,
-                            n_valid=n_valid,
-                            row_offset=start,
-                            bias=None,
-                        )
-                    elif use_predicated_bf16 and w_compute is not None:
-                        dh_c = _predicated_bf16_mm(
-                            raw,
-                            w_compute,
-                            transpose_b=False,
                             n_valid=n_valid,
                             row_offset=start,
                             bias=None,

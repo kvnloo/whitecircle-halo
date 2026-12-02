@@ -433,9 +433,10 @@ def test_compact_indices_pytorch_deterministic_order_and_zero_tail(valid_frac):
     assert torch.equal(compact_lbls[nv:], torch.zeros(n - nv, dtype=torch.long))
 
 
-def test_warm_zero_sync_ce_kernels_precompiles_masked_ce_and_predicated_bf16_by_default(monkeypatch):
+def test_warm_zero_sync_ce_kernels_precompiles_masked_ce_and_cublas_by_default(monkeypatch):
     """``warm_zero_sync_ce_kernels`` warms ``_masked_ce_compacted_inplace_kernel`` with the runtime ``BLOCK_SIZE``
-    and ``num_warps`` (plus gather/scatter/predicated BF16) and skips MXFP8 unless ``use_mxfp8=True``."""
+    and ``num_warps`` (plus gather with ``ZERO_TAIL=True``, scatter, and cuBLAS ``F.linear``/``torch.mm``) and skips
+    MXFP8 unless ``use_mxfp8=True``."""
     launched: list[tuple[str, dict]] = []
 
     class _RecorderKernel:
@@ -462,6 +463,8 @@ def test_warm_zero_sync_ce_kernels_precompiles_masked_ce_and_predicated_bf16_by_
     orig_empty = torch.empty
     orig_full = torch.full
     orig_tensor = torch.tensor
+    orig_linear = F.linear
+    orig_mm = torch.mm
 
     def _cpu_device(kwargs: dict) -> dict:
         if isinstance(kwargs.get("device"), _FakeCudaDevice):
@@ -491,9 +494,14 @@ def test_warm_zero_sync_ce_kernels_precompiles_masked_ce_and_predicated_bf16_by_
         zero_sync_ce_mod, "_masked_ce_compacted_inplace_kernel", _RecorderKernel("masked_ce"), raising=False
     )
     monkeypatch.setattr(
-        zero_sync_ce_mod,
-        "_predicated_bf16_mm",
-        lambda a, _b, **kw: (launched.append(("bf16_mm", kw)), torch.zeros((a.shape[0], 128), dtype=a.dtype))[1],
+        zero_sync_ce_mod.F,
+        "linear",
+        lambda a, w, b=None: (launched.append(("cublas_linear", {})), orig_linear(a, w, b))[1],
+    )
+    monkeypatch.setattr(
+        zero_sync_ce_mod.torch,
+        "mm",
+        lambda a, b: (launched.append(("cublas_mm", {})), orig_mm(a, b))[1],
     )
     monkeypatch.setattr(
         zero_sync_ce_mod,
@@ -504,6 +512,7 @@ def test_warm_zero_sync_ce_kernels_precompiles_masked_ce_and_predicated_bf16_by_
         )[1],
     )
 
+    assert not hasattr(zero_sync_ce_mod, "_predicated_bf16_mm")
     assert zero_sync_ce_mod.warm_zero_sync_ce_kernels(
         _FakeCudaDevice(), torch.bfloat16, hidden_size=2560, vocab_size=151936
     )
@@ -513,21 +522,26 @@ def test_warm_zero_sync_ce_kernels_precompiles_masked_ce_and_predicated_bf16_by_
     assert "gather" in names
     assert "scatter" in names
     assert names.count("masked_ce") == 2
-    assert names.count("bf16_mm") == 2
+    assert names.count("cublas_linear") == 1
+    assert names.count("cublas_mm") == 1
     assert "mxfp8_mm" not in names
 
     gather_kw = next(kw for n, kw in launched if n == "gather")
     assert gather_kw["BLOCK_H"] == 1024
+    assert gather_kw["ZERO_TAIL"] is True
     ce_calls = [kw for n, kw in launched if n == "masked_ce"]
     assert {kw["RETURN_HITS"] for kw in ce_calls} == {False, True}
     assert all(kw["BLOCK_SIZE"] == 4096 and kw["num_warps"] == 8 and kw["COMPUTE_GRAD"] is True for kw in ce_calls)
 
-    # Opt-in use_mxfp8=True additionally warms the predicated MXFP8 GEMM.
+    # Opt-in use_mxfp8=True additionally warms the predicated MXFP8 GEMM (and gather without tail zeroing).
     launched.clear()
     assert zero_sync_ce_mod.warm_zero_sync_ce_kernels(
         _FakeCudaDevice(), torch.bfloat16, hidden_size=2560, vocab_size=151936, use_mxfp8=True
     )
     assert any(n == "mxfp8_mm" for n, _ in launched)
+    assert "cublas_linear" not in [n for n, _ in launched]
+    gather_mxfp8_kw = next(kw for n, kw in launched if n == "gather")
+    assert gather_mxfp8_kw["ZERO_TAIL"] is False
 
 
 def test_zero_sync_ce_mxfp8_lm_head_defaults_off_and_opts_in_via_env(monkeypatch):

@@ -474,5 +474,51 @@ def test_collect_protected_storage_ptrs_skips_zero_byte_offloaded_storages():
     assert 0 not in ptrs
 
 
+def test_resolve_pack_group_size_and_context_bypass_zero_byte_offloaded_storage(monkeypatch):
+    """Non-Parameter views of offloaded BF16 weights (``untyped_storage().resize_(0)``) saved via
+    ``ctx.save_for_backward`` must bypass COAT compression rather than dereferencing a 0-byte storage."""
+    model = nn.Sequential(nn.Linear(256, 256, bias=False).to(torch.bfloat16))
+    offloaded_view = model[0].weight.detach()
+    with torch.no_grad():
+        model[0].weight.untyped_storage().resize_(0)
+    assert type(offloaded_view) is torch.Tensor
+    assert offloaded_view.numel() == 256 * 256
+    assert offloaded_view.untyped_storage().nbytes() == 0
+
+    protected = collect_protected_storage_ptrs(model)
+    assert resolve_pack_group_size(offloaded_view, protected_storage_ptrs=protected, min_numel=1024) is None
+
+    packed_shapes: list[tuple[int, ...]] = []
+    orig_pack = coat_mod.pack_bf16_to_coat_fp8
+
+    def _spy_pack(t: torch.Tensor, *, group_size: int = COAT_DEFAULT_GROUP_SIZE):
+        assert t.untyped_storage().nbytes() > 0, "COAT attempted to pack a 0-byte offloaded tensor storage"
+        packed_shapes.append(tuple(t.shape))
+        return orig_pack(t, group_size=group_size)
+
+    monkeypatch.setattr(coat_mod, "pack_bf16_to_coat_fp8", _spy_pack)
+
+    class _SaveOffloadedWeightFn(torch.autograd.Function):
+        @staticmethod
+        def forward(ctx, x: torch.Tensor, w_offloaded: torch.Tensor) -> torch.Tensor:
+            ctx.save_for_backward(x, w_offloaded)
+            return x * 2.0
+
+        @staticmethod
+        def backward(ctx, grad_out: torch.Tensor):
+            _x, _w = ctx.saved_tensors
+            return grad_out * 2.0, None
+
+    x = torch.randn(64, 256, dtype=torch.bfloat16, requires_grad=True)
+    stats = CoatActCompStats()
+    with coat_actcomp_context(model, enabled=True, min_numel=1024, stats=stats):
+        y = _SaveOffloadedWeightFn.apply(x, offloaded_view)
+    y.sum().backward()
+
+    assert stats.packed_count == 1
+    assert stats.bypassed_count == 1
+    assert packed_shapes == [(64, 256)]
+
+
 if __name__ == "__main__":
     raise SystemExit(pytest.main([__file__, "-v"]))

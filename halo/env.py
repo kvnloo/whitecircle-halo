@@ -189,11 +189,6 @@ def sm120_fused_nvfp4_amax_enabled() -> bool:
     return env_flag("HALO_SM120_FUSED_NVFP4_AMAX", default=True)
 
 
-def sm120_cudnn_sdpa_enabled() -> bool:
-    """Prioritize ``SDPBackend.CUDNN_ATTENTION`` on workstation Blackwell (``sm_120``) single-document causal SDPA."""
-    return env_flag("HALO_SM120_CUDNN_SDPA", default=True)
-
-
 def sm120_dense_lowp_mode() -> str:
     """Native SM120 block-scaled quantization mode for frozen dense LoRA base projections: ``hybrid``
     (MXFP8 W8A8 forward + NVFP4 W4A4 stochastic-rounded backward), ``mxfp8`` (W8A8 both ways), ``nvfp4``

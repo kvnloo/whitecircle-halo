@@ -1,22 +1,17 @@
-"""CPU parity, gradient, packed-doc safety, and CUDA-gated tests for fused Philox-dropout LoRA kernels,
-fused NVFP4 per-tensor amax scaling, and SM120 cuDNN SDPA priority dispatch."""
+"""CPU parity, gradient, checkpoint-RNG, and CUDA-gated tests for fused Philox-dropout LoRA kernels,
+fused NVFP4 per-tensor amax scaling, and Qwen3 default FA2 SDPA priority preservation."""
 
 from __future__ import annotations
-
-import copy
-from types import SimpleNamespace
 
 import pytest
 import torch
 import torch.nn.functional as F
 from peft import LoraConfig, get_peft_model
-from torch.nn.attention import SDPBackend
 from transformers import Qwen3Config, Qwen3ForCausalLM
 
 from halo.env import (
     env_pinned,
     qwen3_fused_lora_dropout_enabled,
-    sm120_cudnn_sdpa_enabled,
     sm120_fused_nvfp4_amax_enabled,
 )
 from halo.kernels import fused_lora, lora_triton, sm120_dense_lowp
@@ -33,7 +28,7 @@ from halo.kernels.lora_triton import (
 )
 from halo.kernels.sm120_dense_lowp import compute_nvfp4_per_tensor_scale
 from halo.models.families import qwen3 as qwen3_mod
-from halo.models.families.qwen3 import _should_prioritize_sm120_cudnn_sdpa, apply_qwen3_patches
+from halo.models.families.qwen3 import apply_qwen3_patches
 
 
 def _tiny_qwen3(*, seed: int = 7, num_hidden_layers: int = 1) -> Qwen3ForCausalLM:
@@ -60,20 +55,16 @@ def test_env_toggles_default_on_and_disable():
     with (
         env_pinned("HALO_QWEN3_FUSED_LORA_DROPOUT", ""),
         env_pinned("HALO_SM120_FUSED_NVFP4_AMAX", ""),
-        env_pinned("HALO_SM120_CUDNN_SDPA", ""),
     ):
         assert qwen3_fused_lora_dropout_enabled() is True
         assert sm120_fused_nvfp4_amax_enabled() is True
-        assert sm120_cudnn_sdpa_enabled() is True
 
     with (
         env_pinned("HALO_QWEN3_FUSED_LORA_DROPOUT", "0"),
         env_pinned("HALO_SM120_FUSED_NVFP4_AMAX", "0"),
-        env_pinned("HALO_SM120_CUDNN_SDPA", "0"),
     ):
         assert qwen3_fused_lora_dropout_enabled() is False
         assert sm120_fused_nvfp4_amax_enabled() is False
-        assert sm120_cudnn_sdpa_enabled() is False
 
 
 # ---------------------------------------------------------------------------
@@ -383,66 +374,11 @@ def test_compute_nvfp4_per_tensor_scale_exact_and_edge_cases(e4m3_cap):
 
 
 # ---------------------------------------------------------------------------
-# SM120 cuDNN SDPA priority dispatch & packed-doc safety
+# Qwen3 SDPA preserves PyTorch default FA2-first backend priority
 # ---------------------------------------------------------------------------
 
 
-def test_sm120_cudnn_sdpa_priority_predicate_and_packed_doc_safety(monkeypatch):
-    class _FakeCudaTensor:
-        def __init__(self, shape=(1, 32, 1024, 128), dtype=torch.bfloat16, is_cuda=True):
-            self.shape = shape
-            self.dtype = dtype
-            self.is_cuda = is_cuda
-
-    attn = SimpleNamespace(
-        config=SimpleNamespace(_attn_implementation="sdpa"),
-        head_dim=128,
-        sliding_window=None,
-    )
-    q = _FakeCudaTensor()
-
-    monkeypatch.setattr(qwen3_mod, "is_workstation_blackwell_gpu", lambda: True)
-    monkeypatch.setattr(torch.backends.cuda, "cudnn_sdp_enabled", lambda: True)
-    monkeypatch.setattr(qwen3_mod, "flash_attention_deterministic", lambda: False)
-
-    # Default on for SM120 single-document causal SDPA.
-    assert _should_prioritize_sm120_cudnn_sdpa(attn, q, None, {}) is True
-
-    # Env toggle disables cleanly.
-    with env_pinned("HALO_SM120_CUDNN_SDPA", "0"):
-        assert _should_prioritize_sm120_cudnn_sdpa(attn, q, None, {}) is False
-
-    # Packed-document 4D attention mask or varlen cu_seq_lens must NOT override priority.
-    assert _should_prioritize_sm120_cudnn_sdpa(attn, q, torch.ones((1, 1, 16, 16)), {}) is False
-    assert _should_prioritize_sm120_cudnn_sdpa(attn, q, None, {"cu_seq_lens_q": torch.tensor([0, 8, 16])}) is False
-    assert _should_prioritize_sm120_cudnn_sdpa(attn, q, None, {"cu_seq_lens_k": torch.tensor([0, 8, 16])}) is False
-
-    # Non-SDPA, wide head_dim, sliding window, fp32, decode seq=1, non-SM120, disabled cuDNN, or deterministic refuse.
-    attn_fa2 = copy.deepcopy(attn)
-    attn_fa2.config._attn_implementation = "flash_attention_2"
-    assert _should_prioritize_sm120_cudnn_sdpa(attn_fa2, q, None, {}) is False
-    assert _should_prioritize_sm120_cudnn_sdpa(SimpleNamespace(**{**vars(attn), "head_dim": 256}), q, None, {}) is False
-    assert (
-        _should_prioritize_sm120_cudnn_sdpa(SimpleNamespace(**{**vars(attn), "sliding_window": 1024}), q, None, {})
-        is False
-    )
-    assert _should_prioritize_sm120_cudnn_sdpa(attn, _FakeCudaTensor(dtype=torch.float32), None, {}) is False
-    assert _should_prioritize_sm120_cudnn_sdpa(attn, _FakeCudaTensor(shape=(1, 32, 1, 128)), None, {}) is False
-    assert _should_prioritize_sm120_cudnn_sdpa(attn, _FakeCudaTensor(is_cuda=False), None, {}) is False
-
-    monkeypatch.setattr(qwen3_mod, "is_workstation_blackwell_gpu", lambda: False)
-    assert _should_prioritize_sm120_cudnn_sdpa(attn, q, None, {}) is False
-    monkeypatch.setattr(qwen3_mod, "is_workstation_blackwell_gpu", lambda: True)
-
-    monkeypatch.setattr(torch.backends.cuda, "cudnn_sdp_enabled", lambda: False)
-    assert _should_prioritize_sm120_cudnn_sdpa(attn, q, None, {}) is False
-    monkeypatch.setattr(torch.backends.cuda, "cudnn_sdp_enabled", lambda: True)
-
-    monkeypatch.setattr(qwen3_mod, "flash_attention_deterministic", lambda: True)
-    assert _should_prioritize_sm120_cudnn_sdpa(attn, q, None, {}) is False
-
-
-def test_qwen3_attention_applies_and_restores_cudnn_sdpa_priority(monkeypatch):
+def test_qwen3_attention_preserves_default_sdpa_priority_order(monkeypatch):
     apply_qwen3_patches()
     model = _tiny_qwen3(seed=19)
     attn = model.model.layers[0].self_attn
@@ -454,7 +390,6 @@ def test_qwen3_attention_applies_and_restores_cudnn_sdpa_priority(monkeypatch):
         seen_orders.append(list(torch._C._get_sdp_priority_order()))
         return orig_iface(module, q, k, v, attention_mask, **kwargs)
 
-    monkeypatch.setattr(qwen3_mod, "_should_prioritize_sm120_cudnn_sdpa", lambda *a, **kw: True)
     monkeypatch.setattr(qwen3_mod.ALL_ATTENTION_FUNCTIONS, "get_interface", lambda *a, **kw: spy_sdpa)
 
     order_before = list(torch._C._get_sdp_priority_order())
@@ -467,7 +402,7 @@ def test_qwen3_attention_applies_and_restores_cudnn_sdpa_priority(monkeypatch):
 
     assert out.shape == (1, 8, 64)
     assert len(seen_orders) == 1
-    assert seen_orders[0][0] == int(SDPBackend.CUDNN_ATTENTION)
+    assert seen_orders[0] == order_before
     assert order_after == order_before
 
 
