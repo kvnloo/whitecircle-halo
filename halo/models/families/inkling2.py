@@ -28,6 +28,9 @@ from halo.models.upstream.upstream_guard import takes_legacy_cache_names, verify
 _TOPK_WEIGHT_NORM_EPS = 1e-20
 _FUSED_BLOCK_RES_ENABLED = env_flag("HALO_FUSED_BLOCK_RES", True)
 _FUSED_L2_CLIP_ENABLED = env_flag("HALO_FUSED_L2_CLIP", True)
+_FUSED_MSG_GATE_ENABLED = env_flag("HALO_FUSED_MSG_GATE", True)
+_FUSED_SIGMOID_GATE_ENABLED = env_flag("HALO_FUSED_SIGMOID_GATE", True)
+_PACKED_ATTN_PROJS_ENABLED = env_flag("HALO_PACKED_ATTN_PROJS", True)
 _COMPACTED_FP32_CE_ENABLED = env_flag("HALO_COMPACTED_FP32_CE", True)
 _COMPACTED_CE_CHUNK_ROWS = 1024
 _L2_CLIP_EPS = 1e-6
@@ -679,6 +682,21 @@ class _FusedScaledL2Clip(torch.autograd.Function):
         return dx.view(orig_shape), ds, None
 
 
+def _l2_clip_forward(self, hidden_states: torch.Tensor) -> torch.Tensor:
+    if (
+        _FUSED_L2_CLIP_ENABLED
+        and hidden_states.is_cuda
+        and hidden_states.dim() >= 2
+        and hidden_states.shape[-1] <= 1024
+        and not torch.compiler.is_compiling()
+    ):
+        return _FusedScaledL2Clip.apply(hidden_states, None, self.threshold)
+    input_dtype = hidden_states.dtype
+    hidden_states = hidden_states.float()
+    norm = torch.linalg.vector_norm(hidden_states, dim=-1, keepdim=True)
+    return (hidden_states * (self.threshold / (norm + _L2_CLIP_EPS)).clamp(max=1.0)).to(input_dtype)
+
+
 def _scaled_l2_clip_forward(self, hidden_states: torch.Tensor, position_ids: torch.Tensor | None = None) -> torch.Tensor:
     if (
         _FUSED_L2_CLIP_ENABLED
@@ -713,6 +731,256 @@ def _log_scaled_l2_clip_forward(self, hidden_states: torch.Tensor, position_ids:
     input_dtype = hidden_states.dtype
     hidden_states = self.l2_clip(hidden_states.float() * self.scale.float()).to(input_dtype)
     return self.log_scale(hidden_states, position_ids)
+
+
+# ---------------------------------------------------------------------------
+# Fused Triton Sigmoid Gate (o_proj) & MessageGate Epilogue (exact FP32)
+# ---------------------------------------------------------------------------
+
+
+@triton.jit
+def _pure_tanh(x):
+    return 2.0 * tl.sigmoid(2.0 * x) - 1.0
+
+
+@triton.jit(do_not_specialize=["n_elements"])
+def _sigmoid_gate_fwd_kernel(x_ptr, g_ptr, out_ptr, n_elements, BLOCK: tl.constexpr):
+    pid = tl.program_id(0).to(tl.int64)
+    offs = pid * BLOCK + tl.arange(0, BLOCK)
+    mask = offs < n_elements
+    x = tl.load(x_ptr + offs, mask=mask, other=0.0).to(tl.float32)
+    g = tl.load(g_ptr + offs, mask=mask, other=0.0).to(tl.float32)
+    tl.store(out_ptr + offs, x * tl.sigmoid(g), mask=mask)
+
+
+@triton.jit(do_not_specialize=["n_elements"])
+def _sigmoid_gate_bwd_kernel(x_ptr, g_ptr, dout_ptr, dx_ptr, dg_ptr, n_elements, BLOCK: tl.constexpr):
+    pid = tl.program_id(0).to(tl.int64)
+    offs = pid * BLOCK + tl.arange(0, BLOCK)
+    mask = offs < n_elements
+    x = tl.load(x_ptr + offs, mask=mask, other=0.0).to(tl.float32)
+    g = tl.load(g_ptr + offs, mask=mask, other=0.0).to(tl.float32)
+    dout = tl.load(dout_ptr + offs, mask=mask, other=0.0).to(tl.float32)
+    s = tl.sigmoid(g)
+    tl.store(dx_ptr + offs, dout * s, mask=mask)
+    tl.store(dg_ptr + offs, dout * x * s * (1.0 - s), mask=mask)
+
+
+class _FusedSigmoidGate(torch.autograd.Function):
+    @staticmethod
+    def forward(ctx, x: torch.Tensor, gate_logits: torch.Tensor) -> torch.Tensor:
+        x_c = x.contiguous()
+        g_c = gate_logits.contiguous()
+        out = torch.empty_like(x_c)
+        n = x_c.numel()
+        block = 1024
+        _sigmoid_gate_fwd_kernel[(triton.cdiv(n, block),)](x_c, g_c, out, n, BLOCK=block, num_warps=4)
+        ctx.save_for_backward(x_c, g_c)
+        return out
+
+    @staticmethod
+    def backward(ctx, grad_out: torch.Tensor):
+        x_c, g_c = ctx.saved_tensors
+        dout = grad_out.contiguous()
+        dx = torch.empty_like(x_c)
+        dg = torch.empty_like(g_c)
+        n = x_c.numel()
+        block = 1024
+        _sigmoid_gate_bwd_kernel[(triton.cdiv(n, block),)](x_c, g_c, dout, dx, dg, n, BLOCK=block, num_warps=4)
+        return dx, dg
+
+
+def _gated_output_projection_forward(self, attn_output: torch.Tensor, hidden_states: torch.Tensor) -> torch.Tensor:
+    gate_logits = self.gate_proj(hidden_states)
+    if _FUSED_SIGMOID_GATE_ENABLED and attn_output.is_cuda and not torch.compiler.is_compiling():
+        gated = _FusedSigmoidGate.apply(attn_output, gate_logits)
+    else:
+        gated = (attn_output.float() * torch.sigmoid(gate_logits.float())).to(attn_output.dtype)
+    return self.linear(gated)
+
+
+@triton.jit(do_not_specialize=["N"])
+def _msg_gate_epilogue_fwd_kernel(
+    fg_mg_ptr,
+    h_ptr,
+    m_ptr,
+    out_ptr,
+    N,
+    stride_fg_g,
+    stride_fg_n,
+    stride_h_g,
+    stride_h_n,
+    stride_m_g,
+    stride_m_n,
+    stride_out_g,
+    stride_out_n,
+    H: tl.constexpr,
+    G: tl.constexpr,
+    H_SHARED: tl.constexpr,
+    BLOCK_H: tl.constexpr,
+):
+    n = tl.program_id(0).to(tl.int64)
+    h_tile = tl.program_id(1).to(tl.int64)
+    offs = h_tile * BLOCK_H + tl.arange(0, BLOCK_H)
+    mask = offs < H
+    if H_SHARED:
+        h_val = tl.load(h_ptr + n * stride_h_n + offs, mask=mask, other=0.0).to(tl.float32)
+    for g in tl.static_range(G):
+        fg_base = fg_mg_ptr + g * stride_fg_g + n * stride_fg_n
+        fg_raw = tl.load(fg_base + offs, mask=mask, other=0.0).to(tl.float32)
+        mg_raw = tl.load(fg_base + H + offs, mask=mask, other=0.0).to(tl.float32)
+        fg = _pure_tanh(fg_raw)
+        mg = _pure_tanh(mg_raw)
+        if not H_SHARED:
+            h_val = tl.load(h_ptr + g * stride_h_g + n * stride_h_n + offs, mask=mask, other=0.0).to(tl.float32)
+        m_val = tl.load(m_ptr + g * stride_m_g + n * stride_m_n + offs, mask=mask, other=0.0).to(tl.float32)
+        out_val = (1.0 - fg) * h_val + mg * m_val
+        tl.store(out_ptr + g * stride_out_g + n * stride_out_n + offs, out_val, mask=mask)
+
+
+@triton.jit(do_not_specialize=["N"])
+def _msg_gate_epilogue_bwd_kernel(
+    fg_mg_ptr,
+    h_ptr,
+    m_ptr,
+    dout_ptr,
+    dfg_mg_ptr,
+    dh_ptr,
+    dm_ptr,
+    N,
+    stride_fg_g,
+    stride_fg_n,
+    stride_h_g,
+    stride_h_n,
+    stride_m_g,
+    stride_m_n,
+    stride_dout_g,
+    stride_dout_n,
+    stride_dfg_g,
+    stride_dfg_n,
+    stride_dh_g,
+    stride_dh_n,
+    stride_dm_g,
+    stride_dm_n,
+    H: tl.constexpr,
+    G: tl.constexpr,
+    H_SHARED: tl.constexpr,
+    BLOCK_H: tl.constexpr,
+):
+    n = tl.program_id(0).to(tl.int64)
+    h_tile = tl.program_id(1).to(tl.int64)
+    offs = h_tile * BLOCK_H + tl.arange(0, BLOCK_H)
+    mask = offs < H
+    if H_SHARED:
+        h_val = tl.load(h_ptr + n * stride_h_n + offs, mask=mask, other=0.0).to(tl.float32)
+        dh_acc = tl.zeros((BLOCK_H,), dtype=tl.float32)
+    for g in tl.static_range(G):
+        fg_base = fg_mg_ptr + g * stride_fg_g + n * stride_fg_n
+        fg_raw = tl.load(fg_base + offs, mask=mask, other=0.0).to(tl.float32)
+        mg_raw = tl.load(fg_base + H + offs, mask=mask, other=0.0).to(tl.float32)
+        fg = _pure_tanh(fg_raw)
+        mg = _pure_tanh(mg_raw)
+        if not H_SHARED:
+            h_val = tl.load(h_ptr + g * stride_h_g + n * stride_h_n + offs, mask=mask, other=0.0).to(tl.float32)
+        m_val = tl.load(m_ptr + g * stride_m_g + n * stride_m_n + offs, mask=mask, other=0.0).to(tl.float32)
+        dout = tl.load(dout_ptr + g * stride_dout_g + n * stride_dout_n + offs, mask=mask, other=0.0).to(tl.float32)
+
+        dfg = (-dout * h_val) * (1.0 - fg * fg)
+        dmg = (dout * m_val) * (1.0 - mg * mg)
+        dfg_base = dfg_mg_ptr + g * stride_dfg_g + n * stride_dfg_n
+        tl.store(dfg_base + offs, dfg, mask=mask)
+        tl.store(dfg_base + H + offs, dmg, mask=mask)
+
+        dh_g = dout * (1.0 - fg)
+        if H_SHARED:
+            dh_acc += dh_g
+        else:
+            tl.store(dh_ptr + g * stride_dh_g + n * stride_dh_n + offs, dh_g, mask=mask)
+        tl.store(dm_ptr + g * stride_dm_g + n * stride_dm_n + offs, dout * mg, mask=mask)
+    if H_SHARED:
+        tl.store(dh_ptr + n * stride_dh_n + offs, dh_acc, mask=mask)
+
+
+class _FusedMessageGateEpilogue(torch.autograd.Function):
+    """Exact-FP32 ``(1 - tanh(fg)) * h + tanh(mg) * m`` over ``G in (1, 3)`` gate groups in 1 Triton kernel."""
+
+    @staticmethod
+    def forward(
+        ctx, fg_mg: torch.Tensor, h: torch.Tensor, m: torch.Tensor, g_count: int, h_shared: bool
+    ) -> torch.Tensor:
+        H = h.shape[-1]
+        # Canonical shapes: fg_mg [G, N, 2H], h ([N, H] if h_shared else [G, N, H]), m [G, N, H] (strided ok!).
+        fg_c = fg_mg if fg_mg.stride(-1) == 1 else fg_mg.contiguous()
+        h_c = h if h.stride(-1) == 1 else h.contiguous()
+        m_c = m if m.stride(-1) == 1 else m.contiguous()
+        N = fg_c.shape[1]
+        out = torch.empty((g_count, N, H), device=fg_c.device, dtype=torch.float32)
+        block_h = 512 if H >= 512 else max(64, triton.next_power_of_2(H))
+        grid = (N, triton.cdiv(H, block_h))
+        _msg_gate_epilogue_fwd_kernel[grid](
+            fg_c,
+            h_c,
+            m_c,
+            out,
+            N,
+            fg_c.stride(0),
+            fg_c.stride(1),
+            0 if h_shared else h_c.stride(0),
+            h_c.stride(0) if h_shared else h_c.stride(1),
+            m_c.stride(0),
+            m_c.stride(1),
+            out.stride(0),
+            out.stride(1),
+            H=H,
+            G=g_count,
+            H_SHARED=h_shared,
+            BLOCK_H=block_h,
+            num_warps=4,
+        )
+        ctx.save_for_backward(fg_c, h_c, m_c)
+        ctx.meta = (g_count, h_shared, H, block_h)
+        return out
+
+    @staticmethod
+    def backward(ctx, grad_out: torch.Tensor):
+        fg_c, h_c, m_c = ctx.saved_tensors
+        g_count, h_shared, H, block_h = ctx.meta
+        N = fg_c.shape[1]
+        dout = grad_out if grad_out.stride(-1) == 1 else grad_out.contiguous()
+        dfg = torch.empty_like(fg_c)
+        dh = torch.empty_like(h_c)
+        dm = torch.empty((g_count, N, H), device=m_c.device, dtype=m_c.dtype)
+        grid = (N, triton.cdiv(H, block_h))
+        _msg_gate_epilogue_bwd_kernel[grid](
+            fg_c,
+            h_c,
+            m_c,
+            dout,
+            dfg,
+            dh,
+            dm,
+            N,
+            fg_c.stride(0),
+            fg_c.stride(1),
+            0 if h_shared else h_c.stride(0),
+            h_c.stride(0) if h_shared else h_c.stride(1),
+            m_c.stride(0),
+            m_c.stride(1),
+            dout.stride(0),
+            dout.stride(1),
+            dfg.stride(0),
+            dfg.stride(1),
+            0 if h_shared else dh.stride(0),
+            dh.stride(0) if h_shared else dh.stride(1),
+            dm.stride(0),
+            dm.stride(1),
+            H=H,
+            G=g_count,
+            H_SHARED=h_shared,
+            BLOCK_H=block_h,
+            num_warps=4,
+        )
+        return dfg, dh, dm, None, None
 
 
 def _router_forward(self, hidden_states: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
@@ -775,11 +1043,13 @@ def _get_single_gate_packed_fg(gate: nn.Module) -> torch.Tensor | None:
     """Cache concatenated ``[W_forget; W_message]`` for a frozen ``MessageGate`` (1 GEMM instead of 2)."""
     if not (_is_plain_frozen_linear(gate.forget_gate_proj) and _is_plain_frozen_linear(gate.message_gate_proj)):
         return None
+    cached = getattr(gate, "_packed_fg_cache", None)
+    if torch.compiler.is_compiling():
+        return None if cached is None else cached[1]
     wf, wm = gate.forget_gate_proj.weight, gate.message_gate_proj.weight
     if wf.dtype != wm.dtype or wf.device != wm.device:
         return None
     key = (wf.data_ptr(), wm.data_ptr(), wf.dtype, wf.device)
-    cached = getattr(gate, "_packed_fg_cache", None)
     if cached is None or cached[0] != key:
         packed = torch.cat([wf.detach(), wm.detach()], dim=0).contiguous()
         cached = (key, packed)
@@ -790,18 +1060,33 @@ def _get_single_gate_packed_fg(gate: nn.Module) -> torch.Tensor | None:
 def _message_gate_forward(self, hidden_states: torch.Tensor, message: torch.Tensor) -> torch.Tensor:
     """Inkling-2-Mini's ``(1 - forget) * hidden + gain * message``. Upstream runs the two gate projections on fp32
     inputs against the weights it pins to fp32, which the run dtype casts."""
+    packed_fg = _get_single_gate_packed_fg(self)
+    if packed_fg is not None:
+        h_dim = hidden_states.shape[-1]
+        h_norm = F.rms_norm(hidden_states.float(), (h_dim,), None, self.norm.eps).to(self.down_proj.weight.dtype)
+        m_norm = F.rms_norm(message.float(), (h_dim,), None, self.norm.eps).to(self.down_proj.weight.dtype)
+        gate_h = self.down_proj(torch.cat([h_norm, m_norm], dim=-1))
+        if gate_h.dtype != packed_fg.dtype:
+            gate_h = gate_h.to(packed_fg.dtype)
+        fg_mg = F.linear(gate_h, packed_fg)
+        if _FUSED_MSG_GATE_ENABLED and fg_mg.is_cuda and not torch.compiler.is_compiling():
+            orig_lead = hidden_states.shape[:-1]
+            out = _FusedMessageGateEpilogue.apply(
+                fg_mg.reshape(1, -1, 2 * h_dim),
+                hidden_states.reshape(1, -1, h_dim),
+                message.reshape(1, -1, h_dim),
+                1,
+                False,
+            )
+            return out.view(*orig_lead, h_dim)
+        forget_gate, message_gate = fg_mg.float().chunk(2, dim=-1)
+        return (1.0 - torch.tanh(forget_gate)) * hidden_states.float() + torch.tanh(message_gate) * message.float()
+
     hidden_states, message = hidden_states.float(), message.float()
     gate_hidden_states = torch.cat([self.norm(hidden_states), self.norm(message)], dim=-1)
     gate_hidden_states = self.down_proj(gate_hidden_states.to(self.down_proj.weight.dtype)).float()
-    packed_fg = _get_single_gate_packed_fg(self)
-    if packed_fg is not None:
-        fg_mg = F.linear(gate_hidden_states.to(packed_fg.dtype), packed_fg).float()
-        forget_gate, message_gate = fg_mg.chunk(2, dim=-1)
-        forget_gate = torch.tanh(forget_gate)
-        message_gate = torch.tanh(message_gate)
-    else:
-        forget_gate = torch.tanh(_gate_projection(self.forget_gate_proj, gate_hidden_states))
-        message_gate = torch.tanh(_gate_projection(self.message_gate_proj, gate_hidden_states))
+    forget_gate = torch.tanh(_gate_projection(self.forget_gate_proj, gate_hidden_states))
+    message_gate = torch.tanh(_gate_projection(self.message_gate_proj, gate_hidden_states))
     return (1 - forget_gate) * hidden_states + message_gate * message
 
 
@@ -828,8 +1113,10 @@ def _get_qkv_packed_gate_weights(layer: nn.Module) -> tuple[torch.Tensor, torch.
     eps = gates[0].norm.eps
     if any(g.norm.eps != eps for g in gates):
         return None
-    key = tuple(w.data_ptr() for w in (*down_ws, *fg_ws, *mg_ws)) + (down_dtype, down_dev, fg_dtype, fg_dev)
     cached = getattr(layer, "_qkv_packed_gates_cache", None)
+    if torch.compiler.is_compiling():
+        return None if cached is None else cached[1]
+    key = tuple(w.data_ptr() for w in (*down_ws, *fg_ws, *mg_ws)) + (down_dtype, down_dev, fg_dtype, fg_dev)
     if cached is None or cached[0] != key:
         w_down_cat = torch.stack([w.detach().T for w in down_ws], dim=0).contiguous()  # [3, 2H, R]
         w_fg_cat = torch.stack(
@@ -858,8 +1145,13 @@ def _fused_qkv_message_gates_shared(
     gate_h = torch.bmm(gate_in, w_down_cat)
     if gate_h.dtype != w_fg_cat.dtype:
         gate_h = gate_h.to(w_fg_cat.dtype)
-    fg_mg = torch.bmm(gate_h, w_fg_cat).float()
-    forget_gate, message_gate = fg_mg.chunk(2, dim=-1)
+    fg_mg = torch.bmm(gate_h, w_fg_cat)
+    if _FUSED_MSG_GATE_ENABLED and fg_mg.is_cuda and not torch.compiler.is_compiling():
+        # qkv_messages is [b, s, 3, h_dim]; reshape to [n, 3, h_dim] and transpose(0, 1) -> [3, n, h_dim] view (0 copy!).
+        m_view = qkv_messages.reshape(n, 3, h_dim).transpose(0, 1)
+        out = _FusedMessageGateEpilogue.apply(fg_mg, hidden_states.reshape(n, h_dim), m_view, 3, True)
+        return out.view(3, b, s, h_dim)
+    forget_gate, message_gate = fg_mg.float().chunk(2, dim=-1)
     forget_gate = torch.tanh(forget_gate).view(3, b, s, h_dim)
     message_gate = torch.tanh(message_gate).view(3, b, s, h_dim)
     return (1.0 - forget_gate) * h_f.unsqueeze(0) + message_gate * m_f
@@ -883,8 +1175,12 @@ def _fused_qkv_message_gates_distinct(
     gate_h = torch.bmm(gate_in, w_down_cat)
     if gate_h.dtype != w_fg_cat.dtype:
         gate_h = gate_h.to(w_fg_cat.dtype)
-    fg_mg = torch.bmm(gate_h, w_fg_cat).float()
-    forget_gate, message_gate = fg_mg.chunk(2, dim=-1)
+    fg_mg = torch.bmm(gate_h, w_fg_cat)
+    if _FUSED_MSG_GATE_ENABLED and fg_mg.is_cuda and not torch.compiler.is_compiling():
+        m_view = qkv_messages.reshape(n, 3, h_dim).transpose(0, 1)
+        out = _FusedMessageGateEpilogue.apply(fg_mg, qkv_hidden.reshape(3, n, h_dim), m_view, 3, False)
+        return out.view(3, b, s, h_dim)
+    forget_gate, message_gate = fg_mg.float().chunk(2, dim=-1)
     forget_gate = torch.tanh(forget_gate).view(3, b, s, h_dim)
     message_gate = torch.tanh(message_gate).view(3, b, s, h_dim)
     return (1.0 - forget_gate) * h_f + message_gate * m_f
@@ -1301,11 +1597,6 @@ def _dynamic_short_convolution_forward(upstream):
 # ---------------------------------------------------------------------------
 
 
-@triton.jit
-def _pure_tanh(x):
-    return 2.0 * tl.sigmoid(2.0 * x) - 1.0
-
-
 @triton.jit(do_not_specialize=["n_rows", "n_cols"])
 def _softcap_ce_inplace_kernel(
     x_ptr,
@@ -1600,6 +1891,378 @@ def _compacted_causal_lm_forward(upstream, *, has_mm_outputs: bool):
     return forward
 
 
+# ---------------------------------------------------------------------------
+# Packed 4-way / 6-way Frozen Base + LoRA Attention Projections (Tier 4d)
+# ---------------------------------------------------------------------------
+
+
+def _extract_frozen_base_and_lora(
+    module: nn.Module,
+) -> tuple[torch.Tensor, tuple[nn.Linear, nn.Linear, float] | None] | None:
+    """Return ``(frozen_base_weight, (lora_A, lora_B, scaling) | None)`` for a plain frozen ``nn.Linear`` or a
+    single-adapter vanilla PEFT ``lora.Linear`` with zero dropout, else ``None``."""
+    if _is_plain_frozen_linear(module):
+        return module.weight, None
+    base_layer = getattr(module, "base_layer", None)
+    if base_layer is None or not _is_plain_frozen_linear(base_layer):
+        return None
+    if getattr(module, "merged", False) or getattr(module, "disable_adapters", False):
+        return None
+    lora_variant = getattr(module, "lora_variant", None)
+    active = getattr(module, "active_adapters", ())
+    if len(active) != 1:
+        return None
+    adapter = active[0]
+    if lora_variant and adapter in lora_variant:
+        return None
+    lora_a_map = getattr(module, "lora_A", None)
+    lora_b_map = getattr(module, "lora_B", None)
+    dropout_map = getattr(module, "lora_dropout", None)
+    scaling_map = getattr(module, "scaling", None)
+    if (
+        lora_a_map is None
+        or lora_b_map is None
+        or dropout_map is None
+        or scaling_map is None
+        or adapter not in lora_a_map
+        or adapter not in lora_b_map
+    ):
+        return None
+    if not isinstance(dropout_map[adapter], nn.Identity):
+        return None
+    lora_a = lora_a_map[adapter]
+    lora_b = lora_b_map[adapter]
+    if type(lora_a) is not nn.Linear or lora_a.bias is not None:
+        return None
+    if type(lora_b) is not nn.Linear or lora_b.bias is not None:
+        return None
+    if hasattr(lora_a.weight, "_local_tensor") or hasattr(lora_b.weight, "_local_tensor"):
+        return None
+    return base_layer.weight, (lora_a, lora_b, float(scaling_map[adapter]))
+
+
+def _get_packed_attn_projs(attn: nn.Module, include_kv: bool):
+    """Cache concatenated frozen base weights ``[W_q; W_r; W_sink; W_ogate (; W_k; W_v)]`` for one attention module."""
+    q_info = _extract_frozen_base_and_lora(attn.q_proj.linear)
+    r_info = _extract_frozen_base_and_lora(attn.relative_position_bias.linear)
+    s_info = _extract_frozen_base_and_lora(attn.sink_proj)
+    g_info = _extract_frozen_base_and_lora(attn.o_proj.gate_proj)
+    if q_info is None or r_info is None or s_info is None or g_info is None:
+        return None
+    if s_info[1] is not None or g_info[1] is not None:
+        return None
+    infos = [q_info, r_info, s_info, g_info]
+    if include_kv:
+        k_info = _extract_frozen_base_and_lora(attn.k_proj.linear)
+        v_info = _extract_frozen_base_and_lora(attn.v_proj.linear)
+        if k_info is None or v_info is None:
+            return None
+        infos.extend([k_info, v_info])
+    ws = tuple(info[0] for info in infos)
+    dtype, device = ws[0].dtype, ws[0].device
+    if any(w.dtype != dtype or w.device != device for w in ws):
+        return None
+    cached = getattr(attn, "_packed_attn_projs_cache", None)
+    if torch.compiler.is_compiling():
+        if cached is not None and cached[0][0] == include_kv:
+            w_cat, splits = cached[1]
+            return w_cat, splits, tuple(info[1] for info in infos)
+        return None
+    key = (include_kv, tuple(w.data_ptr() for w in ws), dtype, device)
+    if cached is None or cached[0] != key:
+        w_cat = torch.cat([w.detach() for w in ws], dim=0).contiguous()
+        splits = tuple(w.shape[0] for w in ws)
+        cached = (key, (w_cat, splits))
+        attn._packed_attn_projs_cache = cached
+    w_cat, splits = cached[1]
+    loras = tuple(info[1] for info in infos)
+    return w_cat, splits, loras
+
+
+class _FusedPackedBaseAndLoraFn(torch.autograd.Function):
+    """Fused 4-way/6-way frozen base GEMM + packed LoRA ``A`` GEMM + zero-pointwise cuBLAS ``addmm`` epilogue
+    (forward and backward) when ``x``, ``w_cat``, and all active LoRA ``A``/``B`` weights share the same dtype
+    and identical scaling."""
+
+    @staticmethod
+    def forward(
+        ctx,
+        x: torch.Tensor,
+        w_cat: torch.Tensor,
+        splits: tuple[int, ...],
+        lora_indices: tuple[int, ...],
+        scaling: float,
+        *ab_weights: torch.Tensor,
+    ):
+        x_shape = x.shape
+        x_2d = x.reshape(-1, x_shape[-1])
+        base_all = torch.mm(x_2d, w_cat.t())
+        outs = list(base_all.split(splits, dim=-1))
+
+        n_lora = len(lora_indices)
+        a_ws = ab_weights[0::2]
+        b_ws = ab_weights[1::2]
+        ranks = tuple(a.shape[0] for a in a_ws)
+
+        if n_lora > 0:
+            a_cat = torch.cat(a_ws, dim=0) if n_lora > 1 else a_ws[0]
+            h_all = torch.mm(x_2d, a_cat.t())
+            h_list = h_all.split(ranks, dim=-1) if n_lora > 1 else (h_all,)
+            for idx, h_i, b_i in zip(lora_indices, h_list, b_ws, strict=True):
+                outs[idx] = torch.addmm(outs[idx], h_i, b_i.t(), beta=1.0, alpha=scaling)
+        else:
+            h_all = torch.empty(0, device=x.device, dtype=x.dtype)
+
+        ctx.save_for_backward(x_2d, w_cat, h_all, *ab_weights)
+        ctx.meta = (x_shape, splits, lora_indices, ranks, scaling)
+        return tuple(o.reshape(*x_shape[:-1], s) for o, s in zip(outs, splits, strict=True))
+
+    @staticmethod
+    def backward(ctx, *grad_outs: torch.Tensor):
+        saved = ctx.saved_tensors
+        x_2d, w_cat, h_all = saved[0], saved[1], saved[2]
+        ab_weights = saved[3:]
+        x_shape, splits, lora_indices, ranks, scaling = ctx.meta
+        n_lora = len(lora_indices)
+        a_ws = ab_weights[0::2]
+        b_ws = ab_weights[1::2]
+
+        dys = [g.reshape(-1, s) for g, s in zip(grad_outs, splits, strict=True)]
+        dy_all = torch.cat(dys, dim=-1)
+        need_dx = ctx.needs_input_grad[0]
+        dx = torch.mm(dy_all, w_cat) if need_dx else None
+
+        ab_grads: list[torch.Tensor | None] = [None] * (2 * n_lora)
+        if n_lora > 0:
+            h_list = h_all.split(ranks, dim=-1) if n_lora > 1 else (h_all,)
+            z1 = dys[0][:1, :1]
+            dh_list: list[torch.Tensor] = []
+            for k, idx in enumerate(lora_indices):
+                dy_i = dys[idx]
+                h_i = h_list[k]
+                a_i = a_ws[k]
+                b_i = b_ws[k]
+                need_da = ctx.needs_input_grad[5 + 2 * k]
+                need_db = ctx.needs_input_grad[5 + 2 * k + 1]
+                if need_db:
+                    ab_grads[2 * k + 1] = torch.addmm(z1.expand(b_i.shape), dy_i.t(), h_i, beta=0.0, alpha=scaling)
+                if need_da or need_dx:
+                    dh_i = torch.mm(dy_i, b_i)
+                    if need_da:
+                        ab_grads[2 * k] = torch.addmm(z1.expand(a_i.shape), dh_i.t(), x_2d, beta=0.0, alpha=scaling)
+                    if need_dx:
+                        dh_list.append(dh_i)
+            if need_dx:
+                a_cat = torch.cat(a_ws, dim=0) if n_lora > 1 else a_ws[0]
+                dh_all = torch.cat(dh_list, dim=-1) if n_lora > 1 else dh_list[0]
+                dx = torch.addmm(dx, dh_all, a_cat, beta=1.0, alpha=scaling)
+
+        dx_out = dx.reshape(x_shape) if dx is not None else None
+        return (dx_out, None, None, None, None, *ab_grads)
+
+
+def _apply_packed_base_and_lora(
+    x: torch.Tensor,
+    w_cat: torch.Tensor,
+    splits: tuple[int, ...],
+    loras: tuple[tuple[nn.Linear, nn.Linear, float] | None, ...],
+) -> list[torch.Tensor]:
+    """Run 1 fat frozen base GEMM + packed LoRA deltas (zero-pointwise ``addmm`` when dtypes & scales match)."""
+    active_indices = tuple(i for i, spec in enumerate(loras) if spec is not None)
+    if (
+        active_indices
+        and x.numel() > 0
+        and not torch.compiler.is_compiling()
+        and x.dtype == w_cat.dtype
+        and all(
+            loras[i][0].weight.dtype == x.dtype
+            and loras[i][1].weight.dtype == x.dtype
+            and loras[i][2] == loras[active_indices[0]][2]
+            for i in active_indices
+        )
+    ):
+        ab_weights: list[torch.Tensor] = []
+        for i in active_indices:
+            ab_weights.append(loras[i][0].weight)
+            ab_weights.append(loras[i][1].weight)
+        return list(
+            _FusedPackedBaseAndLoraFn.apply(
+                x, w_cat, splits, active_indices, loras[active_indices[0]][2], *ab_weights
+            )
+        )
+
+    base_outs = list(F.linear(x, w_cat).split(splits, dim=-1))
+    if not active_indices:
+        return base_outs
+    a_dtype = loras[active_indices[0]][0].weight.dtype
+    if all(loras[i][0].weight.dtype == a_dtype for i in active_indices):
+        x_lora = x if x.dtype == a_dtype else x.to(a_dtype)
+        a_weights = [loras[i][0].weight for i in active_indices]
+        ranks = [w.shape[0] for w in a_weights]
+        if len(a_weights) > 1:
+            h_all = F.linear(x_lora, torch.cat(a_weights, dim=0))
+            h_list = h_all.split(ranks, dim=-1)
+        else:
+            h_list = (F.linear(x_lora, a_weights[0]),)
+        for idx, h_i in zip(active_indices, h_list, strict=True):
+            _, lora_b, scaling = loras[idx]
+            out_i = base_outs[idx]
+            base_outs[idx] = (out_i + F.linear(h_i, lora_b.weight) * scaling).to(out_i.dtype)
+        return base_outs
+    for idx in active_indices:
+        lora_a, lora_b, scaling = loras[idx]
+        x_lora = x if x.dtype == lora_a.weight.dtype else x.to(lora_a.weight.dtype)
+        out_i = base_outs[idx]
+        base_outs[idx] = (out_i + lora_b(lora_a(x_lora)) * scaling).to(out_i.dtype)
+    return base_outs
+
+
+def _packed_attention_forward(upstream, *, is_full: bool):
+    """Packs frozen base projections ``[W_q; W_r; W_sink; W_ogate]`` (plus ``W_k, W_v`` on non-looped layers where
+    Q/K/V share ``hidden_states``) into 1 fat GEMM + 1 packed LoRA ``A`` GEMM + fused sigmoid gate."""
+
+    @takes_legacy_cache_names
+    @functools.wraps(upstream)
+    def forward(self, *args, **kwargs):
+        if not _PACKED_ATTN_PROJS_ENABLED:
+            return upstream(self, *args, **kwargs)
+        # Bind arguments cleanly for both SlidingAttention and FullAttention call signatures.
+        if is_full:
+            # (hidden_states, key_hidden_states, value_hidden_states, attention_mask, relative_distance, conv_mask=None, cache=None, cache_offset=0, **kwargs)
+            if args:
+                return upstream(self, *args, **kwargs)
+            hidden_states = kwargs.get("hidden_states")
+            key_hidden_states = kwargs.get("key_hidden_states")
+            value_hidden_states = kwargs.get("value_hidden_states")
+            attention_mask = kwargs.get("attention_mask")
+            relative_distance = kwargs.get("relative_distance")
+            conv_mask = kwargs.get("conv_mask", None)
+            cache = kwargs.get("cache", None)
+            cache_offset = kwargs.get("cache_offset", 0)
+            extra_kwargs = {
+                k: v
+                for k, v in kwargs.items()
+                if k
+                not in (
+                    "hidden_states",
+                    "key_hidden_states",
+                    "value_hidden_states",
+                    "attention_mask",
+                    "relative_distance",
+                    "conv_mask",
+                    "cache",
+                    "cache_offset",
+                )
+            }
+        else:
+            # SlidingAttention: hidden_states, attention_mask, relative_distance, conv_mask=None, cache=None, key_hidden_states=None, value_hidden_states=None, cache_offset=0
+            if args:
+                return upstream(self, *args, **kwargs)
+            hidden_states = kwargs.get("hidden_states")
+            attention_mask = kwargs.get("attention_mask")
+            relative_distance = kwargs.get("relative_distance")
+            conv_mask = kwargs.get("conv_mask", None)
+            cache = kwargs.get("cache", None)
+            key_hidden_states = kwargs.get("key_hidden_states", None)
+            value_hidden_states = kwargs.get("value_hidden_states", None)
+            cache_offset = kwargs.get("cache_offset", 0)
+            if key_hidden_states is None:
+                key_hidden_states = hidden_states
+            if value_hidden_states is None:
+                value_hidden_states = hidden_states
+            extra_kwargs = {
+                k: v
+                for k, v in kwargs.items()
+                if k
+                not in (
+                    "hidden_states",
+                    "attention_mask",
+                    "relative_distance",
+                    "conv_mask",
+                    "cache",
+                    "key_hidden_states",
+                    "value_hidden_states",
+                    "cache_offset",
+                )
+            }
+
+        if (
+            cache is not None
+            or hidden_states is None
+            or relative_distance is None
+            or "position_ids" not in extra_kwargs
+            or not getattr(self.relative_position_bias, "emits_compact_logits", False)
+            or relative_distance.shape[-2] != relative_distance.shape[-1]
+        ):
+            return upstream(self, *args, **kwargs)
+
+        same_qkv = (key_hidden_states is hidden_states) and (value_hidden_states is hidden_states)
+        packed = _get_packed_attn_projs(self, include_kv=same_qkv)
+        if packed is None:
+            return upstream(self, *args, **kwargs)
+
+        w_cat, splits, loras = packed
+        input_shape = hidden_states.shape[:-1]
+        position_ids = extra_kwargs["position_ids"]
+
+        outs = _apply_packed_base_and_lora(hidden_states, w_cat, splits, loras)
+
+        q_raw, r_raw, sink_raw, ogate_raw = outs[0], outs[1], outs[2], outs[3]
+        query_states = self.q_proj.norm(q_raw.view(*input_shape, -1, self.q_proj.head_dim), position_ids).transpose(
+            1, 2
+        )
+
+        if same_qkv:
+            k_raw, v_raw = outs[4], outs[5]
+            k_conv = self.k_proj.sconv(
+                k_raw, key_hidden_states, cache=None, conv_mask=conv_mask, cache_offset=cache_offset, **extra_kwargs
+            )
+            key_states = self.k_proj.norm(k_conv.view(*input_shape, -1, self.k_proj.head_dim)).transpose(1, 2)
+            v_conv = self.v_proj.sconv(
+                v_raw, value_hidden_states, cache=None, conv_mask=conv_mask, cache_offset=cache_offset, **extra_kwargs
+            )
+            value_states = self.v_proj.norm(v_conv.view(*input_shape, -1, self.v_proj.head_dim)).transpose(1, 2)
+        else:
+            key_states = self.k_proj(
+                key_hidden_states, cache=None, conv_mask=conv_mask, cache_offset=cache_offset, **extra_kwargs
+            )
+            value_states = self.v_proj(
+                value_hidden_states, cache=None, conv_mask=conv_mask, cache_offset=cache_offset, **extra_kwargs
+            )
+
+        rpb = self.relative_position_bias
+        rel_states = rpb.norm(r_raw.view(*input_shape, rpb.num_heads, -1), position_ids)
+        position_bias = (rel_states @ rpb.proj).transpose(1, 2)
+        sinks = sink_raw.transpose(1, 2).unsqueeze(-1)
+
+        attention_interface = inkling2_loop_modeling.ALL_ATTENTION_FUNCTIONS.get_interface(
+            self.config._attn_implementation, inkling2_loop_modeling.eager_attention_forward
+        )
+        attn_output, attn_weights = attention_interface(
+            self,
+            query_states,
+            key_states,
+            value_states,
+            attention_mask,
+            dropout=0.0 if not self.training else self.attention_dropout,
+            scaling=self.scaling,
+            sliding_window=self.sliding_window,
+            position_bias=position_bias,
+            sinks=sinks,
+            **extra_kwargs,
+        )
+
+        attn_output = attn_output.reshape(*input_shape, -1).contiguous()
+        if _FUSED_SIGMOID_GATE_ENABLED and attn_output.is_cuda and not torch.compiler.is_compiling():
+            gated = _FusedSigmoidGate.apply(attn_output, ogate_raw)
+        else:
+            gated = (attn_output.float() * torch.sigmoid(ogate_raw.float())).to(attn_output.dtype)
+        attn_output = self.o_proj.linear(gated)
+        return attn_output, attn_weights
+
+    return forward
+
+
 _CONVOLUTION_PARAMETERS = ("self", "hidden_states", "dynamic_input", "cache", "conv_mask", "cache_offset", "kwargs")
 _LOOP_LAYER_KIND = {
     "SlidingLoopDecoderLayer": "sliding",
@@ -1644,6 +2307,10 @@ def _patch_module(modeling, prefix: str, decoder_layers: tuple[str, ...]) -> Non
     if unweighted_norm is not None:
         verify_upstream_parameters(unweighted_norm.forward, ("self", "hidden_states"), "_unweighted_rms_norm_forward")
         patch_layer_forward(unweighted_norm, _unweighted_rms_norm_forward)
+    l2_clip = getattr(modeling, f"{prefix}L2Clip", None)
+    if l2_clip is not None:
+        verify_upstream_parameters(l2_clip.forward, ("self", "hidden_states"), "_l2_clip_forward")
+        patch_layer_forward(l2_clip, _l2_clip_forward)
     scaled_l2 = getattr(modeling, f"{prefix}ScaledL2Clip", None)
     if scaled_l2 is not None:
         verify_upstream_parameters(
@@ -1656,6 +2323,12 @@ def _patch_module(modeling, prefix: str, decoder_layers: tuple[str, ...]) -> Non
             log_scaled_l2.forward, ("self", "hidden_states", "position_ids"), "_log_scaled_l2_clip_forward"
         )
         patch_layer_forward(log_scaled_l2, _log_scaled_l2_clip_forward)
+    gated_out = getattr(modeling, f"{prefix}GatedOutputProjection", None)
+    if gated_out is not None:
+        verify_upstream_parameters(
+            gated_out.forward, ("self", "attn_output", "hidden_states"), "_gated_output_projection_forward"
+        )
+        patch_layer_forward(gated_out, _gated_output_projection_forward)
     patch_layer_forward(router, _router_forward)
     modeling.get_relative_distance = _relative_distance_forward(upstream["relative_distance"])
     patch_layer_forward(cls("BlockAttentionResidual"), _block_attention_residual_forward)
@@ -1691,6 +2364,12 @@ def apply_inkling2_patches() -> None:
     if message_residual.forward is not _message_attention_residual_forward:
         patch_layer_forward(message_residual, _message_attention_residual_forward)
         patch_layer_forward(message_gate, _message_gate_forward)
+    for attn_name, is_full in (("SlidingAttention", False), ("FullAttention", True)):
+        attn_cls = getattr(inkling2_loop_modeling, f"Inkling2Loop{attn_name}", None)
+        if attn_cls is not None and not getattr(attn_cls.forward, "_halo_packed_attn_projs", False):
+            wrapped_attn = _packed_attention_forward(attn_cls.forward, is_full=is_full)
+            wrapped_attn._halo_packed_attn_projs = True
+            patch_layer_forward(attn_cls, wrapped_attn)
     for cls_name, has_mm in (
         ("Inkling2LoopForCausalLM", False),
         ("Inkling2LoopForConditionalGeneration", True),
