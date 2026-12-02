@@ -70,6 +70,8 @@ class PlanContext:
     fingerprint: dict[str, Any] = field(default_factory=dict)
     layer_passes: tuple[int, ...] = ()
     max_tokens_per_micro_batch: int | None = None
+    attn_implementation: str = ""
+    preserve_rng_state: bool = True
 
 
 @dataclass(frozen=True)
@@ -207,6 +209,16 @@ def refusal_reasons(ctx: PlanContext) -> list[str]:
                 f"max_tokens_per_micro_batch must be positive to budget unpacked rows, got "
                 f"{ctx.max_tokens_per_micro_batch}"
             )
+    if not ctx.packed_rows and ctx.attn_implementation == "eager":
+        reasons.append(
+            "eager attention saves the quadratic attention matrices, so activation memory does not scale linearly "
+            "in tokens and the token-linear extrapolation would under-price a longer micro-batch"
+        )
+    if not ctx.preserve_rng_state:
+        reasons.append(
+            "gradient_checkpointing_kwargs sets preserve_rng_state=False: skipping recomputation changes RNG "
+            "consumption, so dropout masks and losses would drift from the fully checkpointed run"
+        )
     if ctx.multimodal_rows:
         reasons.append("multimodal rows: vision activations do not scale with the measured text shape")
     if ctx.layer_passes:

@@ -583,6 +583,31 @@ def test_refusal_rules_keep_legacy_guards_and_admit_unpacked_and_looped_with_met
     assert refusal_reasons(_base_context(num_layers=3, looped_layers=True, layer_passes=(1, 0, 1)))
 
 
+def test_refusal_rules_reject_eager_unpacked_and_disabled_rng_preservation():
+    """Eager attention's quadratic activation memory breaks the token-linear extrapolation unpacked budgeting relies
+    on, and ``preserve_rng_state=False`` would let skipped recomputation drift dropout RNG from the fully
+    checkpointed run; both are refused, while fixed-shape packed rows and linear-memory attention backends stay
+    admitted."""
+    unpacked = {"packed_rows": False, "max_tokens_per_micro_batch": 8192}
+    eager_unpacked = _base_context(**unpacked, attn_implementation="eager")
+    reasons = refusal_reasons(eager_unpacked)
+    assert len(reasons) == 1 and "eager" in reasons[0]
+    with pytest.raises(ValueError, match="eager attention"):
+        reject_unplannable_run(eager_unpacked)
+    # Packed rows hold one fixed shape, so the measured step prices eager attention exactly: admitted.
+    assert refusal_reasons(_base_context(attn_implementation="eager")) == []
+    # Flash, SDPA, flex and Inkling's relative flex attention scale linearly in tokens: unpacked stays admitted.
+    for impl in ("flash_attention_2", "sdpa", "flex_attention", "inkling2_relative_flex"):
+        assert refusal_reasons(_base_context(**unpacked, attn_implementation=impl)) == [], impl
+
+    drift = _base_context(preserve_rng_state=False)
+    reasons = refusal_reasons(drift)
+    assert len(reasons) == 1 and "preserve_rng_state" in reasons[0]
+    with pytest.raises(ValueError, match="preserve_rng_state"):
+        reject_unplannable_run(drift)
+    assert refusal_reasons(_base_context(preserve_rng_state=True)) == []
+
+
 def test_unpacked_token_scaling_and_budget_safety_across_1k_to_32k_sweep():
     """Test unpacked SFT budget accounting across all 12 judged SFT points (1k-32k, batch=1 and max-batch) on a
     96 GB GPU: conservative safety margin, linear activation scaling on shorter measured batches, monotonic skipping,
@@ -731,6 +756,9 @@ def test_build_plan_context_and_fingerprint_include_looped_layer_passes(tmp_path
     """``build_plan_context`` admits bounded unpacked SFT on ``Inkling2LoopForCausalLM`` and ``build_plan_fingerprint``
     records ``layer_passes`` so a changed loop schedule invalidates stale floors."""
     model = _tiny_inkling2_loop()
+    # The CPU toy runs eager attention (flex is CUDA-only); a real Inkling run plans under its relative flex
+    # attention, whose memory scales linearly in tokens.
+    model.config._attn_implementation = "inkling2_relative_flex"
     cfg = _sft_config_stub(str(tmp_path), max_length=16, per_device_train_batch_size=2)
     ctx = build_plan_context(
         cfg, model, ParallelismConfig(), _SFTTrainerStub, packed_rows=False, multimodal_rows=False
@@ -874,6 +902,9 @@ def test_maybe_build_callback_activates_on_eligible_cuda_sft_and_honors_env_over
     without raising."""
     monkeypatch.delenv("HALO_GRADIENT_CHECKPOINTING_PLAN", raising=False)
     model = _tiny_inkling2_loop()
+    # The CPU toy runs eager attention, which unpacked planning refuses; stand in the relative flex attention a
+    # real Inkling run plans under.
+    model.config._attn_implementation = "inkling2_relative_flex"
     cfg = _sft_config_stub(str(tmp_path), max_length=16, per_device_train_batch_size=1)
     pc = ParallelismConfig()
 

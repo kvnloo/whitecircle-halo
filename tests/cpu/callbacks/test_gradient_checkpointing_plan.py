@@ -666,13 +666,21 @@ def test_run_context_refuses_what_the_config_and_trainer_rule_out(tmp_path):
     assert fingerprint["max_length"] == SEQ and fingerprint["num_layers"] == LAYERS
     assert fingerprint["model_type"] == "qwen3_moe" and fingerprint["total_device_bytes"] == 2**30
     # Bounded unpacked SFT (with max_length) and looped models (Inkling-2-Mini) are admitted with per-invocation bounds.
-    unpacked_bounded = build(sft(packing=False), packed_rows=False)
-    assert refusal_reasons(unpacked_bounded) == [] and unpacked_bounded.max_tokens_per_micro_batch == SEQ
+    unpacked_bounded = build(sft(packing=False, per_device_train_batch_size=2), packed_rows=False)
+    assert refusal_reasons(unpacked_bounded) == [] and unpacked_bounded.max_tokens_per_micro_batch == 2 * SEQ
     looped = build(sft(packing=True), model=tiny_family_model(TINY_MOE_FAMILIES["inkling2_loop_text"]))
     assert refusal_reasons(looped) == [] and looped.looped_layers and sum(looped.layer_passes) > looped.num_layers
+    eager_model = _enabled("moe")
+    eager_model.config._attn_implementation = "eager"
+    assert refusal_reasons(build(sft(packing=True), model=eager_model)) == []  # packed shapes price eager exactly
+
     refused = {
         # Unpacked rows with no max_length bound cannot price the worst-case micro-batch.
         "does not pack": build(sft(packing=True, max_length=None), packed_rows=False),
+        # Unpacked eager attention: quadratic memory breaks the token-linear extrapolation (packed shapes are exact).
+        "eager": build(sft(packing=False), packed_rows=False, model=eager_model),
+        # preserve_rng_state=False would let skipped recomputation drift dropout RNG.
+        "preserve_rng_state": build(sft(packing=True, gradient_checkpointing_kwargs={"preserve_rng_state": False})),
         "generation": build(sft(packing=True), trainer_cls=_RolloutTrainer),
         "explicit": build(sft(packing=True, gradient_checkpointing_kwargs={"every_n_layers": 2})),
         "offload": build(sft(packing=True, gradient_checkpointing_kwargs={"offload": True})),

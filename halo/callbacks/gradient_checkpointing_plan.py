@@ -303,6 +303,8 @@ def build_plan_context(
         looped_layers=is_looped(model.config),
         layer_passes=passes,
         max_tokens_per_micro_batch=max_tokens,
+        attn_implementation=str(getattr(model.config, "_attn_implementation", "") or ""),
+        preserve_rng_state=bool(gc_kwargs.get("preserve_rng_state", True)),
     )
 
 
