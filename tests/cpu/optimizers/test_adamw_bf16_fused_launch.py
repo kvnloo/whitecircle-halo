@@ -583,5 +583,103 @@ def test_fused_first_step_matches_the_eager_step_interpreted():
     assert probe_findings(_FUSED_VS_EAGER_PROBE, _FIRST_STEP_MARKER) == []
 
 
+def test_cached_fused_plan_matches_fresh_tables_and_invalidates_safely(monkeypatch, capability):
+    """Multi-step cached launch plan stays bit-exact with changing LR/steps and invalidates on ptr/None/skip/group changes."""
+    capability((12, 0))
+    monkeypatch.setattr(torch.Tensor, "pin_memory", lambda self: self)
+    launches: list[tuple[torch.Tensor, torch.Tensor, tuple[int, ...], int]] = []
+
+    class _CaptureKernel:
+        def __getitem__(self, grid):
+            def call(*args, **kwargs):
+                launches.append((args[4].clone(), args[5].clone(), grid, args[6]))
+
+            return call
+
+    monkeypatch.setattr(adamw_bf16, "_adam_bf16_sr_kernel", _CaptureKernel())
+    p0 = _CudaParameter(torch.zeros(32, dtype=torch.bfloat16))
+    p1 = _CudaParameter(torch.zeros(64, dtype=torch.bfloat16))
+    p2 = _CudaParameter(torch.zeros(32, dtype=torch.bfloat16))
+    groups = [
+        {"params": [p0, p1], "param_names": ["w0", "w1"], "weight_decay": 0.1, "lr": 1e-3},
+        {"params": [p2], "param_names": ["w2"], "weight_decay": 0.0, "lr": 2e-3},
+    ]
+    opt = AdamWBF16(groups, lr=1e-3)
+    for p in (p0, p1, p2):
+        p.grad = torch.ones_like(p)
+
+    def _assert_last_matches_fresh():
+        idx_got, hp_got, grid_got, n_got = launches[-1]
+        updates = [
+            _fused_update(p, n, opt.state[p], g)
+            for g in opt.param_groups
+            for p, n in zip(g["params"], g["param_names"], strict=True)
+            if p.grad is not None
+        ]
+        idx_ref, hp_ref, nprog_ref = _launch_tables(updates)
+        assert n_got == len(updates)
+        assert grid_got == (nprog_ref,)
+        assert torch.equal(idx_got, idx_ref)
+        assert torch.equal(hp_got, hp_ref)
+
+    # Step 1 builds plan; steps 2 & 3 reuse exact same plan object with changing LRs.
+    opt.step()
+    plan1 = opt._fused_plan
+    assert plan1 is not None
+    _assert_last_matches_fresh()
+
+    opt.param_groups[0]["lr"] = 5e-4
+    opt.param_groups[1]["lr"] = 1e-3
+    opt.step()
+    assert opt._fused_plan is plan1
+    _assert_last_matches_fresh()
+
+    # Mixed step count within a group still hits cache and stays bit-exact.
+    opt.state[p1]["step"] += 3
+    opt.step()
+    assert opt._fused_plan is plan1
+    _assert_last_matches_fresh()
+
+    # Reallocating a grad moves its data_ptr and MUST invalidate & rebuild the plan.
+    old_grad = p0.grad
+    p0.grad = torch.ones_like(p0)
+    assert p0.grad.data_ptr() != old_grad.data_ptr()
+    opt.step()
+    plan2 = opt._fused_plan
+    assert plan2 is not None and plan2 is not plan1
+    _assert_last_matches_fresh()
+
+    # Setting a grad to None invalidates and still increments step for None-grad param.
+    prev_step_p2 = opt.state[p2]["step"]
+    p2.grad = None
+    opt.step()
+    plan3 = opt._fused_plan
+    assert plan3 is not None and plan3 is not plan2
+    assert opt.state[p2]["step"] == prev_step_p2 + 1
+    _assert_last_matches_fresh()
+
+    # Restoring grad from None invalidates cleanly.
+    p2.grad = torch.ones_like(p2)
+    opt.step()
+    plan4 = opt._fused_plan
+    assert plan4 is not None and plan4 is not plan3
+    _assert_last_matches_fresh()
+
+    # Device step-skip rollback + next step stays bit-exact.
+    opt.skip_next_step_if(torch.tensor(True))
+    opt.step()
+    opt.settle_step(skipped=True)
+    opt.step()
+    _assert_last_matches_fresh()
+
+    # Adding a param group invalidates cleanly.
+    p3 = _CudaParameter(torch.zeros(32, dtype=torch.bfloat16))
+    p3.grad = torch.ones_like(p3)
+    opt.add_param_group({"params": [p3], "param_names": ["w3"]})
+    opt.step()
+    assert opt._fused_plan is not plan4
+    _assert_last_matches_fresh()
+
+
 if __name__ == "__main__":
     raise SystemExit(pytest.main([__file__, "-v"]))

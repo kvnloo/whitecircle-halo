@@ -35,6 +35,7 @@ from halo.models.attention.inkling2_relative_triton import FactoredPositionBias,
 from halo.models.families.inkling2_exact_adjoints import (
     apply_compact_dynamic_short_conv,
     apply_frozen_short_conv,
+    apply_mixed_dtype_rms_norm,
     apply_output_reused_l2_clip,
     apply_output_reused_unweighted_rms_norm,
 )
@@ -1558,6 +1559,75 @@ def _relative_position_bias_forward(upstream):
     return forward
 
 
+def _apply_rms_norm_to_dtype(norm_mod, hidden_states: torch.Tensor, out_dtype: torch.dtype) -> torch.Tensor:
+    """Exact mixed-dtype ``norm_mod(hidden_states).to(out_dtype)`` in one Triton pass when weight is frozen."""
+    weight = getattr(norm_mod, "weight", None)
+    n_tokens = (
+        hidden_states.shape[-3] * hidden_states.shape[-2]
+        if hidden_states.dim() >= 3
+        else (hidden_states.shape[0] if hidden_states.dim() == 2 else 0)
+    )
+    if (
+        _FUSED_L2_CLIP_ENABLED
+        and hidden_states.is_cuda
+        and hidden_states.dim() >= 2
+        and n_tokens >= _FUSED_BLOCK_RES_MIN_TOKENS
+        and weight is not None
+        and not weight.requires_grad
+        and not hasattr(weight, "_local_tensor")
+        and not hasattr(norm_mod, "_hf_hook")
+        and not torch.compiler.is_compiling()
+    ):
+        return apply_mixed_dtype_rms_norm(
+            hidden_states, weight, float(norm_mod.variance_epsilon), out_dtype=out_dtype
+        )
+    return norm_mod(hidden_states).to(out_dtype)
+
+
+def _apply_post_conv_with_residual(
+    conv_mod,
+    hidden_states: torch.Tensor,
+    residual: torch.Tensor | None,
+    out_dtype: torch.dtype,
+    *,
+    cache=None,
+    conv_mask=None,
+    **kwargs,
+) -> torch.Tensor:
+    """Fuse ``(residual + conv_mod(hidden_states)).to(out_dtype)`` into Theorem 2A's 0-save kernel when eligible."""
+    if cache is None and hidden_states.is_cuda and not torch.compiler.is_compiling():
+        positions = getattr(conv_mod, "document_positions", None)
+        b_size, s_len = hidden_states.shape[0], hidden_states.shape[1]
+        mask_ok = conv_mask is None or (conv_mask.ndim == 2 and conv_mask.shape == (b_size, s_len))
+        pos_ok = positions is None or (
+            positions.dim() == 2 and positions.shape[0] in (1, b_size) and positions.shape[1] == s_len
+        )
+        res_ok = residual is None or residual.shape == hidden_states.shape
+        if (
+            mask_ok
+            and pos_ok
+            and res_ok
+            and conv_mod.conv1d.bias is None
+            and not conv_mod.conv1d.weight.requires_grad
+            and not hasattr(conv_mod.conv1d.weight, "_local_tensor")
+            and not hasattr(conv_mod, "_hf_hook")
+            and conv_mod.conv_kernel_size <= 8
+        ):
+            seq_idx = _document_seq_idx(positions, b_size) if positions is not None else None
+            return apply_frozen_short_conv(
+                hidden_states,
+                conv_mod.conv1d.weight,
+                seq_idx=seq_idx,
+                conv_mask=conv_mask,
+                residual=residual,
+                out_dtype=out_dtype,
+            )
+    out = conv_mod(hidden_states, cache=cache, conv_mask=conv_mask, **kwargs)
+    if residual is None:
+        return out.to(out_dtype)
+    return (residual.float() + out.float()).to(out_dtype)
+
+
 def _run_sliding_loop_layer_fused(
     self,
     hidden_states: torch.Tensor,
@@ -1578,7 +1648,9 @@ def _run_sliding_loop_layer_fused(
     w_down_cat, w_fg_cat, eps = packed
     qkv_gated = _fused_qkv_message_gates_shared(hidden_states, messages[..., :3, :], w_down_cat, w_fg_cat, eps)
     mlp_message = messages[..., 3, :]
-    query_hidden_states, key_hidden_states, value_hidden_states = self.input_layernorm(qkv_gated).to(dtype).unbind(0)
+    query_hidden_states, key_hidden_states, value_hidden_states = _apply_rms_norm_to_dtype(
+        self.input_layernorm, qkv_gated, dtype
+    ).unbind(0)
 
     hidden_states, _ = self.self_attn(
         hidden_states=query_hidden_states,
@@ -1602,11 +1674,17 @@ def _run_sliding_loop_layer_fused(
     else:
         hidden_states, residual = _bar_add_fp32(self.mlp_input, block_states, block_residual, hidden_states)
     hidden_states = self.mlp_message_gate(hidden_states, mlp_message)
-    hidden_states = self.mlp(self.post_attention_layernorm(hidden_states).to(dtype))
-    hidden_states = self.post_mlp_convolution(
-        hidden_states, cache=cache, conv_mask=conv_mask, cache_offset=cache_offset, **kwargs
+    hidden_states = self.mlp(_apply_rms_norm_to_dtype(self.post_attention_layernorm, hidden_states, dtype))
+    return _apply_post_conv_with_residual(
+        self.post_mlp_convolution,
+        hidden_states,
+        residual,
+        dtype,
+        cache=cache,
+        conv_mask=conv_mask,
+        cache_offset=cache_offset,
+        **kwargs,
     )
-    return (residual + hidden_states).to(dtype)
 
 
 def _run_full_loop_layer_fused(
@@ -1634,9 +1712,9 @@ def _run_full_loop_layer_fused(
     mlp_message = messages[..., 3, :]
 
     hidden_states, _ = self.self_attn(
-        hidden_states=self.q_input_layernorm(query_hidden_states).to(dtype),
-        key_hidden_states=self.k_input_layernorm(key_hidden_states).to(dtype),
-        value_hidden_states=self.v_input_layernorm(value_hidden_states).to(dtype),
+        hidden_states=_apply_rms_norm_to_dtype(self.q_input_layernorm, query_hidden_states, dtype),
+        key_hidden_states=_apply_rms_norm_to_dtype(self.k_input_layernorm, key_hidden_states, dtype),
+        value_hidden_states=_apply_rms_norm_to_dtype(self.v_input_layernorm, value_hidden_states, dtype),
         attention_mask=attention_mask,
         relative_distance=relative_distance,
         conv_mask=conv_mask,
@@ -1655,11 +1733,17 @@ def _run_full_loop_layer_fused(
     else:
         hidden_states, residual = _bar_add_fp32(self.mlp_input, block_states, block_residual, hidden_states)
     hidden_states = self.mlp_message_gate(hidden_states, mlp_message)
-    hidden_states = self.mlp(self.post_attention_layernorm(hidden_states).to(dtype))
-    hidden_states = self.post_mlp_convolution(
-        hidden_states, cache=cache, conv_mask=conv_mask, cache_offset=cache_offset, **kwargs
+    hidden_states = self.mlp(_apply_rms_norm_to_dtype(self.post_attention_layernorm, hidden_states, dtype))
+    return _apply_post_conv_with_residual(
+        self.post_mlp_convolution,
+        hidden_states,
+        residual,
+        dtype,
+        cache=cache,
+        conv_mask=conv_mask,
+        cache_offset=cache_offset,
+        **kwargs,
     )
-    return (residual + hidden_states).to(dtype)
 
 
 def _run_sliding_loop_layer_simplex(
@@ -1684,7 +1768,9 @@ def _run_sliding_loop_layer_simplex(
     qkv_gated = apply_simplex_qkv_gates(
         hidden_states, u0, u1, alpha_l, ghm_l, layer_w, pack.gate_eps, h_shared=True
     )
-    query_hidden_states, key_hidden_states, value_hidden_states = self.input_layernorm(qkv_gated).to(dtype).unbind(0)
+    query_hidden_states, key_hidden_states, value_hidden_states = _apply_rms_norm_to_dtype(
+        self.input_layernorm, qkv_gated, dtype
+    ).unbind(0)
 
     hidden_states, _ = self.self_attn(
         hidden_states=query_hidden_states,
@@ -1708,11 +1794,17 @@ def _run_sliding_loop_layer_simplex(
     else:
         hidden_states, residual = _bar_add_fp32(self.mlp_input, block_states, block_residual, hidden_states)
     hidden_states = apply_simplex_mlp_gate(hidden_states, u0, u1, alpha_l, ghm_l, layer_w, pack.gate_eps)
-    hidden_states = self.mlp(self.post_attention_layernorm(hidden_states).to(dtype))
-    hidden_states = self.post_mlp_convolution(
-        hidden_states, cache=cache, conv_mask=conv_mask, cache_offset=cache_offset, **kwargs
+    hidden_states = self.mlp(_apply_rms_norm_to_dtype(self.post_attention_layernorm, hidden_states, dtype))
+    return _apply_post_conv_with_residual(
+        self.post_mlp_convolution,
+        hidden_states,
+        residual,
+        dtype,
+        cache=cache,
+        conv_mask=conv_mask,
+        cache_offset=cache_offset,
+        **kwargs,
     )
-    return (residual + hidden_states).to(dtype)
 
 
 def _run_full_loop_layer_simplex(
@@ -1740,9 +1832,9 @@ def _run_full_loop_layer_simplex(
     query_hidden_states, key_hidden_states, value_hidden_states = qkv_gated.unbind(0)
 
     hidden_states, _ = self.self_attn(
-        hidden_states=self.q_input_layernorm(query_hidden_states).to(dtype),
-        key_hidden_states=self.k_input_layernorm(key_hidden_states).to(dtype),
-        value_hidden_states=self.v_input_layernorm(value_hidden_states).to(dtype),
+        hidden_states=_apply_rms_norm_to_dtype(self.q_input_layernorm, query_hidden_states, dtype),
+        key_hidden_states=_apply_rms_norm_to_dtype(self.k_input_layernorm, key_hidden_states, dtype),
+        value_hidden_states=_apply_rms_norm_to_dtype(self.v_input_layernorm, value_hidden_states, dtype),
         attention_mask=attention_mask,
         relative_distance=relative_distance,
         conv_mask=conv_mask,
@@ -1761,11 +1853,17 @@ def _run_full_loop_layer_simplex(
     else:
         hidden_states, residual = _bar_add_fp32(self.mlp_input, block_states, block_residual, hidden_states)
     hidden_states = apply_simplex_mlp_gate(hidden_states, u0, u1, alpha_l, ghm_l, layer_w, pack.gate_eps)
-    hidden_states = self.mlp(self.post_attention_layernorm(hidden_states).to(dtype))
-    hidden_states = self.post_mlp_convolution(
-        hidden_states, cache=cache, conv_mask=conv_mask, cache_offset=cache_offset, **kwargs
+    hidden_states = self.mlp(_apply_rms_norm_to_dtype(self.post_attention_layernorm, hidden_states, dtype))
+    return _apply_post_conv_with_residual(
+        self.post_mlp_convolution,
+        hidden_states,
+        residual,
+        dtype,
+        cache=cache,
+        conv_mask=conv_mask,
+        cache_offset=cache_offset,
+        **kwargs,
     )
-    return (residual + hidden_states).to(dtype)
 
 
 def _run_sliding_layer_v1(
@@ -1786,7 +1884,7 @@ def _run_sliding_layer_v1(
     if self.attention_input is not None:
         attn_in = _bar_rmsnorm_q1(self.attention_input, self.input_layernorm, block_states, hidden_states, None, dtype)
     else:
-        attn_in = self.input_layernorm(hidden_states).to(dtype)
+        attn_in = _apply_rms_norm_to_dtype(self.input_layernorm, hidden_states, dtype)
 
     if is_loop_pass0:
         self.self_attn._halo_prefer_separate_kv = True
@@ -1828,12 +1926,19 @@ def _run_sliding_layer_v1(
 
     hidden_states = self.mlp(mlp_in)
     if is_loop_pass0:
-        hidden_states = self.post_mlp_convolution(
-            hidden_states, cache=cache, conv_mask=conv_mask, cache_offset=cache_offset, **kwargs
+        return _apply_post_conv_with_residual(
+            self.post_mlp_convolution,
+            hidden_states,
+            residual,
+            dtype,
+            cache=cache,
+            conv_mask=conv_mask,
+            cache_offset=cache_offset,
+            **kwargs,
         )
-    else:
-        hidden_states = self.post_mlp_convolution(hidden_states, cache=cache, conv_mask=conv_mask, **kwargs)
-    return (residual + hidden_states).to(dtype)
+    return _apply_post_conv_with_residual(
+        self.post_mlp_convolution, hidden_states, residual, dtype, cache=cache, conv_mask=conv_mask, **kwargs
+    )
 
 
 def _run_full_layer_v1(
@@ -1852,9 +1957,9 @@ def _run_full_layer_v1(
     dtype = hidden_states.dtype
     block_residual = hidden_states
     if self.attention_input is None:
-        q_in = self.q_input_layernorm(hidden_states).to(dtype)
-        k_in = self.k_input_layernorm(hidden_states).to(dtype)
-        v_in = self.v_input_layernorm(hidden_states).to(dtype)
+        q_in = _apply_rms_norm_to_dtype(self.q_input_layernorm, hidden_states, dtype)
+        k_in = _apply_rms_norm_to_dtype(self.k_input_layernorm, hidden_states, dtype)
+        v_in = _apply_rms_norm_to_dtype(self.v_input_layernorm, hidden_states, dtype)
     else:
         q_in, k_in, v_in = _bar_rmsnorm_q3(self, block_states, hidden_states, dtype)
 
@@ -1900,12 +2005,19 @@ def _run_full_layer_v1(
 
     hidden_states = self.mlp(mlp_in)
     if is_loop_pass0:
-        hidden_states = self.post_mlp_convolution(
-            hidden_states, cache=cache, conv_mask=conv_mask, cache_offset=cache_offset, **kwargs
+        return _apply_post_conv_with_residual(
+            self.post_mlp_convolution,
+            hidden_states,
+            residual,
+            dtype,
+            cache=cache,
+            conv_mask=conv_mask,
+            cache_offset=cache_offset,
+            **kwargs,
         )
-    else:
-        hidden_states = self.post_mlp_convolution(hidden_states, cache=cache, conv_mask=conv_mask, **kwargs)
-    return (residual + hidden_states).to(dtype)
+    return _apply_post_conv_with_residual(
+        self.post_mlp_convolution, hidden_states, residual, dtype, cache=cache, conv_mask=conv_mask, **kwargs
+    )
 
 
 def _decoder_layer_forward(upstream, *, layer_kind: str, is_loop: bool = False):
@@ -1919,6 +2031,8 @@ def _decoder_layer_forward(upstream, *, layer_kind: str, is_loop: bool = False):
         attention.relative_position_bias.emits_compact_logits = (
             attention.config._attn_implementation == INKLING2_RELATIVE_FLEX
         )
+        if is_loop and layer_kind == "sliding":
+            attention._halo_prefer_separate_kv = True
         positions = kwargs.get("position_ids") if kwargs.get("cache") is None else None
         convolutions = (
             attention.k_proj.sconv,

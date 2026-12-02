@@ -47,18 +47,33 @@ def _get_frozen_short_conv_weights(weight: torch.Tensor) -> tuple[torch.Tensor, 
 # ---------------------------------------------------------------------------
 
 
-@triton.jit(do_not_specialize=["B", "S", "H", "stride_xb", "stride_xs", "stride_ob", "stride_os"])
+@triton.jit(
+    do_not_specialize=[
+        "B",
+        "S",
+        "H",
+        "stride_xb",
+        "stride_xs",
+        "stride_rb",
+        "stride_rs",
+        "stride_ob",
+        "stride_os",
+    ]
+)
 def _frozen_short_conv_fwd_kernel(
     x_ptr,
     w_ptr,
     seq_ptr,
     cm_ptr,
+    res_ptr,
     out_ptr,
     B,
     S,
     H,
     stride_xb,
     stride_xs,
+    stride_rb,
+    stride_rs,
     stride_ob,
     stride_os,
     stride_seq_b,
@@ -69,6 +84,8 @@ def _frozen_short_conv_fwd_kernel(
     BLOCK_H: tl.constexpr,
     HAS_SEQ_IDX: tl.constexpr,
     HAS_CONV_MASK: tl.constexpr,
+    HAS_RESIDUAL: tl.constexpr,
+    ROUND_CONV_TO_X: tl.constexpr,
     ACC_FP64: tl.constexpr,
 ):
     acc_ty = tl.float64 if ACC_FP64 else tl.float32
@@ -112,6 +129,16 @@ def _frozen_short_conv_fwd_kernel(
             acc += w_lag[None, :] * x_lag
 
     out_val = acc / denom if ACC_FP64 else tl.div_rn(acc, denom)
+    if ROUND_CONV_TO_X:
+        out_val = out_val.to(x_ptr.dtype.element_ty).to(acc_ty)
+    if HAS_RESIDUAL:
+        res_base = res_ptr + b * stride_rb
+        res_val = tl.load(
+            res_base + s_offs[:, None] * stride_rs + h_offs[None, :],
+            mask=s_mask[:, None] & h_mask[None, :],
+            other=0.0,
+        ).to(acc_ty)
+        out_val = res_val + out_val
     out_base = out_ptr + b * stride_ob
     tl.store(
         out_base + s_offs[:, None] * stride_os + h_offs[None, :],
@@ -120,13 +147,26 @@ def _frozen_short_conv_fwd_kernel(
     )
 
 
-@triton.jit(do_not_specialize=["B", "S", "H", "stride_dyb", "stride_dys", "stride_dxb", "stride_dxs"])
+@triton.jit(
+    do_not_specialize=[
+        "B",
+        "S",
+        "H",
+        "stride_dyb",
+        "stride_dys",
+        "stride_dxb",
+        "stride_dxs",
+        "stride_dresb",
+        "stride_dress",
+    ]
+)
 def _frozen_short_conv_bwd_kernel(
     dy_ptr,
     w_ptr,
     seq_ptr,
     cm_ptr,
     dx_ptr,
+    dres_ptr,
     B,
     S,
     H,
@@ -134,6 +174,8 @@ def _frozen_short_conv_bwd_kernel(
     stride_dys,
     stride_dxb,
     stride_dxs,
+    stride_dresb,
+    stride_dress,
     stride_seq_b,
     stride_cm_b,
     denom,
@@ -142,6 +184,8 @@ def _frozen_short_conv_bwd_kernel(
     BLOCK_H: tl.constexpr,
     HAS_SEQ_IDX: tl.constexpr,
     HAS_CONV_MASK: tl.constexpr,
+    HAS_DRES: tl.constexpr,
+    ROUND_DY_TO_X: tl.constexpr,
     ACC_FP64: tl.constexpr,
 ):
     acc_ty = tl.float64 if ACC_FP64 else tl.float32
@@ -174,6 +218,14 @@ def _frozen_short_conv_bwd_kernel(
             mask=valid[:, None] & h_mask[None, :],
             other=0.0,
         ).to(acc_ty)
+        if HAS_DRES and lag == 0:
+            tl.store(
+                dres_ptr + b * stride_dresb + s_offs[:, None] * stride_dress + h_offs[None, :],
+                dy_lag.to(dres_ptr.dtype.element_ty),
+                mask=s_mask[:, None] & h_mask[None, :],
+            )
+        if ROUND_DY_TO_X:
+            dy_lag = dy_lag.to(dx_ptr.dtype.element_ty).to(acc_ty)
         w_lag = tl.load(w_ptr + lag * H + h_offs, mask=h_mask, other=0.0).to(acc_ty)
         if HAS_CONV_MASK and lag == 0:
             w0 = tl.where(m_cur[:, None], w_lag[None, :] + 1.0, 1.0)
@@ -191,7 +243,7 @@ def _frozen_short_conv_bwd_kernel(
 
 
 class _ZeroSaveFrozenShortConvFn(torch.autograd.Function):
-    """Exact 0-byte-input-save forward and anti-causal VJP for frozen ``ShortConvolution``."""
+    """Exact 0-byte-input-save forward and anti-causal VJP for frozen ``ShortConvolution`` with optional residual."""
 
     @staticmethod
     def forward(
@@ -200,21 +252,27 @@ class _ZeroSaveFrozenShortConvFn(torch.autograd.Function):
         w_use: torch.Tensor,
         seq_idx: torch.Tensor | None,
         conv_mask: torch.Tensor | None,
+        residual: torch.Tensor | None,
         k_size: int,
         denom: float,
+        out_dtype: torch.dtype,
     ) -> torch.Tensor:
         x_c = x if x.stride(-1) == 1 else x.contiguous()
         b_size, s_len, h_dim = x_c.shape
-        out = torch.empty((b_size, s_len, h_dim), device=x_c.device, dtype=x_c.dtype)
+        out = torch.empty((b_size, s_len, h_dim), device=x_c.device, dtype=out_dtype)
 
         has_seq = seq_idx is not None
         seq_c = seq_idx.contiguous() if has_seq else x_c
         has_cm = conv_mask is not None
         cm_c = conv_mask.contiguous() if has_cm else x_c
+        has_res = residual is not None
+        res_c = (residual if residual.stride(-1) == 1 else residual.contiguous()) if has_res else x_c
 
         block_s = 16
         block_h = 128 if h_dim >= 128 else max(16, triton.next_power_of_2(max(h_dim, 1)))
-        acc_fp64 = x_c.dtype == torch.float64
+        acc_fp64 = x_c.dtype == torch.float64 or (has_res and res_c.dtype == torch.float64)
+        # Preserve intermediate conv output rounding when fusing residual or widening dtype (exact bit parity).
+        round_conv_to_x = (has_res or out_dtype != x_c.dtype) and x_c.dtype not in (torch.float32, torch.float64)
 
         grid = (b_size, triton.cdiv(s_len, block_s), triton.cdiv(h_dim, block_h))
         _frozen_short_conv_fwd_kernel[grid](
@@ -222,12 +280,15 @@ class _ZeroSaveFrozenShortConvFn(torch.autograd.Function):
             w_use,
             seq_c,
             cm_c,
+            res_c,
             out,
             b_size,
             s_len,
             h_dim,
             x_c.stride(0),
             x_c.stride(1),
+            res_c.stride(0) if has_res else 0,
+            res_c.stride(1) if has_res else 0,
             out.stride(0),
             out.stride(1),
             seq_c.stride(0) if has_seq else 0,
@@ -238,25 +299,67 @@ class _ZeroSaveFrozenShortConvFn(torch.autograd.Function):
             BLOCK_H=block_h,
             HAS_SEQ_IDX=has_seq,
             HAS_CONV_MASK=has_cm,
+            HAS_RESIDUAL=has_res,
+            ROUND_CONV_TO_X=round_conv_to_x,
             ACC_FP64=acc_fp64,
             num_warps=4,
         )
-        # ZERO bytes of x saved! Only static w_use + optional tiny metadata tensors.
+        # ZERO bytes of x or residual saved! Only static w_use + optional tiny metadata tensors.
         empty = torch.empty(0, device=x_c.device)
         ctx.save_for_backward(w_use, seq_c if has_seq else empty, cm_c if has_cm else empty)
-        ctx.meta = (b_size, s_len, h_dim, k_size, denom, block_s, block_h, has_seq, has_cm, acc_fp64, x_c.dtype)
+        ctx.meta = (
+            b_size,
+            s_len,
+            h_dim,
+            k_size,
+            denom,
+            block_s,
+            block_h,
+            has_seq,
+            has_cm,
+            has_res,
+            res_c.dtype if has_res else None,
+            acc_fp64,
+            x_c.dtype,
+        )
         return out
 
     @staticmethod
     def backward(ctx, grad_out: torch.Tensor):
-        if not ctx.needs_input_grad[0]:
-            return None, None, None, None, None, None
+        need_dx = ctx.needs_input_grad[0]
         w_use, seq_saved, cm_saved = ctx.saved_tensors
-        b_size, s_len, h_dim, k_size, denom, block_s, block_h, has_seq, has_cm, acc_fp64, x_dtype = ctx.meta
+        (
+            b_size,
+            s_len,
+            h_dim,
+            k_size,
+            denom,
+            block_s,
+            block_h,
+            has_seq,
+            has_cm,
+            has_res,
+            res_dtype,
+            acc_fp64,
+            x_dtype,
+        ) = ctx.meta
+        need_dres = has_res and ctx.needs_input_grad[4]
+        if not need_dx and not need_dres:
+            return None, None, None, None, None, None, None, None
+        if not need_dx:
+            dres = grad_out if grad_out.dtype == res_dtype else grad_out.to(res_dtype)
+            return None, None, None, None, dres, None, None, None
         dy = grad_out if grad_out.stride(-1) == 1 else grad_out.contiguous()
         dx = torch.empty((b_size, s_len, h_dim), device=dy.device, dtype=x_dtype)
+        fuse_dres = need_dres and dy.dtype != res_dtype
+        dres = torch.empty((b_size, s_len, h_dim), device=dy.device, dtype=res_dtype) if fuse_dres else (
+            dy if need_dres else None
+        )
         seq_c = seq_saved if has_seq else dy
         cm_c = cm_saved if has_cm else dy
+        dres_arg = dres if fuse_dres else dx
+        # Match upstream conv_out.float() backward rounding of grad_out into x_dtype before anti-causal conv.
+        round_dy_to_x = dy.dtype != x_dtype and x_dtype not in (torch.float32, torch.float64)
 
         grid = (b_size, triton.cdiv(s_len, block_s), triton.cdiv(h_dim, block_h))
         _frozen_short_conv_bwd_kernel[grid](
@@ -265,6 +368,7 @@ class _ZeroSaveFrozenShortConvFn(torch.autograd.Function):
             seq_c,
             cm_c,
             dx,
+            dres_arg,
             b_size,
             s_len,
             h_dim,
@@ -272,6 +376,8 @@ class _ZeroSaveFrozenShortConvFn(torch.autograd.Function):
             dy.stride(1),
             dx.stride(0),
             dx.stride(1),
+            dres_arg.stride(0) if fuse_dres else 0,
+            dres_arg.stride(1) if fuse_dres else 0,
             seq_c.stride(0) if has_seq else 0,
             cm_c.stride(0) if has_cm else 0,
             denom,
@@ -280,10 +386,12 @@ class _ZeroSaveFrozenShortConvFn(torch.autograd.Function):
             BLOCK_H=block_h,
             HAS_SEQ_IDX=has_seq,
             HAS_CONV_MASK=has_cm,
+            HAS_DRES=fuse_dres,
+            ROUND_DY_TO_X=round_dy_to_x,
             ACC_FP64=acc_fp64,
             num_warps=4,
         )
-        return dx, None, None, None, None, None
+        return dx, None, None, None, dres, None, None, None
 
 
 def apply_frozen_short_conv(
@@ -291,13 +399,19 @@ def apply_frozen_short_conv(
     conv1d_weight: torch.Tensor,
     seq_idx: torch.Tensor | None = None,
     conv_mask: torch.Tensor | None = None,
+    *,
+    residual: torch.Tensor | None = None,
+    out_dtype: torch.dtype | None = None,
 ) -> torch.Tensor:
-    """Apply exact 0-save frozen ``ShortConvolution`` with tap-0 residual absorption."""
+    """Apply exact 0-save frozen ``ShortConvolution`` with tap-0 residual absorption and optional fused residual add."""
     k_size = conv1d_weight.shape[-1]
     denom = math.sqrt(k_size + 1)
     w_nomask, w_raw = _get_frozen_short_conv_weights(conv1d_weight)
     w_use = w_raw if conv_mask is not None else w_nomask
-    return _ZeroSaveFrozenShortConvFn.apply(hidden_states, w_use, seq_idx, conv_mask, k_size, denom)
+    target_dtype = hidden_states.dtype if out_dtype is None else out_dtype
+    return _ZeroSaveFrozenShortConvFn.apply(
+        hidden_states, w_use, seq_idx, conv_mask, residual, k_size, denom, target_dtype
+    )
 
 
 # ---------------------------------------------------------------------------
@@ -305,7 +419,54 @@ def apply_frozen_short_conv(
 # ---------------------------------------------------------------------------
 
 
-@triton.jit(do_not_specialize=["N", "H_HEADS", "S_LEN", "stride_x_n", "stride_s_h", "stride_pos_b", "stride_pos_s"])
+def _canonicalize_4d_strides(
+    x: torch.Tensor,
+    *,
+    h_heads: int | None = None,
+    has_log: bool = False,
+) -> tuple[torch.Tensor, int, int, int, int, int, int]:
+    """Return ``(t, n_rows, s_len, h_dim, stride_b, stride_s, stride_h)`` with zero copy for any 2D-4D tensor whose
+    last dimension is contiguous (``stride(-1) == 1``)."""
+    d_dim = x.shape[-1]
+    t = x if x.stride(-1) == 1 else x.contiguous()
+    if t.ndim == 4:
+        b_size, s_len, h_dim, _ = t.shape
+        sb, ss, sh, _ = t.stride()
+        return t, b_size * s_len * h_dim, s_len, h_dim, sb, ss, sh
+    if t.ndim == 3:
+        if has_log:
+            b_size, s_len, _ = t.shape
+            sb, ss, _ = t.stride()
+            return t, b_size * s_len, s_len, 1, sb, ss, 0
+        s_len, h_dim, _ = t.shape
+        ss, sh, _ = t.stride()
+        return t, s_len * h_dim, s_len, h_dim, 0, ss, sh
+    if t.ndim == 2:
+        n_rows, _ = t.shape
+        ss, _ = t.stride()
+        if h_heads is not None and h_heads > 1 and n_rows % h_heads == 0:
+            return t, n_rows, n_rows // h_heads, h_heads, 0, h_heads * ss, ss
+        return t, n_rows, n_rows, 1, 0, ss, 0
+    t = t.contiguous()
+    n_rows = t.numel() // d_dim
+    h_dim = h_heads if h_heads is not None and h_heads > 0 else 1
+    s_len = n_rows // h_dim if h_dim > 0 else n_rows
+    return t, n_rows, s_len, h_dim, s_len * h_dim * d_dim, h_dim * d_dim, d_dim
+
+
+@triton.jit(
+    do_not_specialize=[
+        "N",
+        "H_HEADS",
+        "S_LEN",
+        "stride_x_b",
+        "stride_x_s",
+        "stride_x_h",
+        "stride_s_h",
+        "stride_pos_b",
+        "stride_pos_s",
+    ]
+)
 def _output_reused_l2_clip_fwd_kernel(
     x_ptr,
     s_ptr,
@@ -315,7 +476,9 @@ def _output_reused_l2_clip_fwd_kernel(
     N,
     H_HEADS,
     S_LEN,
-    stride_x_n,
+    stride_x_b,
+    stride_x_s,
+    stride_x_h,
     stride_s_h,
     stride_pos_b,
     stride_pos_s,
@@ -332,9 +495,13 @@ def _output_reused_l2_clip_fwd_kernel(
     row = tl.program_id(0).to(tl.int64)
     offs = tl.arange(0, BLOCK_D)
     mask = offs < D
-    x = tl.load(x_ptr + row * stride_x_n + offs, mask=mask, other=0.0).to(acc_ty)
+    head = row % H_HEADS
+    tok = row // H_HEADS
+    b_idx = tok // S_LEN
+    s_idx = tok % S_LEN
+    x_row_off = b_idx * stride_x_b + s_idx * stride_x_s + head * stride_x_h
+    x = tl.load(x_ptr + x_row_off + offs, mask=mask, other=0.0).to(acc_ty)
     if HAS_SCALE:
-        head = row % H_HEADS
         s = tl.load(s_ptr + head * stride_s_h + offs, mask=mask, other=0.0).to(acc_ty)
         y = x * s
     else:
@@ -345,20 +512,32 @@ def _output_reused_l2_clip_fwd_kernel(
     raw_ratio = threshold / (norm + 1e-6) if ACC_FP64 else tl.div_rn(threshold, norm + 1e-6)
     factor = tl.minimum(raw_ratio, 1.0)
     if HAS_LOG_SCALE:
-        tok = row // H_HEADS
-        b_idx = tok // S_LEN
-        s_idx = tok % S_LEN
         pos = tl.load(pos_ptr + b_idx * stride_pos_b + s_idx * stride_pos_s).to(acc_ty)
-        pos_div = (pos + 1.0) / log_n_floor if ACC_FP64 else tl.div_rn(pos + 1.0, log_n_floor)
-        ratio_pos = tl.maximum(pos_div, 1.0)
-        lm = tl.where(pos_div > 1.0, 1.0 + log_alpha * tl.log(ratio_pos), 1.0)
-        out_val = y * (factor * lm)
+        # Uniform per-CTA scalar guard: skips div_rn + SFU tl.log (MUFU.LG2) whenever pos + 1 <= log_n_floor.
+        if pos + 1.0 > log_n_floor:
+            pos_div = (pos + 1.0) / log_n_floor if ACC_FP64 else tl.div_rn(pos + 1.0, log_n_floor)
+            lm = 1.0 + log_alpha * tl.log(pos_div)
+            out_val = y * (factor * lm)
+        else:
+            out_val = y * factor
     else:
         out_val = y * factor
     tl.store(out_ptr + row * D + offs, out_val.to(out_ptr.dtype.element_ty), mask=mask)
 
 
-@triton.jit(do_not_specialize=["N", "H_HEADS", "S_LEN", "stride_s_h", "stride_dout_n", "stride_pos_b", "stride_pos_s"])
+@triton.jit(
+    do_not_specialize=[
+        "N",
+        "H_HEADS",
+        "S_LEN",
+        "stride_s_h",
+        "stride_dout_b",
+        "stride_dout_s",
+        "stride_dout_h",
+        "stride_pos_b",
+        "stride_pos_s",
+    ]
+)
 def _output_reused_l2_clip_bwd_kernel(
     out_ptr,
     s_ptr,
@@ -370,7 +549,9 @@ def _output_reused_l2_clip_bwd_kernel(
     H_HEADS,
     S_LEN,
     stride_s_h,
-    stride_dout_n,
+    stride_dout_b,
+    stride_dout_s,
+    stride_dout_h,
     stride_pos_b,
     stride_pos_s,
     threshold,
@@ -386,19 +567,24 @@ def _output_reused_l2_clip_bwd_kernel(
     row = tl.program_id(0).to(tl.int64)
     offs = tl.arange(0, BLOCK_D)
     mask = offs < D
+    head = row % H_HEADS
+    tok = row // H_HEADS
+    b_idx = tok // S_LEN
+    s_idx = tok % S_LEN
+    dout_row_off = b_idx * stride_dout_b + s_idx * stride_dout_s + head * stride_dout_h
     z = tl.load(out_ptr + row * D + offs, mask=mask, other=0.0).to(acc_ty)
-    dout = tl.load(dout_ptr + row * stride_dout_n + offs, mask=mask, other=0.0).to(acc_ty)
+    dout = tl.load(dout_ptr + dout_row_off + offs, mask=mask, other=0.0).to(acc_ty)
     norm = tl.load(norm_ptr + row).to(acc_ty)
 
     if HAS_LOG_SCALE:
-        tok = row // H_HEADS
-        b_idx = tok // S_LEN
-        s_idx = tok % S_LEN
         pos = tl.load(pos_ptr + b_idx * stride_pos_b + s_idx * stride_pos_s).to(acc_ty)
-        pos_div = (pos + 1.0) / log_n_floor if ACC_FP64 else tl.div_rn(pos + 1.0, log_n_floor)
-        lm = tl.where(pos_div > 1.0, 1.0 + log_alpha * tl.log(tl.maximum(pos_div, 1.0)), 1.0)
+        if pos + 1.0 > log_n_floor:
+            pos_div = (pos + 1.0) / log_n_floor if ACC_FP64 else tl.div_rn(pos + 1.0, log_n_floor)
+            lm = 1.0 + log_alpha * tl.log(pos_div)
+        else:
+            lm = tl.full((), 1.0, dtype=acc_ty)
     else:
-        lm = 1.0
+        lm = tl.full((), 1.0, dtype=acc_ty)
 
     ratio = threshold / (norm + 1e-6) if ACC_FP64 else tl.div_rn(threshold, norm + 1e-6)
     if ratio < 1.0:
@@ -411,7 +597,6 @@ def _output_reused_l2_clip_bwd_kernel(
         dy = lm * dout
 
     if HAS_SCALE:
-        head = row % H_HEADS
         s = tl.load(s_ptr + head * stride_s_h + offs, mask=mask, other=0.0).to(acc_ty)
         dx = dy * s
     else:
@@ -434,51 +619,52 @@ class _OutputReusedL2ClipFn(torch.autograd.Function):
     ) -> torch.Tensor:
         orig_shape = hidden_states.shape
         d_dim = orig_shape[-1]
-        x2d = hidden_states.contiguous() if hidden_states.stride(-1) != 1 else hidden_states
-        x2d = x2d.reshape(-1, d_dim)
-        n_rows = x2d.shape[0]
-
         has_scale = scale is not None
-        h_heads = scale.shape[0] if has_scale else (orig_shape[-2] if len(orig_shape) >= 2 else 1)
-        s2d = scale.contiguous() if has_scale else x2d
-        has_log = position_ids is not None
-        s_len = orig_shape[1] if has_log else 1
-        pos_c = position_ids.contiguous() if has_log else x2d
+        scale_heads = scale.shape[0] if has_scale else None
+        has_log = position_ids is not None and float(log_alpha) != 0.0
+        x_t, n_rows, s_len, h_heads, stride_x_b, stride_x_s, stride_x_h = _canonicalize_4d_strides(
+            hidden_states, h_heads=scale_heads, has_log=has_log
+        )
+        s2d = scale.contiguous() if has_scale else x_t
+        pos_c = position_ids.contiguous() if has_log else x_t
         stride_pos_b = 0 if (not has_log or pos_c.shape[0] == 1) else pos_c.stride(0)
         stride_pos_s = pos_c.stride(1) if has_log else 0
 
-        acc_fp64 = x2d.dtype == torch.float64
+        acc_fp64 = x_t.dtype == torch.float64
         norm_dtype = torch.float64 if acc_fp64 else torch.float32
-        out = torch.empty((n_rows, d_dim), device=x2d.device, dtype=x2d.dtype)
-        norms = torch.empty((n_rows,), device=x2d.device, dtype=norm_dtype)
+        out = torch.empty((n_rows, d_dim), device=x_t.device, dtype=x_t.dtype)
+        norms = torch.empty((n_rows,), device=x_t.device, dtype=norm_dtype)
         block_d = max(16, triton.next_power_of_2(d_dim))
         num_warps = 2 if block_d <= 64 else 4
 
-        _output_reused_l2_clip_fwd_kernel[(n_rows,)](
-            x2d,
-            s2d,
-            pos_c,
-            out,
-            norms,
-            n_rows,
-            h_heads,
-            s_len,
-            x2d.stride(0),
-            s2d.stride(0) if has_scale else 0,
-            stride_pos_b,
-            stride_pos_s,
-            float(threshold),
-            float(log_alpha),
-            float(log_n_floor),
-            D=d_dim,
-            BLOCK_D=block_d,
-            HAS_SCALE=has_scale,
-            HAS_LOG_SCALE=has_log,
-            ACC_FP64=acc_fp64,
-            num_warps=num_warps,
-        )
-        # Save ONLY `out` (shared with downstream Q/K/R!) + scalar `norms` (NO pre-clip `x2d`!).
-        empty = torch.empty(0, device=x2d.device)
+        if n_rows > 0:
+            _output_reused_l2_clip_fwd_kernel[(n_rows,)](
+                x_t,
+                s2d,
+                pos_c,
+                out,
+                norms,
+                n_rows,
+                h_heads,
+                s_len,
+                stride_x_b,
+                stride_x_s,
+                stride_x_h,
+                s2d.stride(0) if has_scale else 0,
+                stride_pos_b,
+                stride_pos_s,
+                float(threshold),
+                float(log_alpha),
+                float(log_n_floor),
+                D=d_dim,
+                BLOCK_D=block_d,
+                HAS_SCALE=has_scale,
+                HAS_LOG_SCALE=has_log,
+                ACC_FP64=acc_fp64,
+                num_warps=num_warps,
+            )
+        # Save ONLY `out` (shared with downstream Q/K/R!) + scalar `norms` (NO pre-clip `x`!).
+        empty = torch.empty(0, device=x_t.device)
         ctx.save_for_backward(out, s2d if has_scale else empty, norms, pos_c if has_log else empty)
         ctx.meta = (
             orig_shape,
@@ -520,36 +706,40 @@ class _OutputReusedL2ClipFn(torch.autograd.Function):
             acc_fp64,
         ) = ctx.meta
         n_rows = out.shape[0]
-        dout2d = grad_out.contiguous() if grad_out.stride(-1) != 1 else grad_out
-        dout2d = dout2d.reshape(n_rows, d_dim)
+        dout_t, _, _, _, stride_do_b, stride_do_s, stride_do_h = _canonicalize_4d_strides(
+            grad_out, h_heads=h_heads if has_scale else None, has_log=has_log
+        )
         dx = torch.empty((n_rows, d_dim), device=out.device, dtype=out.dtype)
         s2d = s_saved if has_scale else out
         pos_c = pos_saved if has_log else out
 
-        _output_reused_l2_clip_bwd_kernel[(n_rows,)](
-            out,
-            s2d,
-            pos_c,
-            dout2d,
-            norms,
-            dx,
-            n_rows,
-            h_heads,
-            s_len,
-            s2d.stride(0) if has_scale else 0,
-            dout2d.stride(0),
-            stride_pos_b,
-            stride_pos_s,
-            threshold,
-            log_alpha,
-            log_n_floor,
-            D=d_dim,
-            BLOCK_D=block_d,
-            HAS_SCALE=has_scale,
-            HAS_LOG_SCALE=has_log,
-            ACC_FP64=acc_fp64,
-            num_warps=num_warps,
-        )
+        if n_rows > 0:
+            _output_reused_l2_clip_bwd_kernel[(n_rows,)](
+                out,
+                s2d,
+                pos_c,
+                dout_t,
+                norms,
+                dx,
+                n_rows,
+                h_heads,
+                s_len,
+                s2d.stride(0) if has_scale else 0,
+                stride_do_b,
+                stride_do_s,
+                stride_do_h,
+                stride_pos_b,
+                stride_pos_s,
+                threshold,
+                log_alpha,
+                log_n_floor,
+                D=d_dim,
+                BLOCK_D=block_d,
+                HAS_SCALE=has_scale,
+                HAS_LOG_SCALE=has_log,
+                ACC_FP64=acc_fp64,
+                num_warps=num_warps,
+            )
         return dx.view(orig_shape), None, None, None, None, None
 
 
@@ -565,13 +755,17 @@ def apply_output_reused_l2_clip(
     return _OutputReusedL2ClipFn.apply(hidden_states, scale, threshold, position_ids, log_alpha, log_n_floor)
 
 
-@triton.jit(do_not_specialize=["N", "stride_x_n"])
+@triton.jit(do_not_specialize=["N", "H_DIM", "S_LEN", "stride_x_b", "stride_x_s", "stride_x_h"])
 def _output_reused_rms_norm_fwd_kernel(
     x_ptr,
     out_ptr,
     inv_r_ptr,
     N,
-    stride_x_n,
+    H_DIM,
+    S_LEN,
+    stride_x_b,
+    stride_x_s,
+    stride_x_h,
     eps,
     D: tl.constexpr,
     BLOCK_D: tl.constexpr,
@@ -580,7 +774,11 @@ def _output_reused_rms_norm_fwd_kernel(
 ):
     acc_ty = tl.float64 if ACC_FP64 else tl.float32
     row = tl.program_id(0).to(tl.int64)
-    x_row = x_ptr + row * stride_x_n
+    head = row % H_DIM
+    tok = row // H_DIM
+    b_idx = tok // S_LEN
+    s_idx = tok % S_LEN
+    x_row = x_ptr + b_idx * stride_x_b + s_idx * stride_x_s + head * stride_x_h
     out_row = out_ptr + row * D
     if SINGLE_TILE:
         offs = tl.arange(0, BLOCK_D)
@@ -612,14 +810,18 @@ def _output_reused_rms_norm_fwd_kernel(
             tl.store(out_row + offs, (x * inv_r).to(out_ptr.dtype.element_ty), mask=mask)
 
 
-@triton.jit(do_not_specialize=["N", "stride_dout_n"])
+@triton.jit(do_not_specialize=["N", "H_DIM", "S_LEN", "stride_dout_b", "stride_dout_s", "stride_dout_h"])
 def _output_reused_rms_norm_bwd_kernel(
     out_ptr,
     dout_ptr,
     inv_r_ptr,
     dx_ptr,
     N,
-    stride_dout_n,
+    H_DIM,
+    S_LEN,
+    stride_dout_b,
+    stride_dout_s,
+    stride_dout_h,
     D: tl.constexpr,
     BLOCK_D: tl.constexpr,
     SINGLE_TILE: tl.constexpr,
@@ -627,8 +829,12 @@ def _output_reused_rms_norm_bwd_kernel(
 ):
     acc_ty = tl.float64 if ACC_FP64 else tl.float32
     row = tl.program_id(0).to(tl.int64)
+    head = row % H_DIM
+    tok = row // H_DIM
+    b_idx = tok // S_LEN
+    s_idx = tok % S_LEN
     z_row = out_ptr + row * D
-    do_row = dout_ptr + row * stride_dout_n
+    do_row = dout_ptr + b_idx * stride_dout_b + s_idx * stride_dout_s + head * stride_dout_h
     dx_row = dx_ptr + row * D
     inv_r = tl.load(inv_r_ptr + row).to(acc_ty)
     if SINGLE_TILE:
@@ -636,7 +842,7 @@ def _output_reused_rms_norm_bwd_kernel(
         mask = offs < D
         z = tl.load(z_row + offs, mask=mask, other=0.0).to(acc_ty)
         dout = tl.load(do_row + offs, mask=mask, other=0.0).to(acc_ty)
-        dot_mean = tl.sum(dout * z, axis=0) / D
+        dot_mean = tl.sum(dout * z, axis=0) / D if ACC_FP64 else tl.div_rn(tl.sum(dout * z, axis=0), float(D))
         dx = inv_r * (dout - dot_mean * z)
         tl.store(dx_row + offs, dx.to(dx_ptr.dtype.element_ty), mask=mask)
     else:
@@ -647,7 +853,7 @@ def _output_reused_rms_norm_bwd_kernel(
             z = tl.load(z_row + offs, mask=mask, other=0.0).to(acc_ty)
             dout = tl.load(do_row + offs, mask=mask, other=0.0).to(acc_ty)
             dot += tl.sum(dout * z, axis=0)
-        dot_mean = dot / D
+        dot_mean = dot / D if ACC_FP64 else tl.div_rn(dot, float(D))
         for d0 in range(0, D, BLOCK_D):
             offs = d0 + tl.arange(0, BLOCK_D)
             mask = offs < D
@@ -664,32 +870,35 @@ class _OutputReusedUnweightedRMSNormFn(torch.autograd.Function):
     def forward(ctx, hidden_states: torch.Tensor, eps: float) -> torch.Tensor:
         orig_shape = hidden_states.shape
         d_dim = orig_shape[-1]
-        x2d = hidden_states.contiguous() if hidden_states.stride(-1) != 1 else hidden_states
-        x2d = x2d.reshape(-1, d_dim)
-        n_rows = x2d.shape[0]
-        acc_fp64 = x2d.dtype == torch.float64
+        x_t, n_rows, s_len, h_dim, sb, ss, sh = _canonicalize_4d_strides(hidden_states)
+        acc_fp64 = x_t.dtype == torch.float64
         r_dtype = torch.float64 if acc_fp64 else torch.float32
-        out = torch.empty((n_rows, d_dim), device=x2d.device, dtype=x2d.dtype)
-        inv_r = torch.empty((n_rows,), device=x2d.device, dtype=r_dtype)
-        single_tile = d_dim <= 1024
+        out = torch.empty((n_rows, d_dim), device=x_t.device, dtype=x_t.dtype)
+        inv_r = torch.empty((n_rows,), device=x_t.device, dtype=r_dtype)
+        single_tile = d_dim <= 4096
         block_d = max(16, triton.next_power_of_2(d_dim)) if single_tile else 512
-        num_warps = 2 if block_d <= 64 else 4
+        num_warps = 2 if block_d <= 64 else (4 if block_d <= 1024 else 8)
 
-        _output_reused_rms_norm_fwd_kernel[(n_rows,)](
-            x2d,
-            out,
-            inv_r,
-            n_rows,
-            x2d.stride(0),
-            float(eps),
-            D=d_dim,
-            BLOCK_D=block_d,
-            SINGLE_TILE=single_tile,
-            ACC_FP64=acc_fp64,
-            num_warps=num_warps,
-        )
+        if n_rows > 0:
+            _output_reused_rms_norm_fwd_kernel[(n_rows,)](
+                x_t,
+                out,
+                inv_r,
+                n_rows,
+                h_dim,
+                s_len,
+                sb,
+                ss,
+                sh,
+                float(eps),
+                D=d_dim,
+                BLOCK_D=block_d,
+                SINGLE_TILE=single_tile,
+                ACC_FP64=acc_fp64,
+                num_warps=num_warps,
+            )
         ctx.save_for_backward(out, inv_r)
-        ctx.meta = (orig_shape, d_dim, block_d, num_warps, single_tile, acc_fp64)
+        ctx.meta = (orig_shape, d_dim, block_d, num_warps, single_tile, acc_fp64, s_len, h_dim)
         return out.view(orig_shape)
 
     @staticmethod
@@ -697,30 +906,270 @@ class _OutputReusedUnweightedRMSNormFn(torch.autograd.Function):
         if not ctx.needs_input_grad[0]:
             return None, None
         out, inv_r = ctx.saved_tensors
-        orig_shape, d_dim, block_d, num_warps, single_tile, acc_fp64 = ctx.meta
+        orig_shape, d_dim, block_d, num_warps, single_tile, acc_fp64, s_len, h_dim = ctx.meta
         n_rows = out.shape[0]
-        dout2d = grad_out.contiguous() if grad_out.stride(-1) != 1 else grad_out
-        dout2d = dout2d.reshape(n_rows, d_dim)
+        dout_t, _, _, _, sb, ss, sh = _canonicalize_4d_strides(grad_out)
         dx = torch.empty((n_rows, d_dim), device=out.device, dtype=out.dtype)
-        _output_reused_rms_norm_bwd_kernel[(n_rows,)](
-            out,
-            dout2d,
-            inv_r,
-            dx,
-            n_rows,
-            dout2d.stride(0),
-            D=d_dim,
-            BLOCK_D=block_d,
-            SINGLE_TILE=single_tile,
-            ACC_FP64=acc_fp64,
-            num_warps=num_warps,
-        )
+        if n_rows > 0:
+            _output_reused_rms_norm_bwd_kernel[(n_rows,)](
+                out,
+                dout_t,
+                inv_r,
+                dx,
+                n_rows,
+                h_dim,
+                s_len,
+                sb,
+                ss,
+                sh,
+                D=d_dim,
+                BLOCK_D=block_d,
+                SINGLE_TILE=single_tile,
+                ACC_FP64=acc_fp64,
+                num_warps=num_warps,
+            )
         return dx.view(orig_shape), None
 
 
 def apply_output_reused_unweighted_rms_norm(hidden_states: torch.Tensor, eps: float) -> torch.Tensor:
     """Run output-reused ``UnweightedRMSNorm`` (zero saved ``x`` when downstream saves ``out``)."""
     return _OutputReusedUnweightedRMSNormFn.apply(hidden_states, eps)
+
+
+@triton.jit(do_not_specialize=["N", "H_DIM", "S_LEN", "stride_x_b", "stride_x_s", "stride_x_h"])
+def _mixed_rms_norm_fwd_kernel(
+    x_ptr,
+    w_ptr,
+    out_ptr,
+    inv_r_ptr,
+    N,
+    H_DIM,
+    S_LEN,
+    stride_x_b,
+    stride_x_s,
+    stride_x_h,
+    eps,
+    D: tl.constexpr,
+    BLOCK_D: tl.constexpr,
+    SINGLE_TILE: tl.constexpr,
+    ACC_FP64: tl.constexpr,
+):
+    acc_ty = tl.float64 if ACC_FP64 else tl.float32
+    row = tl.program_id(0).to(tl.int64)
+    head = row % H_DIM
+    tok = row // H_DIM
+    b_idx = tok // S_LEN
+    s_idx = tok % S_LEN
+    x_row = x_ptr + b_idx * stride_x_b + s_idx * stride_x_s + head * stride_x_h
+    out_row = out_ptr + row * D
+    if SINGLE_TILE:
+        offs = tl.arange(0, BLOCK_D)
+        mask = offs < D
+        x = tl.load(x_row + offs, mask=mask, other=0.0).to(acc_ty)
+        w = tl.load(w_ptr + offs, mask=mask, other=0.0).to(acc_ty)
+        sum_sq = tl.sum(x * x, axis=0)
+        if ACC_FP64:
+            inv_r = 1.0 / tl.sqrt(sum_sq / D + eps)
+        else:
+            inv_r = tl.div_rn(1.0, tl.sqrt_rn(tl.div_rn(sum_sq, float(D)) + eps))
+        tl.store(inv_r_ptr + row, inv_r)
+        out_val = (x * inv_r) * w
+        tl.store(out_row + offs, out_val.to(out_ptr.dtype.element_ty), mask=mask)
+    else:
+        sum_sq = tl.zeros((), dtype=acc_ty)
+        for d0 in range(0, D, BLOCK_D):
+            offs = d0 + tl.arange(0, BLOCK_D)
+            mask = offs < D
+            x = tl.load(x_row + offs, mask=mask, other=0.0).to(acc_ty)
+            sum_sq += tl.sum(x * x, axis=0)
+        if ACC_FP64:
+            inv_r = 1.0 / tl.sqrt(sum_sq / D + eps)
+        else:
+            inv_r = tl.div_rn(1.0, tl.sqrt_rn(tl.div_rn(sum_sq, float(D)) + eps))
+        tl.store(inv_r_ptr + row, inv_r)
+        for d0 in range(0, D, BLOCK_D):
+            offs = d0 + tl.arange(0, BLOCK_D)
+            mask = offs < D
+            x = tl.load(x_row + offs, mask=mask, other=0.0).to(acc_ty)
+            w = tl.load(w_ptr + offs, mask=mask, other=0.0).to(acc_ty)
+            out_val = (x * inv_r) * w
+            tl.store(out_row + offs, out_val.to(out_ptr.dtype.element_ty), mask=mask)
+
+
+@triton.jit(
+    do_not_specialize=[
+        "N",
+        "H_DIM",
+        "S_LEN",
+        "stride_x_b",
+        "stride_x_s",
+        "stride_x_h",
+        "stride_dout_b",
+        "stride_dout_s",
+        "stride_dout_h",
+    ]
+)
+def _mixed_rms_norm_bwd_kernel(
+    x_ptr,
+    w_ptr,
+    dout_ptr,
+    inv_r_ptr,
+    dx_ptr,
+    N,
+    H_DIM,
+    S_LEN,
+    stride_x_b,
+    stride_x_s,
+    stride_x_h,
+    stride_dout_b,
+    stride_dout_s,
+    stride_dout_h,
+    D: tl.constexpr,
+    BLOCK_D: tl.constexpr,
+    SINGLE_TILE: tl.constexpr,
+    ACC_FP64: tl.constexpr,
+):
+    acc_ty = tl.float64 if ACC_FP64 else tl.float32
+    row = tl.program_id(0).to(tl.int64)
+    head = row % H_DIM
+    tok = row // H_DIM
+    b_idx = tok // S_LEN
+    s_idx = tok % S_LEN
+    x_row = x_ptr + b_idx * stride_x_b + s_idx * stride_x_s + head * stride_x_h
+    do_row = dout_ptr + b_idx * stride_dout_b + s_idx * stride_dout_s + head * stride_dout_h
+    dx_row = dx_ptr + row * D
+    inv_r = tl.load(inv_r_ptr + row).to(acc_ty)
+    if SINGLE_TILE:
+        offs = tl.arange(0, BLOCK_D)
+        mask = offs < D
+        x = tl.load(x_row + offs, mask=mask, other=0.0).to(acc_ty)
+        w = tl.load(w_ptr + offs, mask=mask, other=0.0).to(acc_ty)
+        dout = tl.load(do_row + offs, mask=mask, other=0.0).to(acc_ty)
+        dy_w = dout * w
+        dot = tl.sum(dy_w * x, axis=0)
+        dot_mean = dot / D if ACC_FP64 else tl.div_rn(dot, float(D))
+        dx = inv_r * (dy_w - (inv_r * inv_r * dot_mean) * x)
+        tl.store(dx_row + offs, dx.to(dx_ptr.dtype.element_ty), mask=mask)
+    else:
+        dot = tl.zeros((), dtype=acc_ty)
+        for d0 in range(0, D, BLOCK_D):
+            offs = d0 + tl.arange(0, BLOCK_D)
+            mask = offs < D
+            x = tl.load(x_row + offs, mask=mask, other=0.0).to(acc_ty)
+            w = tl.load(w_ptr + offs, mask=mask, other=0.0).to(acc_ty)
+            dout = tl.load(do_row + offs, mask=mask, other=0.0).to(acc_ty)
+            dot += tl.sum((dout * w) * x, axis=0)
+        dot_mean = dot / D if ACC_FP64 else tl.div_rn(dot, float(D))
+        c = inv_r * inv_r * dot_mean
+        for d0 in range(0, D, BLOCK_D):
+            offs = d0 + tl.arange(0, BLOCK_D)
+            mask = offs < D
+            x = tl.load(x_row + offs, mask=mask, other=0.0).to(acc_ty)
+            w = tl.load(w_ptr + offs, mask=mask, other=0.0).to(acc_ty)
+            dout = tl.load(do_row + offs, mask=mask, other=0.0).to(acc_ty)
+            dx = inv_r * (dout * w - c * x)
+            tl.store(dx_row + offs, dx.to(dx_ptr.dtype.element_ty), mask=mask)
+
+
+class _MixedDtypeRMSNormFn(torch.autograd.Function):
+    """Exact single-pass mixed-dtype ``RMSNorm(x, w_frozen) -> out_dtype`` avoiding FP32<->BF16 cast copies."""
+
+    @staticmethod
+    def forward(
+        ctx,
+        hidden_states: torch.Tensor,
+        weight: torch.Tensor,
+        eps: float,
+        out_dtype: torch.dtype,
+    ) -> torch.Tensor:
+        if weight.requires_grad:
+            raise ValueError("_MixedDtypeRMSNormFn supports frozen weights only")
+        orig_shape = hidden_states.shape
+        d_dim = orig_shape[-1]
+        # Avoid saving non-contiguous views (e.g. attention_input(...).unbind(-2) over [B, S, 3, H]) so
+        # saved_tensors_hooks (COAT) never packs & pins the 3x parent base across self_attn backward.
+        x_in = (
+            hidden_states
+            if hidden_states.is_contiguous() or not ctx.needs_input_grad[0]
+            else hidden_states.contiguous()
+        )
+        x_t, n_rows, s_len, h_dim, sb, ss, sh = _canonicalize_4d_strides(x_in)
+        w_c = weight.contiguous()
+        acc_fp64 = x_t.dtype == torch.float64 or weight.dtype == torch.float64
+        r_dtype = torch.float64 if acc_fp64 else torch.float32
+        out = torch.empty((n_rows, d_dim), device=x_t.device, dtype=out_dtype)
+        inv_r = torch.empty((n_rows,), device=x_t.device, dtype=r_dtype)
+        single_tile = d_dim <= 4096
+        block_d = max(16, triton.next_power_of_2(d_dim)) if single_tile else 512
+        num_warps = 2 if block_d <= 64 else (4 if block_d <= 1024 else 8)
+
+        if n_rows > 0:
+            _mixed_rms_norm_fwd_kernel[(n_rows,)](
+                x_t,
+                w_c,
+                out,
+                inv_r,
+                n_rows,
+                h_dim,
+                s_len,
+                sb,
+                ss,
+                sh,
+                float(eps),
+                D=d_dim,
+                BLOCK_D=block_d,
+                SINGLE_TILE=single_tile,
+                ACC_FP64=acc_fp64,
+                num_warps=num_warps,
+            )
+        ctx.save_for_backward(x_t, w_c, inv_r)
+        ctx.meta = (orig_shape, n_rows, d_dim, block_d, num_warps, single_tile, acc_fp64)
+        return out.view(orig_shape)
+
+    @staticmethod
+    def backward(ctx, grad_out: torch.Tensor):
+        if not ctx.needs_input_grad[0]:
+            return None, None, None, None
+        x_t, w_c, inv_r = ctx.saved_tensors
+        orig_shape, n_rows, d_dim, block_d, num_warps, single_tile, acc_fp64 = ctx.meta
+        x_t, _, s_len, h_dim, sxb, sxs, sxh = _canonicalize_4d_strides(x_t)
+        dout_t, _, _, _, sdob, sdos, sdoh = _canonicalize_4d_strides(grad_out)
+        dx = torch.empty((n_rows, d_dim), device=x_t.device, dtype=x_t.dtype)
+        if n_rows > 0:
+            _mixed_rms_norm_bwd_kernel[(n_rows,)](
+                x_t,
+                w_c,
+                dout_t,
+                inv_r,
+                dx,
+                n_rows,
+                h_dim,
+                s_len,
+                sxb,
+                sxs,
+                sxh,
+                sdob,
+                sdos,
+                sdoh,
+                D=d_dim,
+                BLOCK_D=block_d,
+                SINGLE_TILE=single_tile,
+                ACC_FP64=acc_fp64,
+                num_warps=num_warps,
+            )
+        return dx.view(orig_shape), None, None, None
+
+
+def apply_mixed_dtype_rms_norm(
+    hidden_states: torch.Tensor,
+    weight: torch.Tensor,
+    eps: float,
+    *,
+    out_dtype: torch.dtype | None = None,
+) -> torch.Tensor:
+    """Run exact mixed-dtype ``RMSNorm(hidden_states, weight) -> out_dtype`` (frozen ``weight``)."""
+    target_dtype = hidden_states.dtype if out_dtype is None else out_dtype
+    return _MixedDtypeRMSNormFn.apply(hidden_states, weight, eps, target_dtype)
 
 
 # ---------------------------------------------------------------------------

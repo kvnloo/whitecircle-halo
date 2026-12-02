@@ -122,6 +122,37 @@ def uses_dp_sharded_loader(parallelism_config, dataset_presharded: bool) -> bool
     return parallelism_config.non_dp_replication_factor > 1 or dataset_presharded
 
 
+@contextlib.contextmanager
+def _fast_trainable_zero_grad(model, trainer):
+    """Avoid walking thousands of frozen modules in ``model.zero_grad()`` on LoRA/adapter runs."""
+    all_params = list(model.parameters())
+    trainable = [p for p in all_params if p.requires_grad]
+    if not trainable or len(trainable) * 2 >= len(all_params):
+        yield
+        return
+    orig_zero_grad = model.zero_grad
+    optimizer = getattr(trainer, "optimizer", None)
+    optimizer = getattr(optimizer, "optimizer", optimizer)
+    init_groups = len(optimizer.param_groups) if optimizer is not None else -1
+    cleared_once = False
+
+    def _zero_grad(set_to_none: bool = True) -> None:
+        nonlocal cleared_once
+        cur_opt = getattr(trainer, "optimizer", None)
+        cur_opt = getattr(cur_opt, "optimizer", cur_opt)
+        cur_groups = len(cur_opt.param_groups) if cur_opt is not None else -1
+        if not set_to_none or not cleared_once or cur_groups != init_groups:
+            orig_zero_grad(set_to_none=set_to_none)
+            if set_to_none and cur_groups == init_groups:
+                cleared_once = True
+            return
+        for p in trainable:
+            p.grad = None
+
+    with _instance_override(model, "zero_grad", _zero_grad):
+        yield
+
+
 class DataParallelLoaderMixin:
     def dp_shard_geometry(self) -> tuple[int, int]:
         """``(size, rank)`` across DP replicas; ``(1, 0)`` for a pre-sharded dataset, already this rank's slice."""
@@ -216,7 +247,8 @@ class DataParallelLoaderMixin:
     def _run_epoch(self, model, epoch, train_dataloader, *args, **kwargs):
         """Stamp ``epoch`` onto the whole sampler chain, which the base's own probes can miss on a resumed chain."""
         set_sampler_epoch(train_dataloader, epoch)
-        return super()._run_epoch(model, epoch, train_dataloader, *args, **kwargs)
+        with _fast_trainable_zero_grad(model, self):
+            return super()._run_epoch(model, epoch, train_dataloader, *args, **kwargs)
 
     def _needs_custom_dataloader(self) -> bool:
         return uses_dp_sharded_loader(self.parallelism_config, self._dataset_presharded)

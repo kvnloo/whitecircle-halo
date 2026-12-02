@@ -528,5 +528,332 @@ def test_theorem_1_end_to_end_tiny_inkling2_loop_lora_and_checkpointing():
     """)
 
 
+def test_strided_l2_clip_and_rms_norm_zero_copy():
+    """Strided 4D packed Q/R views and transposed backward grad_out match contiguous autograd with zero copy."""
+    _run_triton_interpret("""
+        import torch
+        from halo.models.families.inkling2_exact_adjoints import (
+            _canonicalize_4d_strides,
+            apply_output_reused_l2_clip,
+            apply_output_reused_unweighted_rms_norm,
+        )
+
+        torch.manual_seed(201)
+        B, S, H, D_q, D_r = 2, 12, 4, 32, 16
+        packed_dim = H * D_q + H * D_r + 64
+        tau = 6.0
+
+        # Verify _canonicalize_4d_strides returns zero-copy view on packed slice & transposed tensor
+        packed_probe = torch.randn(B, S, packed_dim)
+        q_view = packed_probe[:, :, : H * D_q].view(B, S, H, D_q)
+        assert not q_view.is_contiguous()
+        t_q, n_q, s_q, h_q, sb_q, ss_q, sh_q = _canonicalize_4d_strides(q_view, h_heads=H, has_log=True)
+        assert t_q.data_ptr() == q_view.data_ptr(), "packed q_view must NOT be copied!"
+        assert (n_q, s_q, h_q, ss_q, sh_q) == (B * S * H, S, H, packed_dim, D_q)
+
+        transposed_do = torch.randn(B, H, S, D_q).transpose(1, 2)
+        assert not transposed_do.is_contiguous()
+        t_do, _, _, _, _, ss_do, sh_do = _canonicalize_4d_strides(transposed_do, h_heads=H, has_log=True)
+        assert t_do.data_ptr() == transposed_do.data_ptr(), "transposed grad_out must NOT be copied!"
+        assert (ss_do, sh_do) == (D_q, S * D_q)
+
+        # Test both pos <= log_n_floor (exact identity branch) and pos > log_n_floor (active log scale)
+        pos_below = torch.arange(S, dtype=torch.long).unsqueeze(0).expand(B, -1).contiguous()
+        pos_mixed = torch.cat([
+            torch.linspace(0, 16384, S).long().unsqueeze(0),
+            torch.linspace(0, 4096, S).long().unsqueeze(0),
+        ], dim=0)
+
+        for pos_ids in (pos_below, pos_mixed):
+            for dtype, tol in ((torch.float64, 1e-12), (torch.bfloat16, 1e-2)):
+                acc_dt = torch.float64 if dtype == torch.float64 else torch.float32
+                packed_ref = (torch.randn(B, S, packed_dim, dtype=torch.float64) * 2.0).to(dtype).detach().requires_grad_(True)
+                scale_q = (torch.ones(H, D_q, dtype=torch.float64) + 0.15 * torch.randn(H, D_q)).to(dtype)
+                # Transposed grad_out matching query_states = norm(q_raw).transpose(1, 2)
+                dout_bhsd = torch.randn(B, H, S, D_q, dtype=dtype)
+
+                q_ref = packed_ref[:, :, : H * D_q].view(B, S, H, D_q)
+                y_f = q_ref.to(acc_dt) * scale_q.to(acc_dt)
+                norm = torch.linalg.vector_norm(y_f, dim=-1, keepdim=True)
+                gamma = (tau / (norm + 1e-6)).clamp(max=1.0)
+                lm = 1.0 + 0.1 * torch.log(((pos_ids + 1).to(acc_dt) / 8192.0).clamp(min=1.0))
+                z_ref = (y_f * gamma * lm[..., None, None]).to(dtype).transpose(1, 2)
+                (z_ref.to(acc_dt) * dout_bhsd.to(acc_dt)).sum().backward()
+                g_ref = packed_ref.grad.detach()
+
+                packed_fast = packed_ref.detach().clone().requires_grad_(True)
+                q_fast = packed_fast[:, :, : H * D_q].view(B, S, H, D_q)
+                z_fast = apply_output_reused_l2_clip(q_fast, scale_q, tau, pos_ids, 0.1, 8192.0).transpose(1, 2)
+                (z_fast.to(acc_dt) * dout_bhsd.to(acc_dt)).sum().backward()
+
+                fwd_err = (z_fast.float() - z_ref.float()).abs().max().item() / max(z_ref.float().abs().max().item(), 1e-12)
+                bwd_err = (packed_fast.grad.float() - g_ref.float()).abs().max().item() / max(g_ref.float().abs().max().item(), 1e-12)
+                assert fwd_err < tol, f"strided L2Clip fwd_err={fwd_err}"
+                assert bwd_err < tol, f"strided L2Clip bwd_err={bwd_err}"
+
+                # Strided UnweightedRMSNorm (e.g. k/v transposed backward)
+                u_ref = torch.randn(B, S, H, D_r, dtype=dtype, requires_grad=True)
+                du_bhsd = torch.randn(B, H, S, D_r, dtype=dtype)
+                uf = u_ref.to(acc_dt)
+                zu_ref = (uf * torch.rsqrt(uf.square().mean(dim=-1, keepdim=True) + 1e-6)).to(dtype).transpose(1, 2)
+                (zu_ref.to(acc_dt) * du_bhsd.to(acc_dt)).sum().backward()
+                u_fast = u_ref.detach().clone().requires_grad_(True)
+                zu_fast = apply_output_reused_unweighted_rms_norm(u_fast, 1e-6).transpose(1, 2)
+                (zu_fast.to(acc_dt) * du_bhsd.to(acc_dt)).sum().backward()
+                u_bwd_err = (u_fast.grad.float() - u_ref.grad.float()).abs().max().item() / max(u_ref.grad.float().abs().max().item(), 1e-12)
+                assert u_bwd_err < tol, f"strided UnweightedRMSNorm bwd_err={u_bwd_err}"
+    """)
+
+
+def test_mixed_dtype_rms_norm_exact_parity():
+    """Exact mixed-dtype RMSNorm(x_fp32, w_bf16) -> y_bf16 matches upstream across FP64, FP32, and BF16."""
+    _run_triton_interpret("""
+        import torch
+        from halo.models.families.inkling2_exact_adjoints import apply_mixed_dtype_rms_norm
+
+        torch.manual_seed(202)
+        eps = 1e-6
+
+        # Frozen weight guard fails loud
+        w_train = torch.ones(32, dtype=torch.bfloat16, requires_grad=True)
+        try:
+            apply_mixed_dtype_rms_norm(torch.randn(2, 32), w_train, eps, out_dtype=torch.bfloat16)
+            raise AssertionError("expected ValueError for trainable weight")
+        except ValueError:
+            pass
+
+        for shape in ((3, 2, 5, 32), (2, 7, 128), (2, 3, 2304)):
+            d = shape[-1]
+            # 1) FP64 exactness (< 1e-12)
+            x64 = torch.randn(*shape, dtype=torch.float64, requires_grad=True)
+            w64 = (torch.ones(d, dtype=torch.float64) + 0.1 * torch.randn(d, dtype=torch.float64))
+            dy64 = torch.randn(*shape, dtype=torch.float64)
+            y64_ref = x64 * torch.rsqrt(x64.square().mean(dim=-1, keepdim=True) + eps) * w64
+            (y64_ref * dy64).sum().backward()
+            x64_f = x64.detach().clone().requires_grad_(True)
+            y64_f = apply_mixed_dtype_rms_norm(x64_f, w64, eps, out_dtype=torch.float64)
+            (y64_f * dy64).sum().backward()
+            assert (y64_f - y64_ref).abs().max().item() < 1e-12
+            assert (x64_f.grad - x64.grad).abs().max().item() < 1e-12
+
+            # 2) Mixed FP32 input + BF16 frozen weight -> BF16 output (and BF16 dY -> FP32 dX)
+            x32 = torch.randn(*shape, dtype=torch.float32, requires_grad=True)
+            w16 = (torch.ones(d, dtype=torch.float32) + 0.1 * torch.randn(d)).bfloat16()
+            dy16 = torch.randn(*shape, dtype=torch.bfloat16)
+
+            y_ref = (x32 * torch.rsqrt(x32.square().mean(dim=-1, keepdim=True) + eps) * w16.float()).to(torch.bfloat16)
+            (y_ref.float() * dy16.float()).sum().backward()
+
+            x32_f = x32.detach().clone().requires_grad_(True)
+            y_fast = apply_mixed_dtype_rms_norm(x32_f, w16, eps, out_dtype=torch.bfloat16)
+            assert y_fast.dtype == torch.bfloat16
+            (y_fast.float() * dy16.float()).sum().backward()
+            assert x32_f.grad.dtype == torch.float32
+
+            fwd_err = (y_fast.float() - y_ref.float()).abs().max().item() / max(y_ref.float().abs().max().item(), 1e-12)
+            bwd_err = (x32_f.grad - x32.grad).abs().max().item() / max(x32.grad.abs().max().item(), 1e-12)
+            assert fwd_err < 1e-2, f"mixed rms fwd_err={fwd_err} shape={shape}"
+            assert bwd_err < 1e-4, f"mixed rms bwd_err={bwd_err} shape={shape}"
+    """)
+
+
+def test_frozen_short_conv_fused_residual_add_parity():
+    """Fused residual-add ShortConv matches exact upstream for both post_attn (fp32) and post_mlp (bf16) with 0 saved bytes."""
+    _run_triton_interpret("""
+        import math
+        import torch
+        from halo.models.families.inkling2_exact_adjoints import apply_frozen_short_conv
+
+        torch.manual_seed(203)
+        B, S, H, K = 2, 20, 48, 4
+        seq_idx = torch.tensor([[0] * 8 + [1] * 12, [0] * 20], dtype=torch.int32)
+
+        # 1) FP64 exactness (< 1e-12)
+        x64 = torch.randn(B, S, H, dtype=torch.float64, requires_grad=True)
+        r64 = torch.randn(B, S, H, dtype=torch.float64, requires_grad=True)
+        w64 = (torch.randn(H, 1, K, dtype=torch.float64) * 0.3).detach()
+        dy64 = torch.randn(B, S, H, dtype=torch.float64)
+        conv64_ref = apply_frozen_short_conv(x64, w64, seq_idx=seq_idx)
+        y64_ref = r64 + conv64_ref
+        (y64_ref * dy64).sum().backward()
+
+        x64_f = x64.detach().clone().requires_grad_(True)
+        r64_f = r64.detach().clone().requires_grad_(True)
+        saved_ptrs = []
+        with torch.autograd.graph.saved_tensors_hooks(lambda t: (saved_ptrs.append(t.data_ptr()), t)[1], lambda t: t):
+            y64_f = apply_frozen_short_conv(x64_f, w64, seq_idx=seq_idx, residual=r64_f, out_dtype=torch.float64)
+        assert x64_f.data_ptr() not in saved_ptrs and r64_f.data_ptr() not in saved_ptrs
+        (y64_f * dy64).sum().backward()
+        assert (y64_f - y64_ref).abs().max().item() < 1e-12
+        assert (x64_f.grad - x64.grad).abs().max().item() < 1e-12
+        assert (r64_f.grad - r64.grad).abs().max().item() < 1e-12
+
+        # 2) Post-attn (x=bf16, res=bf16 -> fp32) & Post-mlp (x=bf16, res=fp32 -> bf16)
+        w16 = (torch.randn(H, 1, K, dtype=torch.bfloat16) * 0.3).detach()
+        for res_dt, out_dt in ((torch.bfloat16, torch.float32), (torch.float32, torch.bfloat16)):
+            x_ref = torch.randn(B, S, H, dtype=torch.bfloat16, requires_grad=True)
+            r_ref = torch.randn(B, S, H, dtype=res_dt, requires_grad=True)
+            dy = torch.randn(B, S, H, dtype=out_dt)
+
+            conv_ref = apply_frozen_short_conv(x_ref, w16, seq_idx=seq_idx)
+            y_ref = (r_ref.float() + conv_ref.float()).to(out_dt)
+            (y_ref.float() * dy.float()).sum().backward()
+
+            x_f = x_ref.detach().clone().requires_grad_(True)
+            r_f = r_ref.detach().clone().requires_grad_(True)
+            saved_ptrs = []
+            with torch.autograd.graph.saved_tensors_hooks(lambda t: (saved_ptrs.append(t.data_ptr()), t)[1], lambda t: t):
+                y_f = apply_frozen_short_conv(x_f, w16, seq_idx=seq_idx, residual=r_f, out_dtype=out_dt)
+            assert x_f.data_ptr() not in saved_ptrs and r_f.data_ptr() not in saved_ptrs
+            assert y_f.dtype == out_dt
+            if out_dt == torch.float32:
+                assert torch.equal(y_f, y_ref), f"fwd not bit-exact for res={res_dt} out={out_dt}"
+            else:
+                fwd_err = (y_f.float() - y_ref.float()).abs().max().item() / max(y_ref.float().abs().max().item(), 1e-12)
+                assert fwd_err < 1e-2, f"fwd err={fwd_err} for res={res_dt} out={out_dt}"
+            (y_f.float() * dy.float()).sum().backward()
+            assert r_f.grad.dtype == res_dt
+            if res_dt == torch.float32:
+                assert torch.equal(r_f.grad, r_ref.grad), f"d_residual not bit-exact for res={res_dt} out={out_dt}"
+            else:
+                dres_err = (r_f.grad.float() - r_ref.grad.float()).abs().max().item() / max(r_ref.grad.float().abs().max().item(), 1e-12)
+                assert dres_err < 1e-2, f"d_residual err={dres_err} for res={res_dt} out={out_dt}"
+            dx_err = (x_f.grad.float() - x_ref.grad.float()).abs().max().item() / max(x_ref.grad.float().abs().max().item(), 1e-12)
+            assert dx_err < 1e-2, f"dx_err={dx_err} for res={res_dt} out={out_dt}"
+    """)
+
+
+def test_mixed_dtype_rms_norm_coat_noncontig_does_not_pin_base():
+    """Non-contiguous unbind(-2) slices (e.g. attention_input) must save contiguous copies so COAT never pins 3x base."""
+    _run_triton_interpret("""
+        import torch
+        from halo.models.activation_compression import (
+            ActivationCompressionConfig,
+            activation_compression_context_from_config,
+        )
+        from halo.models.families.inkling2_exact_adjoints import apply_mixed_dtype_rms_norm
+
+        torch.manual_seed(204)
+        B, S, H = 1, 16, 128
+        eps = 1e-6
+        parent = torch.randn(B, S, 3, H, dtype=torch.float32, requires_grad=True)
+        ws = [(torch.ones(H) + 0.1 * torch.randn(H)).bfloat16() for _ in range(3)]
+        dys = [torch.randn(B, S, H, dtype=torch.bfloat16) for _ in range(3)]
+
+        # Reference without COAT
+        parent_ref = parent.detach().clone().requires_grad_(True)
+        q_r, k_r, v_r = parent_ref.unbind(-2)
+        ys_ref = [
+            (t * torch.rsqrt(t.square().mean(dim=-1, keepdim=True) + eps) * w.float()).to(torch.bfloat16)
+            for t, w in zip((q_r, k_r, v_r), ws, strict=True)
+        ]
+        sum((y.float() * dy.float()).sum() for y, dy in zip(ys_ref, dys, strict=True)).backward()
+
+        # Under COAT fp8 (threshold matching [B, S, H] activations, not scalar rstd):
+        # verify every saved [B, S, H] input is contiguous (never 3x _LAYOUT_BASE_VIEW)
+        cfg = ActivationCompressionConfig(
+            mode="fp8",
+            fp8_group_size=128,
+            min_bytes_bf16=B * S * H * 2,
+            min_bytes_fp32=B * S * H * 4,
+            compress_fp32=True,
+            skip_ptrs=frozenset(),
+            allow_cpu=True,
+        )
+        q_f, k_f, v_f = parent.unbind(-2)
+        assert not q_f.is_contiguous()
+        saved_contigs = []
+        with torch.autograd.graph.saved_tensors_hooks(
+            lambda t: (saved_contigs.append((tuple(t.shape), t.is_contiguous())), t)[1],
+            lambda t: t,
+        ):
+            _ = [
+                apply_mixed_dtype_rms_norm(t, w, eps, out_dtype=torch.bfloat16)
+                for t, w in zip((q_f, k_f, v_f), ws, strict=True)
+            ]
+        # All 3 saved [B, S, H] inputs must be contiguous (so COAT uses _LAYOUT_CONTIG with use_count=1)
+        x_saves = [c for sh, c in saved_contigs if sh == (B, S, H)]
+        assert len(x_saves) == 3 and all(x_saves), f"expected 3 contiguous saved inputs, got {saved_contigs}"
+
+        # Also run end-to-end with COAT hooks directly active and check exact parity vs COAT-compressed F.rms_norm
+        parent_coat_ref = parent.detach().clone().requires_grad_(True)
+        with activation_compression_context_from_config(cfg):
+            ys_coat_ref = [
+                torch.nn.functional.rms_norm(t.contiguous(), (H,), w.float(), eps).to(torch.bfloat16)
+                for t, w in zip(parent_coat_ref.unbind(-2), ws, strict=True)
+            ]
+        sum((y.float() * dy.float()).sum() for y, dy in zip(ys_coat_ref, dys, strict=True)).backward()
+
+        parent2 = parent.detach().clone().requires_grad_(True)
+        with activation_compression_context_from_config(cfg):
+            ys2 = [
+                apply_mixed_dtype_rms_norm(t, w, eps, out_dtype=torch.bfloat16)
+                for t, w in zip(parent2.unbind(-2), ws, strict=True)
+            ]
+        sum((y.float() * dy.float()).sum() for y, dy in zip(ys2, dys, strict=True)).backward()
+        bwd_err = (parent2.grad - parent_coat_ref.grad).abs().max().item() / max(
+            parent_coat_ref.grad.abs().max().item(), 1e-12
+        )
+        assert bwd_err < 1e-3, f"COAT fp8 mixed-dtype RMSNorm bwd_err vs F.rms_norm={bwd_err}"
+        cos = torch.nn.functional.cosine_similarity(parent2.grad.reshape(-1), parent_ref.grad.reshape(-1), dim=0).item()
+        assert cos > 0.999, f"COAT fp8 mixed-dtype RMSNorm cos vs fp32 ref={cos}"
+    """)
+
+
+def test_packed_attn_projs_cache_mode_isolated_and_sliding_loop_no_thrash():
+    """_get_packed_attn_projs caches include_kv=True/False independently and SlidingLoop keeps 4-way across Pass 0..2."""
+    _run_triton_interpret("""
+        import torch
+        from peft import LoraConfig, get_peft_model
+
+        from halo.models.families import inkling2 as ink2
+        from tests.common.inkling2 import TINY_INKLING2_LOOP_TEXT, excite_messages
+        from tests.common.tiny_models import TINY_MOE_FAMILIES, tiny_family_model
+
+        ink2.apply_inkling2_patches()
+        torch.manual_seed(205)
+        base = tiny_family_model(TINY_MOE_FAMILIES["inkling2_loop_text"])
+        excite_messages(base)
+        lora_cfg = LoraConfig(
+            r=4,
+            lora_alpha=8,
+            lora_dropout=0.0,
+            target_modules=r".*layers\\.\\d+\\.self_attn\\.(q_proj|k_proj|v_proj|o_proj|relative_position_bias)\\.linear",
+        )
+        model = get_peft_model(base, lora_cfg).float().train()
+        text_m = model.base_model.model.model
+
+        # 1) Alternating include_kv=True and False on the same attention module must NEVER evict each other.
+        attn0 = text_m.layers[0].self_attn
+        p_true_1 = ink2._get_packed_attn_projs(attn0, include_kv=True)
+        p_false_1 = ink2._get_packed_attn_projs(attn0, include_kv=False)
+        p_true_2 = ink2._get_packed_attn_projs(attn0, include_kv=True)
+        p_false_2 = ink2._get_packed_attn_projs(attn0, include_kv=False)
+        assert p_true_1 is not None and p_false_1 is not None
+        assert p_true_1[0] is p_true_2[0], "include_kv=True cache entry was evicted by include_kv=False!"
+        assert p_false_1[0] is p_false_2[0], "include_kv=False cache entry was evicted by include_kv=True!"
+        assert isinstance(attn0._packed_attn_projs_cache, dict)
+        assert set(attn0._packed_attn_projs_cache.keys()) == {True, False}
+
+        # 2) Clear caches and run a full 3-pass forward+backward: every SlidingLoopDecoderLayer must stay separate-KV.
+        for layer in text_m.layers:
+            if hasattr(layer.self_attn, "_packed_attn_projs_cache"):
+                delattr(layer.self_attn, "_packed_attn_projs_cache")
+
+        input_ids = torch.randint(0, TINY_INKLING2_LOOP_TEXT["vocab_size"], (1, 12))
+        out = model(input_ids=input_ids, labels=input_ids.clone(), use_cache=False)
+        out.loss.backward()
+
+        sliding_loop_layers = [
+            layer for layer in text_m.layers if type(layer).__name__ == "Inkling2LoopSlidingLoopDecoderLayer"
+        ]
+        assert sliding_loop_layers, "expected at least one SlidingLoopDecoderLayer"
+        for layer in sliding_loop_layers:
+            assert getattr(layer.self_attn, "_halo_prefer_separate_kv", False) is True
+            cache_map = getattr(layer.self_attn, "_packed_attn_projs_cache", {})
+            assert True not in cache_map, f"SlidingLoop layer must not duplicate 6-way cache: {list(cache_map.keys())}"
+    """)
+
+
 if __name__ == "__main__":
     raise SystemExit(pytest.main([__file__, "-v"]))
