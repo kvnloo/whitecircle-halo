@@ -146,6 +146,12 @@ class _CompactedChunkedLinearCE(torch.autograd.Function):
         )
         grad_weight: torch.Tensor | None = None
         grad_bias: torch.Tensor | None = None
+        # Accumulate multi-chunk weight/bias grads in fp32: repeated bf16 addmm_/add_ rounds the
+        # running total once per chunk and drifts on long rows. A single chunk needs no accumulator.
+        multi_chunk = num_tokens > chunk_rows
+        acc_dtype = (
+            torch.float32 if multi_chunk and compute_dtype in (torch.bfloat16, torch.float16) else compute_dtype
+        )
 
         total_loss = active_hidden.new_zeros((), dtype=torch.float32)
         correct_tokens = active_hidden.new_zeros((), dtype=torch.long) if return_token_accuracy else None
@@ -177,14 +183,15 @@ class _CompactedChunkedLinearCE(torch.autograd.Function):
                 if grad_hidden is not None:
                     torch.mm(d_logits, w_compute, out=grad_hidden[start:end])
                 if need_weight_grad:
+                    chunk_dw = torch.mm(d_logits.t(), c_hidden)
                     if grad_weight is None:
-                        grad_weight = torch.mm(d_logits.t(), c_hidden)
+                        grad_weight = chunk_dw if chunk_dw.dtype == acc_dtype else chunk_dw.to(acc_dtype)
                     else:
-                        grad_weight.addmm_(d_logits.t(), c_hidden)
+                        grad_weight.add_(chunk_dw)
                 if need_bias_grad:
                     chunk_db = d_logits.sum(dim=0)
                     if grad_bias is None:
-                        grad_bias = chunk_db
+                        grad_bias = chunk_db if chunk_db.dtype == acc_dtype else chunk_db.to(acc_dtype)
                     else:
                         grad_bias.add_(chunk_db)
                 del logits_leaf, d_logits

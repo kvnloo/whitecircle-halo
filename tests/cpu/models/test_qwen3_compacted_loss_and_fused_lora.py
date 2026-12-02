@@ -176,6 +176,42 @@ def test_compacted_loss_matches_for_causal_lm_loss(ignore_frac, chunk_rows, dtyp
         torch.testing.assert_close(head_opt.weight.grad, head_ref.weight.grad, **tol)
 
 
+def test_compacted_loss_multichunk_bf16_weight_bias_grads_match_single_shot():
+    """Multi-chunk bf16 rows must accumulate dW/dbias in fp32 so they stay close to a single-shot
+    full-size linear backward instead of drifting from per-chunk bf16 rounding.
+
+    Measured at this shape (chunk_rows=5): bf16-accumulating dW err ~5.3e-5 / dbias err ~4.8e-4;
+    fp32-accumulating dW err ~1.5e-5 / dbias err ~7.6e-6. Thresholds sit between the two."""
+    batch, seq, hidden_dim, vocab = 4, 1024, 256, 2048
+    chunk_rows = 5  # hundreds of chunks over the row count
+
+    def run(chunk_rows_arg: int):
+        torch.manual_seed(11)
+        head = nn.Linear(hidden_dim, vocab, bias=True).to(torch.bfloat16)
+        torch.manual_seed(12)
+        hidden = torch.randn(batch, seq, hidden_dim, dtype=torch.bfloat16).requires_grad_(True)
+        labels = _masked_labels(batch, seq, vocab, 0.0)
+        model_stub = types.SimpleNamespace(lm_head=head)
+        loss, _ = compacted_fused_causal_lm_loss(
+            model_stub,
+            IDENTITY_HEAD_TRANSFORM,
+            hidden,
+            labels,
+            None,
+            {"return_token_accuracy": False},
+            chunk_rows=chunk_rows_arg,
+        )
+        loss.backward()
+        return head.weight.grad.float(), head.bias.grad.float()
+
+    # Single-shot reference: one chunk covering every active token (no accumulation rounding).
+    dw_single, db_single = run(10_000_000)
+    dw_multi, db_multi = run(chunk_rows)
+
+    assert (dw_multi - dw_single).abs().max().item() < 3e-5
+    assert (db_multi - db_single).abs().max().item() < 5e-5
+
+
 @pytest.mark.parametrize("use_bias", [False, True])
 @pytest.mark.parametrize("use_token_scaling", [False, True])
 @pytest.mark.parametrize("num_items_in_batch", [None, 40, torch.tensor(40)])
