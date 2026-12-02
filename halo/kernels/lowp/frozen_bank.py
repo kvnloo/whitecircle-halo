@@ -21,6 +21,11 @@ from halo.kernels.lowp.dequant_triton import FUSED_DEQUANT_BLOCK, dequantize_ban
 from halo.kernels.lowp.quantization import FORMAT_BLOCK_SIZE, BlockScaledTensor, dequantize
 from halo.kernels.lowp.spec import QuantFormat
 from halo.kernels.moe_permute import gather_reduce_rows
+from halo.kernels.sm120_ht_vjp_moe import (
+    ht_vjp_select_and_pack,
+    resolve_ht_vjp_config,
+    sm120_ht_vjp_bwd_glu_gate_up,
+)
 from halo.kernels.sm120_nvfp4_grouped_mm import (
     register_frozen_banks_order,
     sm120_frozen_grouped_mm_bwd,
@@ -427,75 +432,111 @@ class _FrozenBankSonicMoEFFN(Function):
 
         down_bank = ctx.down_bank
         gate_up_bank = ctx.gate_up_bank
+        ht_cfg = (
+            resolve_ht_vjp_config(inv_map.shape[0], inv_map.shape[1])
+            if sorted_token_idx.shape[0] == inv_map.shape[0] * inv_map.shape[1]
+            else None
+        )
+        if ht_cfg is not None:
+            k_bwd, k_head = ht_cfg
+            bwd_token_idx, bwd_offs, bwd_weights, bwd_inv_map, bwd_fwd_row_idx = ht_vjp_select_and_pack(
+                inv_map, sorted_weights, sorted_token_idx, offs, k_bwd=k_bwd, k_head=k_head
+            )
+        else:
+            bwd_token_idx = sorted_token_idx
+            bwd_offs = offs
+            bwd_weights = sorted_weights
+            bwd_inv_map = inv_map
+            bwd_fwd_row_idx = None
+
         d_mid_unscaled = sm120_sonicmoe_bwd_down_gather(
-            grad_out, down_bank.data, offs, sorted_token_idx, down_bank.quant_format, bank=down_bank
+            grad_out, down_bank.data, bwd_offs, bwd_token_idx, down_bank.quant_format, bank=down_bank
         )
         if d_mid_unscaled is not None:
             d_mid = d_mid_unscaled
-            row_weights: torch.Tensor | None = sorted_weights
+            row_weights: torch.Tensor | None = bwd_weights
         else:
-            d_expert = grad_out.index_select(0, sorted_token_idx) * sorted_weights.unsqueeze(-1).to(grad_out.dtype)
+            d_expert = grad_out.index_select(0, bwd_token_idx) * bwd_weights.unsqueeze(-1).to(grad_out.dtype)
             if supports_sm120_frozen_grouped_mm(
-                d_expert, offs, down_bank.quant_format, down_bank.out_features, down_bank.in_features
+                d_expert, bwd_offs, down_bank.quant_format, down_bank.out_features, down_bank.in_features
             ):
                 d_mid = sm120_frozen_grouped_mm_bwd(
                     d_expert,
                     down_bank.data,
                     down_bank.scales,
                     down_bank.global_scale,
-                    offs,
+                    bwd_offs,
                     down_bank.quant_format,
                     bank=down_bank,
                 )
             else:
                 weight = down_bank.dequantize_linear().to(d_expert.dtype).transpose(1, 2)
-                d_mid, _ = grouped_mm_grads(None, weight, d_expert, offs, needs_a=True, needs_b=False)
+                d_mid, _ = grouped_mm_grads(None, weight, d_expert, bwd_offs, needs_a=True, needs_b=False)
             row_weights = None
 
         gu_src = gu_f8 if ctx.saved_fp8 else gate_up
         assert gu_src is not None
-        d_tokens_sorted = sm120_sonicmoe_bwd_glu_gate_up(
-            gu_src,
-            gu_sc,
-            d_mid,
-            row_weights,
-            gate_up_bank.data,
-            offs,
-            ctx.gate_cap,
-            ctx.up_cap,
-            gate_up_bank.quant_format,
-            bank=gate_up_bank,
-            saved_fp8_gu=ctx.saved_fp8,
-        )
+        if bwd_fwd_row_idx is not None:
+            d_tokens_sorted = sm120_ht_vjp_bwd_glu_gate_up(
+                gu_src,
+                gu_sc,
+                bwd_fwd_row_idx,
+                d_mid,
+                row_weights,
+                gate_up_bank.data,
+                bwd_offs,
+                ctx.gate_cap,
+                ctx.up_cap,
+                gate_up_bank.quant_format,
+                bank=gate_up_bank,
+                saved_fp8_gu=ctx.saved_fp8,
+            )
+        else:
+            d_tokens_sorted = sm120_sonicmoe_bwd_glu_gate_up(
+                gu_src,
+                gu_sc,
+                d_mid,
+                row_weights,
+                gate_up_bank.data,
+                bwd_offs,
+                ctx.gate_cap,
+                ctx.up_cap,
+                gate_up_bank.quant_format,
+                bank=gate_up_bank,
+                saved_fp8_gu=ctx.saved_fp8,
+            )
         if d_tokens_sorted is None:
             if ctx.saved_fp8:
                 assert gu_f8 is not None and gu_sc is not None
+                gu_f8_bwd = gu_f8.index_select(0, bwd_fwd_row_idx) if bwd_fwd_row_idx is not None else gu_f8
+                gu_sc_bwd = gu_sc.index_select(0, bwd_fwd_row_idx) if bwd_fwd_row_idx is not None else gu_sc
                 d_gate_up = softcapped_glu_bwd_fp8(
-                    gu_f8, gu_sc, d_mid, ctx.gate_cap, ctx.up_cap, row_weights=row_weights
+                    gu_f8_bwd, gu_sc_bwd, d_mid, ctx.gate_cap, ctx.up_cap, row_weights=row_weights
                 )
             else:
                 assert gate_up is not None
+                gu_bwd = gate_up.index_select(0, bwd_fwd_row_idx) if bwd_fwd_row_idx is not None else gate_up
                 d_gate_up = softcapped_glu_bwd_packed(
-                    gate_up, d_mid, ctx.gate_cap, ctx.up_cap, row_weights=row_weights
+                    gu_bwd, d_mid, ctx.gate_cap, ctx.up_cap, row_weights=row_weights
                 )
 
             if supports_sm120_frozen_grouped_mm(
-                d_gate_up, offs, gate_up_bank.quant_format, gate_up_bank.out_features, gate_up_bank.in_features
+                d_gate_up, bwd_offs, gate_up_bank.quant_format, gate_up_bank.out_features, gate_up_bank.in_features
             ):
                 d_tokens_sorted = sm120_frozen_grouped_mm_bwd(
                     d_gate_up,
                     gate_up_bank.data,
                     gate_up_bank.scales,
                     gate_up_bank.global_scale,
-                    offs,
+                    bwd_offs,
                     gate_up_bank.quant_format,
                     bank=gate_up_bank,
                 )
             else:
                 weight = gate_up_bank.dequantize_linear().to(d_gate_up.dtype).transpose(1, 2)
-                d_tokens_sorted, _ = grouped_mm_grads(None, weight, d_gate_up, offs, needs_a=True, needs_b=False)
+                d_tokens_sorted, _ = grouped_mm_grads(None, weight, d_gate_up, bwd_offs, needs_a=True, needs_b=False)
 
-        grad_tokens = gather_reduce_rows(d_tokens_sorted, inv_map)
+        grad_tokens = gather_reduce_rows(d_tokens_sorted, bwd_inv_map)
         return grad_tokens, grad_weights, None, None, None, None, None, None, None
 
 

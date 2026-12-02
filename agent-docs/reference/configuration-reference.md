@@ -197,6 +197,10 @@ Read from the environment (not the YAML); set in the launch command / `.env`. To
 | `HALO_INKLING2_TRITON_ATTN` | on | `0` disables the fused Triton relative-bias attention kernel on Inkling2 and falls back to FlexAttention. |
 | `HALO_LM_HEAD_LOWP_MIN_TOKENS` | `1024` | Minimum active token count at which frozen SM120 MXFP8/NVFP4 `lm_head` projection helpers activate (`halo/kernels/sm120_nvfp4_dense.py`). |
 | `HALO_LM_HEAD_LOWP_MODE` | `mxfp8` | Selects frozen `lm_head` low-precision mode (`mxfp8`, `nvfp4_fwd_mxfp8_bwd`, `nvfp4`, `mxfp8_fwd_nvfp4_bwd`, or `off`) in `halo/kernels/sm120_nvfp4_dense.py`. |
+| `HALO_MOE_HT_VJP_K_BWD` | `auto` | Compacted per-token fan-out `K_bwd` for unbiased WOR/PPS Horvitz-Thompson frozen-MoE backward (`auto` stays exact for `N < 2048`, selects `5` for `2048 <= N < 10240`, and `4` for `N >= 10240`; `0`/`off` disables; explicit `4`/`5`/`6` pins all shapes, `halo/kernels/sm120_ht_vjp_moe.py`). |
+| `HALO_MOE_HT_VJP_K_HEAD` | `-1` (`auto`) | Deterministic top-weight head count/floor `h` for HT-VJP backward (`-1` auto-selects per `HALO_MOE_HT_VJP_SAMPLER`: `0` water-filling for `pps`, `max(0, K_bwd - 2)` for `uniform`). |
+| `HALO_MOE_HT_VJP_MIN_TOKENS` | `0` | Minimum token count `N` required to activate HT-VJP frozen-MoE backward (`0` enables all shapes when `HALO_MOE_HT_VJP_K_BWD` is active; e.g. `4096` keeps `1k`/`2k` exact). |
+| `HALO_MOE_HT_VJP_SAMPLER` | `pps` | Unbiased HT-VJP sampling design: `pps` (Cauchy-Schwarz water-filling Hartley-Rao systematic PPS, default), `pps_h2` (water-filling with `h >= 2`), `pps_h3` (`h >= 3`, `t=1` CDF PPS at `K_bwd=4`), or `uniform` (uniform WOR tail). |
 | `HALO_MXFP8_W8A8` | on | `0` disables native SM120 MXFP8 W8A8 grouped GEMMs on MXFP8 frozen expert banks (`halo/kernels/sm120_nvfp4_grouped_mm.py`). |
 | `HALO_MXFP8_W8A8_FWD` | `gate_up` | Selects which MXFP8 expert projections run native W8A8 forward: `gate_up` (default), `full`, or `off`. |
 | `HALO_NVFP4_BWD_MODE` | `philox_sr` | Backward activation quantization mode for SM120 NVFP4 W4A4 grouped GEMMs: `philox_sr` (exact E4M3-ceil stochastic rounding) or `ms_eden`. |

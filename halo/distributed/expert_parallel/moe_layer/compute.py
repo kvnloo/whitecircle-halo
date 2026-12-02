@@ -23,6 +23,7 @@ from halo.kernels.lowp.frozen_bank import (
 from halo.kernels.lowp.spec import LowpSpec
 from halo.kernels.moe_permute import MoEGatherPermute, MoEWeightedUnpermute, build_inv_map, warm_permute_kernels
 from halo.kernels.moe_route_sort import RECEIVE_COUNTS_DISAGREE, sort_routing_by_expert, warm_route_sort_kernels
+from halo.kernels.sm120_ht_vjp_moe import resolve_ht_vjp_config
 from halo.kernels.sm120_nvfp4_grouped_mm import (
     supports_sm120_frozen_grouped_mm,
     supports_sm120_sonicmoe_ffn,
@@ -399,8 +400,13 @@ class EPExpertComputeMixin:
             gate_up_bank = self.build_frozen_bank("gate_up_proj")
             down_bank = self.build_frozen_bank("down_proj")
             tokens_cast = tokens.to(output_dtype)
+            use_ht_vjp = counts is None and resolve_ht_vjp_config(tokens_cast.shape[0], experts.shape[1]) is not None
             if self._can_fuse_sonicmoe_ffn(
-                tokens_cast, offs, gate_up_bank, down_bank, total_m=sorted_token_idx.shape[0]
+                tokens_cast,
+                offs,
+                gate_up_bank,
+                down_bank,
+                total_m=None if use_ht_vjp else sorted_token_idx.shape[0],
             ) and isinstance(self._fused_glu_mul, GluCombine):
                 with torch.amp.autocast("cuda", dtype=output_dtype):
                     return frozen_bank_sonicmoe_ffn(
