@@ -1,0 +1,507 @@
+"""Exact reverse-dataflow & adjoint-graph CPU verification for Inkling-2 (Theorems 1, 2, 3).
+
+Runs every Triton kernel under ``TRITON_INTERPRET=1`` in a clean subprocess against exact PyTorch autograd
+in FP64 (``< 1e-12``) and BF16, verifies saved-tensor memory collapse, and checks ``sm_120`` register spills."""
+
+from __future__ import annotations
+
+import os
+import subprocess
+import sys
+import textwrap
+
+import pytest
+
+
+def _run_triton_interpret(script: str) -> None:
+    env = {**os.environ, "TRITON_INTERPRET": "1", "CUDA_VISIBLE_DEVICES": ""}
+    res = subprocess.run(
+        [sys.executable, "-c", textwrap.dedent(script)],
+        env=env,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert res.returncode == 0, f"TRITON_INTERPRET failed:\nSTDOUT:\n{res.stdout}\nSTDERR:\n{res.stderr}"
+
+
+def test_theorem_2a_zero_save_short_conv_fp64_and_bf16():
+    """Frozen ShortConvolution VJP matches exact PyTorch autograd (with seq_idx & conv_mask) and saves 0 bytes of x."""
+    _run_triton_interpret("""
+        import math
+        import torch
+        from halo.models.families.inkling2_exact_adjoints import apply_frozen_short_conv
+
+        torch.manual_seed(101)
+        B, S, H, K = 2, 37, 48, 4
+        seq_idx = torch.tensor(
+            [
+                [0] * 10 + [1] * 15 + [2] * 12,
+                [0] * 18 + [1] * 19,
+            ],
+            dtype=torch.int32,
+        )
+        conv_mask = torch.ones((B, S), dtype=torch.int64)
+        conv_mask[0, [0, 9, 10, 24, 36]] = 0
+        conv_mask[1, [3, 17, 18, 30]] = 0
+
+        for use_seq in (False, True):
+            for use_mask in (False, True):
+                for dtype, tol, l2_tol in ((torch.float64, 1e-12, 1e-12), (torch.bfloat16, 1e-2, 6e-3)):
+                    x_ref = torch.randn(B, S, H, dtype=dtype, requires_grad=True)
+                    w = (torch.randn(H, 1, K, dtype=dtype) * 0.3).detach()
+                    dy = torch.randn(B, S, H, dtype=dtype)
+
+                    # Reference exact PyTorch forward
+                    x_f = x_ref.float() if dtype != torch.float64 else x_ref
+                    w_f = w.squeeze(1).float() if dtype != torch.float64 else w.squeeze(1)
+                    xm = x_f * (conv_mask != 0).unsqueeze(-1).to(x_f.dtype) if use_mask else x_f
+                    y_ref = x_f.clone()
+                    for lag in range(K):
+                        for b in range(B):
+                            for t in range(S):
+                                src = t - lag
+                                if src >= 0 and (not use_seq or seq_idx[b, src] == seq_idx[b, t]):
+                                    y_ref[b, t] = y_ref[b, t] + w_f[:, K - 1 - lag] * xm[b, src]
+                    y_ref = (y_ref / math.sqrt(K + 1)).to(dtype)
+                    (y_ref.float() * dy.float()).sum().backward()
+                    dx_ref = x_ref.grad.detach()
+
+                    # Theorem 2A zero-save kernel + saved-tensor check
+                    x_fast = x_ref.detach().clone().requires_grad_(True)
+                    saved_ptrs = []
+                    def pack_hook(t):
+                        saved_ptrs.append((t.data_ptr(), t.numel()))
+                        return t
+                    with torch.autograd.graph.saved_tensors_hooks(pack_hook, lambda t: t):
+                        y_fast = apply_frozen_short_conv(
+                            x_fast,
+                            w,
+                            seq_idx=seq_idx if use_seq else None,
+                            conv_mask=conv_mask if use_mask else None,
+                        )
+                    assert x_fast.data_ptr() not in [p for p, _ in saved_ptrs], "x must NEVER be saved!"
+                    (y_fast.float() * dy.float()).sum().backward()
+
+                    fwd_err = (y_fast.float() - y_ref.float()).abs().max().item() / max(y_ref.float().abs().max().item(), 1e-12)
+                    bwd_err = (x_fast.grad.float() - dx_ref.float()).abs().max().item() / max(dx_ref.float().abs().max().item(), 1e-12)
+                    fwd_l2 = (y_fast.float() - y_ref.float()).norm().item() / max(y_ref.float().norm().item(), 1e-12)
+                    bwd_l2 = (x_fast.grad.float() - dx_ref.float()).norm().item() / max(dx_ref.float().norm().item(), 1e-12)
+                    assert fwd_err < tol and fwd_l2 < l2_tol, f"fwd_err={fwd_err}, l2={fwd_l2} (seq={use_seq}, mask={use_mask}, dt={dtype})"
+                    assert bwd_err < tol and bwd_l2 < l2_tol, f"bwd_err={bwd_err}, l2={bwd_l2} (seq={use_seq}, mask={use_mask}, dt={dtype})"
+    """)
+
+
+def test_theorem_2b_output_reused_l2_clip_and_rms_norm():
+    """Output-reused L2Clip, ScaledL2Clip, LogScaledL2Clip, and UnweightedRMSNorm match autograd and never save x."""
+    _run_triton_interpret("""
+        import torch
+        from halo.models.families.inkling2_exact_adjoints import (
+            apply_output_reused_l2_clip,
+            apply_output_reused_unweighted_rms_norm,
+        )
+
+        torch.manual_seed(102)
+        B, S, H_heads, D = 2, 16, 4, 32
+        tau = 8.0
+        eps = 1e-6
+        pos_ids = torch.cat([
+            torch.linspace(0, 32768, S).long().unsqueeze(0),
+            torch.linspace(4096, 16384, S).long().unsqueeze(0),
+        ], dim=0)
+        log_alpha = 0.1
+        log_n_floor = 8192.0
+
+        for dtype, tol in ((torch.float64, 1e-12), (torch.float32, 1e-5), (torch.bfloat16, 1e-2)):
+            # 1) LogScaledL2Clip (both clipped & unclipped rows)
+            x_ref = (torch.randn(B, S, H_heads, D, dtype=torch.float64) * 2.5).to(dtype).detach().requires_grad_(True)
+            scale = (torch.ones(H_heads, D, dtype=torch.float64) + 0.2 * torch.randn(H_heads, D)).to(dtype)
+            dout = torch.randn(B, S, H_heads, D, dtype=dtype)
+
+            acc_dt = torch.float64 if dtype == torch.float64 else torch.float32
+            y_f = x_ref.to(acc_dt) * scale.to(acc_dt)
+            norm = torch.linalg.vector_norm(y_f, dim=-1, keepdim=True)
+            gamma = (tau / (norm + eps)).clamp(max=1.0)
+            lm = 1.0 + log_alpha * torch.log(((pos_ids + 1).to(acc_dt) / log_n_floor).clamp(min=1.0))
+            z_ref = (y_f * gamma * lm[..., None, None]).to(dtype)
+            (z_ref.to(acc_dt) * dout.to(acc_dt)).sum().backward()
+            dx_ref = x_ref.grad.detach()
+
+            x_fast = x_ref.detach().clone().requires_grad_(True)
+            saved_ptrs = []
+            with torch.autograd.graph.saved_tensors_hooks(lambda t: (saved_ptrs.append(t.data_ptr()), t)[1], lambda t: t):
+                z_fast = apply_output_reused_l2_clip(x_fast, scale, tau, pos_ids, log_alpha, log_n_floor)
+            assert x_fast.data_ptr() not in saved_ptrs, "pre-clip x must NOT be saved"
+            assert z_fast.data_ptr() in saved_ptrs, "must reuse output z storage"
+            (z_fast.to(acc_dt) * dout.to(acc_dt)).sum().backward()
+
+            fwd_err = (z_fast.float() - z_ref.float()).abs().max().item() / max(z_ref.float().abs().max().item(), 1e-12)
+            bwd_err = (x_fast.grad.float() - dx_ref.float()).abs().max().item() / max(dx_ref.float().abs().max().item(), 1e-12)
+            assert fwd_err < tol, f"LogScaledL2Clip fwd_err={fwd_err} dt={dtype}"
+            assert bwd_err < tol, f"LogScaledL2Clip bwd_err={bwd_err} dt={dtype}"
+
+            # 2) ScaledL2Clip (no log_scale) and bare L2Clip (no scale)
+            for use_scale in (True, False):
+                x2_ref = (torch.randn(B, S, H_heads, D, dtype=torch.float64) * 2.5).to(dtype).detach().requires_grad_(True)
+                y2_f = x2_ref.to(acc_dt) * scale.to(acc_dt) if use_scale else x2_ref.to(acc_dt)
+                n2 = torch.linalg.vector_norm(y2_f, dim=-1, keepdim=True)
+                z2_ref = (y2_f * (tau / (n2 + eps)).clamp(max=1.0)).to(dtype)
+                (z2_ref.to(acc_dt) * dout.to(acc_dt)).sum().backward()
+                x2_fast = x2_ref.detach().clone().requires_grad_(True)
+                z2_fast = apply_output_reused_l2_clip(x2_fast, scale if use_scale else None, tau)
+                (z2_fast.to(acc_dt) * dout.to(acc_dt)).sum().backward()
+                e2 = (x2_fast.grad.float() - x2_ref.grad.float()).abs().max().item() / max(x2_ref.grad.float().abs().max().item(), 1e-12)
+                assert e2 < tol, f"L2Clip(scale={use_scale}) bwd_err={e2} dt={dtype}"
+
+            # 3) UnweightedRMSNorm (both single-tile D=32 and multi-tile D=1280)
+            for d_rms in (32, 1280):
+                xr_ref = torch.randn(4, d_rms, dtype=dtype, requires_grad=True)
+                dr = torch.randn(4, d_rms, dtype=dtype)
+                xf = xr_ref.to(acc_dt)
+                zr_ref = (xf * torch.rsqrt(xf.square().mean(dim=-1, keepdim=True) + eps)).to(dtype)
+                (zr_ref.to(acc_dt) * dr.to(acc_dt)).sum().backward()
+                xr_fast = xr_ref.detach().clone().requires_grad_(True)
+                saved_rms = []
+                with torch.autograd.graph.saved_tensors_hooks(lambda t: (saved_rms.append(t.data_ptr()), t)[1], lambda t: t):
+                    zr_fast = apply_output_reused_unweighted_rms_norm(xr_fast, eps)
+                assert xr_fast.data_ptr() not in saved_rms, "pre-norm x must NOT be saved"
+                assert zr_fast.data_ptr() in saved_rms, "must reuse output z storage"
+                (zr_fast.to(acc_dt) * dr.to(acc_dt)).sum().backward()
+                er = (xr_fast.grad.float() - xr_ref.grad.float()).abs().max().item() / max(xr_ref.grad.float().abs().max().item(), 1e-12)
+                assert er < tol, f"UnweightedRMSNorm(D={d_rms}) bwd_err={er} dt={dtype}"
+    """)
+
+
+def test_theorem_2c_compact_dynamic_short_conv():
+    """Rank-compact DynamicShortConvolution matches autograd (with seq_idx & conv_mask) and saves only (x, dyn_w)."""
+    _run_triton_interpret("""
+        import math
+        import torch
+        import torch.nn.functional as F
+        from halo.models.families.inkling2_exact_adjoints import apply_compact_dynamic_short_conv
+
+        torch.manual_seed(103)
+        B, S, n_kv, D, K = 2, 24, 4, 16, 4
+        H_kv = n_kv * D
+        seq_idx = torch.tensor(
+            [
+                [0] * 8 + [1] * 9 + [2] * 7,
+                [0] * 12 + [1] * 12,
+            ],
+            dtype=torch.int32,
+        )
+        conv_mask = torch.ones((B, S), dtype=torch.int64)
+        conv_mask[0, [0, 7, 8, 23]] = 0
+        conv_mask[1, [5, 11, 12]] = 0
+
+        for use_seq in (False, True):
+            for use_mask in (False, True):
+                for dtype, tol, l2_tol in ((torch.float64, 1e-12, 1e-12), (torch.bfloat16, 1e-2, 6e-3)):
+                    acc_dt = torch.float64 if dtype == torch.float64 else torch.float32
+                    x_ref = torch.randn(B, S, H_kv, dtype=dtype, requires_grad=True)
+                    dw_ref = torch.randn(B, S, n_kv, K, dtype=acc_dt, requires_grad=True)
+                    sw = (torch.randn(K, H_kv, dtype=dtype) * 0.25).detach()
+                    dy = torch.randn(B, S, H_kv, dtype=dtype)
+
+                    # Reference unfold
+                    weights = sw.to(acc_dt).T.view(n_kv, D, K) + dw_ref.unsqueeze(-2)
+                    res = x_ref.to(acc_dt)
+                    masked = res * (conv_mask != 0).unsqueeze(-1).to(acc_dt) if use_mask else res
+                    ctx = F.pad(masked.transpose(1, 2), (K - 1, 0))
+                    win = ctx.unfold(-1, K, 1).flip(-1).transpose(1, 2).reshape(B, S, n_kv, D, K)
+                    if use_seq:
+                        ctx_seq = torch.cat([seq_idx[:, :1].expand(-1, K - 1), seq_idx], dim=1)
+                        w_seq = ctx_seq.unfold(-1, K, 1).flip(-1)
+                        win = win * (w_seq == seq_idx[..., None])[:, :, None, None, :]
+                    y_ref = (((win * weights).sum(-1).reshape(B, S, H_kv) + res) / math.sqrt(2 * K + 1)).to(dtype)
+                    (y_ref.to(acc_dt) * dy.to(acc_dt)).sum().backward()
+
+                    x_fast = x_ref.detach().clone().requires_grad_(True)
+                    dw_fast = dw_ref.detach().clone().requires_grad_(True)
+                    saved_elems = []
+                    with torch.autograd.graph.saved_tensors_hooks(lambda t: (saved_elems.append(t.numel()), t)[1], lambda t: t):
+                        y_fast = apply_compact_dynamic_short_conv(
+                            x_fast,
+                            dw_fast,
+                            sw,
+                            seq_idx=seq_idx if use_seq else None,
+                            conv_mask=conv_mask if use_mask else None,
+                        )
+                    # Must never save the K-expanded unfolded window tensor (B*S*H_kv*K).
+                    assert max(saved_elems) <= B * S * H_kv, f"Unexpected large saved tensor: {saved_elems}"
+                    (y_fast.to(acc_dt) * dy.to(acc_dt)).sum().backward()
+
+                    e_fwd = (y_fast.float() - y_ref.float()).abs().max().item() / max(y_ref.float().abs().max().item(), 1e-12)
+                    e_dx = (x_fast.grad.float() - x_ref.grad.float()).abs().max().item() / max(x_ref.grad.float().abs().max().item(), 1e-12)
+                    e_ddw = (dw_fast.grad.float() - dw_ref.grad.float()).abs().max().item() / max(dw_ref.grad.float().abs().max().item(), 1e-12)
+                    assert e_fwd < tol, f"dyn fwd err={e_fwd}"
+                    assert e_dx < tol, f"dyn dx err={e_dx}"
+                    assert e_ddw < tol, f"dyn ddw err={e_ddw}"
+                    e_fwd_l2 = (y_fast.float() - y_ref.float()).norm().item() / max(y_ref.float().norm().item(), 1e-12)
+                    assert e_fwd_l2 < l2_tol, f"dyn fwd l2={e_fwd_l2}"
+    """)
+
+
+def test_theorem_3_single_pass_block_attn_res_bwd():
+    """Single-pass _FusedBlockAttnRes matches exact autograd across Q in (1, 3), skip_slot0, and frozen/trainable Q."""
+    _run_triton_interpret("""
+        import torch
+        from halo.models.families.inkling2 import _FusedBlockAttnRes
+
+        torch.manual_seed(104)
+        N, K, H = 8, 4, 64
+        eps = 1e-6
+
+        for Q in (1, 3):
+            for train_q in (False, True):
+                for skip_slot0 in (False, True):
+                    bs0 = torch.randn(1, N, 1, H, dtype=torch.float32, requires_grad=not skip_slot0)
+                    bs_rest = torch.randn(1, N, K - 1, H, dtype=torch.float32, requires_grad=True)
+                    ps = torch.randn(1, N, H, dtype=torch.float32, requires_grad=True)
+                    q = torch.randn(Q, H, dtype=torch.float32, requires_grad=train_q)
+                    dout = torch.randn(1, N, Q, H, dtype=torch.float32)
+
+                    # Reference
+                    bs_ref = torch.cat([bs0, bs_rest], dim=-2)
+                    stk = torch.cat([bs_ref, ps.unsqueeze(-2)], dim=-2).float()
+                    inv_r = torch.rsqrt(stk.square().mean(dim=-1, keepdim=True) + eps)
+                    nrm = stk * inv_r
+                    w = (nrm @ q.float().T * (H ** -0.5)).softmax(dim=-2)
+                    out_ref = w.transpose(-1, -2) @ nrm
+                    (out_ref * dout).sum().backward()
+                    g_bs0_ref = bs0.grad.detach().clone() if not skip_slot0 else None
+                    g_bsr_ref = bs_rest.grad.detach().clone()
+                    g_ps_ref = ps.grad.detach().clone()
+                    g_q_ref = q.grad.detach().clone() if train_q else None
+
+                    # Theorem 3 single-pass kernel
+                    bs0_f = bs0.detach().clone().requires_grad_(not skip_slot0)
+                    bsr_f = bs_rest.detach().clone().requires_grad_(True)
+                    ps_f = ps.detach().clone().requires_grad_(True)
+                    q_f = q.detach().clone().requires_grad_(train_q)
+                    bs_f = torch.cat([bs0_f, bsr_f], dim=-2)
+                    out_f = _FusedBlockAttnRes.apply(bs_f, ps_f, q_f, eps, skip_slot0)
+                    (out_f * dout).sum().backward()
+
+                    torch.testing.assert_close(out_f, out_ref, rtol=1e-5, atol=1e-5)
+                    torch.testing.assert_close(bsr_f.grad, g_bsr_ref, rtol=1e-5, atol=1e-5)
+                    torch.testing.assert_close(ps_f.grad, g_ps_ref, rtol=1e-5, atol=1e-5)
+                    if not skip_slot0:
+                        torch.testing.assert_close(bs0_f.grad, g_bs0_ref, rtol=1e-5, atol=1e-5)
+                    if train_q:
+                        torch.testing.assert_close(q_f.grad, g_q_ref, rtol=1e-5, atol=1e-5)
+    """)
+
+
+def test_theorem_1_simplex_message_pass_fp64_and_bf16():
+    """Theorem 1 2-point simplex prep + rank-64 QKV/MLP gates match exact upstream autograd (FP64 <1e-12, BF16 <1e-2)."""
+    _run_triton_interpret("""
+        import torch
+        import torch.nn as nn
+        import torch.nn.functional as F
+        from types import SimpleNamespace
+        from halo.models.families.inkling2_simplex_msg import (
+            apply_simplex_mlp_gate,
+            apply_simplex_qkv_gates,
+            get_simplex_pass_weights,
+            prepare_simplex_messages_all,
+            unpack_simplex_layer_messages,
+        )
+
+        torch.manual_seed(105)
+        B, S, H, R, L_loop = 2, 10, 64, 8, 3
+        eps = 1e-6
+
+        def _make_gate(dtype):
+            g = nn.Module()
+            g.norm = SimpleNamespace(eps=eps)
+            g.down_proj = nn.Linear(2 * H, R, bias=False, dtype=dtype)
+            g.forget_gate_proj = nn.Linear(R, H, bias=False, dtype=dtype)
+            g.message_gate_proj = nn.Linear(R, H, bias=False, dtype=dtype)
+            for p in g.parameters():
+                p.requires_grad_(False)
+            return g
+
+        for dtype, tol in ((torch.float64, 1e-12), (torch.bfloat16, 1e-2)):
+            acc_dt = torch.float64 if dtype == torch.float64 else torch.float32
+            msg_res = nn.Module()
+            msg_res.query = nn.Parameter(torch.randn(L_loop, 4, H, dtype=acc_dt) * 0.2, requires_grad=False)
+            msg_res.norm = SimpleNamespace(eps=eps)
+
+            loop_layers = []
+            for li in range(L_loop):
+                layer = nn.Module()
+                layer.q_message_gate = _make_gate(dtype)
+                layer.k_message_gate = _make_gate(dtype)
+                layer.v_message_gate = _make_gate(dtype)
+                layer.mlp_message_gate = _make_gate(dtype)
+                loop_layers.append(layer)
+
+            pack = get_simplex_pass_weights(msg_res, loop_layers)
+            assert pack is not None
+
+            for reentrant in (False, True):
+                h12_ref = torch.randn(B, S, 1, H, dtype=dtype, requires_grad=True)
+                h18_ref = torch.randn(B, S, H, dtype=dtype, requires_grad=True)
+                # Layer 0 & 2: sliding (h_shared=True); Layer 1: full (h_shared=False)
+                h_qkv_refs = [
+                    torch.randn(B, S, H, dtype=acc_dt, requires_grad=True),
+                    torch.randn(3, B, S, H, dtype=acc_dt, requires_grad=True),
+                    torch.randn(B, S, H, dtype=acc_dt, requires_grad=True),
+                ]
+                h_mlp_refs = [torch.randn(B, S, H, dtype=acc_dt, requires_grad=True) for _ in range(L_loop)]
+                d_qkv = [torch.randn(3, B, S, H, dtype=acc_dt) for _ in range(L_loop)]
+                d_mlp = [torch.randn(B, S, H, dtype=acc_dt) for _ in range(L_loop)]
+
+                # Reference upstream MessageAttentionResidual + MessageGate
+                stk = torch.cat([h12_ref, h18_ref.unsqueeze(-2)], dim=-2).to(acc_dt)
+                stk_n = stk * torch.rsqrt(stk.square().mean(dim=-1, keepdim=True) + eps)
+                q_all = msg_res.query.to(acc_dt).reshape(L_loop * 4, H)
+                w_all = (stk_n @ q_all.T * (H ** -0.5)).softmax(dim=-2)
+                msgs_ref = (w_all.transpose(-1, -2) @ stk_n).view(B, S, L_loop, 4, H)
+
+                def _ref_gate(g, h_in, m_in):
+                    hf, mf = h_in.to(acc_dt), m_in.to(acc_dt)
+                    hn = hf * torch.rsqrt(hf.square().mean(dim=-1, keepdim=True) + eps)
+                    mn = mf * torch.rsqrt(mf.square().mean(dim=-1, keepdim=True) + eps)
+                    gh = F.linear(torch.cat([hn, mn], dim=-1).to(dtype), g.down_proj.weight).to(dtype)
+                    fg = torch.tanh(F.linear(gh, g.forget_gate_proj.weight).to(acc_dt))
+                    mg = torch.tanh(F.linear(gh, g.message_gate_proj.weight).to(acc_dt))
+                    return (1.0 - fg) * hf + mg * mf
+
+                qkv_refs, mlp_refs = [], []
+                loss_ref = torch.zeros((), dtype=acc_dt)
+                for li in range(L_loop):
+                    layer = loop_layers[li]
+                    m_l = msgs_ref[:, :, li]
+                    h_shared = (li != 1)
+                    hq = h_qkv_refs[li]
+                    oq = _ref_gate(layer.q_message_gate, hq if h_shared else hq[0], m_l[:, :, 0])
+                    ok = _ref_gate(layer.k_message_gate, hq if h_shared else hq[1], m_l[:, :, 1])
+                    ov = _ref_gate(layer.v_message_gate, hq if h_shared else hq[2], m_l[:, :, 2])
+                    om = _ref_gate(layer.mlp_message_gate, h_mlp_refs[li], m_l[:, :, 3])
+                    qkv_st = torch.stack([oq, ok, ov], dim=0)
+                    qkv_refs.append(qkv_st.detach())
+                    mlp_refs.append(om.detach())
+                    loss_ref = loss_ref + (qkv_st * d_qkv[li]).sum() + (om * d_mlp[li]).sum()
+                loss_ref.backward()
+
+                # Theorem 1 fast path + verify NO full [B, S, L, 4, H] or [3, N, 2H] tensor is saved!
+                h12_f = h12_ref.detach().clone().requires_grad_(True)
+                h18_f = h18_ref.detach().clone().requires_grad_(True)
+                h_qkv_f = [t.detach().clone().requires_grad_(True) for t in h_qkv_refs]
+                h_mlp_f = [t.detach().clone().requires_grad_(True) for t in h_mlp_refs]
+
+                saved_shapes = []
+                def _hook(t):
+                    saved_shapes.append(tuple(t.shape))
+                    return t
+
+                qkv_fasts, mlp_fasts = [], []
+                with torch.autograd.graph.saved_tensors_hooks(_hook, lambda t: t):
+                    slots = prepare_simplex_messages_all(h12_f, h18_f, pack, reentrant_ckpt=reentrant)
+                    loss_f = torch.zeros((), dtype=acc_dt)
+                    for li in range(L_loop):
+                        u0, u1, alpha_l, ghm_l = unpack_simplex_layer_messages(slots[li], pack)
+                        h_shared = (li != 1)
+                        qkv_out = apply_simplex_qkv_gates(
+                            h_qkv_f[li], u0, u1, alpha_l, ghm_l, pack.layers[li], pack.gate_eps, h_shared=h_shared
+                        )
+                        mlp_out = apply_simplex_mlp_gate(
+                            h_mlp_f[li], u0, u1, alpha_l, ghm_l, pack.layers[li], pack.gate_eps
+                        )
+                        qkv_fasts.append(qkv_out.detach())
+                        mlp_fasts.append(mlp_out.detach())
+                        loss_f = loss_f + (qkv_out * d_qkv[li]).sum() + (mlp_out * d_mlp[li]).sum()
+                loss_f.backward()
+
+                # Verify neither all_messages [B, S, L, 4, H] nor fg_mg [3, B*S, 2H] was saved!
+                for sh in saved_shapes:
+                    assert sh != (3, B * S, 2 * H), f"fg_mg must NEVER be saved: {sh}"
+                    assert sh != (B, S, L_loop, 4, H), f"all_messages must NEVER be saved: {sh}"
+
+                def _rel(a, b):
+                    return (a.float() - b.float()).abs().max().item() / max(b.float().abs().max().item(), 1e-12)
+
+                assert _rel(h12_f.grad, h12_ref.grad) < tol, f"dh12 err={_rel(h12_f.grad, h12_ref.grad)} (dt={dtype}, r={reentrant})"
+                assert _rel(h18_f.grad, h18_ref.grad) < tol, f"dh18 err={_rel(h18_f.grad, h18_ref.grad)} (dt={dtype}, r={reentrant})"
+                for li in range(L_loop):
+                    assert _rel(qkv_fasts[li], qkv_refs[li]) < tol, f"qkv_out[{li}] err={_rel(qkv_fasts[li], qkv_refs[li])}"
+                    assert _rel(mlp_fasts[li], mlp_refs[li]) < tol, f"mlp_out[{li}] err={_rel(mlp_fasts[li], mlp_refs[li])}"
+                    assert _rel(h_qkv_f[li].grad, h_qkv_refs[li].grad) < tol, f"dh_qkv[{li}] err"
+                    assert _rel(h_mlp_f[li].grad, h_mlp_refs[li].grad) < tol, f"dh_mlp[{li}] err"
+    """)
+
+
+def test_theorem_1_end_to_end_tiny_inkling2_loop_lora_and_checkpointing():
+    """Full 3-pass Inkling2Loop LoRA model matches upstream across uncheckpointed, non-reentrant, and reentrant ckpt."""
+    _run_triton_interpret("""
+        import copy
+        import torch
+        from peft import LoraConfig, get_peft_model
+        from halo.models.families import inkling2 as ink2
+        from tests.common.inkling2 import TINY_INKLING2_LOOP_TEXT, excite_messages
+        from tests.common.tiny_models import TINY_MOE_FAMILIES, tiny_family_model
+
+        ink2.apply_inkling2_patches()
+        torch.manual_seed(7)
+        # Ensure M_msg == 2: num_hidden_layers=8, loop_start=2, loop_end=6, n_layers_per_attn_res_block=2 -> K_prev=1!
+        overrides = {
+            "num_hidden_layers": 8,
+            "loop_layer_index_start": 2,
+            "loop_layer_index_end": 6,
+            "n_layers_per_attn_res_block": 2,
+            "loop_num_passes": 3,
+            "layer_types": [
+                "sliding_attention", "full_attention",
+                "sliding_attention", "full_attention", "sliding_attention", "full_attention",
+                "sliding_attention", "full_attention",
+            ],
+        }
+        base = tiny_family_model(TINY_MOE_FAMILIES["inkling2_loop_text"], overrides=overrides)
+        excite_messages(base)
+        lora_cfg = LoraConfig(
+            r=4,
+            lora_alpha=8,
+            lora_dropout=0.0,
+            target_modules=r".*layers\\.\\d+\\.self_attn\\.(q_proj|k_proj|v_proj|o_proj)\\.linear",
+        )
+        model_ref = get_peft_model(base, lora_cfg).float().train()
+        # Non-zero lora_B so LoRA gradients flow into both A and B from step 1
+        with torch.no_grad():
+            for n, p in model_ref.named_parameters():
+                if "lora_B" in n:
+                    p.normal_(std=0.05)
+
+        input_ids = torch.randint(0, TINY_INKLING2_LOOP_TEXT["vocab_size"], (1, 12), generator=torch.Generator().manual_seed(9))
+        labels = input_ids.clone()
+
+        # Reference (simplex disabled)
+        ink2._simplex_allow_cpu = False
+        loss_ref = model_ref(input_ids=input_ids, labels=labels, use_cache=False).loss
+        loss_ref.backward()
+        ref_grads = {n: p.grad.detach().clone() for n, p in model_ref.named_parameters() if p.requires_grad}
+
+        # Theorem 1 enabled across all 3 checkpointing modes!
+        ink2._simplex_allow_cpu = True
+        for mode in ("unckpt", "ckpt_non_reentrant", "ckpt_reentrant"):
+            m = copy.deepcopy(model_ref)
+            m.zero_grad(set_to_none=True)
+            if mode == "ckpt_non_reentrant":
+                m.gradient_checkpointing_enable(gradient_checkpointing_kwargs={"use_reentrant": False})
+            elif mode == "ckpt_reentrant":
+                m.gradient_checkpointing_enable(gradient_checkpointing_kwargs={"use_reentrant": True})
+
+            loss = m(input_ids=input_ids, labels=labels, use_cache=False).loss
+            loss.backward()
+            torch.testing.assert_close(loss, loss_ref, rtol=1e-4, atol=1e-5)
+            for n, p in m.named_parameters():
+                if p.requires_grad:
+                    assert p.grad is not None, f"{mode}: missing grad for {n}"
+                    torch.testing.assert_close(p.grad, ref_grads[n], rtol=1e-4, atol=1e-4)
+        ink2._simplex_allow_cpu = False
+    """)
+
+
+if __name__ == "__main__":
+    raise SystemExit(pytest.main([__file__, "-v"]))

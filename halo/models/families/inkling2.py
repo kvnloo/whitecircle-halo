@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import functools
 import math
+import threading
 import weakref
 
 import torch
@@ -25,6 +26,21 @@ from halo.models.activation_compression import (
 )
 from halo.models.attention.inkling2_relative_flex import INKLING2_RELATIVE_FLEX
 from halo.models.attention.inkling2_relative_triton import FactoredPositionBias, can_use_factored_position_bias
+from halo.models.families.inkling2_exact_adjoints import (
+    apply_compact_dynamic_short_conv,
+    apply_frozen_short_conv,
+    apply_output_reused_l2_clip,
+    apply_output_reused_unweighted_rms_norm,
+)
+from halo.models.families.inkling2_simplex_msg import (
+    SimplexLayerGateWeights,
+    SimplexPassWeights,
+    apply_simplex_mlp_gate,
+    apply_simplex_qkv_gates,
+    get_simplex_pass_weights,
+    prepare_simplex_messages_all,
+    unpack_simplex_layer_messages,
+)
 from halo.models.gradient_checkpointing import patch_layer_forward
 from halo.models.introspection.param_roles import FP32_INTERLAYER_RESIDUAL_ATTR
 from halo.models.segment_markers import positions_restart
@@ -52,8 +68,28 @@ UPSTREAM_MESSAGE_ATTENTION_RESIDUAL_FORWARD = inkling2_loop_modeling.Inkling2Loo
 # Tensors triggers TorchDynamo graph breaks).
 _crossing_taps_cache: dict[int, tuple[weakref.ref[torch.Tensor], dict[int, tuple[tuple[int, torch.Tensor], ...]]]] = {}
 _restarts_cache: dict[int, tuple[weakref.ref[torch.Tensor], bool]] = {}
-_seq_idx_cache: dict[int, tuple[weakref.ref[torch.Tensor], torch.Tensor]] = {}
-_conv_window_mask_cache: dict[int, tuple[weakref.ref[torch.Tensor], dict[int, torch.Tensor]]] = {}
+_seq_idx_cache: dict[int, tuple[weakref.ref[torch.Tensor], dict[int, torch.Tensor]]] = {}
+_conv_window_mask_cache: dict[int, tuple[weakref.ref[torch.Tensor], dict[tuple[int, int], torch.Tensor]]] = {}
+_model_local = threading.local()
+# Set True only in CPU TRITON_INTERPRET tests so normal CPU tests stay on pure PyTorch.
+_simplex_allow_cpu = False
+
+
+def _dead_slot0_active() -> bool:
+    return bool(getattr(_model_local, "dead_slot0", False))
+
+
+def _layer_uses_reentrant_ckpt(layer: nn.Module) -> bool:
+    if not (getattr(layer, "gradient_checkpointing", False) and layer.training and torch.is_grad_enabled()):
+        return False
+    fn = getattr(layer, "_gradient_checkpointing_func", None)
+    if fn is None:
+        return False
+    inner = fn
+    while (wrapped := getattr(inner, "__wrapped__", None)) is not None:
+        inner = wrapped
+    kw = getattr(inner, "keywords", None) or {}
+    return kw.get("use_reentrant", True) is not False
 
 
 def _tensor_cache_get(cache: dict, tensor: torch.Tensor):
@@ -82,6 +118,7 @@ def _block_attn_res_fwd_kernel(
     out_ptr,
     inv_rms_ptr,
     weights_ptr,
+    logits_ptr,
     N,
     K,
     stride_bs_n,
@@ -106,6 +143,7 @@ def _block_attn_res_fwd_kernel(
     ps_row = ps_ptr + row * stride_ps_n
     ir_row = inv_rms_ptr + row * stride_ir_n
     w_row = weights_ptr + row * stride_w_n
+    a_row = logits_ptr + row * stride_w_n
 
     m_offs = tl.arange(0, M_PAD)
     m_mask = m_offs < M
@@ -171,25 +209,28 @@ def _block_attn_res_fwd_kernel(
         a1_vec = tl.where(is_k, dot1 * inv_r_ps * scale, a1_vec)
         a2_vec = tl.where(is_k, dot2 * inv_r_ps * scale, a2_vec)
 
-    # Softmax over m in [0, M) per query purely in registers; write inv_rms and weights ONCE for backward.
+    # Softmax over m in [0, M) per query purely in registers; write inv_rms, weights, and logits ONCE for backward.
     a0_masked = tl.where(m_mask, a0_vec, -1e30)
     e0 = tl.where(m_mask, tl.exp(a0_masked - tl.max(a0_masked, axis=0)), 0.0)
     w0_vec = e0 / tl.sum(e0, axis=0)
     c0_vec = w0_vec * inv_r_vec
     tl.store(ir_row + m_offs, inv_r_vec, mask=m_mask)
     tl.store(w_row + m_offs * stride_w_m + 0, w0_vec, mask=m_mask)
+    tl.store(a_row + m_offs * stride_w_m + 0, a0_vec, mask=m_mask)
     if Q_VAL == 3:
         a1_masked = tl.where(m_mask, a1_vec, -1e30)
         e1 = tl.where(m_mask, tl.exp(a1_masked - tl.max(a1_masked, axis=0)), 0.0)
         w1_vec = e1 / tl.sum(e1, axis=0)
         c1_vec = w1_vec * inv_r_vec
         tl.store(w_row + m_offs * stride_w_m + 1, w1_vec, mask=m_mask)
+        tl.store(a_row + m_offs * stride_w_m + 1, a1_vec, mask=m_mask)
 
         a2_masked = tl.where(m_mask, a2_vec, -1e30)
         e2 = tl.where(m_mask, tl.exp(a2_masked - tl.max(a2_masked, axis=0)), 0.0)
         w2_vec = e2 / tl.sum(e2, axis=0)
         c2_vec = w2_vec * inv_r_vec
         tl.store(w_row + m_offs * stride_w_m + 2, w2_vec, mask=m_mask)
+        tl.store(a_row + m_offs * stride_w_m + 2, a2_vec, mask=m_mask)
 
     # Pass 2: weighted sum out[row, q, h] = sum_m (w[m, q] * inv_rms[m]) * x[m, h].
     out_row = out_ptr + row * stride_out_n
@@ -230,6 +271,7 @@ def _block_attn_res_bwd_kernel(
     dout_ptr,
     inv_rms_ptr,
     weights_ptr,
+    logits_ptr,
     da_ptr,
     dbs_ptr,
     dps_ptr,
@@ -252,6 +294,10 @@ def _block_attn_res_bwd_kernel(
     Q_VAL: tl.constexpr,
     M_PAD: tl.constexpr,
     BLOCK_H: tl.constexpr,
+    STORE_DA: tl.constexpr,
+    COMPUTE_DBS: tl.constexpr,
+    COMPUTE_DPS: tl.constexpr,
+    SKIP_SLOT0: tl.constexpr,
 ):
     row = tl.program_id(0).to(tl.int64)
     M = K + 1
@@ -260,6 +306,7 @@ def _block_attn_res_bwd_kernel(
     dout_row = dout_ptr + row * stride_dout_n
     ir_row = inv_rms_ptr + row * stride_ir_n
     w_row = weights_ptr + row * stride_w_n
+    a_row = logits_ptr + row * stride_w_n
     da_row = da_ptr + row * stride_w_n
     dbs_row = dbs_ptr + row * stride_dbs_n
     dps_row = dps_ptr + row * stride_dps_n
@@ -275,7 +322,7 @@ def _block_attn_res_bwd_kernel(
         dw1_vec = tl.zeros((M_PAD,), dtype=tl.float32)
         dw2_vec = tl.zeros((M_PAD,), dtype=tl.float32)
 
-    # Pass 1: dw[m, q] = inv_rms[m] * sum_h (dout[q, h] * x[m, h]), kept in registers (ZERO global RAW hazards).
+    # Pass 1: dw[m, q] = inv_rms[m] * sum_h (dout[q, h] * x[m, h]), kept in registers.
     for m in range(K):
         src_ptr = bs_row + m * stride_bs_k
         is_m = m_offs == m
@@ -323,34 +370,70 @@ def _block_attn_res_bwd_kernel(
         dw1_vec = tl.where(is_k, dw1 * inv_r_ps, dw1_vec)
         dw2_vec = tl.where(is_k, dw2 * inv_r_ps, dw2_vec)
 
-    # Softmax backward over m purely in registers; write da ONCE for optional dQ einsum (write-only in this kernel).
+    # Exact algebraic elimination of dot_dy_x H-loop (Theorem 3):
+    # c_m = (inv_r_m / H) * <dy_m, x_m> = (1 / H) * sum_q (w[m, q] * dw[m, q] + da[m, q] * a[m, q]).
     da0_vec = tl.where(m_mask, w0_vec * (dw0_vec - tl.sum(w0_vec * dw0_vec, axis=0)), 0.0)
-    tl.store(da_row + m_offs * stride_w_m + 0, da0_vec, mask=m_mask)
+    a0_vec = tl.load(a_row + m_offs * stride_w_m + 0, mask=m_mask, other=0.0)
+    c_vec = w0_vec * dw0_vec + da0_vec * a0_vec
+    if STORE_DA:
+        tl.store(da_row + m_offs * stride_w_m + 0, da0_vec, mask=m_mask)
     if Q_VAL == 3:
         da1_vec = tl.where(m_mask, w1_vec * (dw1_vec - tl.sum(w1_vec * dw1_vec, axis=0)), 0.0)
-        tl.store(da_row + m_offs * stride_w_m + 1, da1_vec, mask=m_mask)
         da2_vec = tl.where(m_mask, w2_vec * (dw2_vec - tl.sum(w2_vec * dw2_vec, axis=0)), 0.0)
-        tl.store(da_row + m_offs * stride_w_m + 2, da2_vec, mask=m_mask)
+        a1_vec = tl.load(a_row + m_offs * stride_w_m + 1, mask=m_mask, other=0.0)
+        a2_vec = tl.load(a_row + m_offs * stride_w_m + 2, mask=m_mask, other=0.0)
+        c_vec = c_vec + w1_vec * dw1_vec + da1_vec * a1_vec + w2_vec * dw2_vec + da2_vec * a2_vec
+        if STORE_DA:
+            tl.store(da_row + m_offs * stride_w_m + 1, da1_vec, mask=m_mask)
+            tl.store(da_row + m_offs * stride_w_m + 2, da2_vec, mask=m_mask)
+    beta_vec = (c_vec / H) * inv_r_vec * inv_r_vec
 
-    # Pass 2a: RMSNorm backward into dbs[row, m, h] for m in [0, K).
-    for m in range(K):
-        src_ptr = bs_row + m * stride_bs_k
-        dst_ptr = dbs_row + m * stride_dbs_k
-        is_m = m_offs == m
-        inv_r = tl.sum(tl.where(is_m, inv_r_vec, 0.0), axis=0)
-        wm0 = tl.sum(tl.where(is_m, w0_vec, 0.0), axis=0)
-        das0 = tl.sum(tl.where(is_m, da0_vec, 0.0), axis=0) * scale
+    # Pass 2a: single-pass RMSNorm backward into dbs[row, m, h] (skips frozen dead slot m=0 when SKIP_SLOT0).
+    if COMPUTE_DBS:
+        m_start = 1 if SKIP_SLOT0 else 0
+        for m in range(m_start, K):
+            src_ptr = bs_row + m * stride_bs_k
+            dst_ptr = dbs_row + m * stride_dbs_k
+            is_m = m_offs == m
+            inv_r = tl.sum(tl.where(is_m, inv_r_vec, 0.0), axis=0)
+            beta = tl.sum(tl.where(is_m, beta_vec, 0.0), axis=0)
+            wm0 = tl.sum(tl.where(is_m, w0_vec, 0.0), axis=0)
+            das0 = tl.sum(tl.where(is_m, da0_vec, 0.0), axis=0) * scale
+            if Q_VAL == 3:
+                wm1 = tl.sum(tl.where(is_m, w1_vec, 0.0), axis=0)
+                das1 = tl.sum(tl.where(is_m, da1_vec, 0.0), axis=0) * scale
+                wm2 = tl.sum(tl.where(is_m, w2_vec, 0.0), axis=0)
+                das2 = tl.sum(tl.where(is_m, da2_vec, 0.0), axis=0) * scale
+            for h0 in range(0, H, BLOCK_H):
+                offs = h0 + tl.arange(0, BLOCK_H)
+                mask = offs < H
+                x = tl.load(src_ptr + offs, mask=mask, other=0.0).to(tl.float32)
+                do0 = tl.load(dout_row + offs, mask=mask, other=0.0).to(tl.float32)
+                q0 = tl.load(q_ptr + offs, mask=mask, other=0.0).to(tl.float32)
+                dy = wm0 * do0 + das0 * q0
+                if Q_VAL == 3:
+                    do1 = tl.load(dout_row + stride_dout_q + offs, mask=mask, other=0.0).to(tl.float32)
+                    q1 = tl.load(q_ptr + stride_q_row + offs, mask=mask, other=0.0).to(tl.float32)
+                    do2 = tl.load(dout_row + 2 * stride_dout_q + offs, mask=mask, other=0.0).to(tl.float32)
+                    q2 = tl.load(q_ptr + 2 * stride_q_row + offs, mask=mask, other=0.0).to(tl.float32)
+                    dy = dy + wm1 * do1 + das1 * q1 + wm2 * do2 + das2 * q2
+                dx = inv_r * dy - beta * x
+                tl.store(dst_ptr + offs, dx, mask=mask)
+
+    # Pass 2b: single-pass RMSNorm backward into dps[row, h] for m == K.
+    if COMPUTE_DPS:
+        beta_ps = tl.sum(tl.where(is_k, beta_vec, 0.0), axis=0)
+        wm0 = tl.sum(tl.where(is_k, w0_vec, 0.0), axis=0)
+        das0 = tl.sum(tl.where(is_k, da0_vec, 0.0), axis=0) * scale
         if Q_VAL == 3:
-            wm1 = tl.sum(tl.where(is_m, w1_vec, 0.0), axis=0)
-            das1 = tl.sum(tl.where(is_m, da1_vec, 0.0), axis=0) * scale
-            wm2 = tl.sum(tl.where(is_m, w2_vec, 0.0), axis=0)
-            das2 = tl.sum(tl.where(is_m, da2_vec, 0.0), axis=0) * scale
-
-        dot_dy_x = tl.zeros((), dtype=tl.float32)
+            wm1 = tl.sum(tl.where(is_k, w1_vec, 0.0), axis=0)
+            das1 = tl.sum(tl.where(is_k, da1_vec, 0.0), axis=0) * scale
+            wm2 = tl.sum(tl.where(is_k, w2_vec, 0.0), axis=0)
+            das2 = tl.sum(tl.where(is_k, da2_vec, 0.0), axis=0) * scale
         for h0 in range(0, H, BLOCK_H):
             offs = h0 + tl.arange(0, BLOCK_H)
             mask = offs < H
-            x = tl.load(src_ptr + offs, mask=mask, other=0.0).to(tl.float32)
+            x = tl.load(ps_row + offs, mask=mask, other=0.0).to(tl.float32)
             do0 = tl.load(dout_row + offs, mask=mask, other=0.0).to(tl.float32)
             q0 = tl.load(q_ptr + offs, mask=mask, other=0.0).to(tl.float32)
             dy = wm0 * do0 + das0 * q0
@@ -360,74 +443,19 @@ def _block_attn_res_bwd_kernel(
                 do2 = tl.load(dout_row + 2 * stride_dout_q + offs, mask=mask, other=0.0).to(tl.float32)
                 q2 = tl.load(q_ptr + 2 * stride_q_row + offs, mask=mask, other=0.0).to(tl.float32)
                 dy = dy + wm1 * do1 + das1 * q1 + wm2 * do2 + das2 * q2
-            dot_dy_x += tl.sum(dy * x, axis=0)
-
-        c_m = (dot_dy_x * inv_r) / H
-        beta = c_m * inv_r * inv_r
-        for h0 in range(0, H, BLOCK_H):
-            offs = h0 + tl.arange(0, BLOCK_H)
-            mask = offs < H
-            x = tl.load(src_ptr + offs, mask=mask, other=0.0).to(tl.float32)
-            do0 = tl.load(dout_row + offs, mask=mask, other=0.0).to(tl.float32)
-            q0 = tl.load(q_ptr + offs, mask=mask, other=0.0).to(tl.float32)
-            dy = wm0 * do0 + das0 * q0
-            if Q_VAL == 3:
-                do1 = tl.load(dout_row + stride_dout_q + offs, mask=mask, other=0.0).to(tl.float32)
-                q1 = tl.load(q_ptr + stride_q_row + offs, mask=mask, other=0.0).to(tl.float32)
-                do2 = tl.load(dout_row + 2 * stride_dout_q + offs, mask=mask, other=0.0).to(tl.float32)
-                q2 = tl.load(q_ptr + 2 * stride_q_row + offs, mask=mask, other=0.0).to(tl.float32)
-                dy = dy + wm1 * do1 + das1 * q1 + wm2 * do2 + das2 * q2
-            dx = inv_r * dy - beta * x
-            tl.store(dst_ptr + offs, dx, mask=mask)
-
-    # Pass 2b: RMSNorm backward into dps[row, h] for m == K.
-    wm0 = tl.sum(tl.where(is_k, w0_vec, 0.0), axis=0)
-    das0 = tl.sum(tl.where(is_k, da0_vec, 0.0), axis=0) * scale
-    if Q_VAL == 3:
-        wm1 = tl.sum(tl.where(is_k, w1_vec, 0.0), axis=0)
-        das1 = tl.sum(tl.where(is_k, da1_vec, 0.0), axis=0) * scale
-        wm2 = tl.sum(tl.where(is_k, w2_vec, 0.0), axis=0)
-        das2 = tl.sum(tl.where(is_k, da2_vec, 0.0), axis=0) * scale
-
-    dot_dy_x = tl.zeros((), dtype=tl.float32)
-    for h0 in range(0, H, BLOCK_H):
-        offs = h0 + tl.arange(0, BLOCK_H)
-        mask = offs < H
-        x = tl.load(ps_row + offs, mask=mask, other=0.0).to(tl.float32)
-        do0 = tl.load(dout_row + offs, mask=mask, other=0.0).to(tl.float32)
-        q0 = tl.load(q_ptr + offs, mask=mask, other=0.0).to(tl.float32)
-        dy = wm0 * do0 + das0 * q0
-        if Q_VAL == 3:
-            do1 = tl.load(dout_row + stride_dout_q + offs, mask=mask, other=0.0).to(tl.float32)
-            q1 = tl.load(q_ptr + stride_q_row + offs, mask=mask, other=0.0).to(tl.float32)
-            do2 = tl.load(dout_row + 2 * stride_dout_q + offs, mask=mask, other=0.0).to(tl.float32)
-            q2 = tl.load(q_ptr + 2 * stride_q_row + offs, mask=mask, other=0.0).to(tl.float32)
-            dy = dy + wm1 * do1 + das1 * q1 + wm2 * do2 + das2 * q2
-        dot_dy_x += tl.sum(dy * x, axis=0)
-
-    c_ps = (dot_dy_x * inv_r_ps) / H
-    beta_ps = c_ps * inv_r_ps * inv_r_ps
-    for h0 in range(0, H, BLOCK_H):
-        offs = h0 + tl.arange(0, BLOCK_H)
-        mask = offs < H
-        x = tl.load(ps_row + offs, mask=mask, other=0.0).to(tl.float32)
-        do0 = tl.load(dout_row + offs, mask=mask, other=0.0).to(tl.float32)
-        q0 = tl.load(q_ptr + offs, mask=mask, other=0.0).to(tl.float32)
-        dy = wm0 * do0 + das0 * q0
-        if Q_VAL == 3:
-            do1 = tl.load(dout_row + stride_dout_q + offs, mask=mask, other=0.0).to(tl.float32)
-            q1 = tl.load(q_ptr + stride_q_row + offs, mask=mask, other=0.0).to(tl.float32)
-            do2 = tl.load(dout_row + 2 * stride_dout_q + offs, mask=mask, other=0.0).to(tl.float32)
-            q2 = tl.load(q_ptr + 2 * stride_q_row + offs, mask=mask, other=0.0).to(tl.float32)
-            dy = dy + wm1 * do1 + das1 * q1 + wm2 * do2 + das2 * q2
-        dx = inv_r_ps * dy - beta_ps * x
-        tl.store(dps_row + offs, dx, mask=mask)
+            dx = inv_r_ps * dy - beta_ps * x
+            tl.store(dps_row + offs, dx, mask=mask)
 
 
 class _FusedBlockAttnRes(torch.autograd.Function):
     @staticmethod
     def forward(
-        ctx, block_states: torch.Tensor, partial: torch.Tensor, queries: torch.Tensor, eps: float
+        ctx,
+        block_states: torch.Tensor,
+        partial: torch.Tensor,
+        queries: torch.Tensor,
+        eps: float,
+        skip_slot0: bool = False,
     ) -> torch.Tensor:
         orig_lead = partial.shape[:-1]
         H = partial.shape[-1]
@@ -447,6 +475,7 @@ class _FusedBlockAttnRes(torch.autograd.Function):
         out = torch.empty((N, Q, H), device=partial.device, dtype=torch.float32)
         inv_rms = torch.empty((N, M), device=partial.device, dtype=torch.float32)
         weights = torch.empty((N, M, Q), device=partial.device, dtype=torch.float32)
+        logits = torch.empty((N, M, Q), device=partial.device, dtype=torch.float32)
 
         m_pad = max(4, triton.next_power_of_2(M))
         block_h = 512 if H >= 512 else max(64, triton.next_power_of_2(H))
@@ -459,6 +488,7 @@ class _FusedBlockAttnRes(torch.autograd.Function):
             out,
             inv_rms,
             weights,
+            logits,
             N,
             K,
             bs.stride(0),
@@ -478,68 +508,102 @@ class _FusedBlockAttnRes(torch.autograd.Function):
             BLOCK_H=block_h,
             num_warps=4,
         )
-        ctx.save_for_backward(bs, ps, q, inv_rms, weights)
-        ctx.meta = (orig_lead, K, H, Q, m_pad, block_h, scale, block_states.dtype, partial.dtype, queries.dtype)
+        ctx.save_for_backward(bs, ps, q, inv_rms, weights, logits)
+        ctx.meta = (
+            orig_lead,
+            K,
+            H,
+            Q,
+            m_pad,
+            block_h,
+            scale,
+            block_states.dtype,
+            partial.dtype,
+            queries.dtype,
+            bool(skip_slot0),
+        )
         return out.view(*orig_lead, Q, H)
 
     @staticmethod
     def backward(ctx, grad_out: torch.Tensor):
-        bs, ps, q, inv_rms, weights = ctx.saved_tensors
-        orig_lead, K, H, Q, m_pad, block_h, scale, bs_dtype, ps_dtype, q_dtype = ctx.meta
+        bs, ps, q, inv_rms, weights, logits = ctx.saved_tensors
+        orig_lead, K, H, Q, m_pad, block_h, scale, bs_dtype, ps_dtype, q_dtype, skip_slot0 = ctx.meta
         N = ps.shape[0]
         M = K + 1
 
-        dout = grad_out.reshape(N, Q, H).float().contiguous()
-        da = torch.empty((N, M, Q), device=ps.device, dtype=torch.float32)
-        dbs = torch.empty((N, K, H), device=ps.device, dtype=bs_dtype)
-        dps = torch.empty((N, H), device=ps.device, dtype=ps_dtype)
+        need_dbs = ctx.needs_input_grad[0] and K > 0
+        need_dps = ctx.needs_input_grad[1]
+        need_dq = ctx.needs_input_grad[2]
+        skip0 = bool(skip_slot0 and need_dbs)
+        compute_dbs = need_dbs and (not skip0 or K > 1)
 
-        _block_attn_res_bwd_kernel[(N,)](
-            bs,
-            ps,
-            q,
-            dout,
-            inv_rms,
-            weights,
-            da,
-            dbs,
-            dps,
-            N,
-            K,
-            bs.stride(0),
-            bs.stride(1) if K > 0 else 0,
-            ps.stride(0),
-            q.stride(0),
-            dout.stride(0),
-            dout.stride(1),
-            inv_rms.stride(0),
-            weights.stride(0),
-            weights.stride(1),
-            dbs.stride(0),
-            dbs.stride(1) if K > 0 else 0,
-            dps.stride(0),
-            scale,
-            H=H,
-            Q_VAL=Q,
-            M_PAD=m_pad,
-            BLOCK_H=block_h,
-            num_warps=4,
-        )
+        dout = grad_out.reshape(N, Q, H).float().contiguous()
+        da = torch.empty((N, M, Q), device=ps.device, dtype=torch.float32) if need_dq else weights
+        dbs = torch.empty((N, K, H), device=ps.device, dtype=bs_dtype) if compute_dbs else bs
+        dps = torch.empty((N, H), device=ps.device, dtype=ps_dtype) if need_dps else ps
+
+        if compute_dbs or need_dps or need_dq:
+            _block_attn_res_bwd_kernel[(N,)](
+                bs,
+                ps,
+                q,
+                dout,
+                inv_rms,
+                weights,
+                logits,
+                da,
+                dbs,
+                dps,
+                N,
+                K,
+                bs.stride(0),
+                bs.stride(1) if K > 0 else 0,
+                ps.stride(0),
+                q.stride(0),
+                dout.stride(0),
+                dout.stride(1),
+                inv_rms.stride(0),
+                weights.stride(0),
+                weights.stride(1),
+                dbs.stride(0) if compute_dbs else 0,
+                dbs.stride(1) if (compute_dbs and K > 0) else 0,
+                dps.stride(0) if need_dps else 0,
+                scale,
+                H=H,
+                Q_VAL=Q,
+                M_PAD=m_pad,
+                BLOCK_H=block_h,
+                STORE_DA=need_dq,
+                COMPUTE_DBS=compute_dbs,
+                COMPUTE_DPS=need_dps,
+                SKIP_SLOT0=skip0,
+                num_warps=4,
+            )
 
         dq = None
-        if ctx.needs_input_grad[2]:
-            # Compute dQ = sum_{n, m} (scale * da[n, m, q] * inv_rms[n, m]) * x[n, m, h]
+        if need_dq:
             coeff = da * (inv_rms.unsqueeze(-1) * scale)  # [N, M, Q]
             dq_f = torch.einsum("nq,nh->qh", coeff[:, K, :], ps.float())
             if K > 0:
                 dq_f = dq_f + torch.einsum("nmq,nmh->qh", coeff[:, :K, :], bs.float())
             dq = dq_f.to(q_dtype)
 
-        return dbs.view(*orig_lead, K, H), dps.view(*orig_lead, H), dq, None
+        dbs_out = dbs.view(*orig_lead, K, H) if compute_dbs else (torch.zeros_like(bs).view(*orig_lead, K, H) if ctx.needs_input_grad[0] else None)
+        dps_out = dps.view(*orig_lead, H) if need_dps else None
+        return dbs_out, dps_out, dq, None, None
 
 
 def _unweighted_rms_norm_forward(self, hidden_states: torch.Tensor) -> torch.Tensor:
-    """``x * rsqrt(mean(x²) + eps)`` via torch's fused ``F.rms_norm`` (fp32 variance, input-dtype output)."""
+    """``x * rsqrt(mean(x²) + eps)``: output-reused Triton adjoint during CUDA training, else ``F.rms_norm``."""
+    if (
+        _FUSED_L2_CLIP_ENABLED
+        and hidden_states.is_cuda
+        and hidden_states.dim() >= 2
+        and torch.is_grad_enabled()
+        and hidden_states.requires_grad
+        and not torch.compiler.is_compiling()
+    ):
+        return apply_output_reused_unweighted_rms_norm(hidden_states, float(self.eps))
     return F.rms_norm(hidden_states, (hidden_states.shape[-1],), None, self.eps)
 
 
@@ -697,7 +761,7 @@ def _l2_clip_forward(self, hidden_states: torch.Tensor) -> torch.Tensor:
         and hidden_states.shape[-1] <= 1024
         and not torch.compiler.is_compiling()
     ):
-        return _FusedScaledL2Clip.apply(hidden_states, None, self.threshold)
+        return apply_output_reused_l2_clip(hidden_states, None, float(self.threshold))
     input_dtype = hidden_states.dtype
     hidden_states = hidden_states.float()
     norm = torch.linalg.vector_norm(hidden_states, dim=-1, keepdim=True)
@@ -715,6 +779,8 @@ def _scaled_l2_clip_forward(self, hidden_states: torch.Tensor, position_ids: tor
         and not hasattr(self.scale, "_local_tensor")
         and not torch.compiler.is_compiling()
     ):
+        if not self.scale.requires_grad:
+            return apply_output_reused_l2_clip(hidden_states, self.scale, float(self.threshold))
         return _FusedScaledL2Clip.apply(hidden_states, self.scale, self.threshold)
     input_dtype = hidden_states.dtype
     hidden_states = hidden_states.float() * self.scale.float()
@@ -733,6 +799,22 @@ def _log_scaled_l2_clip_forward(self, hidden_states: torch.Tensor, position_ids:
         and not hasattr(self.scale, "_local_tensor")
         and not torch.compiler.is_compiling()
     ):
+        if (
+            not self.scale.requires_grad
+            and hidden_states.dim() == 4
+            and position_ids is not None
+            and position_ids.dim() == 2
+            and position_ids.shape[0] in (1, hidden_states.shape[0])
+            and position_ids.shape[1] == hidden_states.shape[1]
+        ):
+            return apply_output_reused_l2_clip(
+                hidden_states,
+                self.scale,
+                float(self.l2_clip.threshold),
+                position_ids,
+                float(self.log_scale.log_scaling_alpha),
+                float(self.log_scale.log_scaling_n_floor),
+            )
         hidden_states = _FusedScaledL2Clip.apply(hidden_states, self.scale, self.l2_clip.threshold)
         return self.log_scale(hidden_states, position_ids)
     input_dtype = hidden_states.dtype
@@ -1020,7 +1102,9 @@ def _block_attention_residual_forward(self, block_states, partial_block_states):
         if block_states.shape[-2] == 0 and not queries.requires_grad:
             normed = F.rms_norm(partial_block_states.float(), (hidden_size,), None, self.norm.eps)
             return (normed,) * num_queries
-        out = _FusedBlockAttnRes.apply(block_states, partial_block_states, queries, float(self.norm.eps))
+        out = _FusedBlockAttnRes.apply(
+            block_states, partial_block_states, queries, float(self.norm.eps), _dead_slot0_active()
+        )
         return out.unbind(-2)
 
     stacked_states = torch.cat([block_states, partial_block_states.unsqueeze(-2)], dim=-2).float()
@@ -1214,9 +1298,39 @@ def _message_attention_residual_all(self, block_states: torch.Tensor, partial_bl
 
 
 def _message_attention_residual_forward(self, block_states, partial_block_states, loop_layer_idx):
-    """Inkling-2-Mini's messages: hoists ``cat`` + fp32 RMSNorm + matmul into a single batched pass at
-    ``loop_layer_idx == 0`` when called sequentially across ``0..L-1`` on identical previous-pass states."""
+    """Inkling-2-Mini's messages: uses Theorem 1's 2-point simplex collapse when ``M_msg == 2`` (zero
+    ``all_messages`` / ``gate_in`` / ``fg_mg``), else hoists ``cat`` + fp32 RMSNorm + matmul at ``loop_layer_idx == 0``."""
     num_loop_layers = self.query.shape[0]
+    if not torch.compiler.is_compiling():
+        simplex_ctx = getattr(_model_local, "simplex_ctx", None)
+        if (
+            simplex_ctx is not None
+            and simplex_ctx[0] == id(self)
+            and block_states.shape[-2] == 1
+            and (partial_block_states.is_cuda or _simplex_allow_cpu)
+        ):
+            pack: SimplexPassWeights = simplex_ctx[1]
+            reentrant_ckpt: bool = simplex_ctx[2]
+            key = (id(block_states), id(partial_block_states))
+            if loop_layer_idx == 0:
+                slots = prepare_simplex_messages_all(
+                    block_states, partial_block_states, pack, reentrant_ckpt=reentrant_ckpt
+                )
+                out = slots[0]
+                if num_loop_layers > 1:
+                    slots[0] = None
+                    self._hoisted_message_cache = (key, slots)
+                return out
+            cache = getattr(self, "_hoisted_message_cache", None)
+            if cache is not None and cache[0] == key:
+                slots = cache[1]
+                if 0 <= loop_layer_idx < len(slots) and slots[loop_layer_idx] is not None:
+                    out = slots[loop_layer_idx]
+                    slots[loop_layer_idx] = None
+                    if loop_layer_idx == num_loop_layers - 1:
+                        self._hoisted_message_cache = None
+                    return out
+
     if num_loop_layers > 1 and not torch.compiler.is_compiling():
         key = (id(block_states), id(partial_block_states))
         if loop_layer_idx == 0:
@@ -1382,9 +1496,117 @@ def _run_full_loop_layer_fused(
     return (residual + hidden_states).to(dtype)
 
 
+def _run_sliding_loop_layer_simplex(
+    self,
+    hidden_states: torch.Tensor,
+    block_states: torch.Tensor,
+    messages: tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor] | torch.Tensor,
+    pack: SimplexPassWeights,
+    layer_w: SimplexLayerGateWeights,
+    attention_mask=None,
+    relative_distance=None,
+    conv_mask=None,
+    cache=None,
+    cache_offset: int = 0,
+    **kwargs,
+) -> torch.Tensor:
+    dtype = hidden_states.dtype
+    block_residual = hidden_states
+    hidden_states = self.attention_input(block_states, hidden_states)[0]
+
+    u0, u1, alpha_l, ghm_l = unpack_simplex_layer_messages(messages, pack)
+    qkv_gated = apply_simplex_qkv_gates(
+        hidden_states, u0, u1, alpha_l, ghm_l, layer_w, pack.gate_eps, h_shared=True
+    )
+    query_hidden_states, key_hidden_states, value_hidden_states = self.input_layernorm(qkv_gated).to(dtype).unbind(0)
+
+    hidden_states, _ = self.self_attn(
+        hidden_states=query_hidden_states,
+        key_hidden_states=key_hidden_states,
+        value_hidden_states=value_hidden_states,
+        attention_mask=attention_mask,
+        relative_distance=relative_distance,
+        conv_mask=conv_mask,
+        cache=cache,
+        cache_offset=cache_offset,
+        **kwargs,
+    )
+    hidden_states = self.post_attention_convolution(
+        hidden_states, cache=cache, conv_mask=conv_mask, cache_offset=cache_offset, **kwargs
+    )
+
+    residual = hidden_states = hidden_states.float()
+    if self.is_block_boundary:
+        block_states = torch.cat([block_states, block_residual.unsqueeze(-2)], dim=-2)
+    else:
+        residual = hidden_states = block_residual.float() + hidden_states
+
+    hidden_states = self.mlp_input(block_states, hidden_states)[0]
+    hidden_states = apply_simplex_mlp_gate(hidden_states, u0, u1, alpha_l, ghm_l, layer_w, pack.gate_eps)
+    hidden_states = self.mlp(self.post_attention_layernorm(hidden_states).to(dtype))
+    hidden_states = self.post_mlp_convolution(
+        hidden_states, cache=cache, conv_mask=conv_mask, cache_offset=cache_offset, **kwargs
+    )
+    return (residual + hidden_states).to(dtype)
+
+
+def _run_full_loop_layer_simplex(
+    self,
+    hidden_states: torch.Tensor,
+    block_states: torch.Tensor,
+    messages: tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor] | torch.Tensor,
+    pack: SimplexPassWeights,
+    layer_w: SimplexLayerGateWeights,
+    attention_mask=None,
+    relative_distance=None,
+    conv_mask=None,
+    cache=None,
+    cache_offset: int = 0,
+    **kwargs,
+) -> torch.Tensor:
+    dtype = hidden_states.dtype
+    block_residual = hidden_states
+    q_h, k_h, v_h = self.attention_input(block_states, hidden_states)
+
+    u0, u1, alpha_l, ghm_l = unpack_simplex_layer_messages(messages, pack)
+    qkv_gated = apply_simplex_qkv_gates(
+        torch.stack((q_h, k_h, v_h), dim=0), u0, u1, alpha_l, ghm_l, layer_w, pack.gate_eps, h_shared=False
+    )
+    query_hidden_states, key_hidden_states, value_hidden_states = qkv_gated.unbind(0)
+
+    hidden_states, _ = self.self_attn(
+        hidden_states=self.q_input_layernorm(query_hidden_states).to(dtype),
+        key_hidden_states=self.k_input_layernorm(key_hidden_states).to(dtype),
+        value_hidden_states=self.v_input_layernorm(value_hidden_states).to(dtype),
+        attention_mask=attention_mask,
+        relative_distance=relative_distance,
+        conv_mask=conv_mask,
+        cache=cache,
+        cache_offset=cache_offset,
+        **kwargs,
+    )
+    hidden_states = self.post_attention_convolution(
+        hidden_states, cache=cache, conv_mask=conv_mask, cache_offset=cache_offset, **kwargs
+    )
+
+    residual = hidden_states = hidden_states.float()
+    if self.is_block_boundary:
+        block_states = torch.cat([block_states, block_residual.unsqueeze(-2)], dim=-2)
+    else:
+        residual = hidden_states = block_residual.float() + hidden_states
+
+    hidden_states = self.mlp_input(block_states, hidden_states)[0]
+    hidden_states = apply_simplex_mlp_gate(hidden_states, u0, u1, alpha_l, ghm_l, layer_w, pack.gate_eps)
+    hidden_states = self.mlp(self.post_attention_layernorm(hidden_states).to(dtype))
+    hidden_states = self.post_mlp_convolution(
+        hidden_states, cache=cache, conv_mask=conv_mask, cache_offset=cache_offset, **kwargs
+    )
+    return (residual + hidden_states).to(dtype)
+
+
 def _decoder_layer_forward(upstream, *, loop_kind: str | None = None):
     """Sets what the layer's patched modules read for this call: compact relative logits, document positions for short
-    convolutions, and fused Q/K/V message gates on looped layers."""
+    convolutions, and Theorem 1 / fused Q/K/V message gates on looped layers."""
 
     @takes_legacy_cache_names
     @functools.wraps(upstream)
@@ -1402,10 +1624,40 @@ def _decoder_layer_forward(upstream, *, loop_kind: str | None = None):
         )
         for convolution in convolutions:
             convolution.document_positions = positions
+        if getattr(_model_local, "in_text_model", False):
+            bs_arg = args[1] if len(args) >= 2 else kwargs.get("block_states")
+            hs_arg = args[0] if len(args) >= 1 else kwargs.get("hidden_states")
+            if (
+                isinstance(bs_arg, torch.Tensor)
+                and bs_arg.ndim >= 2
+                and bs_arg.shape[-2] == 0
+                and isinstance(hs_arg, torch.Tensor)
+                and not hs_arg.requires_grad
+            ):
+                _model_local.dead_slot0 = True
         try:
             if loop_kind is not None and kwargs.get("cache") is None:
                 messages = args[2] if len(args) >= 3 else kwargs.get("messages")
                 if messages is not None:
+                    is_simplex = (isinstance(messages, tuple) and len(messages) == 4) or (
+                        isinstance(messages, torch.Tensor) and messages.ndim == 2
+                    )
+                    if is_simplex:
+                        binding = getattr(self, "_halo_simplex_layer_binding", None)
+                        if binding is not None:
+                            pack, layer_idx = binding
+                            hidden_states = args[0] if len(args) >= 1 else kwargs["hidden_states"]
+                            block_states = args[1] if len(args) >= 2 else kwargs["block_states"]
+                            call_kwargs = {
+                                k: v for k, v in kwargs.items() if k not in ("hidden_states", "block_states", "messages")
+                            }
+                            if loop_kind == "sliding":
+                                return _run_sliding_loop_layer_simplex(
+                                    self, hidden_states, block_states, messages, pack, pack.layers[layer_idx], **call_kwargs
+                                )
+                            return _run_full_loop_layer_simplex(
+                                self, hidden_states, block_states, messages, pack, pack.layers[layer_idx], **call_kwargs
+                            )
                     packed = _get_qkv_packed_gate_weights(self)
                     if packed is not None:
                         hidden_states = args[0] if len(args) >= 1 else kwargs["hidden_states"]
@@ -1428,17 +1680,22 @@ def _decoder_layer_forward(upstream, *, loop_kind: str | None = None):
     return forward
 
 
-def _document_seq_idx(position_ids: torch.Tensor) -> torch.Tensor:
-    """``[1, S]`` int32 document index computed once per ``position_ids`` tensor with zero D2H syncs."""
-    seq_idx = _tensor_cache_get(_seq_idx_cache, position_ids)
+def _document_seq_idx(position_ids: torch.Tensor, batch_size: int = 1) -> torch.Tensor:
+    """``[B, S]`` int32 document index computed once per ``(position_ids, B)`` with zero D2H syncs."""
+    cache = _tensor_cache_get(_seq_idx_cache, position_ids)
+    if cache is None:
+        cache = {}
+        _tensor_cache_set(_seq_idx_cache, position_ids, cache)
+    seq_idx = cache.get(batch_size)
     if seq_idx is None:
-        pos = position_ids[0]
-        if pos.shape[0] <= 1:
-            seq_idx = torch.zeros((1, pos.shape[0]), dtype=torch.int32, device=pos.device)
+        pos = position_ids.expand(batch_size, -1)
+        seq_len = pos.shape[1]
+        if seq_len <= 1:
+            seq_idx = torch.zeros((batch_size, seq_len), dtype=torch.int32, device=pos.device)
         else:
-            restarts = F.pad((pos[1:] <= pos[:-1]).to(torch.int32), (1, 0))
-            seq_idx = restarts.cumsum(0, dtype=torch.int32).unsqueeze(0)
-        _tensor_cache_set(_seq_idx_cache, position_ids, seq_idx)
+            restarts = F.pad((pos[:, 1:] <= pos[:, :-1]).to(torch.int32), (1, 0))
+            seq_idx = restarts.cumsum(dim=1, dtype=torch.int32).contiguous()
+        cache[batch_size] = seq_idx
     return seq_idx
 
 
@@ -1490,15 +1747,31 @@ def _layer_crossing_taps(convolution, hidden_states: torch.Tensor) -> tuple[tupl
 
 
 def _short_convolution_forward(upstream):
-    """On CUDA packed ``[1, S]`` rows, routes directly through native ``causal_conv1d_fn(..., seq_idx=...)`` (zero
-    D2H syncs, zero per-lag ``index_add``, 100% CUDA-Graph & ``torch.compile`` compatible)."""
+    """On CUDA, uses the 0-save frozen Triton adjoint (Theorem 2A) when ``conv1d.weight`` is frozen, else native
+    ``causal_conv1d_fn(..., seq_idx=...)`` for all ``B >= 1`` (zero D2H syncs, CUDA-Graph safe)."""
 
     @takes_legacy_cache_names
     def forward(self, hidden_states, dynamic_input=None, cache=None, conv_mask=None, cache_offset=0, **kwargs):
-        if cache is None and hidden_states.is_cuda:
+        if cache is None and hidden_states.is_cuda and not torch.compiler.is_compiling():
             positions = getattr(self, "document_positions", None)
-            if positions is not None and positions.dim() == 2 and positions.shape[0] == 1 and hidden_states.shape[0] == 1:
-                seq_idx = _document_seq_idx(positions)
+            b_size, s_len = hidden_states.shape[0], hidden_states.shape[1]
+            mask_ok = conv_mask is None or (conv_mask.ndim == 2 and conv_mask.shape == (b_size, s_len))
+            pos_ok = positions is None or (
+                positions.dim() == 2 and positions.shape[0] in (1, b_size) and positions.shape[1] == s_len
+            )
+            if (
+                mask_ok
+                and pos_ok
+                and self.conv1d.bias is None
+                and not self.conv1d.weight.requires_grad
+                and not hasattr(self.conv1d.weight, "_local_tensor")
+                and not hasattr(self.conv1d, "_hf_hook")
+                and self.conv_kernel_size <= 8
+            ):
+                seq_idx = _document_seq_idx(positions, b_size) if positions is not None else None
+                return apply_frozen_short_conv(hidden_states, self.conv1d.weight, seq_idx=seq_idx, conv_mask=conv_mask)
+            if mask_ok and positions is not None and pos_ok and not hasattr(self.conv1d, "_hf_hook"):
+                seq_idx = _document_seq_idx(positions, b_size)
                 return upstream(
                     self,
                     hidden_states,
@@ -1534,40 +1807,59 @@ def _short_convolution_forward(upstream):
     return forward
 
 
-def _document_conv_window_mask(position_ids: torch.Tensor, kernel_size: int) -> torch.Tensor:
-    """``[1, S, 1, 1, K]`` boolean mask zeroing dynamic-conv taps that cross document boundaries, computed once per
-    ``(position_ids, kernel_size)`` with zero D2H syncs."""
+def _document_conv_window_mask(position_ids: torch.Tensor, kernel_size: int, batch_size: int = 1) -> torch.Tensor:
+    """``[B, S, 1, 1, K]`` boolean mask zeroing dynamic-conv taps that cross document boundaries, computed once per
+    ``(position_ids, B, kernel_size)`` with zero D2H syncs."""
     cache = _tensor_cache_get(_conv_window_mask_cache, position_ids)
     if cache is None:
         cache = {}
         _tensor_cache_set(_conv_window_mask_cache, position_ids, cache)
-    mask = cache.get(kernel_size)
+    key = (batch_size, kernel_size)
+    mask = cache.get(key)
     if mask is None:
-        seq_idx = _document_seq_idx(position_ids)
+        seq_idx = _document_seq_idx(position_ids, batch_size)
         context_seq_idx = torch.cat([seq_idx[:, :1].expand(-1, kernel_size - 1), seq_idx], dim=1)
         window_seq_idx = context_seq_idx.unfold(-1, kernel_size, 1).flip(-1)
         mask = (window_seq_idx == seq_idx[..., None])[:, :, None, None, :]
-        cache[kernel_size] = mask
+        cache[key] = mask
     return mask
 
 
 def _dynamic_short_convolution_forward(upstream):
-    """On CUDA ``[1, S]`` rows, masks document-crossing taps via a cached ``seq_idx`` window mask (zero D2H syncs /
-    CUDA-Graph safe). Elsewhere, keeps the upstream forward on single-document rows and zeros crossing taps on packed
-    rows."""
+    """On CUDA, uses the rank-compact Triton adjoint (Theorem 2C, saving only ``x`` and ``dyn_w``) when
+    ``static_weight`` is frozen, else zero-sync batched window masking for all ``B >= 1``."""
 
     @takes_legacy_cache_names
     def forward(self, hidden_states, dynamic_input, cache=None, conv_mask=None, cache_offset=0, **kwargs):
-        if cache is None and hidden_states.is_cuda:
+        if cache is None and hidden_states.is_cuda and not torch.compiler.is_compiling():
             positions = getattr(self, "document_positions", None)
-            if positions is not None and positions.dim() == 2 and positions.shape[0] == 1 and hidden_states.shape[0] == 1:
-                kernel_size = self.conv_kernel_size
+            batch_size, seq_len, hidden_size = hidden_states.shape
+            kernel_size = self.conv_kernel_size
+            head_dim = hidden_size // self.num_heads
+            mask_ok = conv_mask is None or (conv_mask.ndim == 2 and conv_mask.shape == (batch_size, seq_len))
+            pos_ok = positions is None or (
+                positions.dim() == 2 and positions.shape[0] in (1, batch_size) and positions.shape[1] == seq_len
+            )
+            if (
+                mask_ok
+                and pos_ok
+                and not self.static_weight.requires_grad
+                and not hasattr(self.static_weight, "_local_tensor")
+                and kernel_size <= 8
+                and head_dim <= 256
+                and hidden_size == self.num_heads * head_dim
+            ):
+                dynamic_weights = self.weight_proj(dynamic_input).float().view(batch_size, seq_len, self.num_heads, kernel_size)
+                seq_idx = _document_seq_idx(positions, batch_size) if positions is not None else None
+                return apply_compact_dynamic_short_conv(
+                    hidden_states, dynamic_weights, self.static_weight, seq_idx=seq_idx, conv_mask=conv_mask
+                )
+            if mask_ok and positions is not None and pos_ok:
                 input_dtype = hidden_states.dtype
-                batch_size, seq_len, hidden_size = hidden_states.shape
                 dynamic_weights = self.weight_proj(dynamic_input).float()
                 dynamic_weights = dynamic_weights.view(batch_size, seq_len, self.num_heads, 1, kernel_size)
                 weights = self.static_weight.float().T.view(self.num_heads, -1, kernel_size) + dynamic_weights
-                weights = weights * _document_conv_window_mask(positions, kernel_size)
+                weights = weights * _document_conv_window_mask(positions, kernel_size, batch_size)
 
                 residual = hidden_states.float()
                 context = inkling2_modeling.apply_mask_to_padding_states(residual, conv_mask).transpose(1, 2)
@@ -2442,25 +2734,55 @@ def _patch_module(modeling, prefix: str, decoder_layers: tuple[str, ...]) -> Non
     patch_layer_forward(
         cls("DynamicShortConvolution"), _dynamic_short_convolution_forward(upstream["dynamic_short_convolution"])
     )
+    # Mark both convolution classes so regional torch.compile does not shadow Theorem 2A/2C's exact Triton adjoints.
+    cls("ShortConvolution")._halo_compiled_wrapped = True
+    cls("DynamicShortConvolution")._halo_compiled_wrapped = True
     for name in decoder_layers:
         layer = cls(name)
         patch_layer_forward(layer, _decoder_layer_forward(layer.forward, loop_kind=_LOOP_LAYER_KIND.get(name)))
 
 
 def _activation_compressed_text_model_forward(upstream):
-    """Wrap ``Inkling2LoopTextModel.forward`` with COAT FP8/NVFP4 ``saved_tensors_hooks`` when ``B*S`` exceeds the
-    threshold (zero overhead on short contexts that already fit at ``0/48`` ckpt; 100% CUDA-Graph safe)."""
+    """Wrap ``Inkling2LoopTextModel.forward`` with Theorem 1 simplex pass setup, Theorem 3 frozen-slot-0 tracking,
+    and COAT FP8/NVFP4 ``saved_tensors_hooks`` when ``B*S`` exceeds the threshold (100% CUDA-Graph safe)."""
 
     @functools.wraps(upstream)
     def forward(self, *args, **kwargs):
-        if (
-            self.training
-            and torch.is_grad_enabled()
-            and not torch.compiler.is_compiling()
-            and not is_multi_rank_run()
-        ):
-            cache = args[3] if len(args) > 3 else kwargs.get("cache")
-            if cache is None and kwargs.get("past_key_values") is None:
+        prev_in = getattr(_model_local, "in_text_model", False)
+        prev_dead0 = getattr(_model_local, "dead_slot0", False)
+        prev_simplex = getattr(_model_local, "simplex_ctx", None)
+        _model_local.in_text_model = True
+        _model_local.dead_slot0 = False
+        _model_local.simplex_ctx = None
+        cache = args[3] if len(args) > 3 else kwargs.get("cache")
+        no_cache = cache is None and kwargs.get("past_key_values") is None
+        try:
+            if (
+                _FUSED_MSG_GATE_ENABLED
+                and no_cache
+                and not torch.compiler.is_compiling()
+                and hasattr(self, "message_input")
+                and hasattr(self, "layers")
+                and hasattr(self, "config")
+            ):
+                loop_start = getattr(self.config, "loop_layer_index_start", None)
+                loop_end = getattr(self.config, "loop_layer_index_end", None)
+                if loop_start is not None and loop_end is not None and loop_end > loop_start:
+                    loop_layers = self.layers[loop_start:loop_end]
+                    pack = get_simplex_pass_weights(self.message_input, loop_layers)
+                    if pack is not None:
+                        reentrant_ckpt = any(_layer_uses_reentrant_ckpt(layer) for layer in loop_layers)
+                        for idx, layer in enumerate(loop_layers):
+                            layer._halo_simplex_layer_binding = (pack, idx)
+                        _model_local.simplex_ctx = (id(self.message_input), pack, reentrant_ckpt)
+
+            if (
+                self.training
+                and torch.is_grad_enabled()
+                and not torch.compiler.is_compiling()
+                and not is_multi_rank_run()
+                and no_cache
+            ):
                 input_ids = args[0] if len(args) > 0 else kwargs.get("input_ids")
                 inputs_embeds = args[4] if len(args) > 4 else kwargs.get("inputs_embeds")
                 if isinstance(input_ids, torch.Tensor) and input_ids.ndim >= 2:
@@ -2472,7 +2794,11 @@ def _activation_compressed_text_model_forward(upstream):
                 if num_tokens > 0 and resolve_compression_mode(num_tokens) is not None:
                     with activation_compression_context(self, num_tokens):
                         return upstream(self, *args, **kwargs)
-        return upstream(self, *args, **kwargs)
+            return upstream(self, *args, **kwargs)
+        finally:
+            _model_local.in_text_model = prev_in
+            _model_local.dead_slot0 = prev_dead0
+            _model_local.simplex_ctx = prev_simplex
 
     forward._halo_act_compress_wrapped = True
     return forward
