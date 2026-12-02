@@ -166,7 +166,7 @@ class _FrozenBankGroupedMM(Function):
         bank = ctx.bank
         if supports_sm120_frozen_grouped_mm(grad_output, offs, bank.quant_format, bank.out_features, bank.in_features):
             grad_a = sm120_frozen_grouped_mm_bwd(
-                grad_output, bank.data, bank.scales, bank.global_scale, offs, bank.quant_format
+                grad_output, bank.data, bank.scales, bank.global_scale, offs, bank.quant_format, bank=bank
             )
             return grad_a, None, None
         weight = bank.dequantize_linear().to(grad_output.dtype).transpose(1, 2)
@@ -205,7 +205,7 @@ class _FrozenBankGatherGroupedMM(Function):
         bank = ctx.bank
         if supports_sm120_frozen_grouped_mm(grad_output, offs, bank.quant_format, bank.out_features, bank.in_features):
             grad_sorted = sm120_frozen_grouped_mm_bwd(
-                grad_output, bank.data, bank.scales, bank.global_scale, offs, bank.quant_format
+                grad_output, bank.data, bank.scales, bank.global_scale, offs, bank.quant_format, bank=bank
             )
         else:
             weight = bank.dequantize_linear().to(grad_output.dtype).transpose(1, 2)
