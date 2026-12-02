@@ -6,6 +6,7 @@ projections (QKV and Gate+Up), and activation-recomputing SwiGLU+down_proj."""
 from __future__ import annotations
 
 import copy
+import json
 import time
 
 import pytest
@@ -13,6 +14,7 @@ import torch
 import torch.nn as nn
 import torch.nn.functional as F
 from peft import LoraConfig, get_peft_model
+from safetensors.torch import load_file
 from transformers import Qwen3Config, Qwen3ForCausalLM
 from transformers.models.qwen3.modeling_qwen3 import (
     Qwen3Attention,
@@ -413,6 +415,105 @@ def test_fused_grouped_projection_falls_back_on_non_vanilla_cases():
     # Disabled adapters -> falls back cleanly.
     with peft_model.disable_adapter():
         assert fused_grouped_projection(attn, "qkv", (attn.q_proj, attn.k_proj, attn.v_proj), x) is None
+
+
+def test_grouped_frozen_base_weights_share_one_storage_zero_duplication(tmp_path):
+    """Grouped QKV and Gate+Up frozen base weights must be rebound as row-slice views of ONE packed matrix
+    each (zero duplicate bytes), with bit-identical state_dict / load_state_dict / save_pretrained parity."""
+    torch.manual_seed(7)
+    base_model = _tiny_qwen3(seed=7)
+    lora_cfg = LoraConfig(
+        r=8,
+        lora_alpha=16,
+        lora_dropout=0.0,
+        target_modules=["q_proj", "k_proj", "v_proj", "gate_proj", "up_proj"],
+    )
+    peft_ref = get_peft_model(copy.deepcopy(base_model), lora_cfg)
+    peft_opt = get_peft_model(copy.deepcopy(base_model), lora_cfg)
+    with torch.no_grad():
+        for (n1, p1), (_, p2) in zip(peft_ref.named_parameters(), peft_opt.named_parameters(), strict=True):
+            if "lora_B" in n1:
+                p1.normal_(0.0, 0.1)
+            p2.copy_(p1)
+    ref_state = copy.deepcopy(peft_ref.state_dict())
+
+    layer_ref = peft_ref.base_model.model.model.layers[0]
+    layer_opt = peft_opt.base_model.model.model.layers[0]
+    attn_opt, mlp_opt = layer_opt.self_attn, layer_opt.mlp
+    x = torch.randn(2, 8, 64)
+
+    y_qkv = fused_grouped_projection(attn_opt, "qkv", (attn_opt.q_proj, attn_opt.k_proj, attn_opt.v_proj), x)
+    y_gu = fused_grouped_projection(mlp_opt, "gate_up", (mlp_opt.gate_proj, mlp_opt.up_proj), x)
+    assert y_qkv is not None and y_gu is not None
+
+    # Zero duplication: every grouped projection weight is a row-slice view sharing ONE packed storage.
+    attn_ref, mlp_ref = layer_ref.self_attn, layer_ref.mlp
+    for group_key, names, owner, ref_owner in (
+        ("qkv", ("q_proj", "k_proj", "v_proj"), attn_opt, attn_ref),
+        ("gate_up", ("gate_proj", "up_proj"), mlp_opt, mlp_ref),
+    ):
+        projs = [getattr(owner, n) for n in names]
+        packed = _packed_weight_cache[owner][group_key][1]
+        packed_ptr = packed.untyped_storage().data_ptr()
+        total_bytes = sum(p.base_layer.weight.numel() * p.base_layer.weight.element_size() for p in projs)
+        assert packed.untyped_storage().nbytes() == total_bytes
+        offset = 0
+        for name, proj in zip(names, projs, strict=True):
+            w = proj.base_layer.weight
+            assert w.untyped_storage().data_ptr() == packed_ptr
+            assert w.is_contiguous()
+            assert w.storage_offset() == offset * w.shape[1]
+            # Rebound view rows must hold the exact original (unfused reference) weight values.
+            torch.testing.assert_close(w, getattr(ref_owner, name).base_layer.weight, rtol=0, atol=0)
+            offset += w.shape[0]
+        assert offset == packed.shape[0]
+
+    # Forward values must match the unfused reference within fused-GEMM rounding.
+    tol = _tol(torch.float32)
+    y_qkv_ref = torch.cat([attn_ref.q_proj(x), attn_ref.k_proj(x), attn_ref.v_proj(x)], dim=-1)
+    y_gu_ref = torch.cat([mlp_ref.gate_proj(x), mlp_ref.up_proj(x)], dim=-1)
+    torch.testing.assert_close(y_qkv, y_qkv_ref, **tol)
+    torch.testing.assert_close(y_gu, y_gu_ref, **tol)
+
+    # state_dict: exact same keys, shapes, and bit-identical values vs the unfused reference.
+    opt_state = peft_opt.state_dict()
+    assert list(opt_state.keys()) == list(ref_state.keys())
+    for key in ref_state:
+        assert opt_state[key].shape == ref_state[key].shape
+        torch.testing.assert_close(opt_state[key], ref_state[key], rtol=0, atol=0)
+
+    # load_state_dict round-trip into a fresh copy loads cleanly and keeps exact values.
+    peft_reload = get_peft_model(copy.deepcopy(base_model), lora_cfg)
+    peft_reload.load_state_dict(opt_state)
+    for key in ref_state:
+        torch.testing.assert_close(peft_reload.state_dict()[key], ref_state[key], rtol=0, atol=0)
+
+    # save_pretrained round-trip: safetensors must serialize the shared-storage weights correctly.
+    peft_opt.base_model.model.save_pretrained(tmp_path / "base")
+    index_path = tmp_path / "base" / "model.safetensors.index.json"
+    if index_path.exists():
+        with open(index_path) as f:
+            shard_names = sorted(set(json.load(f)["weight_map"].values()))
+    else:
+        shard_names = ["model.safetensors"]
+    loaded = {}
+    for shard in shard_names:
+        loaded.update(load_file(tmp_path / "base" / shard))
+    attn_ref2 = peft_ref.base_model.model.model.layers[0].self_attn
+    for proj_name in ("q_proj", "k_proj", "v_proj"):
+        key = f"model.layers.0.self_attn.{proj_name}.base_layer.weight"
+        assert key in loaded
+        torch.testing.assert_close(loaded[key], getattr(attn_ref2, proj_name).base_layer.weight, rtol=0, atol=0)
+
+    # Requires-grad or trainable base weights must NOT be rebound (guard fallback): rebind applies only
+    # to frozen plain tensors, verified here indirectly since requires_grad=False base weights rebound above.
+    for proj in (attn_opt.q_proj, attn_opt.k_proj, attn_opt.v_proj):
+        assert not proj.base_layer.weight.requires_grad
+
+    # Second forward must hit the SAME cache entry (fingerprint computed post-rebind).
+    packed_before = _packed_weight_cache[attn_opt]["qkv"][1]
+    fused_grouped_projection(attn_opt, "qkv", (attn_opt.q_proj, attn_opt.k_proj, attn_opt.v_proj), x)
+    assert _packed_weight_cache[attn_opt]["qkv"][1] is packed_before
 
 
 # ---------------------------------------------------------------------------

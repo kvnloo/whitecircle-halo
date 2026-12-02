@@ -294,7 +294,9 @@ def _cached_packed_weights(
     biases: Sequence[torch.Tensor | None],
 ) -> tuple[torch.Tensor, torch.Tensor | None]:
     """Cached ``cat(weights, dim=0)`` and optional ``cat(biases, dim=0)`` for frozen base projections.
-    Invalidates automatically via CPU-only pointer/version checks on device moves, casts, or weight merges."""
+    Invalidates automatically via CPU-only pointer/version checks on device moves, casts, or weight merges.
+    When safe, each original weight is rebound as a zero-copy row-slice view of the packed matrix so the
+    original per-projection storages are freed: grouped frozen weights allocate exactly 1x, zero duplication."""
     key = tuple((_tensor_fingerprint(w), _tensor_fingerprint(b)) for w, b in zip(weights, biases, strict=True))
     per_owner = _packed_weight_cache.get(owner)
     if per_owner is not None:
@@ -307,8 +309,47 @@ def _cached_packed_weights(
     with torch.no_grad():
         packed_w = torch.cat([w.detach() for w in weights], dim=0).contiguous()
         packed_b = torch.cat([b.detach() for b in biases], dim=0).contiguous() if biases[0] is not None else None
+        # Rebind frozen originals into packed row-slices so the duplicate un-grouped storages are freed.
+        if _can_rebind_into_packed(weights):
+            _rebind_into_packed(packed_w, weights)
+        if packed_b is not None and _can_rebind_into_packed(biases):
+            _rebind_into_packed(packed_b, biases)
+        # Fingerprint AFTER rebinding: the slice views are stable, so later forwards hit this cache entry.
+        key = tuple((_tensor_fingerprint(w), _tensor_fingerprint(b)) for w, b in zip(weights, biases, strict=True))
     per_owner[group_key] = (key, packed_w, packed_b)
     return packed_w, packed_b
+
+
+def _can_rebind_into_packed(tensors: Sequence[torch.Tensor | None]) -> bool:
+    """True when every tensor is a plain dense contiguous frozen CPU/GPU tensor whose ``.data`` can be safely
+    rebound to a row-slice view of the packed concatenation (no DTensor/quantized/meta/autograd edge cases)."""
+    if any(t is not None and t.requires_grad for t in tensors):
+        return False
+    plain = [t for t in tensors if t is not None]
+    if not plain:
+        return False
+    for t in plain:
+        if (
+            type(t.data) is not torch.Tensor
+            or t.layout != torch.strided
+            or getattr(t, "is_quantized", False)
+            or t.device.type == "meta"
+            or not t.is_contiguous()
+        ):
+            return False
+    return len({t.dtype for t in plain}) == 1 and len({t.device for t in plain}) == 1
+
+
+def _rebind_into_packed(packed: torch.Tensor, tensors: Sequence[torch.Tensor | None]) -> None:
+    """Rebind each tensor's ``.data`` to its exact zero-copy row-slice view of ``packed`` so the original
+    storages are garbage-collected. Shapes, dtypes, values and ``state_dict`` keys are unchanged."""
+    offset = 0
+    for t in tensors:
+        if t is None:
+            continue
+        rows = t.shape[0]
+        t.data = packed.narrow(0, offset, rows)
+        offset += rows
 
 
 def clear_packed_weight_cache(owner: nn.Module | None = None) -> None:
