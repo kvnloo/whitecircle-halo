@@ -19,6 +19,14 @@ import triton
 import triton.language as tl
 
 from halo.env import env_flag
+from halo.kernels.inkling2_qkv_post_fuse import (
+    fused_dyn_short_conv_norm_bwd,
+    fused_dyn_short_conv_norm_fwd,
+    fused_qrs_post_bwd,
+    fused_qrs_post_fwd,
+    fused_short_conv_norm_bwd,
+    fused_short_conv_norm_fwd,
+)
 from halo.kernels.inkling2_vertical_fuse import fused_block_attn_res_rmsnorm
 from halo.kernels.sm120_nvfp4_dense import (
     dense_lowp_mm_bwd,
@@ -33,6 +41,7 @@ from halo.models.activation_compression import (
 from halo.models.attention.inkling2_relative_flex import INKLING2_RELATIVE_FLEX
 from halo.models.attention.inkling2_relative_triton import FactoredPositionBias, can_use_factored_position_bias
 from halo.models.families.inkling2_exact_adjoints import (
+    _get_frozen_short_conv_weights,
     apply_compact_dynamic_short_conv,
     apply_frozen_short_conv,
     apply_mixed_dtype_rms_norm,
@@ -2827,6 +2836,592 @@ def _get_packed_attn_projs(attn: nn.Module, include_kv: bool):
     return w_cat, splits, loras
 
 
+def _packed_base_and_lora_fwd_raw(
+    x_2d: torch.Tensor,
+    w_cat: torch.Tensor,
+    splits: tuple[int, ...],
+    lora_indices: tuple[int, ...],
+    scaling: float,
+    ab_weights: tuple[torch.Tensor, ...],
+) -> tuple[list[torch.Tensor], torch.Tensor, tuple[int, ...], object | None]:
+    """Default BF16 packed base GEMM + packed LoRA A + zero-pointwise addmm (upgraded to MXFP8/B4 by cuda_graph_decoder)."""
+    n_lora = len(lora_indices)
+    a_ws = ab_weights[0::2]
+    b_ws = ab_weights[1::2]
+    ranks = tuple(a.shape[0] for a in a_ws)
+
+    base_all = torch.mm(x_2d, w_cat.t())
+    outs = list(base_all.split(splits, dim=-1))
+    if n_lora > 0:
+        a_cat = torch.cat(a_ws, dim=0) if n_lora > 1 else a_ws[0]
+        h_all = torch.mm(x_2d, a_cat.t())
+        h_list = h_all.split(ranks, dim=-1) if n_lora > 1 else (h_all,)
+        for idx, h_i, b_i in zip(lora_indices, h_list, b_ws, strict=True):
+            outs[idx] = torch.addmm(outs[idx], h_i, b_i.t(), beta=1.0, alpha=scaling)
+    else:
+        h_all = torch.empty(0, device=x_2d.device, dtype=x_2d.dtype)
+    return outs, h_all, ranks, None
+
+
+def _packed_base_and_lora_bwd_from_dy(
+    dy_all: torch.Tensor,
+    x_2d: torch.Tensor,
+    w_cat: torch.Tensor,
+    h_all: torch.Tensor,
+    splits: tuple[int, ...],
+    lora_indices: tuple[int, ...],
+    ranks: tuple[int, ...],
+    scaling: float,
+    ab_weights: tuple[torch.Tensor, ...],
+    need_dx: bool,
+    need_das: tuple[bool, ...],
+    need_dbs: tuple[bool, ...],
+    op_wt_bwd: object | None,
+) -> tuple[torch.Tensor | None, list[torch.Tensor | None]]:
+    """Default BF16 packed backward from contiguous ``dy_all`` (upgraded to MXFP8 + LoRAFusion B2/B3 by cuda_graph_decoder)."""
+    del op_wt_bwd
+    n_lora = len(lora_indices)
+    a_ws = ab_weights[0::2]
+    b_ws = ab_weights[1::2]
+
+    dx = torch.mm(dy_all, w_cat) if need_dx else None
+    ab_grads: list[torch.Tensor | None] = [None] * (2 * n_lora)
+    if n_lora > 0:
+        dys = dy_all.split(splits, dim=-1)
+        h_list = h_all.split(ranks, dim=-1) if n_lora > 1 else (h_all,)
+        z1 = dy_all[:1, :1]
+        dh_list: list[torch.Tensor] = []
+        for k, idx in enumerate(lora_indices):
+            dy_i = dys[idx]
+            h_i = h_list[k]
+            a_i = a_ws[k]
+            b_i = b_ws[k]
+            if need_dbs[k]:
+                ab_grads[2 * k + 1] = torch.addmm(z1.expand(b_i.shape), dy_i.t(), h_i, beta=0.0, alpha=scaling)
+            if need_das[k] or need_dx:
+                dh_i = torch.mm(dy_i, b_i)
+                if need_das[k]:
+                    ab_grads[2 * k] = torch.addmm(z1.expand(a_i.shape), dh_i.t(), x_2d, beta=0.0, alpha=scaling)
+                if need_dx:
+                    dh_list.append(dh_i)
+        if need_dx:
+            a_cat = torch.cat(a_ws, dim=0) if n_lora > 1 else a_ws[0]
+            dh_all = torch.cat(dh_list, dim=-1) if n_lora > 1 else dh_list[0]
+            dx = torch.addmm(dx, dh_all, a_cat, beta=1.0, alpha=scaling)
+    return dx, ab_grads
+
+
+class _FusedShortConvNormFn(torch.autograd.Function):
+    """Exact 0-save frozen ``ShortConv + L2Clip/UnweightedRMSNorm`` returning ``[B, H_KV, S, D]`` contiguous."""
+
+    @staticmethod
+    def forward(
+        ctx,
+        x: torch.Tensor,
+        w_use: torch.Tensor,
+        conv1d_weight: torch.Tensor,
+        seq_idx: torch.Tensor | None,
+        conv_mask: torch.Tensor | None,
+        is_l2_clip: bool,
+        num_kv_heads: int,
+        norm_param: float,
+    ) -> torch.Tensor:
+        out, stat, _ = fused_short_conv_norm_fwd(
+            x,
+            conv1d_weight,
+            is_l2_clip=is_l2_clip,
+            num_kv_heads=num_kv_heads,
+            norm_param=norm_param,
+            seq_idx=seq_idx,
+            conv_mask=conv_mask,
+            w_use=w_use,
+        )
+        empty = torch.empty(0, device=x.device)
+        ctx.save_for_backward(out, stat, w_use, seq_idx if seq_idx is not None else empty, conv_mask if conv_mask is not None else empty)
+        ctx.meta = (is_l2_clip, conv1d_weight.shape[-1], float(norm_param), seq_idx is not None, conv_mask is not None)
+        return out
+
+    @staticmethod
+    def backward(ctx, grad_out: torch.Tensor):
+        if not ctx.needs_input_grad[0]:
+            return None, None, None, None, None, None, None, None
+        out, stat, w_use, seq_s, cm_s = ctx.saved_tensors
+        is_l2_clip, k_size, norm_param, has_seq, has_cm = ctx.meta
+        dx = fused_short_conv_norm_bwd(
+            out,
+            grad_out,
+            stat,
+            w_use,
+            is_l2_clip=is_l2_clip,
+            k_size=k_size,
+            threshold=norm_param if is_l2_clip else 0.0,
+            seq_idx=seq_s if has_seq else None,
+            conv_mask=cm_s if has_cm else None,
+        )
+        return dx, None, None, None, None, None, None, None
+
+
+class _FusedDynShortConvNormFn(torch.autograd.Function):
+    """Exact rank-compact ``DynamicShortConv + L2Clip/UnweightedRMSNorm`` returning ``[B, H_KV, S, D]`` contiguous."""
+
+    @staticmethod
+    def forward(
+        ctx,
+        x: torch.Tensor,
+        dyn_w: torch.Tensor,
+        static_w: torch.Tensor,
+        seq_idx: torch.Tensor | None,
+        conv_mask: torch.Tensor | None,
+        is_l2_clip: bool,
+        norm_param: float,
+    ) -> torch.Tensor:
+        x_c = x if x.is_contiguous() else x.contiguous()
+        out, stat = fused_dyn_short_conv_norm_fwd(
+            x_c,
+            dyn_w,
+            static_w,
+            is_l2_clip=is_l2_clip,
+            norm_param=norm_param,
+            seq_idx=seq_idx,
+            conv_mask=conv_mask,
+        )
+        empty = torch.empty(0, device=x_c.device)
+        ctx.save_for_backward(
+            x_c,
+            dyn_w,
+            static_w,
+            out,
+            stat,
+            seq_idx if seq_idx is not None else empty,
+            conv_mask if conv_mask is not None else empty,
+        )
+        ctx.meta = (is_l2_clip, float(norm_param), seq_idx is not None, conv_mask is not None)
+        return out
+
+    @staticmethod
+    def backward(ctx, grad_out: torch.Tensor):
+        need_dx = ctx.needs_input_grad[0]
+        need_ddw = ctx.needs_input_grad[1]
+        if not (need_dx or need_ddw):
+            return None, None, None, None, None, None, None
+        x_c, dyn_w, static_w, out, stat, seq_s, cm_s = ctx.saved_tensors
+        is_l2_clip, norm_param, has_seq, has_cm = ctx.meta
+        dx, ddw = fused_dyn_short_conv_norm_bwd(
+            x_c,
+            dyn_w,
+            static_w,
+            out,
+            grad_out,
+            stat,
+            is_l2_clip=is_l2_clip,
+            threshold=norm_param if is_l2_clip else 0.0,
+            seq_idx=seq_s if has_seq else None,
+            conv_mask=cm_s if has_cm else None,
+            compute_dx=need_dx,
+            compute_ddw=need_ddw,
+        )
+        return dx, ddw, None, None, None, None, None
+
+
+class _FusedPackedQKVPostFn(torch.autograd.Function):
+    """Fused packed QKVRO base+LoRA projection + strided Q/R/Sink L2Clip + optional K/V ShortConv+Norm,
+    writing backward gradients directly into ONE preallocated contiguous ``dy_all`` (zero ``torch.cat``)."""
+
+    @staticmethod
+    def forward(
+        ctx,
+        x: torch.Tensor,
+        w_cat: torch.Tensor,
+        splits: tuple[int, ...],
+        lora_indices: tuple[int, ...],
+        scaling: float,
+        q_scale: torch.Tensor | None,
+        r_scale: torch.Tensor | None,
+        position_ids: torch.Tensor | None,
+        conv_spec: tuple | None,
+        dw_k: torch.Tensor | None,
+        dw_v: torch.Tensor | None,
+        qrs_meta: tuple[float, float, float, float],
+        *ab_weights: torch.Tensor,
+    ):
+        b_size, s_len, _ = x.shape
+        x_shape = x.shape
+        x_2d = x.reshape(-1, x_shape[-1])
+        outs, h_all, ranks, op_wt_bwd = _packed_base_and_lora_fwd_raw(
+            x_2d, w_cat, splits, lora_indices, scaling, ab_weights
+        )
+        q_raw = outs[0].view(b_size, s_len, splits[0])
+        r_raw = outs[1].view(b_size, s_len, splits[1])
+        sink_raw = outs[2].view(b_size, s_len, splits[2])
+        ogate_c = outs[3].view(b_size, s_len, splits[3]).contiguous()
+
+        q_thr, r_thr, log_alpha, log_n_floor = qrs_meta
+        q_out, r_out, sinks, q_norms, r_norms = fused_qrs_post_fwd(
+            q_raw,
+            r_raw,
+            sink_raw,
+            q_scale,
+            r_scale,
+            q_threshold=q_thr,
+            r_threshold=r_thr,
+            position_ids=position_ids,
+            log_alpha=log_alpha,
+            log_n_floor=log_n_floor,
+        )
+
+        empty = torch.empty(0, device=x.device, dtype=x.dtype)
+        has_conv = conv_spec is not None
+        if has_conv:
+            is_dyn, h_kv, k_size, k_thr, v_eps, k_w, v_w, k_w_use, v_w_use, k_seq, v_seq, cm = conv_spec
+            k_raw = outs[4].view(b_size, s_len, splits[4])
+            v_raw = outs[5].view(b_size, s_len, splits[5])
+            if is_dyn:
+                assert dw_k is not None and dw_v is not None
+                k_raw_c = k_raw if k_raw.is_contiguous() else k_raw.contiguous()
+                v_raw_c = v_raw if v_raw.is_contiguous() else v_raw.contiguous()
+                k_out, k_stat = fused_dyn_short_conv_norm_fwd(
+                    k_raw_c, dw_k, k_w, is_l2_clip=True, norm_param=k_thr, seq_idx=k_seq, conv_mask=cm,
+                )
+                v_out, v_stat = fused_dyn_short_conv_norm_fwd(
+                    v_raw_c, dw_v, v_w, is_l2_clip=False, norm_param=v_eps, seq_idx=v_seq, conv_mask=cm,
+                )
+                conv_saved = (
+                    k_out, k_stat, k_raw_c, dw_k, k_w,
+                    v_out, v_stat, v_raw_c, dw_v, v_w,
+                    k_seq if k_seq is not None else empty,
+                    v_seq if v_seq is not None else empty,
+                    cm if cm is not None else empty,
+                )
+            else:
+                k_out, k_stat, _ = fused_short_conv_norm_fwd(
+                    k_raw, k_w, is_l2_clip=True, num_kv_heads=h_kv, norm_param=k_thr,
+                    seq_idx=k_seq, conv_mask=cm, w_use=k_w_use,
+                )
+                v_out, v_stat, _ = fused_short_conv_norm_fwd(
+                    v_raw, v_w, is_l2_clip=False, num_kv_heads=h_kv, norm_param=v_eps,
+                    seq_idx=v_seq, conv_mask=cm, w_use=v_w_use,
+                )
+                conv_saved = (
+                    k_out, k_stat, k_w_use,
+                    v_out, v_stat, v_w_use,
+                    k_seq if k_seq is not None else empty,
+                    v_seq if v_seq is not None else empty,
+                    cm if cm is not None else empty,
+                )
+            conv_meta = (True, is_dyn, k_size, k_thr, k_seq is not None, v_seq is not None, cm is not None)
+        else:
+            k_out = empty
+            v_out = empty
+            ctx.mark_non_differentiable(k_out, v_out)
+            conv_saved = ()
+            conv_meta = (False, False, 0, 0.0, False, False, False)
+
+        ctx.set_materialize_grads(False)
+        ctx.save_for_backward(
+            x_2d,
+            w_cat,
+            h_all,
+            q_out,
+            q_norms,
+            r_out,
+            r_norms,
+            q_scale if q_scale is not None else empty,
+            r_scale if r_scale is not None else empty,
+            position_ids if position_ids is not None else empty,
+            *conv_saved,
+            *ab_weights,
+        )
+        ctx.meta = (
+            x_shape,
+            splits,
+            lora_indices,
+            ranks,
+            scaling,
+            q_scale is not None,
+            r_scale is not None,
+            position_ids is not None,
+            qrs_meta,
+            conv_meta,
+            len(conv_saved),
+        )
+        ctx.op_wt_bwd = op_wt_bwd
+        return q_out, r_out, sinks, ogate_c, k_out, v_out
+
+    @staticmethod
+    def backward(
+        ctx,
+        dq_attn: torch.Tensor | None,
+        dr_attn: torch.Tensor | None,
+        dsinks_attn: torch.Tensor | None,
+        dogate: torch.Tensor | None,
+        dk_attn: torch.Tensor | None,
+        dv_attn: torch.Tensor | None,
+    ):
+        (
+            x_shape,
+            splits,
+            lora_indices,
+            ranks,
+            scaling,
+            has_qs,
+            has_rs,
+            has_pos,
+            qrs_meta,
+            conv_meta,
+            n_conv_saved,
+        ) = ctx.meta
+        n_lora = len(lora_indices)
+        if (
+            dq_attn is None
+            and dr_attn is None
+            and dsinks_attn is None
+            and dogate is None
+            and dk_attn is None
+            and dv_attn is None
+        ):
+            return (None,) * (12 + 2 * n_lora)
+
+        saved = ctx.saved_tensors
+        x_2d, w_cat, h_all, q_out, q_norms, r_out, r_norms, qs_s, rs_s, pos_s = saved[:10]
+        conv_saved = saved[10 : 10 + n_conv_saved]
+        ab_weights = saved[10 + n_conv_saved :]
+
+        b_size, s_len, _ = x_shape
+        w_tot = sum(splits)
+        dy_all_3d = torch.empty((b_size, s_len, w_tot), device=x_2d.device, dtype=x_2d.dtype)
+
+        off0 = 0
+        off1 = off0 + splits[0]
+        off2 = off1 + splits[1]
+        off3 = off2 + splits[2]
+        off4 = off3 + splits[3]
+
+        q_thr, r_thr, log_alpha, log_n_floor = qrs_meta
+        dq_in = dq_attn if dq_attn is not None else torch.zeros_like(q_out)
+        dr_in = dr_attn if dr_attn is not None else torch.zeros_like(r_out)
+        if dsinks_attn is None:
+            dy_all_3d[:, :, off2:off3].zero_()
+        if dogate is None:
+            dy_all_3d[:, :, off3:off4].zero_()
+
+        fused_qrs_post_bwd(
+            q_out,
+            dq_in,
+            q_norms,
+            r_out,
+            dr_in,
+            r_norms,
+            dsinks_attn,
+            qs_s if has_qs else None,
+            rs_s if has_rs else None,
+            q_threshold=q_thr,
+            r_threshold=r_thr,
+            position_ids=pos_s if has_pos else None,
+            log_alpha=log_alpha,
+            log_n_floor=log_n_floor,
+            dq_out=dy_all_3d[:, :, off0:off1],
+            dr_out=dy_all_3d[:, :, off1:off2],
+            dsink_out=dy_all_3d[:, :, off2:off3] if dsinks_attn is not None else None,
+            dogate_in=dogate,
+            dogate_out=dy_all_3d[:, :, off3:off4] if dogate is not None else None,
+        )
+
+        ddw_k: torch.Tensor | None = None
+        ddw_v: torch.Tensor | None = None
+        has_conv, is_dyn, k_size, k_thr, has_k_seq, has_v_seq, has_cm = conv_meta
+        if has_conv:
+            off5 = off4 + splits[4]
+            if is_dyn:
+                k_out, k_stat, k_raw_c, dw_k, k_w, v_out, v_stat, v_raw_c, dw_v, v_w, k_seq_s, v_seq_s, cm_s = conv_saved
+                k_seq = k_seq_s if has_k_seq else None
+                v_seq = v_seq_s if has_v_seq else None
+                cm = cm_s if has_cm else None
+                if dk_attn is not None:
+                    _, ddw_k = fused_dyn_short_conv_norm_bwd(
+                        k_raw_c, dw_k, k_w, k_out, dk_attn, k_stat,
+                        is_l2_clip=True, threshold=k_thr, seq_idx=k_seq, conv_mask=cm,
+                        dx_out=dy_all_3d[:, :, off4:off5],
+                        compute_dx=True, compute_ddw=ctx.needs_input_grad[9],
+                    )
+                else:
+                    dy_all_3d[:, :, off4:off5].zero_()
+                if dv_attn is not None:
+                    _, ddw_v = fused_dyn_short_conv_norm_bwd(
+                        v_raw_c, dw_v, v_w, v_out, dv_attn, v_stat,
+                        is_l2_clip=False, seq_idx=v_seq, conv_mask=cm,
+                        dx_out=dy_all_3d[:, :, off5:w_tot],
+                        compute_dx=True, compute_ddw=ctx.needs_input_grad[10],
+                    )
+                else:
+                    dy_all_3d[:, :, off5:w_tot].zero_()
+            else:
+                k_out, k_stat, k_w_use, v_out, v_stat, v_w_use, k_seq_s, v_seq_s, cm_s = conv_saved
+                k_seq = k_seq_s if has_k_seq else None
+                v_seq = v_seq_s if has_v_seq else None
+                cm = cm_s if has_cm else None
+                if dk_attn is not None:
+                    fused_short_conv_norm_bwd(
+                        k_out, dk_attn, k_stat, k_w_use,
+                        is_l2_clip=True, k_size=k_size, threshold=k_thr,
+                        seq_idx=k_seq, conv_mask=cm, dx_out=dy_all_3d[:, :, off4:off5],
+                    )
+                else:
+                    dy_all_3d[:, :, off4:off5].zero_()
+                if dv_attn is not None:
+                    fused_short_conv_norm_bwd(
+                        v_out, dv_attn, v_stat, v_w_use,
+                        is_l2_clip=False, k_size=k_size,
+                        seq_idx=v_seq, conv_mask=cm, dx_out=dy_all_3d[:, :, off5:w_tot],
+                    )
+                else:
+                    dy_all_3d[:, :, off5:w_tot].zero_()
+
+        need_dx = ctx.needs_input_grad[0]
+        need_das = tuple(ctx.needs_input_grad[12 + 2 * k] for k in range(n_lora))
+        need_dbs = tuple(ctx.needs_input_grad[12 + 2 * k + 1] for k in range(n_lora))
+        dx, ab_grads = _packed_base_and_lora_bwd_from_dy(
+            dy_all_3d.view(b_size * s_len, w_tot),
+            x_2d,
+            w_cat,
+            h_all,
+            splits,
+            lora_indices,
+            ranks,
+            scaling,
+            ab_weights,
+            need_dx,
+            need_das,
+            need_dbs,
+            ctx.op_wt_bwd,
+        )
+        dx_out = dx.reshape(x_shape) if dx is not None else None
+        return (dx_out, None, None, None, None, None, None, None, None, ddw_k, ddw_v, None, *ab_grads)
+
+
+def _has_hooks(mod: nn.Module) -> bool:
+    return bool(
+        getattr(mod, "_forward_hooks", None)
+        or getattr(mod, "_forward_pre_hooks", None)
+        or getattr(mod, "_backward_hooks", None)
+        or getattr(mod, "_full_backward_hooks", None)
+        or hasattr(mod, "_hf_hook")
+    )
+
+
+def _extract_kv_conv_norm_spec(
+    proj: nn.Module,
+    *,
+    is_key: bool,
+    b_size: int,
+    s_len: int,
+    conv_mask: torch.Tensor | None,
+) -> tuple | None:
+    """Validate and extract fused ``(ShortConv|DynamicShortConv) + (L2Clip|UnweightedRMSNorm)`` spec for K or V."""
+    sconv = getattr(proj, "sconv", None)
+    norm = getattr(proj, "norm", None)
+    lin = getattr(proj, "linear", None)
+    if sconv is None or norm is None or lin is None or _has_hooks(proj) or _has_hooks(lin) or _has_hooks(sconv) or _has_hooks(norm):
+        return None
+    if conv_mask is not None and not (conv_mask.ndim == 2 and conv_mask.shape == (b_size, s_len)):
+        return None
+    positions = getattr(sconv, "document_positions", None)
+    if positions is not None and not (
+        positions.dim() == 2 and positions.shape[0] in (1, b_size) and positions.shape[1] == s_len
+    ):
+        return None
+    base_lin = getattr(lin, "base_layer", lin)
+    out_features = int(getattr(base_lin, "out_features", 0))
+    d_dim = int(getattr(proj, "head_dim", 0))
+    if d_dim <= 0 or d_dim > 256 or d_dim != triton.next_power_of_2(d_dim) or out_features <= 0 or out_features % d_dim != 0:
+        return None
+    h_kv = out_features // d_dim
+
+    if is_key:
+        if not hasattr(norm, "threshold") or hasattr(norm, "scale") or hasattr(norm, "log_scale"):
+            return None
+        norm_param = float(norm.threshold)
+    else:
+        if not hasattr(norm, "eps") or hasattr(norm, "weight"):
+            return None
+        norm_param = float(norm.eps)
+
+    if hasattr(sconv, "static_weight"):
+        # DynamicShortConvolution
+        sw = sconv.static_weight
+        k_size = int(sconv.conv_kernel_size)
+        if sw.requires_grad or hasattr(sw, "_local_tensor") or k_size > 8 or int(sconv.num_heads) != h_kv:
+            return None
+        seq_idx = _document_seq_idx(positions, b_size) if positions is not None else None
+        return (True, h_kv, k_size, norm_param, sw, None, seq_idx)
+
+    conv1d = getattr(sconv, "conv1d", None)
+    if (
+        conv1d is None
+        or _has_hooks(conv1d)
+        or conv1d.bias is not None
+        or conv1d.weight.requires_grad
+        or hasattr(conv1d.weight, "_local_tensor")
+        or int(sconv.conv_kernel_size) > 8
+    ):
+        return None
+    seq_idx = _document_seq_idx(positions, b_size) if positions is not None else None
+    w_nomask, w_raw = _get_frozen_short_conv_weights(conv1d.weight)
+    w_use = w_raw if conv_mask is not None else w_nomask
+    return (False, h_kv, int(sconv.conv_kernel_size), norm_param, conv1d.weight, w_use, seq_idx)
+
+
+def _extract_qrs_post_spec(
+    attn: nn.Module,
+    b_size: int,
+    s_len: int,
+    position_ids: torch.Tensor | None,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor | None, tuple[float, float, float, float]] | None:
+    """Validate and extract frozen ``Q + R + Sink`` post-QKV spec (returns ``None`` to fall back safely)."""
+    q_norm = attn.q_proj.norm
+    r_norm = attn.relative_position_bias.norm
+    if _has_hooks(q_norm) or _has_hooks(r_norm):
+        return None
+    q_scale = getattr(q_norm, "scale", None)
+    r_scale = getattr(r_norm, "scale", None)
+    if (
+        q_scale is None
+        or r_scale is None
+        or q_scale.requires_grad
+        or r_scale.requires_grad
+        or hasattr(q_scale, "_local_tensor")
+        or hasattr(r_scale, "_local_tensor")
+    ):
+        return None
+    d_dim = int(q_scale.shape[1])
+    d_rel = int(r_scale.shape[1])
+    if (
+        d_dim != triton.next_power_of_2(d_dim)
+        or d_rel != triton.next_power_of_2(d_rel)
+        or d_dim > 256
+        or d_rel > 64
+        or int(q_scale.shape[0]) != int(r_scale.shape[0])
+    ):
+        return None
+    q_has_log = hasattr(q_norm, "log_scale")
+    r_has_log = hasattr(r_norm, "log_scale")
+    if q_has_log != r_has_log:
+        return None
+    if q_has_log:
+        if (
+            position_ids is None
+            or position_ids.dim() != 2
+            or position_ids.shape[0] not in (1, b_size)
+            or position_ids.shape[1] != s_len
+        ):
+            return None
+        q_alpha = float(q_norm.log_scale.log_scaling_alpha)
+        q_floor = float(q_norm.log_scale.log_scaling_n_floor)
+        if q_alpha != float(r_norm.log_scale.log_scaling_alpha) or q_floor != float(r_norm.log_scale.log_scaling_n_floor):
+            return None
+        return q_scale, r_scale, position_ids, (float(q_norm.l2_clip.threshold), float(r_norm.l2_clip.threshold), q_alpha, q_floor)
+    return q_scale, r_scale, None, (float(q_norm.threshold), float(r_norm.threshold), 0.0, 8192.0)
+
+
 class _FusedPackedBaseAndLoraFn(torch.autograd.Function):
     """Fused 4-way/6-way frozen base GEMM + packed LoRA ``A`` GEMM + zero-pointwise cuBLAS ``addmm`` epilogue
     (forward and backward) when ``x``, ``w_cat``, and all active LoRA ``A``/``B`` weights share the same dtype
@@ -3056,41 +3651,138 @@ def _packed_attention_forward(upstream, *, is_full: bool):
         w_cat, splits, loras = packed
         input_shape = hidden_states.shape[:-1]
         position_ids = extra_kwargs["position_ids"]
+        rpb = self.relative_position_bias
 
-        outs = _apply_packed_base_and_lora(hidden_states, w_cat, splits, loras)
-
-        q_raw, r_raw, sink_raw, ogate_raw = outs[0], outs[1], outs[2], outs[3]
-        query_states = self.q_proj.norm(q_raw.view(*input_shape, -1, self.q_proj.head_dim), position_ids).transpose(
-            1, 2
+        # Fused Post-QKV + Direct-Write dQKV backward (0.000% exact IEEE math, eliminates torch.cat + conv/copy round-trips).
+        active_indices = tuple(i for i, spec in enumerate(loras) if spec is not None)
+        lora_dtype_ok = not active_indices or (
+            all(
+                loras[i][0].weight.dtype == hidden_states.dtype
+                and loras[i][1].weight.dtype == hidden_states.dtype
+                and loras[i][2] == loras[active_indices[0]][2]
+                for i in active_indices
+            )
+        )
+        qrs_spec = (
+            _extract_qrs_post_spec(self, input_shape[0], input_shape[1], position_ids)
+            if (
+                _FUSED_L2_CLIP_ENABLED
+                and hidden_states.is_cuda
+                and hidden_states.dim() == 3
+                and hidden_states.numel() > 0
+                and hidden_states.dtype == w_cat.dtype
+                and lora_dtype_ok
+                and not torch.compiler.is_compiling()
+            )
+            else None
         )
 
-        if same_qkv:
-            k_raw, v_raw = outs[4], outs[5]
-            k_conv = self.k_proj.sconv(
-                k_raw, key_hidden_states, cache=None, conv_mask=conv_mask, cache_offset=cache_offset, **extra_kwargs
-            )
-            key_states = self.k_proj.norm(k_conv.view(*input_shape, -1, self.k_proj.head_dim)).transpose(1, 2)
-            v_conv = self.v_proj.sconv(
-                v_raw, value_hidden_states, cache=None, conv_mask=conv_mask, cache_offset=cache_offset, **extra_kwargs
-            )
-            value_states = self.v_proj.norm(v_conv.view(*input_shape, -1, self.v_proj.head_dim)).transpose(1, 2)
-        else:
-            key_states = self.k_proj(
-                key_hidden_states, cache=None, conv_mask=conv_mask, cache_offset=cache_offset, **extra_kwargs
-            )
-            value_states = self.v_proj(
-                value_hidden_states, cache=None, conv_mask=conv_mask, cache_offset=cache_offset, **extra_kwargs
+        used_fused_post = False
+        if qrs_spec is not None:
+            q_scale, r_scale, pos_arg, qrs_meta = qrs_spec
+            b_size, s_len = input_shape[0], input_shape[1]
+            conv_spec = None
+            dw_k = None
+            dw_v = None
+            kv_ok = True
+            if same_qkv:
+                k_sp = _extract_kv_conv_norm_spec(self.k_proj, is_key=True, b_size=b_size, s_len=s_len, conv_mask=conv_mask)
+                v_sp = _extract_kv_conv_norm_spec(self.v_proj, is_key=False, b_size=b_size, s_len=s_len, conv_mask=conv_mask)
+                if k_sp is not None and v_sp is not None and k_sp[0] == v_sp[0] and k_sp[1] == v_sp[1] and k_sp[2] == v_sp[2]:
+                    is_dyn_kv, h_kv, k_size, k_thr, k_w, k_w_use, k_seq = k_sp
+                    _, _, _, v_eps, v_w, v_w_use, v_seq = v_sp
+                    if is_dyn_kv:
+                        dw_k = self.k_proj.sconv.weight_proj(key_hidden_states).float().view(b_size, s_len, h_kv, k_size)
+                        dw_v = self.v_proj.sconv.weight_proj(value_hidden_states).float().view(b_size, s_len, h_kv, k_size)
+                    conv_spec = (is_dyn_kv, h_kv, k_size, k_thr, v_eps, k_w, v_w, k_w_use, v_w_use, k_seq, v_seq, conv_mask)
+                else:
+                    kv_ok = False
+
+            if kv_ok:
+                ab_weights: list[torch.Tensor] = []
+                for i in active_indices:
+                    ab_weights.append(loras[i][0].weight)
+                    ab_weights.append(loras[i][1].weight)
+                lora_scale = loras[active_indices[0]][2] if active_indices else 0.0
+                query_states, rel_states, sinks, ogate_raw, key_states, value_states = _FusedPackedQKVPostFn.apply(
+                    hidden_states,
+                    w_cat,
+                    splits,
+                    active_indices,
+                    lora_scale,
+                    q_scale,
+                    r_scale,
+                    pos_arg,
+                    conv_spec,
+                    dw_k,
+                    dw_v,
+                    qrs_meta,
+                    *ab_weights,
+                )
+                if not same_qkv:
+                    k_sp = _extract_kv_conv_norm_spec(self.k_proj, is_key=True, b_size=b_size, s_len=s_len, conv_mask=conv_mask)
+                    if k_sp is not None:
+                        is_dyn_k, h_kv, k_size, k_thr, k_w, k_w_use, k_seq = k_sp
+                        k_raw_s = self.k_proj.linear(key_hidden_states)
+                        if is_dyn_k:
+                            dw_k_s = self.k_proj.sconv.weight_proj(key_hidden_states).float().view(b_size, s_len, h_kv, k_size)
+                            key_states = _FusedDynShortConvNormFn.apply(k_raw_s, dw_k_s, k_w, k_seq, conv_mask, True, k_thr)
+                        else:
+                            key_states = _FusedShortConvNormFn.apply(k_raw_s, k_w_use, k_w, k_seq, conv_mask, True, h_kv, k_thr)
+                    else:
+                        key_states = self.k_proj(
+                            key_hidden_states, cache=None, conv_mask=conv_mask, cache_offset=cache_offset, **extra_kwargs
+                        )
+                    v_sp = _extract_kv_conv_norm_spec(self.v_proj, is_key=False, b_size=b_size, s_len=s_len, conv_mask=conv_mask)
+                    if v_sp is not None:
+                        is_dyn_v, h_kv, k_size, v_eps, v_w, v_w_use, v_seq = v_sp
+                        v_raw_s = self.v_proj.linear(value_hidden_states)
+                        if is_dyn_v:
+                            dw_v_s = self.v_proj.sconv.weight_proj(value_hidden_states).float().view(b_size, s_len, h_kv, k_size)
+                            value_states = _FusedDynShortConvNormFn.apply(v_raw_s, dw_v_s, v_w, v_seq, conv_mask, False, v_eps)
+                        else:
+                            value_states = _FusedShortConvNormFn.apply(v_raw_s, v_w_use, v_w, v_seq, conv_mask, False, h_kv, v_eps)
+                    else:
+                        value_states = self.v_proj(
+                            value_hidden_states, cache=None, conv_mask=conv_mask, cache_offset=cache_offset, **extra_kwargs
+                        )
+                used_fused_post = True
+
+        if not used_fused_post:
+            outs = _apply_packed_base_and_lora(hidden_states, w_cat, splits, loras)
+
+            q_raw, r_raw, sink_raw, ogate_raw = outs[0], outs[1], outs[2], outs[3]
+            query_states = self.q_proj.norm(q_raw.view(*input_shape, -1, self.q_proj.head_dim), position_ids).transpose(
+                1, 2
             )
 
-        rpb = self.relative_position_bias
-        rel_states = rpb.norm(r_raw.view(*input_shape, rpb.num_heads, -1), position_ids)
+            if same_qkv:
+                k_raw, v_raw = outs[4], outs[5]
+                k_conv = self.k_proj.sconv(
+                    k_raw, key_hidden_states, cache=None, conv_mask=conv_mask, cache_offset=cache_offset, **extra_kwargs
+                )
+                key_states = self.k_proj.norm(k_conv.view(*input_shape, -1, self.k_proj.head_dim)).transpose(1, 2)
+                v_conv = self.v_proj.sconv(
+                    v_raw, value_hidden_states, cache=None, conv_mask=conv_mask, cache_offset=cache_offset, **extra_kwargs
+                )
+                value_states = self.v_proj.norm(v_conv.view(*input_shape, -1, self.v_proj.head_dim)).transpose(1, 2)
+            else:
+                key_states = self.k_proj(
+                    key_hidden_states, cache=None, conv_mask=conv_mask, cache_offset=cache_offset, **extra_kwargs
+                )
+                value_states = self.v_proj(
+                    value_hidden_states, cache=None, conv_mask=conv_mask, cache_offset=cache_offset, **extra_kwargs
+                )
+
+            rel_states = rpb.norm(r_raw.view(*input_shape, rpb.num_heads, -1), position_ids)
+            # Materialize the tiny [B, H, S, 1] sink tensor so saving it for attention backward does not pin the entire
+            # 8600/6552-wide packed QKVRO projection output across all 48 layers (-5.09 GiB @ 8k, -20.4 GiB @ 32k).
+            sinks = sink_raw.transpose(1, 2).unsqueeze(-1).contiguous()
+
         if can_use_factored_position_bias(rel_states, rpb.proj):
             position_bias = FactoredPositionBias(rel_states, rpb.proj)
         else:
             position_bias = (rel_states @ rpb.proj).transpose(1, 2)
-        # Materialize the tiny [B, H, S, 1] sink tensor so saving it for attention backward does not pin the entire
-        # 8600/6552-wide packed QKVRO projection output across all 48 layers (-5.09 GiB @ 8k, -20.4 GiB @ 32k).
-        sinks = sink_raw.transpose(1, 2).unsqueeze(-1).contiguous()
 
         attention_interface = inkling2_loop_modeling.ALL_ATTENTION_FUNCTIONS.get_interface(
             self.config._attn_implementation, inkling2_loop_modeling.eager_attention_forward
