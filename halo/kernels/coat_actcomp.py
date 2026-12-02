@@ -40,6 +40,21 @@ COAT_DEFAULT_MIN_LAST_DIM = 128
 COAT_CONSERVATIVE_COMPRESSIBLE_SHARE = 0.92
 COAT_PLAN_SAFETY_PAD = 0.02
 _TRITON_BLOCK_ELEMS = 1024
+_CAST_OR_VIEW_GRAD_FN_PREFIXES = (
+    "ToCopyBackward",
+    "CopyBackwards",
+    "TBackward",
+    "TransposeBackward",
+    "PermuteBackward",
+    "ViewBackward",
+    "ReshapeAliasBackward",
+    "UnsafeViewBackward",
+    "ContiguousBackward",
+    "CloneBackward",
+    "DetachBackward",
+    "AliasBackward",
+)
+_MAX_PARAM_TRACE_DEPTH = 8
 
 
 class PackedCoatActivation(NamedTuple):
@@ -261,10 +276,50 @@ def collect_protected_storage_ptrs(
     return frozenset(ptrs)
 
 
+def collect_protected_cast_weight_shapes(model: nn.Module | None) -> frozenset[tuple[int, int]]:
+    """2D ``(rows, cols)`` and transposed shapes of non-BF16 floating parameters/buffers whose autocast BF16 copies
+    allocate fresh storage with ``grad_fn=None`` when frozen (e.g. FP32 ``lm_head`` or embeddings)."""
+    if model is None:
+        return frozenset()
+    shapes: set[tuple[int, int]] = set()
+    for tensor in (*model.parameters(), *model.buffers()):
+        if tensor.ndim == 2 and tensor.is_floating_point() and tensor.dtype != torch.bfloat16:
+            rows, cols = int(tensor.shape[0]), int(tensor.shape[1])
+            shapes.add((rows, cols))
+            shapes.add((cols, rows))
+    return frozenset(shapes)
+
+
+def _is_cast_or_view_of_protected_param(tensor: torch.Tensor, protected_storage_ptrs: frozenset[int]) -> bool:
+    """True when ``tensor`` is a pure cast/copy/transpose/view chain off a model parameter or protected buffer."""
+    fn = tensor.grad_fn
+    for _ in range(_MAX_PARAM_TRACE_DEPTH):
+        if fn is None:
+            return False
+        name = type(fn).__name__
+        if name == "AccumulateGrad":
+            var = getattr(fn, "variable", None)
+            if isinstance(var, nn.Parameter):
+                return True
+            return (
+                isinstance(var, torch.Tensor)
+                and var.device.type != "meta"
+                and var.untyped_storage().data_ptr() in protected_storage_ptrs
+            )
+        if not name.startswith(_CAST_OR_VIEW_GRAD_FN_PREFIXES):
+            return False
+        next_fns = [child for child, _ in getattr(fn, "next_functions", ()) if child is not None]
+        if len(next_fns) != 1:
+            return False
+        fn = next_fns[0]
+    return False
+
+
 def resolve_pack_group_size(
     tensor: torch.Tensor,
     *,
     protected_storage_ptrs: frozenset[int],
+    protected_cast_weight_shapes: frozenset[tuple[int, int]] = frozenset(),
     min_numel: int = COAT_DEFAULT_MIN_NUMEL,
     min_last_dim: int = COAT_DEFAULT_MIN_LAST_DIM,
     group_size: int = COAT_DEFAULT_GROUP_SIZE,
@@ -287,6 +342,15 @@ def resolve_pack_group_size(
     if last_dim < min_last_dim:
         return None
     if tensor.untyped_storage().data_ptr() in protected_storage_ptrs:
+        return None
+    if _is_cast_or_view_of_protected_param(tensor, protected_storage_ptrs):
+        return None
+    if (
+        not tensor.requires_grad
+        and tensor.grad_fn is None
+        and tensor.ndim == 2
+        and (int(tensor.shape[0]), int(tensor.shape[1])) in protected_cast_weight_shapes
+    ):
         return None
     if last_dim % group_size == 0:
         return group_size
@@ -320,6 +384,7 @@ def coat_actcomp_context(
     min_numel: int = COAT_DEFAULT_MIN_NUMEL,
     min_last_dim: int = COAT_DEFAULT_MIN_LAST_DIM,
     protected_storage_ptrs: frozenset[int] | None = None,
+    protected_cast_weight_shapes: frozenset[tuple[int, int]] | None = None,
     stats: CoatActCompStats | None = None,
 ) -> Iterator[None]:
     """Install zero-sync per-group FP8 ``saved_tensors_hooks`` while ``enabled`` is True; zero-overhead no-op when
@@ -331,11 +396,17 @@ def coat_actcomp_context(
     protected = (
         collect_protected_storage_ptrs(model) if protected_storage_ptrs is None else protected_storage_ptrs
     )
+    cast_shapes = (
+        collect_protected_cast_weight_shapes(model)
+        if protected_cast_weight_shapes is None
+        else protected_cast_weight_shapes
+    )
 
     def _pack_hook(tensor: torch.Tensor) -> tuple[bool, PackedCoatActivation | torch.Tensor]:
         active_gs = resolve_pack_group_size(
             tensor,
             protected_storage_ptrs=protected,
+            protected_cast_weight_shapes=cast_shapes,
             min_numel=min_numel,
             min_last_dim=min_last_dim,
             group_size=group_size,

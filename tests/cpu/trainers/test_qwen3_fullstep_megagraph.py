@@ -262,7 +262,7 @@ def test_adamw_bf16_graph_plan_seeds_hparams_and_skipped_step_parity():
     for g in static_grads:
         g.fill_(3.0)
     plan.record_step(skip_override=torch.tensor(True))
-    assert torch.equal(plan.fp32_opt_step_dev, torch.zeros_like(plan.fp32_opt_step_dev))
+    assert int(plan.opt_step_dev.item()) == 0
     for p, wb in zip(active, w_before, strict=True):
         assert torch.equal(p.detach(), wb)
 
@@ -297,7 +297,7 @@ def test_adamw_bf16_graph_plan_seeds_hparams_and_skipped_step_parity():
         opt_eager.settle_step(skipped=inject_nan)
 
         expected_applied = 1 if step_idx in (1, 2) else 2
-        assert plan.fp32_opt_step_dev.tolist() == [expected_applied] * len(active)
+        assert int(plan.opt_step_dev.item()) == expected_applied
         for pg, pe in zip(active, eager_active, strict=True):
             assert opt_graph.state[pg]["step"] == expected_applied
             assert torch.allclose(pg.detach(), pe.detach(), atol=1e-6, rtol=1e-5)
@@ -723,6 +723,228 @@ def test_coat_actcomp_flip_invalidates_captured_graph_and_ga_gt1_disables_fullst
     assert runner._can_use_fullstep() is True
     trainer.args.gradient_accumulation_steps = 2
     assert runner._can_use_fullstep() is False
+
+
+def test_capture_body_refuses_eager_execution_and_capture_step_performs_single_update():
+    """``_record_fullstep_capture_body(require_capturing=True)`` raises outside an active CUDA stream capture so
+    capture can never double-update live weights/moments/``opt_step_dev``, and one replay applies exactly one step."""
+    torch.manual_seed(17)
+    model_graph = _TinyQwen3LoRALM()
+    model_one = copy.deepcopy(model_graph)
+    model_two = copy.deepcopy(model_graph)
+    opt_graph = _make_adamw_bf16(model_graph, lr=1e-2, weight_decay=0.01)
+    opt_one = _make_adamw_bf16(model_one, lr=1e-2, weight_decay=0.01)
+    opt_two = _make_adamw_bf16(model_two, lr=1e-2, weight_decay=0.01)
+
+    trainer_graph = SimpleNamespace(
+        model=model_graph,
+        optimizer=opt_graph,
+        args=SimpleNamespace(gradient_accumulation_steps=1, max_grad_norm=1.0, use_liger_kernel=False),
+        current_gradient_accumulation_steps=1,
+        accelerator=SimpleNamespace(sync_gradients=True),
+        model_accepts_loss_kwargs=False,
+        compute_loss_func=None,
+        RECORDS_LOSS_METRICS=False,
+        _loss_metrics={"train": WorldMetrics()},
+        _prepare_inputs=lambda d: d,
+        _add_trl_forward_inputs=lambda _i, _p: None,
+        compute_loss_context_manager=lambda: contextlib.nullcontext(),
+        _forward_sft_loss=lambda m, inp, **_kw: ((out := m(inp["input_ids"], labels=inp["labels"])).loss, out),
+        callback_handler=SimpleNamespace(callbacks=[]),
+    )
+    runner = CudaGraphSftRunner(trainer_graph, warmup_steps=0, max_cached_shapes=2)
+    trainable = [p for p in model_graph.parameters() if p.requires_grad]
+    grad_buffers = [torch.zeros_like(p) for p in trainable]
+    for p, buf in zip(trainable, grad_buffers, strict=True):
+        p.grad = buf
+    s_grad_norm = torch.zeros((), dtype=torch.float32)
+    s_skip = torch.ones((), dtype=torch.bool)
+    s_grad_scale = torch.ones((), dtype=torch.float32)
+    plan = opt_graph.build_cuda_graph_plan(grad_scale_buf=s_grad_scale, skip_buf=s_skip)
+    assert plan is not None
+
+    ids = torch.randint(0, 32, (2, 10))
+    static_inputs = {"input_ids": ids, "labels": ids.clone()}
+    w_before = [p.detach().clone() for p in trainable]
+    ea_before = [opt_graph.state[p]["exp_avg"].clone() for p in trainable]
+    easq_before = [opt_graph.state[p]["exp_avg_sq"].clone() for p in trainable]
+
+    # Guard: invoking the capture body without an active CUDA stream capture must fail loud without mutating state.
+    with pytest.raises(RuntimeError, match="active CUDA stream capture"):
+        runner._record_fullstep_capture_body(
+            model=model_graph,
+            static_inputs=static_inputs,
+            static_num_items=None,
+            static_loss_scale=torch.ones(()),
+            static_ga_divisor=torch.ones(()),
+            loss_is_scaled_for_ga=True,
+            grad_buffers=grad_buffers,
+            opt_plan=plan,
+            static_grad_norm=s_grad_norm,
+            static_skip=s_skip,
+            static_grad_scale=s_grad_scale,
+            max_grad_norm=1.0,
+            device=torch.device("cpu"),
+            coat_active=False,
+            protected_ptrs=None,
+            protected_cast_shapes=None,
+            require_capturing=True,
+        )
+    assert int(plan.opt_step_dev.item()) == 0
+    for p, wb, eab, easqb in zip(trainable, w_before, ea_before, easq_before, strict=True):
+        assert torch.equal(p.detach(), wb)
+        assert torch.equal(opt_graph.state[p]["exp_avg"], eab)
+        assert torch.equal(opt_graph.state[p]["exp_avg_sq"], easqb)
+
+    # Single replay executes the body ONCE (require_capturing=False simulates replay on CPU).
+    plan.prepare_next_step()
+    runner._record_fullstep_capture_body(
+        model=model_graph,
+        static_inputs=static_inputs,
+        static_num_items=None,
+        static_loss_scale=torch.ones(()),
+        static_ga_divisor=torch.ones(()),
+        loss_is_scaled_for_ga=True,
+        grad_buffers=grad_buffers,
+        opt_plan=plan,
+        static_grad_norm=s_grad_norm,
+        static_skip=s_skip,
+        static_grad_scale=s_grad_scale,
+        max_grad_norm=1.0,
+        device=torch.device("cpu"),
+        coat_active=False,
+        protected_ptrs=None,
+        protected_cast_shapes=None,
+        require_capturing=False,
+    )
+    plan.commit_host_step(record_skip_rollback=True)
+
+    # Reference 1-step and 2-step eager updates on the exact same batch.
+    def _eager_steps(m: nn.Module, opt: AdamWBF16, n_steps: int) -> None:
+        params = [p for p in m.parameters() if p.requires_grad]
+        for _ in range(n_steps):
+            opt.zero_grad()
+            out = m(ids, labels=ids)
+            out.loss.backward()
+            gn = local_grad_norm_sq([p.grad for p in params], device=torch.device("cpu")).sqrt()
+            opt.defer_grad_scale(clip_coefficient(1.0, gn))
+            opt.step()
+
+    _eager_steps(model_one, opt_one, 1)
+    _eager_steps(model_two, opt_two, 2)
+
+    assert int(plan.opt_step_dev.item()) == 1
+    for pg, p1, p2 in zip(
+        trainable,
+        [p for p in model_one.parameters() if p.requires_grad],
+        [p for p in model_two.parameters() if p.requires_grad],
+        strict=True,
+    ):
+        assert opt_graph.state[pg]["step"] == 1
+        assert torch.allclose(pg.detach(), p1.detach(), atol=1e-6, rtol=1e-5)
+        assert torch.allclose(opt_graph.state[pg]["exp_avg"], opt_one.state[p1]["exp_avg"], atol=1e-6, rtol=1e-5)
+        assert torch.allclose(opt_graph.state[pg]["exp_avg_sq"], opt_one.state[p1]["exp_avg_sq"], atol=1e-6, rtol=1e-5)
+        assert not torch.allclose(pg.detach(), p2.detach(), atol=1e-5, rtol=1e-4)
+
+
+def test_alternating_cached_shapes_share_monotonic_opt_step_and_match_eager():
+    """Alternating between two cached shape plans (shape A -> shape B -> shape A -> eager -> shape B) shares one
+    optimizer-owned ``opt_step_dev`` counter (1 -> 2 -> 3 -> 4 -> 5) with exact bias-correction and SR seed parity."""
+    torch.manual_seed(99)
+    model_graph = _TinyQwen3LoRALM()
+    model_eager = copy.deepcopy(model_graph)
+    opt_graph = _make_adamw_bf16(model_graph, lr=1e-2, weight_decay=0.01)
+    opt_eager = _make_adamw_bf16(model_eager, lr=1e-2, weight_decay=0.01)
+
+    trainable_g = [p for p in model_graph.parameters() if p.requires_grad]
+    trainable_e = [p for p in model_eager.parameters() if p.requires_grad]
+    shared_grads = [torch.zeros_like(p) for p in trainable_g]
+    for p, buf in zip(trainable_g, shared_grads, strict=True):
+        p.grad = buf
+
+    # Build two separate per-shape graph plans on the same optimizer (shape A: seq=8, shape B: seq=12).
+    s_scale_a, s_skip_a = torch.ones(()), torch.zeros((), dtype=torch.bool)
+    s_scale_b, s_skip_b = torch.ones(()), torch.zeros((), dtype=torch.bool)
+    plan_a = opt_graph.build_cuda_graph_plan(grad_scale_buf=s_scale_a, skip_buf=s_skip_a)
+    plan_b = opt_graph.build_cuda_graph_plan(grad_scale_buf=s_scale_b, skip_buf=s_skip_b)
+    assert plan_a is not None and plan_b is not None
+    assert plan_a.opt_step_dev is plan_b.opt_step_dev
+    assert plan_a.opt_step_dev.data_ptr() == plan_b.opt_step_dev.data_ptr()
+
+    # Alternate: A (step 1) -> B (step 2) -> A (step 3) -> Eager fallback (step 4) -> B (step 5).
+    schedule = [
+        ("A", 8, 1e-2),
+        ("B", 12, 8e-3),
+        ("A", 8, 6e-3),
+        ("EAGER", 6, 5e-3),
+        ("B", 12, 4e-3),
+    ]
+    param_idx = torch.tensor(
+        [_u64_to_i64(sr_param_index(fp.name)) for fp in plan_a.fp32_params], dtype=torch.int64
+    )
+
+    for expected_step, (kind, seq_len, lr) in enumerate(schedule, start=1):
+        for g in opt_graph.param_groups:
+            g["lr"] = lr
+        for g in opt_eager.param_groups:
+            g["lr"] = lr
+
+        torch.manual_seed(300 + expected_step)
+        ids = torch.randint(0, 32, (2, seq_len))
+
+        if kind == "EAGER":
+            opt_graph.zero_grad()
+            out_g = model_graph(ids, labels=ids)
+            out_g.loss.backward()
+            gn_g = local_grad_norm_sq([p.grad for p in trainable_g], device=torch.device("cpu")).sqrt()
+            opt_graph.defer_grad_scale(clip_coefficient(1.0, gn_g))
+            opt_graph.step()
+            opt_graph.zero_grad()
+        else:
+            plan = plan_a if kind == "A" else plan_b
+            s_scale = s_scale_a if kind == "A" else s_scale_b
+            s_skip = s_skip_a if kind == "A" else s_skip_b
+            for p, buf in zip(trainable_g, shared_grads, strict=True):
+                p.grad = buf
+            torch._foreach_zero_(shared_grads)
+            out_g = model_graph(ids, labels=ids)
+            out_g.loss.backward()
+            gn_g = local_grad_norm_sq(shared_grads, device=torch.device("cpu")).sqrt()
+            s_skip.copy_(torch.isfinite(gn_g).logical_not())
+            s_scale.copy_(clip_coefficient(1.0, gn_g))
+            plan.prepare_next_step()
+            plan.record_step()
+            plan.commit_host_step(record_skip_rollback=True)
+            opt_graph.settle_step(skipped=False)
+
+            # Verify exact on-device bias corrections and SplitMix64 SR seeds for this monotonic step!
+            for idx, fp in enumerate(plan.fp32_params):
+                _, _, ss, bc2, _, _ = _step_hparams(fp.group, expected_step)
+                assert plan.fp32_hparams_dev[_ROW_STEP_SIZE.value, idx].item() == pytest.approx(ss, rel=1e-6)
+                assert plan.fp32_hparams_dev[_ROW_BC2_SQRT.value, idx].item() == pytest.approx(bc2, rel=1e-6)
+            dev_seeds = plan._compute_seeds_device(plan.opt_step_dev, param_idx).tolist()
+            host_seeds = [sr_seed_pair(_SR_KEY, expected_step, sr_param_index(fp.name))[0] for fp in plan.fp32_params]
+            assert dev_seeds == host_seeds
+
+        # Matching eager reference step.
+        opt_eager.zero_grad()
+        out_e = model_eager(ids, labels=ids)
+        out_e.loss.backward()
+        gn_e = local_grad_norm_sq([p.grad for p in trainable_e], device=torch.device("cpu")).sqrt()
+        opt_eager.defer_grad_scale(clip_coefficient(1.0, gn_e))
+        opt_eager.step()
+        opt_eager.zero_grad()
+
+        # Both plans see the exact same monotonic device counter.
+        assert int(plan_a.opt_step_dev.item()) == expected_step
+        assert int(plan_b.opt_step_dev.item()) == expected_step
+        for pg, pe in zip(trainable_g, trainable_e, strict=True):
+            assert opt_graph.state[pg]["step"] == expected_step
+            assert torch.allclose(pg.detach(), pe.detach(), atol=1e-6, rtol=1e-5)
+            assert torch.allclose(opt_graph.state[pg]["exp_avg"], opt_eager.state[pe]["exp_avg"], atol=1e-6, rtol=1e-5)
+            assert torch.allclose(
+                opt_graph.state[pg]["exp_avg_sq"], opt_eager.state[pe]["exp_avg_sq"], atol=1e-6, rtol=1e-5
+            )
 
 
 if __name__ == "__main__":

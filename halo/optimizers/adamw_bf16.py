@@ -455,7 +455,6 @@ class _FusedGraphLaunch(NamedTuple):
     index_dev: Tensor
     hparams_dev: Tensor
     base_hparams_dev: Tensor
-    opt_step_dev: Tensor
     param_idx_dev: Tensor
     num_programs: int
     table_size: int
@@ -475,11 +474,11 @@ class _FP32GraphParam(NamedTuple):
 class AdamWBF16GraphPlan:
     """Static-buffer CUDA Graph plan for :class:`AdamWBF16`.
 
-    Holds fixed-address device tables (``index_dev``, ``hparams_dev``, ``opt_step_dev``, ``base_hparams_dev``).
-    :meth:`prepare_next_step` copies only step-independent schedule hyperparameters (``lr``, ``betas``, ``eps``,
-    ``weight_decay``) asynchronously from host, while :meth:`record_step` computes ``eff_step = opt_step + 1``,
-    exact FP64-to-FP32 bias corrections, and SplitMix64 SR seeds on-device and increments ``opt_step_dev`` only
-    when ``skip`` is unset.
+    Holds fixed-address device tables (``index_dev``, ``hparams_dev``, ``base_hparams_dev``) and shares the
+    optimizer-owned 0-dim ``opt_step_dev`` counter across all cached shape plans. :meth:`prepare_next_step` copies
+    only step-independent schedule hyperparameters (``lr``, ``betas``, ``eps``, ``weight_decay``) asynchronously
+    from host, while :meth:`record_step` computes ``eff_step = opt_step_dev + 1``, exact FP64-to-FP32 bias
+    corrections, and SplitMix64 SR seeds on-device and increments ``opt_step_dev`` once when ``skip`` is unset.
     """
 
     def __init__(
@@ -489,7 +488,7 @@ class AdamWBF16GraphPlan:
         fp32_params: tuple[_FP32GraphParam, ...],
         fp32_hparams_dev: Tensor | None,
         fp32_base_hparams_dev: Tensor | None,
-        fp32_opt_step_dev: Tensor | None,
+        opt_step_dev: Tensor,
         fused_params: tuple[Tensor, ...],
         grad_scale_buf: Tensor | None,
         skip_buf: Tensor | None,
@@ -500,7 +499,7 @@ class AdamWBF16GraphPlan:
         self.fp32_params = fp32_params
         self.fp32_hparams_dev = fp32_hparams_dev
         self.fp32_base_hparams_dev = fp32_base_hparams_dev
-        self.fp32_opt_step_dev = fp32_opt_step_dev
+        self.opt_step_dev = opt_step_dev
         self.fused_params = fused_params
         self.grad_scale_buf = grad_scale_buf
         self.skip_buf = skip_buf
@@ -593,14 +592,14 @@ class AdamWBF16GraphPlan:
     @torch.no_grad()
     def record_step(self, *, skip_override: Tensor | None = None) -> None:
         """Compute step-dependent seeds/bias corrections on device, launch optimizer kernels, and conditionally advance
-        ``opt_step_dev`` only when ``skip`` is False (safe inside CUDA Graph capture).
+        the shared ``opt_step_dev`` once only when ``skip`` is False (safe inside CUDA Graph capture).
 
         Passing ``skip_override=torch.tensor(True, dtype=torch.bool, device=...)`` lets side-stream warmup execute the
         exact same compiled kernels without modifying live parameters, moments, or ``opt_step_dev``.
         """
         skip = skip_override if skip_override is not None else self.skip_buf
+        eff_step = self.opt_step_dev + self._one_i64
         for launch in self.fused_launches:
-            eff_step = launch.opt_step_dev + self._one_i64
             launch.index_dev[_ROW_SEED.value].copy_(self._compute_seeds_device(eff_step, launch.param_idx_dev))
             self._compute_hparams_device(launch.base_hparams_dev, eff_step, launch.hparams_dev)
             _launch_fused(
@@ -612,14 +611,9 @@ class AdamWBF16GraphPlan:
                 skip,
                 launch.table_size,
             )
-            if skip is not None:
-                torch.where(skip, launch.opt_step_dev, eff_step, out=launch.opt_step_dev)
-            else:
-                launch.opt_step_dev.copy_(eff_step)
 
         if self.fp32_params and self.fp32_hparams_dev is not None and self.fp32_base_hparams_dev is not None:
-            eff_step_fp32 = self.fp32_opt_step_dev + self._one_i64
-            self._compute_hparams_device(self.fp32_base_hparams_dev, eff_step_fp32, self.fp32_hparams_dev)
+            self._compute_hparams_device(self.fp32_base_hparams_dev, eff_step, self.fp32_hparams_dev)
             for idx, fp in enumerate(self.fp32_params):
                 beta1 = self.fp32_hparams_dev[_ROW_BETA1.value, idx]
                 beta2 = self.fp32_hparams_dev[_ROW_BETA2.value, idx]
@@ -646,10 +640,11 @@ class AdamWBF16GraphPlan:
                     fp.p_data.mul_(p_decay)
                 denom = (fp.exp_avg_sq.sqrt() / bc2_sqrt).add_(denom_eps)
                 fp.p_data.add_((fp.exp_avg / denom) * (-step_size))
-            if skip is not None:
-                torch.where(skip, self.fp32_opt_step_dev, eff_step_fp32, out=self.fp32_opt_step_dev)
-            else:
-                self.fp32_opt_step_dev.copy_(eff_step_fp32)
+
+        if skip is not None:
+            torch.where(skip, self.opt_step_dev, eff_step, out=self.opt_step_dev)
+        else:
+            self.opt_step_dev.copy_(eff_step)
 
     def commit_host_step(self, *, record_skip_rollback: bool = True) -> None:
         """Advance host-side step counters after ``graph.replay()`` and snapshot state for non-finite rollback."""
@@ -699,6 +694,27 @@ class AdamWBF16(DeviceStepSkipMixin, torch.optim.Optimizer):
         require_param_names(self.param_groups, type(self).__name__)
         self._use_triton = use_triton
         self._grad_scale: Tensor | None = None
+        # Single shared 0-dim int64 device step counter reused by every cached CUDA Graph shape plan.
+        self._graph_opt_step_dev: Tensor | None = None
+
+    def load_state_dict(self, state_dict: dict[str, Any]) -> None:
+        super().load_state_dict(state_dict)
+        if self._graph_opt_step_dev is not None:
+            steps = {int(s["step"]) for s in self.state.values() if isinstance(s, dict) and "step" in s}
+            if len(steps) == 1:
+                self._graph_opt_step_dev.fill_(next(iter(steps)))
+            else:
+                self._graph_opt_step_dev = None
+
+    def _shared_graph_opt_step_dev(self, device: torch.device, step: int) -> Tensor:
+        """Return this optimizer's single fixed-address 0-dim ``opt_step_dev`` tensor on ``device``.
+
+        Reuses an existing tensor on ``device`` untouched so every cached shape plan and eager fallback step shares
+        one monotonic on-device counter even if a previous skipped-step verdict has not yet settled on host.
+        """
+        if self._graph_opt_step_dev is None or self._graph_opt_step_dev.device != device:
+            self._graph_opt_step_dev = torch.tensor(step, dtype=torch.int64, device=device)
+        return self._graph_opt_step_dev
 
     def defer_grad_scale(self, scale: Tensor) -> None:
         """Multiply every gradient by ``scale`` (a device fp32 scalar) once, inside the next :meth:`step`. Each is
@@ -738,9 +754,6 @@ class AdamWBF16(DeviceStepSkipMixin, torch.optim.Optimizer):
             index_dev = index_host.to(dev)
             hparams_dev = hparams_host.to(dev)
             base_hparams_dev = torch.zeros((_BASE_HPARAM_ROWS, len(meta)), dtype=torch.float64, device=dev)
-            opt_step_dev = torch.tensor(
-                [int(self.state[p]["step"]) for _, p, _ in meta], dtype=torch.int64, device=dev
-            )
             param_idx_dev = torch.tensor(
                 [_u64_to_i64(sr_param_index(name)) for _, _, name in meta], dtype=torch.int64, device=dev
             )
@@ -751,13 +764,13 @@ class AdamWBF16(DeviceStepSkipMixin, torch.optim.Optimizer):
                     index_dev=index_dev,
                     hparams_dev=hparams_dev,
                     base_hparams_dev=base_hparams_dev,
-                    opt_step_dev=opt_step_dev,
                     param_idx_dev=param_idx_dev,
                     num_programs=num_programs,
                     table_size=_tensors_per_launch(dev),
                 )
             )
 
+        active_steps: set[int] = set()
         for group in self.param_groups:
             for p, name in zip(group["params"], group["param_names"], strict=True):
                 if hasattr(p, "_local_tensor"):
@@ -775,6 +788,7 @@ class AdamWBF16(DeviceStepSkipMixin, torch.optim.Optimizer):
                     device = p.device
                 elif p.device != device:
                     return None
+                active_steps.add(int(state["step"]))
 
                 if p.dtype == torch.bfloat16:
                     if not (self._use_triton and p.is_cuda):
@@ -809,19 +823,15 @@ class AdamWBF16(DeviceStepSkipMixin, torch.optim.Optimizer):
             if bucket:
                 _flush_group(bucket)
 
-        if device is None or (not fused_launches and not fp32_params):
+        if device is None or (not fused_launches and not fp32_params) or len(active_steps) != 1:
             return None
 
+        opt_step_dev = self._shared_graph_opt_step_dev(device, next(iter(active_steps)))
         fp32_hparams_dev = (
             torch.zeros((8, len(fp32_params)), dtype=torch.float32, device=device) if fp32_params else None
         )
         fp32_base_hparams_dev = (
             torch.zeros((_BASE_HPARAM_ROWS, len(fp32_params)), dtype=torch.float64, device=device)
-            if fp32_params
-            else None
-        )
-        fp32_opt_step_dev = (
-            torch.tensor([int(self.state[fp.param]["step"]) for fp in fp32_params], dtype=torch.int64, device=device)
             if fp32_params
             else None
         )
@@ -831,7 +841,7 @@ class AdamWBF16(DeviceStepSkipMixin, torch.optim.Optimizer):
             fp32_params=tuple(fp32_params),
             fp32_hparams_dev=fp32_hparams_dev,
             fp32_base_hparams_dev=fp32_base_hparams_dev,
-            fp32_opt_step_dev=fp32_opt_step_dev,
+            opt_step_dev=opt_step_dev,
             fused_params=tuple(fused_params),
             grad_scale_buf=grad_scale_buf,
             skip_buf=skip_buf,
@@ -923,6 +933,14 @@ class AdamWBF16(DeviceStepSkipMixin, torch.optim.Optimizer):
                 _fused_adam_bf16_step(launch, grad_scale, skip)
         if fused_params:
             torch.autograd.graph.increment_version(fused_params)
+        if self._graph_opt_step_dev is not None:
+            # Keep the shared device counter synchronized when an eager fallback step runs between graph replays.
+            eff = self._graph_opt_step_dev + 1
+            if skip is not None:
+                skip_on_dev = skip.to(device=self._graph_opt_step_dev.device)
+                torch.where(skip_on_dev, self._graph_opt_step_dev, eff, out=self._graph_opt_step_dev)
+            else:
+                self._graph_opt_step_dev.copy_(eff)
         return loss
 
 

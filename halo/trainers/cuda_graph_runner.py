@@ -30,6 +30,7 @@ from halo.env import (
 )
 from halo.kernels.coat_actcomp import (
     coat_actcomp_context,
+    collect_protected_cast_weight_shapes,
     collect_protected_storage_ptrs,
     warm_coat_actcomp_kernels,
 )
@@ -1187,6 +1188,60 @@ class CudaGraphSftRunner:
         static_metrics = _compute_static_loss_metrics(outputs, static_inputs.get("labels"))
         return loss, static_metrics
 
+    def _record_fullstep_capture_body(
+        self,
+        *,
+        model: nn.Module,
+        static_inputs: dict[str, torch.Tensor],
+        static_num_items: torch.Tensor | None,
+        static_loss_scale: torch.Tensor,
+        static_ga_divisor: torch.Tensor,
+        loss_is_scaled_for_ga: bool,
+        grad_buffers: list[torch.Tensor],
+        opt_plan: Any,
+        static_grad_norm: torch.Tensor,
+        static_skip: torch.Tensor,
+        static_grad_scale: torch.Tensor | None,
+        max_grad_norm: float,
+        device: torch.device,
+        coat_active: bool,
+        protected_ptrs: frozenset[int] | None,
+        protected_cast_shapes: frozenset[tuple[int, int]] | None,
+        require_capturing: bool = True,
+    ) -> tuple[torch.Tensor, _StaticLossMetrics]:
+        """Record one complete step (zero grads -> fwd -> bwd -> grad norm/clip -> on-device optimizer) inside an
+        active CUDA stream capture. Refuses to execute when ``require_capturing=True`` and stream capture is inactive
+        so capture can never mutate live weights before ``mega_graph.replay()``."""
+        if require_capturing and not (torch.cuda.is_available() and torch.cuda.is_current_stream_capturing()):
+            raise RuntimeError(
+                "Full-step CUDA mega-graph capture body requires an active CUDA stream capture; refusing eager "
+                "execution to prevent double optimizer updates."
+            )
+        if grad_buffers:
+            torch._foreach_zero_(grad_buffers)
+        with coat_actcomp_context(
+            model,
+            enabled=coat_active,
+            protected_storage_ptrs=protected_ptrs,
+            protected_cast_weight_shapes=protected_cast_shapes,
+        ):
+            captured_loss, static_metrics = self._forward_and_scale(
+                model,
+                static_inputs,
+                static_num_items=static_num_items,
+                static_loss_scale=static_loss_scale,
+                static_ga_divisor=static_ga_divisor,
+                loss_is_scaled_for_ga=loss_is_scaled_for_ga,
+            )
+        captured_loss.backward()
+        total_norm = local_grad_norm_sq(grad_buffers, device=device).sqrt()
+        static_grad_norm.copy_(total_norm)
+        static_skip.copy_(torch.isfinite(total_norm).logical_not())
+        if static_grad_scale is not None:
+            static_grad_scale.copy_(clip_coefficient(max_grad_norm, total_norm))
+        opt_plan.record_step()
+        return captured_loss, static_metrics
+
     def _try_capture(
         self,
         key: GraphShapeKey,
@@ -1222,6 +1277,7 @@ class CudaGraphSftRunner:
         static_loss_scale = torch.tensor(scale_val, device=device, dtype=torch.float32)
         static_ga_divisor = torch.tensor(float(ga_steps), device=device, dtype=torch.float32)
         protected_ptrs = collect_protected_storage_ptrs(model) if coat_active else None
+        protected_cast_shapes = collect_protected_cast_weight_shapes(model) if coat_active else None
         if coat_active:
             warm_coat_actcomp_kernels(device)
 
@@ -1245,7 +1301,12 @@ class CudaGraphSftRunner:
             ):
                 with torch.cuda.stream(capture_stream), _preserve_moe_router_counters(trainer):
                     # Pass 1 on side stream discovers active trainable parameters receiving gradients.
-                    with coat_actcomp_context(model, enabled=coat_active, protected_storage_ptrs=protected_ptrs):
+                    with coat_actcomp_context(
+                        model,
+                        enabled=coat_active,
+                        protected_storage_ptrs=protected_ptrs,
+                        protected_cast_weight_shapes=protected_cast_shapes,
+                    ):
                         loss, _ = self._forward_and_scale(
                             model,
                             static_inputs,
@@ -1269,8 +1330,8 @@ class CudaGraphSftRunner:
                         torch._foreach_zero_(grad_buffers)
 
                     if want_fullstep and optimizer is not None and grad_buffers:
-                        # Initialize static_skip=True before capture so no live weight or opt_step_dev can ever be
-                        # mutated prior to first replay; inside the mega-graph static_skip is overwritten live.
+                        # static_skip starts True until the first replay writes the live finiteness verdict; capture
+                        # itself never executes (enforced by _record_fullstep_capture_body).
                         static_grad_norm = torch.zeros((), device=device, dtype=torch.float32)
                         static_skip = torch.ones((), device=device, dtype=torch.bool)
                         static_grad_scale = (
@@ -1289,7 +1350,12 @@ class CudaGraphSftRunner:
                     # skipped AdamWBF16 launch (zero writes), and allocator pools before graph capture.
                     w_skip_true = torch.ones((), device=device, dtype=torch.bool) if opt_plan is not None else None
                     for _ in range(max(1, self._side_stream_warmup_steps)):
-                        with coat_actcomp_context(model, enabled=coat_active, protected_storage_ptrs=protected_ptrs):
+                        with coat_actcomp_context(
+                            model,
+                            enabled=coat_active,
+                            protected_storage_ptrs=protected_ptrs,
+                            protected_cast_weight_shapes=protected_cast_shapes,
+                        ):
                             loss, _ = self._forward_and_scale(
                                 model,
                                 static_inputs,
@@ -1315,33 +1381,38 @@ class CudaGraphSftRunner:
                         with torch.cuda.graph(
                             mega_graph, pool=pool, stream=capture_stream, capture_error_mode="thread_local"
                         ):
-                            if grad_buffers:
-                                torch._foreach_zero_(grad_buffers)
-                            with coat_actcomp_context(
-                                model, enabled=coat_active, protected_storage_ptrs=protected_ptrs
-                            ):
-                                captured_loss, static_metrics = self._forward_and_scale(
-                                    model,
-                                    static_inputs,
-                                    static_num_items=static_num_items,
-                                    static_loss_scale=static_loss_scale,
-                                    static_ga_divisor=static_ga_divisor,
-                                    loss_is_scaled_for_ga=key.loss_is_scaled_for_ga,
-                                )
-                            captured_loss.backward()
-                            total_norm = local_grad_norm_sq(grad_buffers, device=device).sqrt()
-                            static_grad_norm.copy_(total_norm)
-                            static_skip.copy_(torch.isfinite(total_norm).logical_not())
-                            if static_grad_scale is not None:
-                                static_grad_scale.copy_(clip_coefficient(max_grad_norm, total_norm))
-                            opt_plan.record_step()
+                            captured_loss, static_metrics = self._record_fullstep_capture_body(
+                                model=model,
+                                static_inputs=static_inputs,
+                                static_num_items=static_num_items,
+                                static_loss_scale=static_loss_scale,
+                                static_ga_divisor=static_ga_divisor,
+                                loss_is_scaled_for_ga=key.loss_is_scaled_for_ga,
+                                grad_buffers=grad_buffers,
+                                opt_plan=opt_plan,
+                                static_grad_norm=static_grad_norm,
+                                static_skip=static_skip,
+                                static_grad_scale=static_grad_scale,
+                                max_grad_norm=max_grad_norm,
+                                device=device,
+                                coat_active=coat_active,
+                                protected_ptrs=protected_ptrs,
+                                protected_cast_shapes=protected_cast_shapes,
+                                require_capturing=True,
+                            )
                     else:
                         fwd_graph = torch.cuda.CUDAGraph()
                         bwd_graph = torch.cuda.CUDAGraph()
-                        with torch.cuda.graph(
-                            fwd_graph, pool=pool, stream=capture_stream, capture_error_mode="thread_local"
-                        ), coat_actcomp_context(
-                            model, enabled=coat_active, protected_storage_ptrs=protected_ptrs
+                        with (
+                            torch.cuda.graph(
+                                fwd_graph, pool=pool, stream=capture_stream, capture_error_mode="thread_local"
+                            ),
+                            coat_actcomp_context(
+                                model,
+                                enabled=coat_active,
+                                protected_storage_ptrs=protected_ptrs,
+                                protected_cast_weight_shapes=protected_cast_shapes,
+                            ),
                         ):
                             captured_loss, static_metrics = self._forward_and_scale(
                                 model,

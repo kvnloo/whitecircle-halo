@@ -11,6 +11,7 @@ import torch
 import torch.nn as nn
 import torch.nn.functional as F
 
+import halo.kernels.coat_actcomp as coat_mod
 from halo.callbacks import gradient_checkpointing_plan as plan_callback
 from halo.callbacks.gradient_checkpointing_plan import GradientCheckpointingPlanCallback
 from halo.env import coat_actcomp_mode, env_pinned
@@ -22,6 +23,7 @@ from halo.kernels.coat_actcomp import (
     coat_actcomp_context,
     coat_compressed_layer_bytes,
     coat_effective_memory_ratio,
+    collect_protected_cast_weight_shapes,
     collect_protected_storage_ptrs,
     pack_bf16_to_coat_fp8,
     resolve_pack_group_size,
@@ -348,6 +350,80 @@ def test_checkpointing_plan_callback_auto_gates_coat_off_at_short_ctx_and_unlock
     comp_b, margin_b = coat_compressed_layer_bytes(10_000_000, 1_000_000, group_size=32)
     assert 1_000_000 <= comp_b < 10_000_000
     assert comp_b + margin_b == 10_000_000
+
+
+def test_fp32_autocast_weight_copies_are_not_quantized_while_activations_are(monkeypatch):
+    """Both trainable and frozen FP32 parameters cast to BF16 under autocast (fresh BF16 storage) must bypass COAT
+    compression, while genuine BF16 activations (even with matching 2D shape) remain compressed."""
+    torch.manual_seed(11)
+    model = nn.Sequential(
+        nn.Linear(256, 512, bias=False),  # trainable FP32 weight
+        nn.Linear(512, 256, bias=False),  # frozen FP32 weight (e.g. lm_head)
+    )
+    model[1].weight.requires_grad_(False)
+
+    protected_ptrs = collect_protected_storage_ptrs(model)
+    cast_shapes = collect_protected_cast_weight_shapes(model)
+    assert (512, 256) in cast_shapes and (256, 512) in cast_shapes
+
+    # Direct checks: trainable FP32 cast+transpose copy and frozen FP32 cast+transpose copy both bypass.
+    trainable_copy = model[0].weight.to(torch.bfloat16).t()
+    frozen_copy = model[1].weight.to(torch.bfloat16).t()
+    assert (
+        resolve_pack_group_size(
+            trainable_copy,
+            protected_storage_ptrs=protected_ptrs,
+            protected_cast_weight_shapes=cast_shapes,
+            min_numel=1024,
+        )
+        is None
+    )
+    assert (
+        resolve_pack_group_size(
+            frozen_copy,
+            protected_storage_ptrs=protected_ptrs,
+            protected_cast_weight_shapes=cast_shapes,
+            min_numel=1024,
+        )
+        is None
+    )
+
+    # Genuine BF16 activation with identical (512, 256) shape and requires_grad=True is NOT falsely excluded.
+    real_act = torch.randn(512, 256, dtype=torch.bfloat16, requires_grad=True)
+    assert (
+        resolve_pack_group_size(
+            real_act,
+            protected_storage_ptrs=protected_ptrs,
+            protected_cast_weight_shapes=cast_shapes,
+            min_numel=1024,
+        )
+        == COAT_DEFAULT_GROUP_SIZE
+    )
+
+    # End-to-end autocast forward+backward: spy on pack_bf16_to_coat_fp8 to verify ONLY activations are packed.
+    packed_tensors: list[tuple[tuple[int, ...], bool]] = []
+    orig_pack = coat_mod.pack_bf16_to_coat_fp8
+
+    def _spy_pack(t: torch.Tensor, *, group_size: int = COAT_DEFAULT_GROUP_SIZE):
+        packed_tensors.append((tuple(t.shape), t.requires_grad))
+        return orig_pack(t, group_size=group_size)
+
+    monkeypatch.setattr(coat_mod, "pack_bf16_to_coat_fp8", _spy_pack)
+
+    x = torch.randn(2, 64, 256, dtype=torch.bfloat16, requires_grad=True)  # flat shape (128, 256), hidden (128, 512)
+    stats = CoatActCompStats()
+    with (
+        coat_actcomp_context(model, enabled=True, min_numel=1024, stats=stats),
+        torch.amp.autocast("cpu", dtype=torch.bfloat16),
+    ):
+        y = model(x)
+    y.sum().backward()
+
+    # Layer 0 (trainable FP32) saves activation (128, 256) [packed] + w0_bf16.t() (256, 512) [bypassed];
+    # Layer 1 (frozen FP32) saves only w1_bf16.t() (512, 256) [bypassed] (no dW1 needed -> h1 not saved).
+    assert stats.packed_count == 1
+    assert stats.bypassed_count == 2
+    assert packed_tensors == [((128, 256), True)]
 
 
 if __name__ == "__main__":
