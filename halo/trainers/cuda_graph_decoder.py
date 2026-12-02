@@ -209,8 +209,9 @@ def _small_k_mix_fwd_kernel(
     H: tl.constexpr,
     M_PAD: tl.constexpr,
     BLOCK_H: tl.constexpr,
+    GROUP_Q: tl.constexpr,
 ):
-    """Exact-FP32 ``out[n, q, h] = sum_{m<M} w[n, m, q] * x[n, m, h]`` keeping ``x[n, :, h_tile]`` in registers."""
+    """Exact-FP32 ``out[n, q, h] = sum_{m<M} w[n, m, q] * x[n, m, h]`` (or layer-major ``[Q//G, N, G, H]``)."""
     n = tl.program_id(0).to(tl.int64)
     h_tile = tl.program_id(1).to(tl.int64)
     h_offs = h_tile * BLOCK_H + tl.arange(0, BLOCK_H)
@@ -229,7 +230,13 @@ def _small_k_mix_fwd_kernel(
     for q in range(Q):
         w_m = tl.load(w_base + m_offs.to(tl.int64) * Q + q, mask=m_mask, other=0.0).to(tl.float32)
         acc = tl.sum(w_m[:, None] * x_tile, axis=0)
-        tl.store(out_ptr + (n * Q + q) * H + h_offs.to(tl.int64), acc, mask=h_mask)
+        if GROUP_Q > 0:
+            g = q // GROUP_Q
+            r = q % GROUP_Q
+            row = (g * N + n) * GROUP_Q + r
+        else:
+            row = n * Q + q
+        tl.store(out_ptr + row * H + h_offs.to(tl.int64), acc, mask=h_mask)
 
 
 @triton.jit(do_not_specialize=["N", "M", "Q"])
@@ -243,6 +250,7 @@ def _small_k_mix_bwd_dx_kernel(
     H: tl.constexpr,
     M_PAD: tl.constexpr,
     BLOCK_H: tl.constexpr,
+    GROUP_Q: tl.constexpr,
 ):
     """Exact-FP32 ``dX[n, m, h] = sum_{q<Q} w[n, m, q] * dOut[n, q, h]`` (single coalesced read of ``dOut``)."""
     n = tl.program_id(0).to(tl.int64)
@@ -255,7 +263,13 @@ def _small_k_mix_bwd_dx_kernel(
     w_base = w_ptr + n * M * Q
     dx_tile = tl.zeros((M_PAD, BLOCK_H), dtype=tl.float32)
     for q in range(Q):
-        do_h = tl.load(dout_ptr + (n * Q + q) * H + h_offs.to(tl.int64), mask=h_mask, other=0.0).to(tl.float32)
+        if GROUP_Q > 0:
+            g = q // GROUP_Q
+            r = q % GROUP_Q
+            row = (g * N + n) * GROUP_Q + r
+        else:
+            row = n * Q + q
+        do_h = tl.load(dout_ptr + row * H + h_offs.to(tl.int64), mask=h_mask, other=0.0).to(tl.float32)
         w_m = tl.load(w_base + m_offs.to(tl.int64) * Q + q, mask=m_mask, other=0.0).to(tl.float32)
         dx_tile += w_m[:, None] * do_h[None, :]
 
@@ -278,6 +292,7 @@ def _small_k_mix_bwd_dw_kernel(
     H: tl.constexpr,
     BLOCK_Q: tl.constexpr,
     BLOCK_H: tl.constexpr,
+    GROUP_Q: tl.constexpr,
 ):
     """Exact-FP32 tiled ``dW[n, m, q] = sum_{h<H} x[n, m, h] * dOut[n, q, h]`` (reuses ``x`` across ``BLOCK_Q``)."""
     n = tl.program_id(0).to(tl.int64)
@@ -288,7 +303,12 @@ def _small_k_mix_bwd_dw_kernel(
     q_mask = q_offs < Q
 
     x_base = x_ptr + n * M * H
-    dout_base = dout_ptr + n * Q * H
+    if GROUP_Q > 0:
+        g_offs = q_offs.to(tl.int64) // GROUP_Q
+        r_offs = q_offs.to(tl.int64) % GROUP_Q
+        do_rows = (g_offs * N + n) * GROUP_Q + r_offs
+    else:
+        do_rows = n * Q + q_offs.to(tl.int64)
     acc = tl.zeros((16, BLOCK_Q), dtype=tl.float32)
     for h0 in range(0, H, BLOCK_H):
         h_offs = h0 + tl.arange(0, BLOCK_H)
@@ -299,7 +319,7 @@ def _small_k_mix_bwd_dw_kernel(
             other=0.0,
         ).to(tl.float32)
         do_qh = tl.load(
-            dout_base + q_offs[:, None].to(tl.int64) * H + h_offs[None, :].to(tl.int64),
+            dout_ptr + do_rows[:, None] * H + h_offs[None, :].to(tl.int64),
             mask=q_mask[:, None] & h_mask[None, :],
             other=0.0,
         ).to(tl.float32)
@@ -317,25 +337,28 @@ class _FusedSmallKBatchMixFn(torch.autograd.Function):
     """Bit-exact FP32 replacement for ``weights.transpose(-1, -2) @ x`` when ``M <= 16`` (kills SIMT SGEMM)."""
 
     @staticmethod
-    def forward(ctx, weights: torch.Tensor, x: torch.Tensor) -> torch.Tensor:
+    def forward(ctx, weights: torch.Tensor, x: torch.Tensor, group_q: int = 0) -> torch.Tensor:
         w_c = weights.float().contiguous()
         x_c = x.float().contiguous()
         N, M, Q = w_c.shape
         H = x_c.shape[-1]
         m_pad = max(2, triton.next_power_of_2(M))
         block_h = 256
-        out = torch.empty((N, Q, H), device=x_c.device, dtype=torch.float32)
+        if group_q > 0:
+            out = torch.empty((Q // group_q, N, group_q, H), device=x_c.device, dtype=torch.float32)
+        else:
+            out = torch.empty((N, Q, H), device=x_c.device, dtype=torch.float32)
         _small_k_mix_fwd_kernel[(N, triton.cdiv(H, block_h))](
-            w_c, x_c, out, N, M, Q, H=H, M_PAD=m_pad, BLOCK_H=block_h, num_warps=4
+            w_c, x_c, out, N, M, Q, H=H, M_PAD=m_pad, BLOCK_H=block_h, GROUP_Q=group_q, num_warps=4
         )
         ctx.save_for_backward(w_c, x_c)
-        ctx.meta = (N, M, Q, H, m_pad)
+        ctx.meta = (N, M, Q, H, m_pad, group_q)
         return out
 
     @staticmethod
     def backward(ctx, grad_out: torch.Tensor):
         w_c, x_c = ctx.saved_tensors
-        N, M, Q, H, m_pad = ctx.meta
+        N, M, Q, H, m_pad, group_q = ctx.meta
         dout = grad_out.float().contiguous()
 
         dw = None
@@ -344,7 +367,18 @@ class _FusedSmallKBatchMixFn(torch.autograd.Function):
             block_q = 16
             block_h_dw = 64
             _small_k_mix_bwd_dw_kernel[(N, triton.cdiv(Q, block_q))](
-                x_c, dout, dw, N, M, Q, H=H, BLOCK_Q=block_q, BLOCK_H=block_h_dw, num_warps=4, num_stages=2
+                x_c,
+                dout,
+                dw,
+                N,
+                M,
+                Q,
+                H=H,
+                BLOCK_Q=block_q,
+                BLOCK_H=block_h_dw,
+                GROUP_Q=group_q,
+                num_warps=4,
+                num_stages=2,
             )
 
         dx = None
@@ -352,10 +386,10 @@ class _FusedSmallKBatchMixFn(torch.autograd.Function):
             dx = torch.empty((N, M, H), device=x_c.device, dtype=torch.float32)
             block_h_dx = 256
             _small_k_mix_bwd_dx_kernel[(N, triton.cdiv(H, block_h_dx))](
-                w_c, dout, dx, N, M, Q, H=H, M_PAD=m_pad, BLOCK_H=block_h_dx, num_warps=4
+                w_c, dout, dx, N, M, Q, H=H, M_PAD=m_pad, BLOCK_H=block_h_dx, GROUP_Q=group_q, num_warps=4
             )
 
-        return dw, dx
+        return dw, dx, None
 
 
 # --- Fused BF16->TF32 Tensor Core Router Linear (eliminates router SIMT SGEMM + hidden_states.float() copy!) ---
@@ -1099,10 +1133,12 @@ def install_inkling2_regional_optimizations(backbone: nn.Module) -> dict[str, in
                         block_states, partial_block_states, self_mod.query, float(self_mod.norm.eps)
                     )
                     num_loop_layers, num_msgs, hidden_size = self_mod.query.shape
-                    mixed = _FusedSmallKBatchMixFn.apply(weights, stacked_3d).view(
-                        *partial_block_states.shape[:-1], num_loop_layers, num_msgs, hidden_size
+                    # Emit layer-major [L, B, S, num_msgs, H] directly (zero copy!) so COAT compresses each layer's
+                    # 288 MiB chunk independently and releases the full 3.375 GiB hoisted buffer (-5.0 GiB @ 8k).
+                    mixed = _FusedSmallKBatchMixFn.apply(weights, stacked_3d, num_msgs).view(
+                        num_loop_layers, *partial_block_states.shape[:-1], num_msgs, hidden_size
                     )
-                    return list(mixed.unbind(-3))
+                    return list(mixed.unbind(0))
                 all_msgs = c_msg_tensor(block_states, partial_block_states, self_mod.query, float(self_mod.norm.eps))
                 return list(all_msgs.unbind(-3))
             return orig_msg_all(self_mod, block_states, partial_block_states)

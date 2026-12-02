@@ -1206,6 +1206,10 @@ def _message_attention_residual_all(self, block_states: torch.Tensor, partial_bl
     all_messages = (weights.transpose(-1, -2) @ stacked_states).view(
         *stacked_states.shape[:-2], num_loop_layers, num_msgs, hidden_size
     )
+    if all_messages.numel() >= 16_000_000:
+        # Layer-major contiguous layout so COAT packs each layer's 288 MiB chunk independently and releases the full buffer.
+        perm = (-3, *range(all_messages.ndim - 3), -2, -1)
+        return list(all_messages.permute(*perm).contiguous().unbind(0))
     return list(all_messages.unbind(-3))
 
 
@@ -2330,7 +2334,9 @@ def _packed_attention_forward(upstream, *, is_full: bool):
             position_bias = FactoredPositionBias(rel_states, rpb.proj)
         else:
             position_bias = (rel_states @ rpb.proj).transpose(1, 2)
-        sinks = sink_raw.transpose(1, 2).unsqueeze(-1)
+        # Materialize the tiny [B, H, S, 1] sink tensor so saving it for attention backward does not pin the entire
+        # 8600/6552-wide packed QKVRO projection output across all 48 layers (-5.09 GiB @ 8k, -20.4 GiB @ 32k).
+        sinks = sink_raw.transpose(1, 2).unsqueeze(-1).contiguous()
 
         attention_interface = inkling2_loop_modeling.ALL_ATTENTION_FUNCTIONS.get_interface(
             self.config._attn_implementation, inkling2_loop_modeling.eager_attention_forward

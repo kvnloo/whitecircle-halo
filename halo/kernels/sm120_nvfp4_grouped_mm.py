@@ -76,7 +76,7 @@ def register_frozen_banks_order(banks) -> None:
 
 def _exact_boundary_layers() -> int:
     """Number of entry + exit physical NVFP4 layers kept on bit-exact W4A16 forward (0 disables)."""
-    return env_non_negative_int("HALO_NVFP4_EXACT_BOUNDARY_LAYERS", 1)
+    return env_non_negative_int("HALO_NVFP4_EXACT_BOUNDARY_LAYERS", 0)
 
 
 def _is_boundary_exact_bank(w_data: torch.Tensor) -> bool:

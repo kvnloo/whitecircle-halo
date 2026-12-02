@@ -15,7 +15,8 @@ from halo.distributed.expert_parallel.moe_layer.layer import named_ep_layers
 from halo.distributed.expert_parallel.parallelize import ep_claimed_blocks
 from halo.distributed.parallelism_config import ParallelismConfig
 from halo.hardware import current_device
-from halo.kernels.lowp.frozen_bank import register_frozen_banks_order, warm_fused_dequant_kernels
+from halo.kernels.lowp.frozen_bank import warm_fused_dequant_kernels
+from halo.kernels.sm120_nvfp4_grouped_mm import register_frozen_banks_order
 from halo.model_loading.checkpoint_coverage import from_pretrained_verified
 from halo.model_loading.dtype import cast_parameters_to_run_dtype, normalize_model_init_dtype
 from halo.model_loading.finalization import finalize_loaded_model

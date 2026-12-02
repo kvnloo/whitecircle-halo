@@ -17,8 +17,8 @@ from transformers.models.inkling2_loop.configuration_inkling2_loop import Inklin
 from transformers.models.inkling2_loop.modeling_inkling2_loop import Inkling2LoopForCausalLM, Inkling2LoopTextModel
 
 from halo.callbacks.gradient_checkpointing_plan import MemoryReader, StepMemoryProbe
-from halo.kernels.lowp.frozen_bank import FrozenExpertBank, register_frozen_banks_order
-from halo.kernels.sm120_nvfp4_grouped_mm import _is_boundary_exact_bank
+from halo.kernels.lowp.frozen_bank import FrozenExpertBank
+from halo.kernels.sm120_nvfp4_grouped_mm import _is_boundary_exact_bank, register_frozen_banks_order
 from halo.models import activation_compression as ac
 from halo.models.activation_compression import (
     ActivationCompressionConfig,
@@ -671,8 +671,8 @@ def test_same_layer_base_view_unpack_dedup_and_distant_no_hold(monkeypatch):
     assert unpack_calls == 42  # shared unpacked twice (never held across 40 saves!)
 
 
-def test_frozen_bank_boundary_registration_default_one(monkeypatch):
-    """Default HALO_NVFP4_EXACT_BOUNDARY_LAYERS=1 protects only L0 and L(N-1) once banks are registered."""
+def test_frozen_bank_boundary_registration(monkeypatch):
+    """Default HALO_NVFP4_EXACT_BOUNDARY_LAYERS=0 disables boundary W4A16; =1 protects only L0 and L(N-1)."""
     monkeypatch.delenv("HALO_NVFP4_EXACT_BOUNDARY_LAYERS", raising=False)
     banks = [
         FrozenExpertBank(
@@ -684,10 +684,104 @@ def test_frozen_bank_boundary_registration_default_one(monkeypatch):
         for _ in range(20)
     ]
     register_frozen_banks_order(banks)
+    assert not any(_is_boundary_exact_bank(b.data) for b in banks)
+
+    monkeypatch.setenv("HALO_NVFP4_EXACT_BOUNDARY_LAYERS", "1")
     flags = [_is_boundary_exact_bank(b.data) for b in banks]
     assert flags[0] is True
     assert flags[19] is True
     assert not any(flags[1:19])
+
+
+def test_chunk_aligned_all_messages_dedup_and_fp32_only_mode(monkeypatch):
+    """Layer-major [L, B, S, 4, H] hoisted messages pack ONCE per layer (releasing the 12x base) and unpack ONCE,
+    while HALO_ACT_COMPRESS_BF16=0 leaves BF16 tensors bit-exact and compresses only FP32."""
+    pack_calls = 0
+    unpack_calls = 0
+    orig_pack = ac.pack_flat_tensor
+    orig_unpack = ac.unpack_flat_tensor
+
+    def _counting_pack(*args, **kwargs):
+        nonlocal pack_calls
+        pack_calls += 1
+        return orig_pack(*args, **kwargs)
+
+    def _counting_unpack(*args, **kwargs):
+        nonlocal unpack_calls
+        unpack_calls += 1
+        return orig_unpack(*args, **kwargs)
+
+    monkeypatch.setattr(ac, "pack_flat_tensor", _counting_pack)
+    monkeypatch.setattr(ac, "unpack_flat_tensor", _counting_unpack)
+
+    class _UseLayerMsgs(torch.autograd.Function):
+        @staticmethod
+        def forward(ctx, qkv_m, mlp_m):
+            ctx.save_for_backward(qkv_m, mlp_m)
+            return (qkv_m.sum(dim=-2) + mlp_m).sum()
+
+        @staticmethod
+        def backward(ctx, g):
+            qkv_m, mlp_m = ctx.saved_tensors
+            assert qkv_m.stride() == (64 * 4 * 32, 4 * 32, 32, 1)
+            assert mlp_m.stride() == (64 * 4 * 32, 4 * 32, 1)
+            return qkv_m * g, mlp_m * g
+
+    cfg = ActivationCompressionConfig(
+        mode="fp8",
+        fp8_group_size=128,
+        min_bytes_bf16=1024,
+        min_bytes_fp32=1024,
+        compress_fp32=True,
+        skip_ptrs=frozenset(),
+        allow_cpu=True,
+        compress_bf16=False,
+    )
+    torch.manual_seed(3)
+    # 12 layers x [1, 64, 4, 32] FP32 (12x larger base than each layer's chunk -> old >4x rule skipped it!)
+    all_msgs = torch.randn(12, 1, 64, 4, 32, dtype=torch.float32, requires_grad=True)
+    bf16_act = torch.randn(1, 64, 32, dtype=torch.bfloat16, requires_grad=True)
+    slots = list(all_msgs.unbind(0))
+    with activation_compression_context_from_config(cfg):
+        loss = torch.zeros((), dtype=torch.float32)
+        for slot in slots:
+            loss = loss + _UseLayerMsgs.apply(slot[..., :3, :], slot[..., 3, :])
+        # BF16 op must stay uncompressed because compress_bf16=False
+        loss = loss + (bf16_act * bf16_act).float().sum()
+    assert pack_calls == 12  # 1 packed chunk per layer (deduped across qkv_m & mlp_m), 0 for bf16_act!
+    loss.backward()
+    assert unpack_calls == 12  # 1 unpack per layer (reused across qkv_m & mlp_m)!
+    assert all_msgs.grad is not None and torch.isfinite(all_msgs.grad).all()
+    assert bf16_act.grad is not None and torch.allclose(bf16_act.grad, 2.0 * bf16_act)
+
+
+def test_small_k_batch_mix_layer_major_triton_interpret():
+    """Verify _FusedSmallKBatchMixFn(weights, x, group_q=4) matches exact FP32 matmul in fwd+bwd under TRITON_INTERPRET."""
+    code = f"""
+import sys
+sys.path.insert(0, {os.path.abspath(os.path.join(os.path.dirname(__file__), "../../.."))!r})
+import torch
+from halo.trainers.cuda_graph_decoder import _FusedSmallKBatchMixFn
+torch.manual_seed(7)
+N, M, L, G, H = 4, 3, 4, 4, 64
+Q = L * G
+w = torch.randn(N, M, Q, dtype=torch.float32, requires_grad=True)
+x = torch.randn(N, M, H, dtype=torch.float32, requires_grad=True)
+w_ref = w.detach().clone().requires_grad_(True)
+x_ref = x.detach().clone().requires_grad_(True)
+out = _FusedSmallKBatchMixFn.apply(w, x, G)
+assert out.shape == (L, N, G, H)
+ref = (w_ref.transpose(-1, -2) @ x_ref).view(N, L, G, H).permute(1, 0, 2, 3).contiguous()
+assert torch.allclose(out, ref, rtol=1e-4, atol=1e-4), (out - ref).abs().max()
+grad = torch.randn_like(out)
+out.backward(grad)
+ref.backward(grad)
+assert torch.allclose(w.grad, w_ref.grad, rtol=1e-4, atol=1e-4), (w.grad - w_ref.grad).abs().max()
+assert torch.allclose(x.grad, x_ref.grad, rtol=1e-4, atol=1e-4), (x.grad - x_ref.grad).abs().max()
+"""
+    env = {**os.environ, "TRITON_INTERPRET": "1", "CUDA_VISIBLE_DEVICES": ""}
+    res = subprocess.run([sys.executable, "-c", code], env=env, capture_output=True, text=True, check=False)
+    assert res.returncode == 0, f"TRITON_INTERPRET failed:\nSTDOUT:\n{res.stdout}\nSTDERR:\n{res.stderr}"
 
 
 if __name__ == "__main__":

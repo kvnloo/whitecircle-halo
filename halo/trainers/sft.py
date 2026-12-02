@@ -19,7 +19,7 @@ from halo.callbacks.gradient_checkpointing_plan import (
 from halo.distributed.context_parallel.sequence_chunks import cp_local_targets, cp_shift_against_full_labels
 from halo.env import env_flag
 from halo.kernels.logprobs import LABEL_IGNORE_INDEX
-from halo.kernels.lowp.frozen_bank import register_frozen_banks_order
+from halo.kernels.sm120_nvfp4_grouped_mm import register_frozen_banks_order
 from halo.model_loading.tokenizer_setup import resolve_tokenizer
 from halo.models.attention.tree_plan import TREE_ATTENTION_KEY
 from halo.models.gradient_checkpointing_plan import plan_layers

@@ -43,7 +43,11 @@ _global_static_ptrs: set[int] = set()
 def register_static_tensor(tensor: torch.Tensor | None) -> None:
     """Register a lazily allocated frozen weight cache tensor so activation compression always skips it."""
     if isinstance(tensor, torch.Tensor) and tensor.numel() > 0:
-        _global_static_ptrs.add(tensor.untyped_storage().data_ptr())
+        storage = tensor.untyped_storage()
+        ptr = storage.data_ptr()
+        if ptr not in _global_static_ptrs:
+            _global_static_ptrs.add(ptr)
+            weakref.finalize(storage, _global_static_ptrs.discard, ptr)
 
 
 def activation_compression_enabled() -> bool:
@@ -86,6 +90,7 @@ class ActivationCompressionConfig:
     compress_fp32: bool
     skip_ptrs: frozenset[int]
     allow_cpu: bool = False
+    compress_bf16: bool = True
 
 
 def current_activation_compression_config() -> ActivationCompressionConfig | None:
@@ -116,6 +121,7 @@ def build_compression_config(
         compress_fp32=env_flag("HALO_ACT_COMPRESS_FP32", True),
         skip_ptrs=skip_ptrs,
         allow_cpu=allow_cpu,
+        compress_bf16=env_flag("HALO_ACT_COMPRESS_BF16", True),
     )
 
 
@@ -617,7 +623,7 @@ def _should_compress_tensor(tensor: torch.Tensor, cfg: ActivationCompressionConf
     if tensor.ndim < 2:
         return False
     dtype = tensor.dtype
-    if dtype == torch.bfloat16 or dtype == torch.float16:
+    if (dtype == torch.bfloat16 or dtype == torch.float16) and cfg.compress_bf16:
         min_bytes = cfg.min_bytes_bf16
     elif dtype == torch.float32 and cfg.compress_fp32:
         min_bytes = cfg.min_bytes_fp32
@@ -713,21 +719,37 @@ def activation_compression_context_from_config(
             payload = _pack_with_dedup(tensor)
             return _PackedActivation(payload, tuple(tensor.shape), tuple(tensor.stride()), _LAYOUT_CONTIG)
         base = tensor._base
-        if (
-            base is not None
-            and base.is_contiguous()
-            and base.dtype == tensor.dtype
-            and base.storage_offset() == 0
-            and base.numel() <= 4 * tensor.numel()
-        ):
-            payload = _pack_with_dedup(base)
-            return _PackedActivation(
-                payload,
-                tuple(tensor.shape),
-                tuple(tensor.stride()),
-                _LAYOUT_BASE_VIEW,
-                tensor.storage_offset(),
-            )
+        if base is not None and base.is_contiguous() and base.dtype == tensor.dtype and base.storage_offset() == 0:
+            t_numel = tensor.numel()
+            if base.numel() <= 4 * t_numel:
+                payload = _pack_with_dedup(base)
+                return _PackedActivation(
+                    payload,
+                    tuple(tensor.shape),
+                    tuple(tensor.stride()),
+                    _LAYOUT_BASE_VIEW,
+                    tensor.storage_offset(),
+                )
+            # Chunk-aligned sub-range inside a larger contiguous base (e.g. layer-major hoisted all_messages[l]):
+            # sibling slices of the same layer chunk (qkv_messages [..., :3, :] and mlp_message [..., 3, :]) map to
+            # ONE deduplicated payload and release the full multi-layer buffer (-5.0 GiB @ 8k, -20.0 GiB @ 32k).
+            t_stride = tuple(tensor.stride())
+            chunk_elems = tensor.shape[0] * t_stride[0]
+            if chunk_elems > 0 and chunk_elems <= 4 * t_numel and all(st >= 0 for st in t_stride):
+                t_off = tensor.storage_offset()
+                chunk_start = (t_off // chunk_elems) * chunk_elems
+                rel_off = t_off - chunk_start
+                span = 1 + sum((s - 1) * st for s, st in zip(tensor.shape, t_stride, strict=True))
+                if rel_off >= 0 and rel_off + span <= chunk_elems and chunk_start + chunk_elems <= base.numel():
+                    chunk_view = base.reshape(-1).narrow(0, chunk_start, chunk_elems)
+                    payload = _pack_with_dedup(chunk_view)
+                    return _PackedActivation(
+                        payload,
+                        tuple(tensor.shape),
+                        t_stride,
+                        _LAYOUT_BASE_VIEW,
+                        rel_off,
+                    )
         if tensor.ndim == 3 and tuple(tensor.stride()) == (tensor.shape[1] * tensor.shape[2], 1, tensor.shape[1]):
             contig = tensor.transpose(1, 2).contiguous()
             q, scales = pack_flat_tensor(contig.reshape(-1), cfg.mode, cfg.fp8_group_size)
