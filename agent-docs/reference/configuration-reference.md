@@ -180,6 +180,8 @@ Read from the environment (not the YAML); set in the launch command / `.env`. To
 | `HALO_COMPACTED_FP32_CE` | on | `0` disables the fused compacted-target FP32 softcap cross-entropy loss path on Inkling2 (`halo/models/families/inkling2.py`, `halo/trainers/sft.py`). |
 | `HALO_DECODER_CUDA_GRAPHS` | on | `0` disables static CUDA Graph capture and replay of the Inkling2 decoder loop (`halo/trainers/cuda_graph_decoder.py`). |
 | `HALO_DECODER_CUDA_GRAPHS_CKPT` | on | `0` restricts Inkling2 static CUDA Graph capture to uncheckpointed runs and disables checkpointing-compatible graph capture. |
+| `HALO_DENSE_LOWP_MIN_TOKENS` | `4096` | Minimum token count `M` at which standalone SM120 NVFP4/MXFP8 dense linear helpers activate (`halo/kernels/sm120_nvfp4_dense.py`). |
+| `HALO_DENSE_LOWP_MODE` | `off` | Selects standalone SM120 dense frozen-linear mode (`off`, `mxfp8`, `nvfp4`, `mxfp8_fwd_nvfp4_bwd`, or `nvfp4_fwd_mxfp8_bwd`) in `halo/kernels/sm120_nvfp4_dense.py`. |
 | `HALO_DENSE_MXFP8` | on | `0` disables native SM120 `quack` MXFP8 frozen dense-base projections (`halo/trainers/cuda_graph_decoder.py`); LoRA adapters remain exact BF16. |
 | `HALO_DENSE_MXFP8_MIN_TOKENS` | `4096` | Minimum token count `M` at which native SM120 MXFP8 dense-base GEMMs activate (shorter runs stay BF16). |
 | `HALO_DYNAMIC_CKPT` | on | `0` disables automatic dynamic gradient-checkpointing planning (`StepMemoryProbe`) on single-GPU SFT runs (`halo/trainers/sft.py`). |
@@ -193,6 +195,8 @@ Read from the environment (not the YAML); set in the launch command / `.env`. To
 | `HALO_INKLING2_FACTORED_BIAS` | `auto` | Controls Inkling2 relative-attention bias storage (`auto`, `on`, `off`): `auto` switches to factored transient bias for `B * S >= 4096` (`halo/models/attention/inkling2_relative_triton.py`). |
 | `HALO_INKLING2_FACTORED_RECOMPUTE_BWD` | on | `0` disables transient-bias recomputation in Inkling2 factored relative-attention backward. |
 | `HALO_INKLING2_TRITON_ATTN` | on | `0` disables the fused Triton relative-bias attention kernel on Inkling2 and falls back to FlexAttention. |
+| `HALO_LM_HEAD_LOWP_MIN_TOKENS` | `2048` | Minimum active token count at which frozen SM120 MXFP8/NVFP4 `lm_head` projection helpers activate (`halo/kernels/sm120_nvfp4_dense.py`). |
+| `HALO_LM_HEAD_LOWP_MODE` | `off` | Selects frozen `lm_head` low-precision mode (`off`, `mxfp8`, `nvfp4`, `mxfp8_fwd_nvfp4_bwd`, or `nvfp4_fwd_mxfp8_bwd`) in `halo/kernels/sm120_nvfp4_dense.py`. |
 | `HALO_MXFP8_W8A8` | on | `0` disables native SM120 MXFP8 W8A8 grouped GEMMs on MXFP8 frozen expert banks (`halo/kernels/sm120_nvfp4_grouped_mm.py`). |
 | `HALO_MXFP8_W8A8_FWD` | `gate_up` | Selects which MXFP8 expert projections run native W8A8 forward: `gate_up` (default), `full`, or `off`. |
 | `HALO_NVFP4_BWD_MODE` | `philox_sr` | Backward activation quantization mode for SM120 NVFP4 W4A4 grouped GEMMs: `philox_sr` (exact E4M3-ceil stochastic rounding) or `ms_eden`. |
@@ -207,6 +211,8 @@ Read from the environment (not the YAML); set in the launch command / `.env`. To
 | `HALO_REGIONAL_COMPILE` | on | `0` disables stateless regional `torch.compile` wrappers installed on Inkling2 blocks (`halo/trainers/cuda_graph_decoder.py`). |
 | `HALO_SM120_FUSED_NVFP4` | on | `0` disables fused on-the-fly Blackwell W4A16/W8A16 grouped GEMMs for frozen expert banks (`halo/kernels/sm120_nvfp4_grouped_mm.py`). |
 | `HALO_SM120_GROUPED_MM` | on | `0` disables persistent SM120 `quack` BF16 grouped GEMMs (`halo/kernels/sm120_grouped_mm.py`) and falls back to `F.grouped_mm`. |
+| `HALO_SM120_NVFP4_DYNAMIC_PERSISTENT` | on | `0` switches SM120 `quack` varlen blockscaled MoE GEMMs from CLC dynamic persistent to static 188-CTA persistent (`halo/kernels/sm120_nvfp4_grouped_mm.py`). |
+| `HALO_SM120_NVFP4_SWIZZLE` | `1` | L2 CTA swizzle size (`1`, `2`, `4`, or `8`) for SM120 `quack` varlen blockscaled MoE GEMMs (`halo/kernels/sm120_nvfp4_grouped_mm.py`). |
 | `HALO_SONICMOE_EPILOGUE` | on | `0` disables the SonicMoE fused SoftcappedSwiGLU-to-NVFP4 epilogue feeding `down_proj` W4A4 (`halo/kernels/sm120_nvfp4_grouped_mm.py`). |
 | `HALO_SONICMOE_FP8_GU_MIN_M` | `49152` | Routed-row threshold `M` at or above which SonicMoE saves block-64 FP8 `gate_up` activations instead of BF16 (`0` disables FP8 save). |
 | `HALO_W8A8_MAX_TOKENS` | `32768` | Maximum routed-row count for native MXFP8 W8A8 grouped GEMMs before falling back to W8A16. |
