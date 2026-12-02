@@ -344,7 +344,7 @@ def test_fused_update_carries_its_param_step_scalars_and_seed():
 @pytest.mark.parametrize("major_minor", _CAPABILITIES, ids=lambda c: f"sm{c[0]}{c[1]}")
 def test_only_sm100_and_sm103_launch_many_tensors_at_once(capability, major_minor):
     capability(major_minor)
-    expected = _MAX_TENSORS_PER_LAUNCH if major_minor in {(10, 0), (10, 3)} else 1
+    expected = _MAX_TENSORS_PER_LAUNCH if major_minor in {(10, 0), (10, 3), (12, 0)} else 1
     assert _tensors_per_launch(torch.device("cuda", 0)) == expected
 
 

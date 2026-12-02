@@ -1,42 +1,6 @@
-"""Static-shape CUDA Graph capture & replay (uncheckpointed, partial, and full checkpointing)
-+ Regional ``torch.compile`` + Fused ``addmm`` LoRA for Inkling-2-Mini's 48-effective-layer text
-decoder stack (``Inkling2LoopTextModel``).
-
-Two orthogonal optimizations that compose cleanly:
-  1. **Regional stateless ``torch.compile`` + Fused ``addmm`` LoRA** (``HALO_REGIONAL_COMPILE=1``,
-     ``HALO_FUSED_LORA_ADDMM=1``): collapses ~7,500+ unfused ``aten`` pointwise/cast/norm/gate/LoRA
-     nodes inside the 48L decoder down to ~1,000 fused Inductor Triton + cuBLAS epilogue nodes.
-     Every compiled helper is stateless and compiled ONCE per unique shape (never 24x per layer),
-     with ``options={"triton.cudagraphs": False}`` so it captures seamlessly inside the outer
-     static CUDA Graph with zero ``cudagraph_trees`` conflict. Supports ALL ``B >= 1`` (including
-     padded ``1024x8``, ``2048x5``, ``4096x2``) with zero D2H syncs.
-  2. **Full 48L Decoder Static CUDA Graph (0..48 Checkpointed Layers Ready)**
-     (``HALO_DECODER_CUDA_GRAPHS=1``, ``HALO_DECODER_CUDA_GRAPHS_CKPT=1``): captures the entire
-     24-physical / 48-effective-layer forward + backward pass (including checkpoint recomputation
-     when ``1..48`` layers are checkpointed via graph-safe non-reentrant ``preserve_rng_state=False``
-     checkpointing sharing ONE graph memory pool!) into TWO ``cudaGraphLaunch`` calls, keeping
-     ``embed_tokens``, compacted FP32 ``lm_head`` CE, and ``causal_mask_mapping`` cleanly OUTSIDE
-     the graph.
-
-Safety guarantees:
-  - Single-GPU SM120 training only (skips FSDP/EP/TP/CP/PP and eval/no_grad/cache/router_logits).
-  - Reads exact per-layer ``layer.gradient_checkpointing`` flags (compatible with Tier 3's
-    ``DynamicCheckpointingControllerCallback`` and ``StepMemoryProbe``); skips capture/replay while
-    ``StepMemoryProbe`` is measuring Step 2, keys the graph cache on ``ckpt_mask``, and immediately
-    releases any cached graph pool whenever ``ckpt_mask`` changes.
-  - Only enables checkpointed graph capture when zero active dropout exists (so ``preserve_rng_state=False``
-    is bit-exact) and verifies post-capture reserved VRAM headroom (``<= 94%`` of device memory) so
-    long-context ``16k``/``32k`` points never OOM.
-  - Calls ``torch.cuda.synchronize() + torch.cuda.empty_cache()`` BOTH before and after side-stream
-    warmup so neither side-stream warmup nor the private graph pool double-reserves activation VRAM.
-  - Detaches frozen leaf ``inputs_embeds`` (``is_leaf and grad_fn is None``) on graph capture/replay
-    so Layer 0 skips wasted input-grad backprop (mathematically identical for LoRA; full fine-tune
-    has ``grad_fn is not None`` and is untouched; eager fallback preserves original ``inputs_embeds``).
-  - Zero-sync ``B > 1`` path: passes 2D ``attention_mask`` directly without ``attention_mask.all()``
-    D2H syncs and computes batched ``seq_idx`` / dynamic-conv masks purely on GPU (zero
-    ``positions_restart`` host syncs, single captured graph for padded & unpadded batches).
-  - Graceful try/except fallback (with ``gc.collect() + empty_cache()``) on any OOM/capture error.
-"""
+"""Static-shape 48L CUDA Graph capture (0..48 checkpointed layers, zero-sync B >= 1), regional
+``torch.compile``, fused ``addmm`` LoRA, SM120 MXFP8 dense base GEMM (``M >= 4096``), small-M
+message mixing, and TF32 router projection for ``Inkling2LoopTextModel``."""
 
 from __future__ import annotations
 
@@ -45,7 +9,6 @@ import functools
 import gc
 import logging
 import math
-import os
 import types
 import weakref
 from typing import Any
@@ -53,31 +16,523 @@ from typing import Any
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
+import triton
+import triton.language as tl
+from transformers.modeling_outputs import MoeModelOutputWithPast
 
+from halo.env import env_flag, env_int
 from halo.hardware import is_sm120_gpu
 from halo.models.attention.inkling2_relative_triton import clear_capture_bounds_cache
+from halo.models.families import inkling2 as ink2
+from halo.models.gradient_checkpointing import scoped_checkpoint_func
+from halo.models.segment_markers import positions_restart
+
+try:
+    import transformers.models.inkling2.modeling_inkling2 as _inkling2_modeling
+    import transformers.models.inkling2_loop.modeling_inkling2_loop as _inkling2_loop_modeling
+except Exception:
+    _inkling2_modeling = None
+    _inkling2_loop_modeling = None
 
 logger = logging.getLogger(__name__)
 
 _MIN_FREE_VRAM_BYTES = 4 * (1024**3)
+_DENSE_MXFP8_MIN_FREE_VRAM_BYTES = 6 * (1024**3)
 _MAX_POST_CAPTURE_RESERVED_FRACTION = 0.94
 _MAX_CACHED_SHAPES = 2
 _FAILED = object()
 _TOPK_WEIGHT_NORM_EPS = 1e-20
 _L2_CLIP_EPS = 1e-6
 
+
+# ---------------------------------------------------------------------------
+# 0. Wave 2 Triton Kernels: MXFP8 Dense Base (M>=4096), Small-M Mix & TF32 Router
+# ---------------------------------------------------------------------------
+
+
+@triton.jit
+def _e8m0_rceil_scale_and_inv(amax_f32):
+    """OCP MX RCEIL E8M0 scale matching ``quack.to_mx(scaling_mode="rceil")`` and exact ``inv_scale``."""
+    ratio_i32 = (amax_f32 * (1.0 / 448.0)).to(tl.int32, bitcast=True)
+    exp_biased = (ratio_i32 >> 23) & 0xFF
+    has_frac = (ratio_i32 & 0x7FFFFF) != 0
+    raw_code = tl.minimum(exp_biased + has_frac.to(tl.int32), 254)
+    is_zero = amax_f32 == 0.0
+    code = tl.where(is_zero, 0, tl.maximum(raw_code, 1))
+    safe_code = tl.minimum(tl.maximum(code, 1), 253)
+    inv_scale = tl.where(is_zero, 0.0, ((254 - safe_code) << 23).to(tl.float32, bitcast=True))
+    return code.to(tl.uint8), inv_scale
+
+
+@triton.jit(do_not_specialize=["M", "K", "K_PAD", "RM", "RK", "stride_xm", "stride_xk"])
+def _quantize_2d_mxfp8_blocked_kernel(
+    x_ptr,
+    q_ptr,
+    sf_ptr,
+    M,
+    K,
+    K_PAD,
+    RM,
+    RK,
+    stride_xm,
+    stride_xk,
+):
+    """Single-launch 2D BF16 -> MXFP8 E4M3 + direct ``sm_120`` ``(RM, RK, 32, 4, 4)`` E8M0 blocked SF writer.
+
+    Grid is ``(RM * 4, RK)`` so every byte of ``sf_ptr`` (including trailing padded rows when ``M % 128 != 0``)
+    is deterministically written with zero separate ``torch.zeros`` memset kernel. Zero-pads trailing columns
+    when ``K < K_PAD`` automatically.
+    """
+    pid_m = tl.program_id(0).to(tl.int64)
+    rk_idx = tl.program_id(1).to(tl.int64)
+
+    offs_r32 = tl.arange(0, 32).to(tl.int64)
+    offs_k128 = tl.arange(0, 128).to(tl.int64)
+    offs_k4 = tl.arange(0, 4).to(tl.int64)
+
+    rows = pid_m * 32 + offs_r32
+    cols = rk_idx * 128 + offs_k128
+    m_mask = rows < M
+    k_mask = cols < K
+
+    x = tl.load(
+        x_ptr + rows[:, None] * stride_xm + cols[None, :] * stride_xk,
+        mask=m_mask[:, None] & k_mask[None, :],
+        other=0.0,
+    ).to(tl.float32)
+
+    x_blk = tl.reshape(x, [32, 4, 32])
+    amax = tl.max(tl.abs(x_blk), axis=2)
+    code_u8, inv_scale = _e8m0_rceil_scale_and_inv(amax)
+    q_f8 = tl.reshape(
+        tl.minimum(tl.maximum(x_blk * inv_scale[:, :, None], -448.0), 448.0),
+        [32, 128],
+    ).to(tl.float8e4nv)
+
+    tl.store(q_ptr + rows[:, None] * K_PAD + cols[None, :], q_f8, mask=m_mask[:, None])
+
+    rm_idx = pid_m // 4
+    r4 = pid_m % 4
+    sf_base = (rm_idx * RK + rk_idx) * 512 + r4 * 4
+    sf_ptrs = sf_ptr + sf_base + offs_r32[:, None] * 16 + offs_k4[None, :]
+    sc_out = tl.where(m_mask[:, None], code_u8, tl.zeros((32, 4), dtype=tl.uint8))
+    tl.store(sf_ptrs, sc_out)
+
+
+_dense_mxfp8_cache: dict[int, tuple[tuple, Any, Any]] = {}
+
+
+def _dense_mxfp8_min_tokens() -> int:
+    return env_int("HALO_DENSE_MXFP8_MIN_TOKENS", 4096)
+
+
+def _dense_mxfp8_enabled() -> bool:
+    return env_flag("HALO_DENSE_MXFP8", True)
+
+
+def _quantize_2d_mxfp8_blocked(x: torch.Tensor):
+    """Quantize 2D ``[M, K]`` BF16/FP32 tensor into a ``quack`` ``BlockScaledOperand(MXFP8_E4M3)`` in 1 kernel."""
+    from quack.blockscaled.operand import MXFP8_E4M3, BlockScaledOperand  # noqa: PLC0415
+
+    M, K = x.shape
+    rm = (M + 127) // 128
+    rk = (K + 127) // 128
+    k_pad = rk * 128
+    q = torch.empty((M, k_pad), device=x.device, dtype=torch.float8_e4m3fn)
+    sf = torch.empty((rm, rk, 32, 4, 4), device=x.device, dtype=torch.uint8)
+    _quantize_2d_mxfp8_blocked_kernel[(rm * 4, rk)](
+        x,
+        q,
+        sf,
+        M,
+        K,
+        k_pad,
+        rm,
+        rk,
+        x.stride(0),
+        x.stride(1),
+        num_warps=4,
+    )
+    return BlockScaledOperand(q, sf, MXFP8_E4M3)
+
+
+def _get_dense_mxfp8_weight_ops(w: torch.Tensor):
+    """Return cached ``(op_w_fwd, op_wt_bwd)`` ``BlockScaledOperand``s for frozen BF16 weight ``w [N, K]``, or None."""
+    if not _dense_mxfp8_enabled():
+        return None
+    if not w.is_cuda or w.dtype != torch.bfloat16 or w.requires_grad or w.dim() != 2:
+        return None
+    n, k = w.shape
+    if n < 128 or k < 128 or (n % 8) != 0 or (k % 8) != 0:
+        return None
+    tid = id(w)
+    key = (w.data_ptr(), w._version, n, k, w.device)
+    cached = _dense_mxfp8_cache.get(tid)
+    if cached is not None and cached[0] == key:
+        return cached[1], cached[2]
+    if torch.cuda.is_current_stream_capturing():
+        return None
+    free_bytes, _ = torch.cuda.mem_get_info(w.device)
+    if free_bytes < _DENSE_MXFP8_MIN_FREE_VRAM_BYTES:
+        return None
+    try:
+        with torch.no_grad():
+            op_w_fwd = _quantize_2d_mxfp8_blocked(w.detach()).mT
+            op_wt_bwd = _quantize_2d_mxfp8_blocked(w.detach().t().contiguous()).mT
+    except Exception:
+        return None
+    _dense_mxfp8_cache[tid] = (key, op_w_fwd, op_wt_bwd)
+    weakref.finalize(w, _dense_mxfp8_cache.pop, tid, None)
+    return op_w_fwd, op_wt_bwd
+
+
+def _dense_mxfp8_mm(x_2d: torch.Tensor, op_w_t) -> torch.Tensor:
+    """Compute ``x_2d @ w^T`` via native ``sm_120`` ``quack`` ``MmaMXF8Op`` with 1-kernel activation quant."""
+    import quack.gemm_interface as gi  # noqa: PLC0415
+
+    op_x = _quantize_2d_mxfp8_blocked(x_2d)
+    # Use SM120's default 128x128 pingpong CLC config (tuned=False) to avoid +47s Step-1 online autotune TTFS.
+    return gi.gemm(op_x, op_w_t, out_dtype=torch.bfloat16, tuned=False)
+
+
+# --- Small-M Batched Weighted Mix (eliminates MessageAttentionResidual n=2..6 gridZ=B*S SIMT SGEMM!) ---
+
+
+@triton.jit(do_not_specialize=["N", "M", "Q"])
+def _small_k_mix_fwd_kernel(
+    w_ptr,
+    x_ptr,
+    out_ptr,
+    N,
+    M,
+    Q,
+    H: tl.constexpr,
+    M_PAD: tl.constexpr,
+    BLOCK_H: tl.constexpr,
+):
+    """Exact-FP32 ``out[n, q, h] = sum_{m<M} w[n, m, q] * x[n, m, h]`` keeping ``x[n, :, h_tile]`` in registers."""
+    n = tl.program_id(0).to(tl.int64)
+    h_tile = tl.program_id(1).to(tl.int64)
+    h_offs = h_tile * BLOCK_H + tl.arange(0, BLOCK_H)
+    h_mask = h_offs < H
+    m_offs = tl.arange(0, M_PAD)
+    m_mask = m_offs < M
+
+    x_base = x_ptr + n * M * H
+    x_tile = tl.load(
+        x_base + m_offs[:, None].to(tl.int64) * H + h_offs[None, :].to(tl.int64),
+        mask=m_mask[:, None] & h_mask[None, :],
+        other=0.0,
+    ).to(tl.float32)
+
+    w_base = w_ptr + n * M * Q
+    for q in range(Q):
+        w_m = tl.load(w_base + m_offs.to(tl.int64) * Q + q, mask=m_mask, other=0.0).to(tl.float32)
+        acc = tl.sum(w_m[:, None] * x_tile, axis=0)
+        tl.store(out_ptr + (n * Q + q) * H + h_offs.to(tl.int64), acc, mask=h_mask)
+
+
+@triton.jit(do_not_specialize=["N", "M", "Q"])
+def _small_k_mix_bwd_dx_kernel(
+    w_ptr,
+    dout_ptr,
+    dx_ptr,
+    N,
+    M,
+    Q,
+    H: tl.constexpr,
+    M_PAD: tl.constexpr,
+    BLOCK_H: tl.constexpr,
+):
+    """Exact-FP32 ``dX[n, m, h] = sum_{q<Q} w[n, m, q] * dOut[n, q, h]`` (single coalesced read of ``dOut``)."""
+    n = tl.program_id(0).to(tl.int64)
+    h_tile = tl.program_id(1).to(tl.int64)
+    h_offs = h_tile * BLOCK_H + tl.arange(0, BLOCK_H)
+    h_mask = h_offs < H
+    m_offs = tl.arange(0, M_PAD)
+    m_mask = m_offs < M
+
+    w_base = w_ptr + n * M * Q
+    dx_tile = tl.zeros((M_PAD, BLOCK_H), dtype=tl.float32)
+    for q in range(Q):
+        do_h = tl.load(dout_ptr + (n * Q + q) * H + h_offs.to(tl.int64), mask=h_mask, other=0.0).to(tl.float32)
+        w_m = tl.load(w_base + m_offs.to(tl.int64) * Q + q, mask=m_mask, other=0.0).to(tl.float32)
+        dx_tile += w_m[:, None] * do_h[None, :]
+
+    dx_base = dx_ptr + n * M * H
+    tl.store(
+        dx_base + m_offs[:, None].to(tl.int64) * H + h_offs[None, :].to(tl.int64),
+        dx_tile,
+        mask=m_mask[:, None] & h_mask[None, :],
+    )
+
+
+@triton.jit(do_not_specialize=["N", "M", "Q"])
+def _small_k_mix_bwd_dw_kernel(
+    x_ptr,
+    dout_ptr,
+    dw_ptr,
+    N,
+    M,
+    Q,
+    H: tl.constexpr,
+    BLOCK_Q: tl.constexpr,
+    BLOCK_H: tl.constexpr,
+):
+    """Exact-FP32 tiled ``dW[n, m, q] = sum_{h<H} x[n, m, h] * dOut[n, q, h]`` (reuses ``x`` across ``BLOCK_Q``)."""
+    n = tl.program_id(0).to(tl.int64)
+    q_tile = tl.program_id(1).to(tl.int64)
+    m_offs = tl.arange(0, 16)
+    m_mask = m_offs < M
+    q_offs = q_tile * BLOCK_Q + tl.arange(0, BLOCK_Q)
+    q_mask = q_offs < Q
+
+    x_base = x_ptr + n * M * H
+    dout_base = dout_ptr + n * Q * H
+    acc = tl.zeros((16, BLOCK_Q), dtype=tl.float32)
+    for h0 in range(0, H, BLOCK_H):
+        h_offs = h0 + tl.arange(0, BLOCK_H)
+        h_mask = h_offs < H
+        x_mh = tl.load(
+            x_base + m_offs[:, None].to(tl.int64) * H + h_offs[None, :].to(tl.int64),
+            mask=m_mask[:, None] & h_mask[None, :],
+            other=0.0,
+        ).to(tl.float32)
+        do_qh = tl.load(
+            dout_base + q_offs[:, None].to(tl.int64) * H + h_offs[None, :].to(tl.int64),
+            mask=q_mask[:, None] & h_mask[None, :],
+            other=0.0,
+        ).to(tl.float32)
+        acc = tl.dot(x_mh, tl.trans(do_qh), acc, input_precision="ieee", out_dtype=tl.float32)
+
+    dw_base = dw_ptr + n * M * Q
+    tl.store(
+        dw_base + m_offs[:, None].to(tl.int64) * Q + q_offs[None, :].to(tl.int64),
+        acc,
+        mask=m_mask[:, None] & q_mask[None, :],
+    )
+
+
+class _FusedSmallKBatchMixFn(torch.autograd.Function):
+    """Bit-exact FP32 replacement for ``weights.transpose(-1, -2) @ x`` when ``M <= 16`` (kills SIMT SGEMM)."""
+
+    @staticmethod
+    def forward(ctx, weights: torch.Tensor, x: torch.Tensor) -> torch.Tensor:
+        w_c = weights.float().contiguous()
+        x_c = x.float().contiguous()
+        N, M, Q = w_c.shape
+        H = x_c.shape[-1]
+        m_pad = max(2, triton.next_power_of_2(M))
+        block_h = 256
+        out = torch.empty((N, Q, H), device=x_c.device, dtype=torch.float32)
+        _small_k_mix_fwd_kernel[(N, triton.cdiv(H, block_h))](
+            w_c, x_c, out, N, M, Q, H=H, M_PAD=m_pad, BLOCK_H=block_h, num_warps=4
+        )
+        ctx.save_for_backward(w_c, x_c)
+        ctx.meta = (N, M, Q, H, m_pad)
+        return out
+
+    @staticmethod
+    def backward(ctx, grad_out: torch.Tensor):
+        w_c, x_c = ctx.saved_tensors
+        N, M, Q, H, m_pad = ctx.meta
+        dout = grad_out.float().contiguous()
+
+        dw = None
+        if ctx.needs_input_grad[0]:
+            dw = torch.empty((N, M, Q), device=w_c.device, dtype=torch.float32)
+            block_q = 16
+            block_h_dw = 64
+            _small_k_mix_bwd_dw_kernel[(N, triton.cdiv(Q, block_q))](
+                x_c, dout, dw, N, M, Q, H=H, BLOCK_Q=block_q, BLOCK_H=block_h_dw, num_warps=4, num_stages=2
+            )
+
+        dx = None
+        if ctx.needs_input_grad[1]:
+            dx = torch.empty((N, M, H), device=x_c.device, dtype=torch.float32)
+            block_h_dx = 256
+            _small_k_mix_bwd_dx_kernel[(N, triton.cdiv(H, block_h_dx))](
+                w_c, dout, dx, N, M, Q, H=H, M_PAD=m_pad, BLOCK_H=block_h_dx, num_warps=4
+            )
+
+        return dw, dx
+
+
+# --- Fused BF16->TF32 Tensor Core Router Linear (eliminates router SIMT SGEMM + hidden_states.float() copy!) ---
+
+
+@triton.jit(do_not_specialize=["N", "E", "K", "stride_xn", "stride_xk", "stride_we", "stride_wk"])
+def _router_tf32_fwd_kernel(
+    x_ptr,
+    w_ptr,
+    out_ptr,
+    N,
+    E,
+    K,
+    stride_xn,
+    stride_xk,
+    stride_we,
+    stride_wk,
+    BLOCK_M: tl.constexpr,
+    BLOCK_N: tl.constexpr,
+    BLOCK_K: tl.constexpr,
+):
+    """Fused BF16/FP32 input -> TF32 Tensor Core router logits ``[N, E]`` FP32 (zero FP32 input materialization)."""
+    pid_m = tl.program_id(0).to(tl.int64)
+    pid_n = tl.program_id(1).to(tl.int64)
+    offs_m = pid_m * BLOCK_M + tl.arange(0, BLOCK_M).to(tl.int64)
+    offs_n = pid_n * BLOCK_N + tl.arange(0, BLOCK_N).to(tl.int64)
+    m_mask = offs_m < N
+    n_mask = offs_n < E
+
+    acc = tl.zeros((BLOCK_M, BLOCK_N), dtype=tl.float32)
+    for k0 in range(0, K, BLOCK_K):
+        offs_k = k0 + tl.arange(0, BLOCK_K).to(tl.int64)
+        k_mask = offs_k < K
+        x = tl.load(
+            x_ptr + offs_m[:, None] * stride_xn + offs_k[None, :] * stride_xk,
+            mask=m_mask[:, None] & k_mask[None, :],
+            other=0.0,
+        ).to(tl.float32)
+        w = tl.load(
+            w_ptr + offs_n[:, None] * stride_we + offs_k[None, :] * stride_wk,
+            mask=n_mask[:, None] & k_mask[None, :],
+            other=0.0,
+        ).to(tl.float32)
+        acc = tl.dot(x, tl.trans(w), acc, input_precision="tf32", out_dtype=tl.float32)
+
+    tl.store(out_ptr + offs_m[:, None] * E + offs_n[None, :], acc, mask=m_mask[:, None] & n_mask[None, :])
+
+
+@triton.jit(do_not_specialize=["N", "E", "K", "stride_we", "stride_wk"])
+def _router_tf32_bwd_dx_kernel(
+    dl_ptr,
+    w_ptr,
+    dx_ptr,
+    N,
+    E,
+    K,
+    stride_we,
+    stride_wk,
+    BLOCK_M: tl.constexpr,
+    BLOCK_N: tl.constexpr,
+    BLOCK_K: tl.constexpr,
+):
+    """Fused TF32 Tensor Core router backward ``dX = dLogits @ W`` written directly in ``dX`` dtype (BF16)."""
+    pid_m = tl.program_id(0).to(tl.int64)
+    pid_n = tl.program_id(1).to(tl.int64)
+    offs_m = pid_m * BLOCK_M + tl.arange(0, BLOCK_M).to(tl.int64)
+    offs_n = pid_n * BLOCK_N + tl.arange(0, BLOCK_N).to(tl.int64)
+    m_mask = offs_m < N
+    n_mask = offs_n < K
+
+    acc = tl.zeros((BLOCK_M, BLOCK_N), dtype=tl.float32)
+    for e0 in range(0, E, BLOCK_K):
+        offs_e = e0 + tl.arange(0, BLOCK_K).to(tl.int64)
+        e_mask = offs_e < E
+        dl = tl.load(
+            dl_ptr + offs_m[:, None] * E + offs_e[None, :],
+            mask=m_mask[:, None] & e_mask[None, :],
+            other=0.0,
+        ).to(tl.float32)
+        w = tl.load(
+            w_ptr + offs_e[:, None] * stride_we + offs_n[None, :] * stride_wk,
+            mask=e_mask[:, None] & n_mask[None, :],
+            other=0.0,
+        ).to(tl.float32)
+        acc = tl.dot(dl, w, acc, input_precision="tf32", out_dtype=tl.float32)
+
+    tl.store(
+        dx_ptr + offs_m[:, None] * K + offs_n[None, :],
+        acc.to(dx_ptr.dtype.element_ty),
+        mask=m_mask[:, None] & n_mask[None, :],
+    )
+
+
+class _FusedRouterLinearFn(torch.autograd.Function):
+    """TF32 Tensor Core router projection (zero ``hidden_states.float()`` copy, zero SIMT SGEMM)."""
+
+    @staticmethod
+    def forward(ctx, hidden_states: torch.Tensor, weight: torch.Tensor) -> torch.Tensor:
+        x_shape = hidden_states.shape
+        K = x_shape[-1]
+        x_2d = hidden_states.reshape(-1, K)
+        if x_2d.stride(-1) != 1:
+            x_2d = x_2d.contiguous()
+        N = x_2d.shape[0]
+        E = weight.shape[0]
+        w_c = weight if weight.stride(-1) == 1 else weight.contiguous()
+        logits = torch.empty((N, E), device=x_2d.device, dtype=torch.float32)
+        if N <= 2048:
+            bm, bn, bk, nw, ns = 32, min(64, max(32, triton.next_power_of_2(E))), 32, 4, 3
+        else:
+            bm, bn, bk, nw, ns = 64, min(128, max(32, triton.next_power_of_2(E))), 32, 8, 3
+        _router_tf32_fwd_kernel[(triton.cdiv(N, bm), triton.cdiv(E, bn))](
+            x_2d,
+            w_c,
+            logits,
+            N,
+            E,
+            K,
+            x_2d.stride(0),
+            x_2d.stride(1),
+            w_c.stride(0),
+            w_c.stride(1),
+            BLOCK_M=bm,
+            BLOCK_N=bn,
+            BLOCK_K=bk,
+            num_warps=nw,
+            num_stages=ns,
+        )
+        ctx.save_for_backward(x_2d if weight.requires_grad else torch.empty(0, device=x_2d.device), w_c)
+        ctx.meta = (x_shape, x_2d.dtype, weight.dtype, N, E, K)
+        return logits
+
+    @staticmethod
+    def backward(ctx, grad_logits: torch.Tensor):
+        x_saved, w_c = ctx.saved_tensors
+        x_shape, x_dtype, w_dtype, N, E, K = ctx.meta
+        dl = grad_logits.float().contiguous()
+
+        dx = None
+        if ctx.needs_input_grad[0]:
+            dx_2d = torch.empty((N, K), device=dl.device, dtype=x_dtype)
+            bm, bn, bk = 64, 128, min(32, max(16, triton.next_power_of_2(E)))
+            _router_tf32_bwd_dx_kernel[(triton.cdiv(N, bm), triton.cdiv(K, bn))](
+                dl,
+                w_c,
+                dx_2d,
+                N,
+                E,
+                K,
+                w_c.stride(0),
+                w_c.stride(1),
+                BLOCK_M=bm,
+                BLOCK_N=bn,
+                BLOCK_K=bk,
+                num_warps=8,
+                num_stages=3,
+            )
+            dx = dx_2d.reshape(x_shape)
+
+        dw = None
+        if ctx.needs_input_grad[1]:
+            dw = torch.mm(dl.t(), x_saved.float()).to(w_dtype)
+
+        return dx, dw
+
 # Zero-sync batched (B >= 1) document seq_idx and dynamic-conv window-mask caches.
 _BATCH_CACHE_MAX = 8
-_BATCH_SEQ_IDX_CACHE: dict[tuple, tuple[weakref.ref, torch.Tensor]] = {}
-_CAPTURE_BATCH_SEQ_IDX_CACHE: dict[tuple, tuple[weakref.ref, torch.Tensor]] = {}
-_BATCH_CONV_WMASK_CACHE: dict[tuple, tuple[weakref.ref, torch.Tensor]] = {}
-_CAPTURE_BATCH_CONV_WMASK_CACHE: dict[tuple, tuple[weakref.ref, torch.Tensor]] = {}
+_batch_seq_idx_cache: dict[tuple, tuple[weakref.ref, torch.Tensor]] = {}
+_capture_batch_seq_idx_cache: dict[tuple, tuple[weakref.ref, torch.Tensor]] = {}
+_batch_conv_wmask_cache: dict[tuple, tuple[weakref.ref, torch.Tensor]] = {}
+_capture_batch_conv_wmask_cache: dict[tuple, tuple[weakref.ref, torch.Tensor]] = {}
 
 
 def _batched_document_seq_idx(position_ids: torch.Tensor, batch: int) -> torch.Tensor:
     """Compute ``[B, S]`` contiguous int32 document indices for any ``B >= 1`` with ZERO D2H syncs."""
     capturing = position_ids.is_cuda and torch.cuda.is_current_stream_capturing()
-    cache = _CAPTURE_BATCH_SEQ_IDX_CACHE if capturing else _BATCH_SEQ_IDX_CACHE
+    cache = _capture_batch_seq_idx_cache if capturing else _batch_seq_idx_cache
     key = (id(position_ids), position_ids.data_ptr(), position_ids._version, batch, position_ids.shape[-1])
     entry = cache.get(key)
     if entry is not None and entry[0]() is position_ids:
@@ -100,7 +555,7 @@ def _batched_document_seq_idx(position_ids: torch.Tensor, batch: int) -> torch.T
 def _batched_conv_window_mask(position_ids: torch.Tensor, batch: int, kernel_size: int) -> torch.Tensor:
     """Compute ``[B, S, 1, 1, K]`` bool dynamic-conv window mask for any ``B >= 1`` with ZERO D2H syncs."""
     capturing = position_ids.is_cuda and torch.cuda.is_current_stream_capturing()
-    cache = _CAPTURE_BATCH_CONV_WMASK_CACHE if capturing else _BATCH_CONV_WMASK_CACHE
+    cache = _capture_batch_conv_wmask_cache if capturing else _batch_conv_wmask_cache
     key = (id(position_ids), position_ids.data_ptr(), position_ids._version, batch, position_ids.shape[-1], kernel_size)
     entry = cache.get(key)
     if entry is not None and entry[0]() is position_ids:
@@ -118,8 +573,8 @@ def _batched_conv_window_mask(position_ids: torch.Tensor, batch: int, kernel_siz
 
 
 def _clear_capture_batch_caches() -> None:
-    _CAPTURE_BATCH_SEQ_IDX_CACHE.clear()
-    _CAPTURE_BATCH_CONV_WMASK_CACHE.clear()
+    _capture_batch_seq_idx_cache.clear()
+    _capture_batch_conv_wmask_cache.clear()
 
 
 # ---------------------------------------------------------------------------
@@ -128,11 +583,13 @@ def _clear_capture_batch_caches() -> None:
 
 
 class _FusedLoraLinearFn(torch.autograd.Function):
-    """Exact fused cuBLAS ``addmm`` epilogue for frozen-base, bias-free, zero-dropout PEFT LoRA:
-      - Forward:  ``out = addmm(x @ W_base^T, x @ A^T, B^T, beta=1, alpha=scaling)`` (0 pointwise kernels)
+    """Exact fused cuBLAS ``addmm`` epilogue for frozen-base, bias-free, zero-dropout PEFT LoRA,
+    automatically upgrading the frozen base GEMM to native ``sm_120`` ``quack`` MXFP8 when
+    ``M >= HALO_DENSE_MXFP8_MIN_TOKENS`` (4096 default; keeps BF16 at 1k/2k where BF16 wins):
+      - Forward:  ``out = addmm(base_mm(x, W_base), x @ A^T, B^T, beta=1, alpha=scaling)``
       - Backward: ``dB = addmm(0, dY^T, h, beta=0, alpha=scaling)``,
                   ``dA = addmm(0, dH^T, x, beta=0, alpha=scaling)``,
-                  ``dX = addmm(dY @ W_base, dH, A, beta=1, alpha=scaling)`` (0 pointwise kernels!)
+                  ``dX = addmm(base_mm_bwd(dY, W_base), dH, A, beta=1, alpha=scaling)``
     """
 
     @staticmethod
@@ -146,18 +603,21 @@ class _FusedLoraLinearFn(torch.autograd.Function):
     ) -> torch.Tensor:
         x_shape = x.shape
         x_2d = x.reshape(-1, x_shape[-1])
-        base_out = torch.mm(x_2d, base_w.t())
+        mx_ops = _get_dense_mxfp8_weight_ops(base_w) if x_2d.shape[0] >= _dense_mxfp8_min_tokens() else None
+        base_out = _dense_mxfp8_mm(x_2d, mx_ops[0]) if mx_ops is not None else torch.mm(x_2d, base_w.t())
         h = torch.mm(x_2d, lora_a_w.t())
         out = torch.addmm(base_out, h, lora_b_w.t(), beta=1.0, alpha=scaling)
         ctx.save_for_backward(x_2d, h, base_w, lora_a_w, lora_b_w)
         ctx.x_shape = x_shape
         ctx.scaling = scaling
+        ctx.op_wt_bwd = mx_ops[1] if mx_ops is not None else None
         return out.reshape(*x_shape[:-1], base_w.shape[0])
 
     @staticmethod
     def backward(ctx, grad_out: torch.Tensor):
         x_2d, h, base_w, lora_a_w, lora_b_w = ctx.saved_tensors
         scaling = ctx.scaling
+        op_wt_bwd = ctx.op_wt_bwd
         dy = grad_out.reshape(-1, grad_out.shape[-1])
         # Zero-allocation, zero-memset stride-0 dummy view for beta=0.0 cuBLAS epilogue scaling.
         z1 = dy[:1, :1]
@@ -175,19 +635,107 @@ class _FusedLoraLinearFn(torch.autograd.Function):
             if need_da:
                 d_lora_a = torch.addmm(z1.expand(lora_a_w.shape), d_h.t(), x_2d, beta=0.0, alpha=scaling)
             if need_dx:
-                dx_base = torch.mm(dy, base_w)
+                dx_base = _dense_mxfp8_mm(dy, op_wt_bwd) if op_wt_bwd is not None else torch.mm(dy, base_w)
                 dx = torch.addmm(dx_base, d_h, lora_a_w, beta=1.0, alpha=scaling).reshape(ctx.x_shape)
         return dx, None, d_lora_a, d_lora_b, None
 
 
-def _wrap_lora_linear_fused(mod: nn.Module) -> bool:
+class _FusedPackedBaseAndLoraMXFP8Fn(torch.autograd.Function):
+    """Drop-in replacement for ``inkling2._FusedPackedBaseAndLoraFn`` that upgrades the fat 4/6-way frozen base
+    GEMM to native ``sm_120`` ``quack`` MXFP8 when ``M >= HALO_DENSE_MXFP8_MIN_TOKENS`` (4096 default), keeping
+    BF16 at 1k/2k and BF16 ``addmm`` for all LoRA ``A``/``B`` adapters."""
+
+    @staticmethod
+    def forward(
+        ctx,
+        x: torch.Tensor,
+        w_cat: torch.Tensor,
+        splits: tuple[int, ...],
+        lora_indices: tuple[int, ...],
+        scaling: float,
+        *ab_weights: torch.Tensor,
+    ):
+        x_shape = x.shape
+        x_2d = x.reshape(-1, x_shape[-1])
+        mx_ops = _get_dense_mxfp8_weight_ops(w_cat) if x_2d.shape[0] >= _dense_mxfp8_min_tokens() else None
+        base_all = _dense_mxfp8_mm(x_2d, mx_ops[0]) if mx_ops is not None else torch.mm(x_2d, w_cat.t())
+        outs = list(base_all.split(splits, dim=-1))
+
+        n_lora = len(lora_indices)
+        a_ws = ab_weights[0::2]
+        b_ws = ab_weights[1::2]
+        ranks = tuple(a.shape[0] for a in a_ws)
+
+        if n_lora > 0:
+            a_cat = torch.cat(a_ws, dim=0) if n_lora > 1 else a_ws[0]
+            h_all = torch.mm(x_2d, a_cat.t())
+            h_list = h_all.split(ranks, dim=-1) if n_lora > 1 else (h_all,)
+            for idx, h_i, b_i in zip(lora_indices, h_list, b_ws, strict=True):
+                outs[idx] = torch.addmm(outs[idx], h_i, b_i.t(), beta=1.0, alpha=scaling)
+        else:
+            h_all = torch.empty(0, device=x.device, dtype=x.dtype)
+
+        ctx.save_for_backward(x_2d, w_cat, h_all, *ab_weights)
+        ctx.meta = (x_shape, splits, lora_indices, ranks, scaling)
+        ctx.op_wt_bwd = mx_ops[1] if mx_ops is not None else None
+        return tuple(o.reshape(*x_shape[:-1], s) for o, s in zip(outs, splits, strict=True))
+
+    @staticmethod
+    def backward(ctx, *grad_outs: torch.Tensor):
+        saved = ctx.saved_tensors
+        x_2d, w_cat, h_all = saved[0], saved[1], saved[2]
+        ab_weights = saved[3:]
+        x_shape, splits, lora_indices, ranks, scaling = ctx.meta
+        op_wt_bwd = ctx.op_wt_bwd
+        n_lora = len(lora_indices)
+        a_ws = ab_weights[0::2]
+        b_ws = ab_weights[1::2]
+
+        dys = [g.reshape(-1, s) for g, s in zip(grad_outs, splits, strict=True)]
+        dy_all = torch.cat(dys, dim=-1)
+        need_dx = ctx.needs_input_grad[0]
+        if need_dx:
+            dx = _dense_mxfp8_mm(dy_all, op_wt_bwd) if op_wt_bwd is not None else torch.mm(dy_all, w_cat)
+        else:
+            dx = None
+
+        ab_grads: list[torch.Tensor | None] = [None] * (2 * n_lora)
+        if n_lora > 0:
+            h_list = h_all.split(ranks, dim=-1) if n_lora > 1 else (h_all,)
+            z1 = dys[0][:1, :1]
+            dh_list: list[torch.Tensor] = []
+            for k, idx in enumerate(lora_indices):
+                dy_i = dys[idx]
+                h_i = h_list[k]
+                a_i = a_ws[k]
+                b_i = b_ws[k]
+                need_da = ctx.needs_input_grad[5 + 2 * k]
+                need_db = ctx.needs_input_grad[5 + 2 * k + 1]
+                if need_db:
+                    ab_grads[2 * k + 1] = torch.addmm(z1.expand(b_i.shape), dy_i.t(), h_i, beta=0.0, alpha=scaling)
+                if need_da or need_dx:
+                    dh_i = torch.mm(dy_i, b_i)
+                    if need_da:
+                        ab_grads[2 * k] = torch.addmm(z1.expand(a_i.shape), dh_i.t(), x_2d, beta=0.0, alpha=scaling)
+                    if need_dx:
+                        dh_list.append(dh_i)
+            if need_dx:
+                a_cat = torch.cat(a_ws, dim=0) if n_lora > 1 else a_ws[0]
+                dh_all = torch.cat(dh_list, dim=-1) if n_lora > 1 else dh_list[0]
+                dx = torch.addmm(dx, dh_all, a_cat, beta=1.0, alpha=scaling)
+
+        dx_out = dx.reshape(x_shape) if dx is not None else None
+        return (dx_out, None, None, None, None, *ab_grads)
+
+
+def _wrap_lora_linear_fused(module: nn.Module) -> bool:
     """Wrap a PEFT ``LoraLinear`` instance with ``_FusedLoraLinearFn`` when safe, else fall back."""
-    if getattr(mod, "_halo_fused_lora_installed", False):
+    if getattr(module, "_halo_fused_lora_installed", False):
         return False
-    base = getattr(mod, "base_layer", None)
+    base = getattr(module, "base_layer", None)
     if type(base) is not nn.Linear or base.bias is not None:
         return False
-    orig_forward = mod.forward
+    orig_forward = module.forward
 
     def fused_forward(self, x: torch.Tensor, *args, **kwargs) -> torch.Tensor:
         if (
@@ -223,8 +771,8 @@ def _wrap_lora_linear_fused(mod: nn.Module) -> bool:
                     )
         return orig_forward(x, *args, **kwargs)
 
-    mod.forward = types.MethodType(fused_forward, mod)
-    mod._halo_fused_lora_installed = True
+    module.forward = types.MethodType(fused_forward, module)
+    module._halo_fused_lora_installed = True
     return True
 
 
@@ -232,14 +780,14 @@ def _wrap_lora_linear_fused(mod: nn.Module) -> bool:
 # 2. Stateless Regional `torch.compile` Helpers (compiled ONCE per unique shape, NO cudagraphs)
 # ---------------------------------------------------------------------------
 
-_INDUCTOR_OPTS = {"triton.cudagraphs": False}
-_COMPILED_OPS: dict[str, Any] = {}
+_inductor_opts = {"triton.cudagraphs": False}
+_compiled_ops: dict[str, Any] = {}
 
 
 def _get_compiled_ops() -> dict[str, Any]:
     """Lazily build the shared stateless ``torch.compile`` kernels (no compile cost when disabled)."""
-    if _COMPILED_OPS:
-        return _COMPILED_OPS
+    if _compiled_ops:
+        return _compiled_ops
 
     # Shared stateless functions are called across 48 effective layers with varying shapes,
     # dtypes (bf16/fp32), requires_grad (Layer 0 / checkpoint recompute), and block counts K.
@@ -262,7 +810,7 @@ def _get_compiled_ops() -> dict[str, Any]:
 
     def _sconv_mask_bsd(hidden_states: torch.Tensor, conv_mask: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
         residual = hidden_states.float()
-        masked = residual * conv_mask[:, :, None].to(residual.dtype)
+        masked = residual * (conv_mask != 0)[:, :, None].to(residual.dtype)
         return residual, masked
 
     def _sconv_post(out_bds: torch.Tensor, residual: torch.Tensor, denom: float, out_dtype: torch.dtype) -> torch.Tensor:
@@ -375,7 +923,7 @@ def _get_compiled_ops() -> dict[str, Any]:
         weights = static_weight.float().T.view(num_heads, -1, kernel_size) + dynamic_weights
         weights = weights * window_mask
         residual = hidden_states.float()
-        masked = residual * conv_mask[:, :, None].to(residual.dtype)
+        masked = residual * (conv_mask != 0)[:, :, None].to(residual.dtype)
         context = F.pad(masked.transpose(1, 2), (kernel_size - 1, 0))
         windows = context.unfold(-1, kernel_size, 1).flip(-1).transpose(1, 2)
         windows = windows.reshape(batch_size, seq_len, num_heads, -1, kernel_size)
@@ -396,6 +944,55 @@ def _get_compiled_ops() -> dict[str, Any]:
         weights = scores.gather(1, indices)
         weights = weights / (weights.sum(dim=-1, keepdim=True) + _TOPK_WEIGHT_NORM_EPS)
         return logits, weights * routed_scaling_factor, indices
+
+    def _topk_router_post(
+        logits: torch.Tensor,
+        bias: torch.Tensor,
+        top_k: int,
+        routed_scaling_factor: float,
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        scores = torch.sigmoid(logits)
+        indices = torch.topk(scores + bias, top_k, dim=-1, sorted=False).indices
+        weights = scores.gather(1, indices)
+        weights = weights / (weights.sum(dim=-1, keepdim=True) + _TOPK_WEIGHT_NORM_EPS)
+        return weights * routed_scaling_factor, indices
+
+    def _message_attn_res_prep(
+        block_states: torch.Tensor,
+        partial_block_states: torch.Tensor,
+        query: torch.Tensor,
+        eps: float,
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        stacked_states = torch.cat([block_states, partial_block_states.unsqueeze(-2)], dim=-2).float()
+        num_loop_layers, num_msgs, hidden_size = query.shape
+        stacked_states = F.rms_norm(stacked_states, (hidden_size,), None, eps)
+        n_tokens = stacked_states.numel() // (stacked_states.shape[-2] * hidden_size)
+        m_blocks = stacked_states.shape[-2]
+        stacked_3d = stacked_states.reshape(n_tokens, m_blocks, hidden_size)
+        queries = query.float().reshape(num_loop_layers * num_msgs, hidden_size)
+        logits = F.linear(stacked_3d.reshape(n_tokens * m_blocks, hidden_size), queries).view(
+            n_tokens, m_blocks, num_loop_layers * num_msgs
+        )
+        weights = (logits * (hidden_size**-0.5)).softmax(dim=-2)
+        return stacked_3d, weights
+
+    def _message_attn_res_single_prep(
+        block_states: torch.Tensor,
+        partial_block_states: torch.Tensor,
+        queries: torch.Tensor,
+        eps: float,
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        stacked_states = torch.cat([block_states, partial_block_states.unsqueeze(-2)], dim=-2).float()
+        num_msgs, hidden_size = queries.shape
+        stacked_states = F.rms_norm(stacked_states, (hidden_size,), None, eps)
+        n_tokens = stacked_states.numel() // (stacked_states.shape[-2] * hidden_size)
+        m_blocks = stacked_states.shape[-2]
+        stacked_3d = stacked_states.reshape(n_tokens, m_blocks, hidden_size)
+        logits = F.linear(stacked_3d.reshape(n_tokens * m_blocks, hidden_size), queries.float()).view(
+            n_tokens, m_blocks, num_msgs
+        )
+        weights = (logits * (hidden_size**-0.5)).softmax(dim=-2)
+        return stacked_3d, weights
 
     def _message_attn_res_tensor(
         block_states: torch.Tensor,
@@ -424,53 +1021,65 @@ def _get_compiled_ops() -> dict[str, Any]:
         "dyn_sconv_body": _dyn_sconv_body,
         "dyn_sconv_body_masked": _dyn_sconv_body_masked,
         "topk_router": _topk_router,
+        "topk_router_post": _topk_router_post,
+        "message_attn_res_prep": _message_attn_res_prep,
+        "message_attn_res_single_prep": _message_attn_res_single_prep,
         "message_attn_res_tensor": _message_attn_res_tensor,
     }
     for name, fn in raw_fns.items():
-        _COMPILED_OPS[name] = torch.compile(
-            fn, backend="inductor", fullgraph=True, dynamic=False, options=_INDUCTOR_OPTS
+        _compiled_ops[name] = torch.compile(
+            fn, backend="inductor", fullgraph=True, dynamic=False, options=_inductor_opts
         )
-    return _COMPILED_OPS
+    return _compiled_ops
 
 
-def install_inkling2_regional_optimizations(text_model: nn.Module) -> dict[str, int]:
+def install_inkling2_regional_optimizations(backbone: nn.Module) -> dict[str, int]:
     """Install fused ``addmm`` LoRA and stateless regional ``torch.compile`` on ``Inkling2LoopTextModel``."""
     counts = {"lora_addmm": 0, "regional_compile": 0}
-    if getattr(text_model, "_halo_regional_opts_installed", False):
+    if getattr(backbone, "_halo_regional_opts_installed", False):
         return counts
 
-    use_lora_addmm = os.environ.get("HALO_FUSED_LORA_ADDMM", "1") != "0"
-    use_regional_compile = os.environ.get("HALO_REGIONAL_COMPILE", "1") != "0"
+    use_lora_addmm = env_flag("HALO_FUSED_LORA_ADDMM", True)
+    use_regional_compile = env_flag("HALO_REGIONAL_COMPILE", True)
 
     ops = _get_compiled_ops() if use_regional_compile else None
 
-    if use_regional_compile:
-        try:
-            from halo.models.families import inkling2 as ink2
-            import transformers.models.inkling2.modeling_inkling2 as inkling2_modeling
-        except Exception:
-            ink2 = None
-            inkling2_modeling = None
-    else:
-        ink2 = None
-        inkling2_modeling = None
+    # Patch packed MXFP8 base projection onto inkling2 even if HALO_REGIONAL_COMPILE=0.
+    if (
+        _dense_mxfp8_enabled()
+        and not getattr(ink2, "_halo_packed_mxfp8_patched", False)
+        and hasattr(ink2, "_FusedPackedBaseAndLoraFn")
+    ):
+        ink2._FusedPackedBaseAndLoraFn = _FusedPackedBaseAndLoraMXFP8Fn
+        ink2._halo_packed_mxfp8_patched = True
 
-    # Patch the 2 stateless QKV fused gate functions + hoisted message_attn_res in inkling2 (once).
-    if ops is not None and ink2 is not None and not getattr(ink2, "_halo_regional_qkv_compiled", False):
+    if ops is not None and not getattr(ink2, "_halo_regional_qkv_compiled", False):
         orig_shared = ink2._fused_qkv_message_gates_shared
         orig_distinct = ink2._fused_qkv_message_gates_distinct
         orig_msg_all = ink2._message_attention_residual_all
         c_shared = ops["qkv_message_gates_shared"]
         c_distinct = ops["qkv_message_gates_distinct"]
+        c_msg_prep = ops["message_attn_res_prep"]
         c_msg_tensor = ops["message_attn_res_tensor"]
+        use_fused_msg_mix = env_flag("HALO_FUSED_MSG_MIX", True)
 
         def _qkv_shared_dispatch(hidden_states, qkv_messages, w_down_cat, w_fg_cat, eps):
-            if hidden_states.is_cuda and not torch.compiler.is_compiling():
+            if (
+                hidden_states.is_cuda
+                and not torch.compiler.is_compiling()
+                and not hasattr(w_down_cat, "_local_tensor")
+                and not hasattr(w_fg_cat, "_local_tensor")
+            ):
                 return c_shared(hidden_states, qkv_messages, w_down_cat, w_fg_cat, float(eps))
             return orig_shared(hidden_states, qkv_messages, w_down_cat, w_fg_cat, eps)
 
         def _qkv_distinct_dispatch(qkv_hidden, qkv_messages, w_down_cat, w_fg_cat, eps):
-            if qkv_hidden.is_cuda and not torch.compiler.is_compiling():
+            if (
+                qkv_hidden.is_cuda
+                and not torch.compiler.is_compiling()
+                and not hasattr(w_down_cat, "_local_tensor")
+                and not hasattr(w_fg_cat, "_local_tensor")
+            ):
                 return c_distinct(qkv_hidden, qkv_messages, w_down_cat, w_fg_cat, float(eps))
             return orig_distinct(qkv_hidden, qkv_messages, w_down_cat, w_fg_cat, eps)
 
@@ -480,6 +1089,17 @@ def install_inkling2_regional_optimizations(text_model: nn.Module) -> dict[str, 
                 and not torch.compiler.is_compiling()
                 and not hasattr(self_mod.query, "_local_tensor")
             ):
+                m_blocks = block_states.shape[-2] + 1
+                n_tokens = partial_block_states.numel() // partial_block_states.shape[-1]
+                if use_fused_msg_mix and m_blocks <= 16 and n_tokens >= 4096:
+                    stacked_3d, weights = c_msg_prep(
+                        block_states, partial_block_states, self_mod.query, float(self_mod.norm.eps)
+                    )
+                    num_loop_layers, num_msgs, hidden_size = self_mod.query.shape
+                    mixed = _FusedSmallKBatchMixFn.apply(weights, stacked_3d).view(
+                        *partial_block_states.shape[:-1], num_loop_layers, num_msgs, hidden_size
+                    )
+                    return list(mixed.unbind(-3))
                 all_msgs = c_msg_tensor(block_states, partial_block_states, self_mod.query, float(self_mod.norm.eps))
                 return list(all_msgs.unbind(-3))
             return orig_msg_all(self_mod, block_states, partial_block_states)
@@ -490,12 +1110,12 @@ def install_inkling2_regional_optimizations(text_model: nn.Module) -> dict[str, 
         ink2._halo_regional_qkv_compiled = True
         counts["regional_compile"] += 3
 
-    for mod in text_model.modules():
-        cls_name = type(mod).__name__
+    for module in backbone.modules():
+        cls_name = type(module).__name__
 
         # 1. Fused addmm PEFT LoRA Linear
-        if use_lora_addmm and hasattr(mod, "lora_A") and hasattr(mod, "lora_B") and hasattr(mod, "base_layer"):
-            if _wrap_lora_linear_fused(mod):
+        if use_lora_addmm and hasattr(module, "lora_A") and hasattr(module, "lora_B") and hasattr(module, "base_layer"):
+            if _wrap_lora_linear_fused(module):
                 counts["lora_addmm"] += 1
             continue
 
@@ -503,8 +1123,8 @@ def install_inkling2_regional_optimizations(text_model: nn.Module) -> dict[str, 
             continue
 
         # 2. Weighted RMSNorm (`Inkling2LoopRMSNorm`) -> direct fused `F.rms_norm` (zero Dynamo guards/compile!)
-        if cls_name == "Inkling2LoopRMSNorm" and not getattr(mod, "_halo_compiled_wrapped", False):
-            orig_fwd = mod.forward
+        if cls_name == "Inkling2LoopRMSNorm" and not getattr(module, "_halo_compiled_wrapped", False):
+            orig_fwd = module.forward
 
             def _rms_fwd(self_m, hidden_states, _orig=orig_fwd):
                 if hidden_states.is_cuda and not hasattr(self_m.weight, "_local_tensor"):
@@ -514,13 +1134,13 @@ def install_inkling2_regional_optimizations(text_model: nn.Module) -> dict[str, 
                     ).to(hidden_states.dtype)
                 return _orig(hidden_states)
 
-            mod.forward = types.MethodType(_rms_fwd, mod)
-            mod._halo_compiled_wrapped = True
+            module.forward = types.MethodType(_rms_fwd, module)
+            module._halo_compiled_wrapped = True
             counts["regional_compile"] += 1
 
         # 3. L2Clip (`Inkling2LoopL2Clip`)
-        elif cls_name == "Inkling2LoopL2Clip" and not getattr(mod, "_halo_compiled_wrapped", False):
-            orig_fwd = mod.forward
+        elif cls_name == "Inkling2LoopL2Clip" and not getattr(module, "_halo_compiled_wrapped", False):
+            orig_fwd = module.forward
             c_l2 = ops["l2_clip"]
 
             def _l2_fwd(self_m, hidden_states, _orig=orig_fwd, _c=c_l2):
@@ -528,13 +1148,13 @@ def install_inkling2_regional_optimizations(text_model: nn.Module) -> dict[str, 
                     return _c(hidden_states, float(self_m.threshold))
                 return _orig(hidden_states)
 
-            mod.forward = types.MethodType(_l2_fwd, mod)
-            mod._halo_compiled_wrapped = True
+            module.forward = types.MethodType(_l2_fwd, module)
+            module._halo_compiled_wrapped = True
             counts["regional_compile"] += 1
 
         # 4. Softcap (`Inkling2LoopSoftcap`)
-        elif cls_name == "Inkling2LoopSoftcap" and not getattr(mod, "_halo_compiled_wrapped", False):
-            orig_fwd = mod.forward
+        elif cls_name == "Inkling2LoopSoftcap" and not getattr(module, "_halo_compiled_wrapped", False):
+            orig_fwd = module.forward
             c_sc = ops["softcap"]
 
             def _sc_fwd(self_m, hidden_states, _orig=orig_fwd, _c=c_sc):
@@ -542,13 +1162,13 @@ def install_inkling2_regional_optimizations(text_model: nn.Module) -> dict[str, 
                     return _c(hidden_states, float(self_m.softcap))
                 return _orig(hidden_states)
 
-            mod.forward = types.MethodType(_sc_fwd, mod)
-            mod._halo_compiled_wrapped = True
+            module.forward = types.MethodType(_sc_fwd, module)
+            module._halo_compiled_wrapped = True
             counts["regional_compile"] += 1
 
         # 5. GatedOutputProjection (`Inkling2LoopGatedOutputProjection`)
-        elif cls_name == "Inkling2LoopGatedOutputProjection" and not getattr(mod, "_halo_compiled_wrapped", False):
-            orig_fwd = mod.forward
+        elif cls_name == "Inkling2LoopGatedOutputProjection" and not getattr(module, "_halo_compiled_wrapped", False):
+            orig_fwd = module.forward
             c_gate = ops["sigmoid_gate_mul"]
 
             def _gop_fwd(self_m, attn_output, hidden_states, _orig=orig_fwd, _c=c_gate):
@@ -558,13 +1178,13 @@ def install_inkling2_regional_optimizations(text_model: nn.Module) -> dict[str, 
                     return self_m.linear(gated)
                 return _orig(attn_output, hidden_states)
 
-            mod.forward = types.MethodType(_gop_fwd, mod)
-            mod._halo_compiled_wrapped = True
+            module.forward = types.MethodType(_gop_fwd, module)
+            module._halo_compiled_wrapped = True
             counts["regional_compile"] += 1
 
         # 6. MLP MessageGate (`Inkling2LoopMessageGate`)
-        elif cls_name == "Inkling2LoopMessageGate" and ink2 is not None and not getattr(mod, "_halo_compiled_wrapped", False):
-            orig_fwd = mod.forward
+        elif cls_name == "Inkling2LoopMessageGate" and not getattr(module, "_halo_compiled_wrapped", False):
+            orig_fwd = module.forward
             c_mg = ops["mlp_message_gate"]
 
             def _mg_fwd(self_m, hidden_states, message, _orig=orig_fwd, _c=c_mg, _ink2=ink2):
@@ -578,21 +1198,20 @@ def install_inkling2_regional_optimizations(text_model: nn.Module) -> dict[str, 
                         return _c(hidden_states, message, self_m.down_proj.weight, packed_fg, float(self_m.norm.eps))
                 return _orig(hidden_states, message)
 
-            mod.forward = types.MethodType(_mg_fwd, mod)
-            mod._halo_compiled_wrapped = True
+            module.forward = types.MethodType(_mg_fwd, module)
+            module._halo_compiled_wrapped = True
             counts["regional_compile"] += 1
 
         # 7. ShortConvolution (`Inkling2LoopShortConvolution`, zero-sync for ALL B >= 1 & padded conv_mask)
         elif (
             cls_name == "Inkling2LoopShortConvolution"
-            and ink2 is not None
-            and inkling2_modeling is not None
-            and not getattr(mod, "_halo_compiled_wrapped", False)
+            and _inkling2_modeling is not None
+            and not getattr(module, "_halo_compiled_wrapped", False)
         ):
-            orig_fwd = mod.forward
+            orig_fwd = module.forward
             c_sconv_mask = ops["sconv_mask_bsd"]
             c_sconv_post = ops["sconv_post"]
-            denom = math.sqrt(mod.conv_kernel_size + 1)
+            denom = math.sqrt(module.conv_kernel_size + 1)
 
             def _sconv_fwd(
                 self_m,
@@ -605,7 +1224,7 @@ def install_inkling2_regional_optimizations(text_model: nn.Module) -> dict[str, 
                 _c_mask=c_sconv_mask,
                 _c=c_sconv_post,
                 _denom=denom,
-                _m=inkling2_modeling,
+                _m=_inkling2_modeling,
                 **kwargs,
             ):
                 if (
@@ -616,8 +1235,10 @@ def install_inkling2_regional_optimizations(text_model: nn.Module) -> dict[str, 
                 ):
                     positions = getattr(self_m, "document_positions", None)
                     b_size, s_len = hidden_states.shape[0], hidden_states.shape[1]
+                    mask_ok = conv_mask is None or (conv_mask.ndim == 2 and conv_mask.shape == (b_size, s_len))
                     if (
-                        positions is not None
+                        mask_ok
+                        and positions is not None
                         and positions.dim() == 2
                         and positions.shape[0] in (1, b_size)
                         and positions.shape[1] == s_len
@@ -647,21 +1268,19 @@ def install_inkling2_regional_optimizations(text_model: nn.Module) -> dict[str, 
                     **kwargs,
                 )
 
-            mod.forward = types.MethodType(_sconv_fwd, mod)
-            mod._halo_compiled_wrapped = True
+            module.forward = types.MethodType(_sconv_fwd, module)
+            module._halo_compiled_wrapped = True
             counts["regional_compile"] += 1
 
         # 8. DynamicShortConvolution (`Inkling2LoopDynamicShortConvolution`, zero-sync for ALL B >= 1 & padded conv_mask)
-        elif (
-            cls_name == "Inkling2LoopDynamicShortConvolution"
-            and ink2 is not None
-            and not getattr(mod, "_halo_compiled_wrapped", False)
+        elif cls_name == "Inkling2LoopDynamicShortConvolution" and not getattr(
+            module, "_halo_compiled_wrapped", False
         ):
-            orig_fwd = mod.forward
+            orig_fwd = module.forward
             c_dyn = ops["dyn_sconv_body"]
             c_dyn_masked = ops["dyn_sconv_body_masked"]
-            ks = int(mod.conv_kernel_size)
-            nh = int(mod.num_heads)
+            ks = int(module.conv_kernel_size)
+            nh = int(module.num_heads)
             denom = math.sqrt(2 * ks + 1)
 
             def _dyn_fwd(
@@ -689,8 +1308,10 @@ def install_inkling2_regional_optimizations(text_model: nn.Module) -> dict[str, 
                 ):
                     positions = getattr(self_m, "document_positions", None)
                     b_size, s_len = hidden_states.shape[0], hidden_states.shape[1]
+                    mask_ok = conv_mask is None or (conv_mask.ndim == 2 and conv_mask.shape == (b_size, s_len))
                     if (
-                        positions is not None
+                        mask_ok
+                        and positions is not None
                         and positions.dim() == 2
                         and positions.shape[0] in (1, b_size)
                         and positions.shape[1] == s_len
@@ -729,34 +1350,108 @@ def install_inkling2_regional_optimizations(text_model: nn.Module) -> dict[str, 
                     **kwargs,
                 )
 
-            mod.forward = types.MethodType(_dyn_fwd, mod)
-            mod._halo_compiled_wrapped = True
+            module.forward = types.MethodType(_dyn_fwd, module)
+            module._halo_compiled_wrapped = True
             counts["regional_compile"] += 1
 
-        # 9. TopKRouter (`Inkling2LoopTopKRouter`, sigmoid score_fn)
-        elif cls_name == "Inkling2LoopTopKRouter" and not getattr(mod, "_halo_compiled_wrapped", False):
-            if isinstance(getattr(mod, "score_fn", None), nn.Sigmoid):
-                orig_fwd = mod.forward
+        # 9. TopKRouter (`Inkling2LoopTopKRouter`, sigmoid score_fn -> TF32 Tensor Core linear + compiled post-op)
+        elif cls_name == "Inkling2LoopTopKRouter" and not getattr(module, "_halo_compiled_wrapped", False):
+            if isinstance(getattr(module, "score_fn", None), nn.Sigmoid):
+                orig_fwd = module.forward
                 c_router = ops["topk_router"]
-                top_k = int(mod.top_k)
-                scale_f = float(mod.routed_scaling_factor)
+                c_router_post = ops["topk_router_post"]
+                use_tf32_router = env_flag("HALO_FUSED_TF32_ROUTER", True)
+                top_k = int(module.top_k)
+                scale_f = float(module.routed_scaling_factor)
 
-                def _router_fwd(self_m, hidden_states, _orig=orig_fwd, _c=c_router, _tk=top_k, _sf=scale_f):
+                def _router_fwd(
+                    self_m,
+                    hidden_states,
+                    _orig=orig_fwd,
+                    _c=c_router,
+                    _c_post=c_router_post,
+                    _use_tf32=use_tf32_router,
+                    _tk=top_k,
+                    _sf=scale_f,
+                ):
                     if (
                         hidden_states.is_cuda
                         and not torch.compiler.is_compiling()
                         and not hasattr(self_m.weight, "_local_tensor")
                     ):
+                        n_tokens = hidden_states.numel() // hidden_states.shape[-1]
+                        if (
+                            _use_tf32
+                            and n_tokens >= 4096
+                            and hidden_states.shape[-1] % 16 == 0
+                            and self_m.weight.shape[0] <= 256
+                        ):
+                            logits = _FusedRouterLinearFn.apply(hidden_states, self_m.weight)
+                            weights, indices = _c_post(logits, self_m.e_score_correction_bias, _tk, _sf)
+                            return logits, weights, indices
                         return _c(hidden_states, self_m.weight, self_m.e_score_correction_bias, _tk, _sf)
                     return _orig(hidden_states)
 
-                mod.forward = types.MethodType(_router_fwd, mod)
-                mod._halo_compiled_wrapped = True
+                module.forward = types.MethodType(_router_fwd, module)
+                module._halo_compiled_wrapped = True
                 counts["regional_compile"] += 1
 
-    text_model._halo_regional_opts_installed = True
-    if ops is not None and ink2 is not None and inkling2_modeling is not None:
-        text_model._halo_batched_conv_zero_sync = True
+        # 10. MessageAttentionResidual (`Inkling2LoopMessageAttentionResidual` single-layer checkpoint-recompute path)
+        elif cls_name == "Inkling2LoopMessageAttentionResidual" and not getattr(
+            module, "_halo_compiled_wrapped", False
+        ):
+            orig_fwd = module.forward
+            c_msg_single = ops["message_attn_res_single_prep"]
+            use_fused_msg_mix_single = env_flag("HALO_FUSED_MSG_MIX", True)
+
+            def _msg_res_fwd(
+                self_m,
+                block_states,
+                partial_block_states,
+                loop_layer_idx,
+                _orig=orig_fwd,
+                _c_single=c_msg_single,
+                _use_mix=use_fused_msg_mix_single,
+            ):
+                if (
+                    _use_mix
+                    and partial_block_states.is_cuda
+                    and not torch.compiler.is_compiling()
+                    and not hasattr(self_m.query, "_local_tensor")
+                ):
+                    num_loop_layers = self_m.query.shape[0]
+                    # Keep hoisting cache hit / layer-0 hoist on `_orig` (which calls patched `_msg_all_dispatch`).
+                    key = (id(block_states), id(partial_block_states))
+                    cache = getattr(self_m, "_hoisted_message_cache", None)
+                    cache_hit = (
+                        num_loop_layers > 1
+                        and cache is not None
+                        and cache[0] == key
+                        and 0 <= loop_layer_idx < len(cache[1])
+                        and cache[1][loop_layer_idx] is not None
+                    )
+                    if (num_loop_layers > 1 and loop_layer_idx == 0) or cache_hit:
+                        return _orig(block_states, partial_block_states, loop_layer_idx)
+                    m_blocks = block_states.shape[-2] + 1
+                    n_tokens = partial_block_states.numel() // partial_block_states.shape[-1]
+                    if m_blocks <= 16 and n_tokens >= 4096:
+                        queries = self_m.query[loop_layer_idx]
+                        stacked_3d, weights = _c_single(
+                            block_states, partial_block_states, queries, float(self_m.norm.eps)
+                        )
+                        num_msgs, hidden_size = queries.shape
+                        return _FusedSmallKBatchMixFn.apply(weights, stacked_3d).view(
+                            *partial_block_states.shape[:-1], num_msgs, hidden_size
+                        )
+                return _orig(block_states, partial_block_states, loop_layer_idx)
+
+            module.forward = types.MethodType(_msg_res_fwd, module)
+            module._halo_compiled_wrapped = True
+            counts["regional_compile"] += 1
+
+    backbone._halo_regional_opts_installed = True
+    if ops is not None and _inkling2_modeling is not None:
+        backbone._halo_batched_conv_zero_sync = True
     logger.info(
         f"✓ Installed Inkling2Loop regional optimizations: "
         f"{counts['lora_addmm']} fused addmm LoRAs, {counts['regional_compile']} stateless compiled regions"
@@ -894,18 +1589,14 @@ def _has_active_dropout(text_model: nn.Module) -> bool:
 
 
 @contextlib.contextmanager
-def _graph_safe_checkpoint_context(text_model: nn.Module):
+def _graph_safe_checkpoint_context(backbone: nn.Module):
     """Temporarily swap checkpointed layers' ``_gradient_checkpointing_func`` to non-reentrant
     ``preserve_rng_state=False, determinism_check='none'`` (preserving any existing ``context_fn``
     such as Op-SAC and ``RecomputeScope``) so both ``fwd_graph`` and ``bwd_graph`` capture cleanly
     into ONE shared CUDA Graph pool via ``torch.autograd.grad``."""
     saved: list[tuple[nn.Module, Any]] = []
     try:
-        try:
-            from halo.models.gradient_checkpointing import scoped_checkpoint_func
-        except Exception:
-            scoped_checkpoint_func = None
-        for layer in getattr(text_model, "layers", ()):
+        for layer in getattr(backbone, "layers", ()):
             if not bool(getattr(layer, "gradient_checkpointing", False)):
                 continue
             orig_fn = getattr(layer, "_gradient_checkpointing_func", None)
@@ -924,8 +1615,7 @@ def _graph_safe_checkpoint_context(text_model: nn.Module):
             if kw.get("context_fn") is not None:
                 ckpt_kwargs["context_fn"] = kw["context_fn"]
             new_fn: Any = functools.partial(torch.utils.checkpoint.checkpoint, **ckpt_kwargs)
-            if scoped_checkpoint_func is not None:
-                new_fn = scoped_checkpoint_func(new_fn)
+            new_fn = scoped_checkpoint_func(new_fn)
             layer._gradient_checkpointing_func = new_fn
         yield
     finally:
@@ -934,7 +1624,7 @@ def _graph_safe_checkpoint_context(text_model: nn.Module):
 
 
 def _build_causal_mask_mapping(
-    text_model: nn.Module,
+    backbone: nn.Module,
     inputs_embeds: torch.Tensor,
     attention_mask: torch.Tensor | dict | None,
     position_ids: torch.Tensor,
@@ -953,7 +1643,7 @@ def _build_causal_mask_mapping(
     if attention_mask is None:
         return {"full_attention": None, "sliding_attention": None, "linear_attention": None}
 
-    cfg = getattr(text_model, "config", None)
+    cfg = getattr(backbone, "config", None)
     attn_impl = getattr(cfg, "_attn_implementation", None)
     b_size, seq_len = inputs_embeds.shape[0], inputs_embeds.shape[1]
     if (
@@ -968,43 +1658,46 @@ def _build_causal_mask_mapping(
         mask_2d = mask_2d.contiguous()
         return {"full_attention": mask_2d, "sliding_attention": mask_2d, "linear_attention": mask_2d}
 
-    import transformers.models.inkling2_loop.modeling_inkling2_loop as m
+    if _inkling2_loop_modeling is None:
+        raise RuntimeError("transformers Inkling2Loop modeling module unavailable for causal mask construction")
 
     mask_kwargs = {
-        "config": text_model.config,
+        "config": backbone.config,
         "inputs_embeds": inputs_embeds,
         "attention_mask": attention_mask,
         "cache": None,
         "position_ids": position_ids,
     }
     return {
-        "full_attention": m.create_causal_mask(**mask_kwargs),
-        "sliding_attention": m.create_sliding_window_causal_mask(**mask_kwargs),
-        "linear_attention": m.create_recurrent_attention_mask(**mask_kwargs),
+        "full_attention": _inkling2_loop_modeling.create_causal_mask(**mask_kwargs),
+        "sliding_attention": _inkling2_loop_modeling.create_sliding_window_causal_mask(**mask_kwargs),
+        "linear_attention": _inkling2_loop_modeling.create_recurrent_attention_mask(**mask_kwargs),
     }
 
 
 def _seed_bgt1_nonpacked_cache(pos: torch.Tensor) -> None:
-    """For ``B > 1`` non-packed batches when regional convs are off, pre-populate ``_RESTARTS_CACHE[pos] = False``
+    """For ``B > 1`` non-packed batches when regional convs are off, pre-populate ``_restarts_cache[pos] = False``
     so ``_layer_crossing_taps`` never runs ``positions_restart`` (D2H sync) inside graph capture."""
-    try:
-        from halo.models.families import inkling2 as ink2
-    except Exception:
-        return
-    if hasattr(ink2, "_RESTARTS_CACHE") and hasattr(ink2, "_tensor_cache_set"):
-        ink2._tensor_cache_set(ink2._RESTARTS_CACHE, pos, False)
+    tbl = getattr(ink2, "_restarts_cache", getattr(ink2, "_RESTARTS_CACHE", None))
+    if isinstance(tbl, dict) and hasattr(ink2, "_tensor_cache_set"):
+        ink2._tensor_cache_set(tbl, pos, False)
 
 
 def _clear_pos_caches(pos: torch.Tensor) -> None:
     """Drop capture-scoped Python dict references to graph-private-pool tensors derived from ``pos``."""
     clear_capture_bounds_cache()
     _clear_capture_batch_caches()
-    try:
-        from halo.models.families import inkling2 as ink2
-    except Exception:
-        return
     tid = id(pos)
-    for attr in ("_SEQ_IDX_CACHE", "_CONV_WINDOW_MASK_CACHE", "_RESTARTS_CACHE", "_CROSSING_TAPS_CACHE"):
+    for attr in (
+        "_seq_idx_cache",
+        "_conv_window_mask_cache",
+        "_restarts_cache",
+        "_crossing_taps_cache",
+        "_SEQ_IDX_CACHE",
+        "_CONV_WINDOW_MASK_CACHE",
+        "_RESTARTS_CACHE",
+        "_CROSSING_TAPS_CACHE",
+    ):
         tbl = getattr(ink2, attr, None)
         if isinstance(tbl, dict):
             tbl.pop(tid, None)
@@ -1019,19 +1712,19 @@ def install_inkling2_decoder_cuda_graphs(
     if not is_sm120_gpu():
         return False
 
-    text_model = _find_inkling2_text_model(model)
-    if text_model is None:
+    backbone = _find_inkling2_text_model(model)
+    if backbone is None:
         return False
 
     # Install fused addmm LoRA + regional stateless torch.compile even if CUDA graphs are toggled off.
-    install_inkling2_regional_optimizations(text_model)
+    install_inkling2_regional_optimizations(backbone)
 
-    if os.environ.get("HALO_DECODER_CUDA_GRAPHS", "1") == "0":
+    if not env_flag("HALO_DECODER_CUDA_GRAPHS", True):
         return False
-    if getattr(text_model, "_halo_cuda_graph_installed", False):
+    if getattr(backbone, "_halo_cuda_graph_installed", False):
         return True
 
-    orig_forward = text_model.forward
+    orig_forward = backbone.forward
     # key -> int (eager warmup count) | _CapturedEntry | _FAILED
     _graph_cache: dict[tuple, Any] = {}
     _last_ckpt_mask: list[tuple[bool, ...] | None] = [None]
@@ -1054,9 +1747,9 @@ def install_inkling2_decoder_cuda_graphs(
         linear_mask: torch.Tensor | None,
         seed_bgt1_nonpacked: bool,
         use_ckpt_graph: bool,
+        trainable_params: tuple[torch.Tensor, ...],
     ) -> _CapturedEntry:
         device = inputs_embeds.device
-        trainable_params = tuple(p for p in text_model.parameters() if p.requires_grad)
         if not trainable_params:
             raise RuntimeError("No trainable parameters inside Inkling2LoopTextModel")
 
@@ -1091,7 +1784,7 @@ def install_inkling2_decoder_cuda_graphs(
 
         autocast_enabled = torch.is_autocast_enabled("cuda")
         autocast_dtype = torch.get_autocast_dtype("cuda") if autocast_enabled else torch.bfloat16
-        ckpt_ctx = _graph_safe_checkpoint_context(text_model) if use_ckpt_graph else contextlib.nullcontext()
+        ckpt_ctx = _graph_safe_checkpoint_context(backbone) if use_ckpt_graph else contextlib.nullcontext()
 
         # 1 side-stream warmup iteration to initialize side-stream cuBLAS/Triton handles without mutating p.grad.
         side_stream = torch.cuda.Stream(device=device)
@@ -1188,7 +1881,7 @@ def install_inkling2_decoder_cuda_graphs(
         pool = torch.cuda.graph_pool_handle()
         fwd_graph = torch.cuda.CUDAGraph()
         bwd_graph = torch.cuda.CUDAGraph()
-        capture_ckpt_ctx = _graph_safe_checkpoint_context(text_model) if use_ckpt_graph else contextlib.nullcontext()
+        capture_ckpt_ctx = _graph_safe_checkpoint_context(backbone) if use_ckpt_graph else contextlib.nullcontext()
         try:
             with (
                 capture_ckpt_ctx,
@@ -1252,9 +1945,7 @@ def install_inkling2_decoder_cuda_graphs(
             _release_captured_graphs()
         _last_ckpt_mask[0] = ckpt_mask
 
-        allow_ckpt_graph = (
-            os.environ.get("HALO_DECODER_CUDA_GRAPHS_CKPT", "1") != "0" and not _has_active_dropout(self)
-        )
+        allow_ckpt_graph = env_flag("HALO_DECODER_CUDA_GRAPHS_CKPT", True) and not _has_active_dropout(self)
         probe_active = _is_memory_probe_active(self)
 
         cfg = getattr(self, "config", None)
@@ -1301,14 +1992,17 @@ def install_inkling2_decoder_cuda_graphs(
                 **kwargs,
             )
 
+        from_frozen_embed = False
         if inputs_embeds is None:
             inputs_embeds = self.embed_tokens(input_ids)
+            embed_w = getattr(getattr(self, "embed_tokens", None), "weight", None)
+            from_frozen_embed = input_ids is not None and embed_w is not None and not embed_w.requires_grad
 
         # Preserve original `inputs_embeds` for eager fallback (reentrant checkpointing requires `requires_grad=True`
-        # on a positional input), while detaching frozen leaf `inputs_embeds` for graph capture/replay (non-reentrant
-        # or uncheckpointed) so Layer 0 skips wasted input-grad backprop.
+        # on a positional input), while detaching frozen-embedding leaf `inputs_embeds` (NEVER caller-supplied leaf
+        # `inputs_embeds`!) for graph capture/replay so Layer 0 skips wasted input-grad backprop.
         raw_inputs_embeds = inputs_embeds
-        if inputs_embeds.is_leaf and inputs_embeds.grad_fn is None and inputs_embeds.requires_grad:
+        if from_frozen_embed and inputs_embeds.is_leaf and inputs_embeds.grad_fn is None and inputs_embeds.requires_grad:
             graph_inputs_embeds = inputs_embeds.detach()
             if not any_ckpt:
                 raw_inputs_embeds = graph_inputs_embeds
@@ -1325,19 +2019,16 @@ def install_inkling2_decoder_cuda_graphs(
         b_is_one = graph_inputs_embeds.shape[0] == 1 and position_ids.shape[0] == 1
         seed_bgt1_nonpacked = False
         if not b_is_one and not batched_conv_zero_sync:
-            if not pos_was_none:
-                from halo.models.segment_markers import positions_restart
-
-                if bool(positions_restart(position_ids)):
-                    return orig_forward(
-                        input_ids=None,
-                        attention_mask=attention_mask,
-                        position_ids=position_ids,
-                        cache=None,
-                        inputs_embeds=raw_inputs_embeds,
-                        use_cache=False,
-                        **kwargs,
-                    )
+            if not pos_was_none and bool(positions_restart(position_ids)):
+                return orig_forward(
+                    input_ids=None,
+                    attention_mask=attention_mask,
+                    position_ids=position_ids,
+                    cache=None,
+                    inputs_embeds=raw_inputs_embeds,
+                    use_cache=False,
+                    **kwargs,
+                )
             seed_bgt1_nonpacked = True
 
         mask_map = _build_causal_mask_mapping(self, graph_inputs_embeds, attention_mask, position_ids)
@@ -1356,6 +2047,9 @@ def install_inkling2_decoder_cuda_graphs(
                 **kwargs,
             )
 
+        trainable_params = tuple(p for p in self.parameters() if p.requires_grad)
+        param_sig = tuple(id(p) for p in trainable_params)
+
         key = (
             tuple(graph_inputs_embeds.shape),
             graph_inputs_embeds.dtype,
@@ -1364,6 +2058,7 @@ def install_inkling2_decoder_cuda_graphs(
             position_ids.dtype,
             seed_bgt1_nonpacked,
             ckpt_mask,
+            param_sig,
             tuple(full_mask.shape) if full_mask is not None else None,
             sliding_mask is full_mask,
             tuple(sliding_mask.shape) if sliding_mask is not None else None,
@@ -1418,6 +2113,7 @@ def install_inkling2_decoder_cuda_graphs(
                     linear_mask,
                     seed_bgt1_nonpacked,
                     use_ckpt_graph=any_ckpt,
+                    trainable_params=trainable_params,
                 )
                 _graph_cache[key] = entry
                 ckpt_phys = sum(ckpt_mask)
@@ -1457,11 +2153,9 @@ def install_inkling2_decoder_cuda_graphs(
         if linear_mask is not None and linear_mask is not full_mask and linear_mask is not sliding_mask:
             live_user.append(linear_mask)
 
-        from transformers.modeling_outputs import MoeModelOutputWithPast
-
         last_hidden = entry.fn_cls.apply(*live_user, *entry.trainable_params)
         return MoeModelOutputWithPast(last_hidden_state=last_hidden, cache=None)
 
-    text_model.forward = types.MethodType(graphed_forward, text_model)
-    text_model._halo_cuda_graph_installed = True
+    backbone.forward = types.MethodType(graphed_forward, backbone)
+    backbone._halo_cuda_graph_installed = True
     return True
