@@ -223,7 +223,10 @@ class EPExpertComputeMixin:
             isinstance(combine, GluCombine)
             and combine.name == "softcapped_silu"
             and fused_glu_enabled()
-            and not (self._expert_adapters_enabled and "down_proj" in self._expert_lora_attrs)
+            and not (
+                self._expert_adapters_enabled
+                and ("down_proj" in self._expert_lora_attrs or "gate_up_proj" in self._expert_lora_attrs)
+            )
         ):
             return False
         return supports_sm120_sonicmoe_ffn(tokens, offs, gate_up_bank, down_bank)
@@ -237,7 +240,10 @@ class EPExpertComputeMixin:
             isinstance(combine, GluCombine)
             and combine.name == "softcapped_silu"
             and fused_glu_enabled()
-            and not (self._expert_adapters_enabled and "down_proj" in self._expert_lora_attrs)
+            and not (
+                self._expert_adapters_enabled
+                and ("down_proj" in self._expert_lora_attrs or "gate_up_proj" in self._expert_lora_attrs)
+            )
         ):
             return False
         return supports_sm120_sonicmoe_glu_down_fwd(

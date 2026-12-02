@@ -26,6 +26,7 @@ from halo.kernels.sm120_nvfp4_grouped_mm import (
     sm120_frozen_grouped_mm_bwd,
     sm120_frozen_grouped_mm_fwd,
     sm120_sonicmoe_bwd_down_gather,
+    sm120_sonicmoe_bwd_glu_gate_up,
     sm120_sonicmoe_glu_down_fwd,
     sm120_weighted_unpermute_dw,
     sonicmoe_fp8_gu_min_m,
@@ -451,32 +452,48 @@ class _FrozenBankSonicMoEFFN(Function):
                 d_mid, _ = grouped_mm_grads(None, weight, d_expert, offs, needs_a=True, needs_b=False)
             row_weights = None
 
-        if ctx.saved_fp8:
-            assert gu_f8 is not None and gu_sc is not None
-            d_gate_up = softcapped_glu_bwd_fp8(
-                gu_f8, gu_sc, d_mid, ctx.gate_cap, ctx.up_cap, row_weights=row_weights
-            )
-        else:
-            assert gate_up is not None
-            d_gate_up = softcapped_glu_bwd_packed(
-                gate_up, d_mid, ctx.gate_cap, ctx.up_cap, row_weights=row_weights
-            )
+        gu_src = gu_f8 if ctx.saved_fp8 else gate_up
+        assert gu_src is not None
+        d_tokens_sorted = sm120_sonicmoe_bwd_glu_gate_up(
+            gu_src,
+            gu_sc,
+            d_mid,
+            row_weights,
+            gate_up_bank.data,
+            offs,
+            ctx.gate_cap,
+            ctx.up_cap,
+            gate_up_bank.quant_format,
+            bank=gate_up_bank,
+            saved_fp8_gu=ctx.saved_fp8,
+        )
+        if d_tokens_sorted is None:
+            if ctx.saved_fp8:
+                assert gu_f8 is not None and gu_sc is not None
+                d_gate_up = softcapped_glu_bwd_fp8(
+                    gu_f8, gu_sc, d_mid, ctx.gate_cap, ctx.up_cap, row_weights=row_weights
+                )
+            else:
+                assert gate_up is not None
+                d_gate_up = softcapped_glu_bwd_packed(
+                    gate_up, d_mid, ctx.gate_cap, ctx.up_cap, row_weights=row_weights
+                )
 
-        if supports_sm120_frozen_grouped_mm(
-            d_gate_up, offs, gate_up_bank.quant_format, gate_up_bank.out_features, gate_up_bank.in_features
-        ):
-            d_tokens_sorted = sm120_frozen_grouped_mm_bwd(
-                d_gate_up,
-                gate_up_bank.data,
-                gate_up_bank.scales,
-                gate_up_bank.global_scale,
-                offs,
-                gate_up_bank.quant_format,
-                bank=gate_up_bank,
-            )
-        else:
-            weight = gate_up_bank.dequantize_linear().to(d_gate_up.dtype).transpose(1, 2)
-            d_tokens_sorted, _ = grouped_mm_grads(None, weight, d_gate_up, offs, needs_a=True, needs_b=False)
+            if supports_sm120_frozen_grouped_mm(
+                d_gate_up, offs, gate_up_bank.quant_format, gate_up_bank.out_features, gate_up_bank.in_features
+            ):
+                d_tokens_sorted = sm120_frozen_grouped_mm_bwd(
+                    d_gate_up,
+                    gate_up_bank.data,
+                    gate_up_bank.scales,
+                    gate_up_bank.global_scale,
+                    offs,
+                    gate_up_bank.quant_format,
+                    bank=gate_up_bank,
+                )
+            else:
+                weight = gate_up_bank.dequantize_linear().to(d_gate_up.dtype).transpose(1, 2)
+                d_tokens_sorted, _ = grouped_mm_grads(None, weight, d_gate_up, offs, needs_a=True, needs_b=False)
 
         grad_tokens = gather_reduce_rows(d_tokens_sorted, inv_map)
         return grad_tokens, grad_weights, None, None, None, None, None, None, None

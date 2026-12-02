@@ -8,6 +8,7 @@ optional 16x16 Bent-Sign RHT, and model-agnostic entry/exit boundary-layer prote
 from __future__ import annotations
 
 import functools
+import math
 import weakref
 
 import torch
@@ -895,6 +896,219 @@ def _weighted_unpermute_dw_kernel(
         y = tl.load(expert_out_ptr + row * hidden + cols, mask=mask, other=0.0).to(tl.float32)
         dot += grad * y
     tl.store(grad_weight_ptr + row, tl.sum(dot, axis=0))
+
+
+@triton.jit
+def _fast_tanh_f32(x):
+    """FMA-only Pade [9/8] rational tanh: <9.5e-6 max FP32 error on (-inf, inf), off Blackwell's 1.17 GHz SFU."""
+    xc = tl.minimum(tl.maximum(x, -6.5), 6.5)
+    x2 = xc * xc
+    num = xc * (34459425.0 + x2 * (4729725.0 + x2 * (135135.0 + x2 * (990.0 + x2))))
+    den = 34459425.0 + x2 * (16216200.0 + x2 * (945945.0 + x2 * (13860.0 + 45.0 * x2)))
+    return num / den
+
+
+@triton.jit(do_not_specialize=["n_rows"])
+def _weighted_absmax_i32_kernel(
+    x_ptr,
+    row_weights_ptr,
+    out_i32_ptr,
+    n_rows,
+    K: tl.constexpr,
+    BLOCK_K: tl.constexpr,
+    HAS_ROW_WEIGHT: tl.constexpr,
+):
+    """Single-pass zero-write ``max_{r,c} |w[r] * x[r, c]|`` into an int32 bitcast slot (half width of ``d_gate_up``)."""
+    pid = tl.program_id(0).to(tl.int64)
+    stride = tl.num_programs(0).to(tl.int64)
+    n_r = n_rows.to(tl.int64)
+    local_max = tl.zeros((), dtype=tl.float32)
+    offs_k = tl.arange(0, BLOCK_K)
+    row = pid
+    while row < n_r:
+        row_max = tl.zeros((), dtype=tl.float32)
+        base = row * K
+        for k0 in tl.static_range(0, K, BLOCK_K):
+            cols = k0 + offs_k
+            vals = tl.load(x_ptr + base + cols.to(tl.int64), mask=cols < K, other=0.0).to(tl.float32)
+            row_max = tl.maximum(row_max, tl.max(tl.abs(vals), axis=0))
+        if HAS_ROW_WEIGHT:
+            w = tl.abs(tl.load(row_weights_ptr + row).to(tl.float32))
+            row_max = row_max * w
+        local_max = tl.maximum(local_max, row_max)
+        row += stride
+    tl.atomic_max(out_i32_ptr, local_max.to(tl.int32, bitcast=True))
+
+
+@triton.jit
+def _quantize_bwd_nvfp4_tile(
+    y_blk,
+    row_ids,
+    col_offset,
+    K_TOTAL: tl.constexpr,
+    sr_seed,
+    USE_MS_EDEN: tl.constexpr,
+    USE_PTX: tl.constexpr,
+):
+    """Quantize a ``[32, 4, 16]`` backward gradient tile via exact Philox SR (or MS-EDEN) -> ``(q_u8, sc_fp8)``."""
+    amax_y = tl.max(tl.abs(y_blk), axis=2)
+    if USE_MS_EDEN:
+        sc0_f32 = tl.minimum(tl.maximum(amax_y * (1.0 / 6.0), 0.001953125), 448.0)
+        x_scaled = y_blk * (1.0 / sc0_f32)[:, :, None]
+        lo, hi = tl.split(tl.reshape(x_scaled, [32, 32, 2]))
+        q_u8 = _pack_e2m1x2(lo, hi, USE_PTX)
+        dq_lo, dq_hi = _decode_e2m1_pair_f32(q_u8, USE_PTX)
+        q_f32 = tl.reshape(tl.join(dq_lo, dq_hi), [32, 4, 16])
+        yy = tl.sum(y_blk * y_blk, axis=2)
+        yq = tl.sum(y_blk * q_f32, axis=2)
+        sc_corr = tl.where(yq > 1e-12, yy / yq, sc0_f32)
+        offs_k4 = tl.arange(0, 4)
+        blk_id = (row_ids[:, None] * (K_TOTAL // 16) + ((col_offset // 16) + offs_k4)[None, :]).to(tl.int32)
+        u_blk = tl.rand(sr_seed, blk_id)
+        sc_fp8 = _e4m3_sr_positive(sc_corr, u_blk)
+    else:
+        sc_fp8 = _e4m3_ceil_positive(amax_y * (1.0 / 6.0))
+        inv_sc = 1.0 / sc_fp8.to(tl.float32)
+        x_scaled = tl.reshape(y_blk * inv_sc[:, :, None], [32, 64])
+        offs_k64 = tl.arange(0, 64)
+        elem_id = (row_ids[:, None] * K_TOTAL + (col_offset + offs_k64)[None, :]).to(tl.int32)
+        u = tl.rand(sr_seed, elem_id)
+        x_sr = _sr_e2m1_f32(x_scaled, u)
+        lo, hi = tl.split(tl.reshape(x_sr, [32, 32, 2]))
+        q_u8 = _pack_e2m1x2(lo, hi, USE_PTX)
+    return q_u8, sc_fp8
+
+
+@triton.jit
+def _fused_softcapped_glu_bwd_varlen_nvfp4_kernel(
+    gu_ptr,
+    gu_sc_ptr,
+    dmid_ptr,
+    row_weights_ptr,
+    g_ratio_ptr,
+    amax_dmid_i32_ptr,
+    pts_a_out_ptr,
+    qa_ptr,
+    sfa_ptr,
+    offs_ptr,
+    sr_seed_ptr,
+    gate_cap,
+    up_cap,
+    grad_bound,
+    K: tl.constexpr,
+    NUM_EXPERTS: tl.constexpr,
+    NUM_PROGS: tl.constexpr,
+    SAVED_FP8_GU: tl.constexpr,
+    HAS_ROW_WEIGHT: tl.constexpr,
+    USE_G_RATIO: tl.constexpr,
+    USE_MS_EDEN: tl.constexpr,
+    USE_PTX: tl.constexpr = True,
+):
+    """Reverse SonicMoE: fused SoftcappedSwiGLU bwd (FMA tanh + ``w_i``) -> Philox-SR NVFP4 + ``sm_120`` blocked SF."""
+    pid = tl.program_id(0)
+    RK: tl.constexpr = K // 64
+    K_HALF: tl.constexpr = K // 2
+    TWO_K: tl.constexpr = K * 2
+    TWO_RK: tl.constexpr = RK * 2
+    tile_cursor = 0
+    next_tile = pid
+
+    PTS_DIV: tl.constexpr = 4.0 if USE_MS_EDEN else 6.0
+    amax_dmid = tl.load(amax_dmid_i32_ptr).to(tl.float32, bitcast=True)
+    pts_a = tl.maximum((grad_bound * amax_dmid) * (1.0 / (448.0 * PTS_DIV)), 1e-12)
+    if pid == 0:
+        tl.store(pts_a_out_ptr, pts_a)
+    inv_pts_a = 1.0 / pts_a
+    inv_gate_cap = 1.0 / gate_cap
+    inv_up_cap = 1.0 / up_cap
+    sr_seed = tl.load(sr_seed_ptr)
+
+    offs_r32 = tl.arange(0, 32)
+    offs_k64 = tl.arange(0, 64)
+    offs_k32 = tl.arange(0, 32)
+    offs_k4 = tl.arange(0, 4)
+
+    m_start = 0
+    for e in range(NUM_EXPERTS):
+        m_end = tl.load(offs_ptr + e)
+        m_len = m_end - m_start
+        if m_len > 0:
+            num_m_tiles = tl.cdiv(m_len, 32)
+            expert_end_tile = tile_cursor + num_m_tiles * RK
+            if next_tile < expert_end_tile:
+                g_ratio = tl.load(g_ratio_ptr + e).to(tl.float32) if USE_G_RATIO else 1.0
+                scale_e = g_ratio * inv_pts_a
+                base_rm = (m_start // 128) + e
+
+                while next_tile < expert_end_tile:
+                    local_tile = next_tile - tile_cursor
+                    pid_m = local_tile // RK
+                    rk_half = local_tile % RK
+
+                    r_local = pid_m * 32 + offs_r32
+                    m_mask = r_local < m_len
+                    row_i32 = m_start + r_local
+                    out_row = row_i32.to(tl.int64)
+                    cols = (rk_half * 64 + offs_k64).to(tl.int64)
+                    row_2k = out_row[:, None] * TWO_K
+
+                    dout = tl.load(dmid_ptr + out_row[:, None] * K + cols[None, :], mask=m_mask[:, None], other=0.0).to(
+                        tl.float32
+                    )
+                    if HAS_ROW_WEIGHT:
+                        rw = tl.load(row_weights_ptr + out_row, mask=m_mask, other=0.0).to(tl.float32)
+                        dout = dout * rw[:, None]
+                    dout_scaled = dout * scale_e
+
+                    gate = tl.load(gu_ptr + row_2k + cols[None, :], mask=m_mask[:, None], other=0.0).to(tl.float32)
+                    if SAVED_FP8_GU:
+                        g_sc = tl.load(gu_sc_ptr + out_row * TWO_RK + rk_half, mask=m_mask, other=0.0).to(tl.float32)
+                        gate = gate * g_sc[:, None]
+
+                    up = tl.load(gu_ptr + row_2k + K + cols[None, :], mask=m_mask[:, None], other=0.0).to(tl.float32)
+                    if SAVED_FP8_GU:
+                        u_sc = tl.load(gu_sc_ptr + out_row * TWO_RK + RK + rk_half, mask=m_mask, other=0.0).to(
+                            tl.float32
+                        )
+                        up = up * u_sc[:, None]
+
+                    tg = _fast_tanh_f32(gate * inv_gate_cap)
+                    tu = _fast_tanh_f32(up * inv_up_cap)
+                    s = 0.5 + 0.5 * _fast_tanh_f32(gate * 0.5)
+                    act = (gate_cap * tg) * s
+                    dact_dg = (1.0 - tg * tg) * s + act * (1.0 - s)
+
+                    rm_idx = (base_rm + (pid_m // 4)).to(tl.int64)
+                    r4 = (pid_m % 4).to(tl.int64)
+                    rk_half_i64 = rk_half.to(tl.int64)
+
+                    # Emit d_gate NVFP4 directly into left half [0 : K//2] and SF columns [0 : RK].
+                    yg_blk = tl.reshape(dout_scaled * (up_cap * tu) * dact_dg, [32, 4, 16])
+                    qg_u8, scg_fp8 = _quantize_bwd_nvfp4_tile(
+                        yg_blk, row_i32, rk_half * 64, TWO_K, sr_seed, USE_MS_EDEN, USE_PTX
+                    )
+                    qg_ptrs = qa_ptr + out_row[:, None] * K + (rk_half_i64 * 32 + offs_k32)[None, :].to(tl.int64)
+                    tl.store(qg_ptrs, qg_u8, mask=m_mask[:, None])
+                    sfg_base = (rm_idx * TWO_RK + rk_half_i64) * 512 + r4 * 4
+                    sfg_ptrs = sfa_ptr + sfg_base + offs_r32[:, None].to(tl.int64) * 16 + offs_k4[None, :].to(tl.int64)
+                    tl.store(sfg_ptrs, tl.where(m_mask[:, None], scg_fp8, tl.zeros((32, 4), dtype=tl.float8e4nv)))
+
+                    # Emit d_up NVFP4 directly into right half [K//2 : K] and SF columns [RK : 2*RK].
+                    yu_blk = tl.reshape(dout_scaled * act * (1.0 - tu * tu), [32, 4, 16])
+                    qu_u8, scu_fp8 = _quantize_bwd_nvfp4_tile(
+                        yu_blk, row_i32, K + rk_half * 64, TWO_K, sr_seed, USE_MS_EDEN, USE_PTX
+                    )
+                    qu_ptrs = (
+                        qa_ptr + out_row[:, None] * K + (K_HALF + rk_half_i64 * 32 + offs_k32)[None, :].to(tl.int64)
+                    )
+                    tl.store(qu_ptrs, qu_u8, mask=m_mask[:, None])
+                    sfu_base = (rm_idx * TWO_RK + RK + rk_half_i64) * 512 + r4 * 4
+                    sfu_ptrs = sfa_ptr + sfu_base + offs_r32[:, None].to(tl.int64) * 16 + offs_k4[None, :].to(tl.int64)
+                    tl.store(sfu_ptrs, tl.where(m_mask[:, None], scu_fp8, tl.zeros((32, 4), dtype=tl.float8e4nv)))
+
+                    next_tile += NUM_PROGS
+            tile_cursor = expert_end_tile
+        m_start = m_end
 
 
 @triton.jit
@@ -2636,6 +2850,47 @@ def _sm120_w4a4_grouped_mm_bwd_gather_fake(
     return torch.empty((a_idx.shape[0], wt_data.shape[1]), dtype=grad_tokens.dtype, device=grad_tokens.device)
 
 
+@functools.lru_cache(maxsize=16)
+def _softcapped_glu_grad_bound(gate_cap: float, up_cap: float) -> float:
+    """Theorem 5A exact global derivative supremum ``max(c_u * sup_g |psi'(g)|, c_g)`` (23.16 vs 50.0 for 4/25)."""
+    c_g = float(gate_cap)
+    c_u = float(up_cap)
+    span = max(8.0 * c_g, 16.0)
+    n_pts = 8000
+    step = (2.0 * span) / n_pts
+    sup_psi_prime = 0.0
+    for i in range(n_pts + 1):
+        g = -span + i * step
+        tg = math.tanh(g / c_g)
+        s = 1.0 / (1.0 + math.exp(-g)) if g >= 0.0 else math.exp(g) / (1.0 + math.exp(g))
+        ad = abs((1.0 - tg * tg) * s + (c_g * tg * s) * (1.0 - s))
+        if ad > sup_psi_prime:
+            sup_psi_prime = ad
+    return max(c_u * sup_psi_prime, c_g) * 1.0005
+
+
+def _launch_weighted_absmax_i32(x: torch.Tensor, row_weights: torch.Tensor | None, num_sms: int) -> torch.Tensor:
+    """Single-pass zero-write ``max_{r,c} |w[r] * x[r, c]|`` into a 1-element int32 slot."""
+    amax_i32 = torch.zeros((1,), dtype=torch.int32, device=x.device)
+    n_rows, k = x.shape
+    if n_rows > 0 and k > 0:
+        has_rw = row_weights is not None
+        rw_arg = row_weights.contiguous() if has_rw else x
+        block_k = 1024 if k >= 1024 else (512 if k >= 512 else 256)
+        num_progs = min(num_sms * 2, n_rows)
+        _weighted_absmax_i32_kernel[(num_progs,)](
+            x,
+            rw_arg,
+            amax_i32,
+            n_rows,
+            K=k,
+            BLOCK_K=block_k,
+            HAS_ROW_WEIGHT=has_rw,
+            num_warps=4,
+        )
+    return amax_i32
+
+
 def sm120_sonicmoe_bwd_down_gather(
     grad_tokens: torch.Tensor,
     w_data: torch.Tensor,
@@ -2656,6 +2911,173 @@ def sm120_sonicmoe_bwd_down_gather(
     wt_data, sfb_t_blocked, wt_g_max, wt_g_ratio = cached
     return torch.ops.halo.sm120_w4a4_grouped_mm_bwd_gather(
         grad_tokens, wt_data, sfb_t_blocked, wt_g_max, wt_g_ratio, offs, a_idx
+    )
+
+
+@torch.library.custom_op("halo::sm120_w4a4_softcapped_glu_bwd_gate_up", mutates_args=())
+def _sm120_w4a4_softcapped_glu_bwd_gate_up_op(
+    gu_tensor: torch.Tensor,
+    gu_sc: torch.Tensor | None,
+    d_mid: torch.Tensor,
+    row_weights: torch.Tensor | None,
+    wt_data: torch.Tensor,
+    sfb_t_blocked: torch.Tensor,
+    wt_g_max: torch.Tensor,
+    wt_g_ratio: torch.Tensor,
+    offs: torch.Tensor,
+    gate_cap: float,
+    up_cap: float,
+    saved_fp8_gu: bool,
+) -> torch.Tensor:
+    """Reverse SonicMoE: fused ``glu_bwd -> Philox-SR NVFP4`` (Theorem 5A bound + FMA tanh) -> ``gate_up`` W4A4 bwd."""
+    assert _quack_gi is not None and _QuackBlockScaledOperand is not None and _QUACK_NVFP4 is not None
+    gi = _quack_gi
+    BlockScaledOperand = _QuackBlockScaledOperand
+    NVFP4 = _QUACK_NVFP4
+
+    num_experts, in_features, half_out = wt_data.shape
+    out_features = half_out * 2
+    k_mid = out_features // 2
+    total_m = d_mid.shape[0]
+    if total_m == 0:
+        return torch.empty((0, in_features), dtype=d_mid.dtype, device=d_mid.device)
+
+    gu_c = gu_tensor.contiguous()
+    gu_sc_c = gu_sc.contiguous() if (saved_fp8_gu and gu_sc is not None) else offs
+    d_mid_c = d_mid.contiguous()
+    has_rw = row_weights is not None
+    rw_c = row_weights.contiguous() if has_rw else d_mid_c
+    wt_data_c = wt_data.contiguous()
+    offs_c = offs.to(torch.int32).contiguous()
+    cu_seqlens_m = F.pad(offs_c, (1, 0))
+
+    dev_idx = d_mid.device.index if d_mid.device.index is not None else torch.cuda.current_device()
+    _, _, num_sms = _device_sm_info(dev_idx)
+    num_progs = num_sms * 4
+    use_ms_eden = _bwd_use_ms_eden()
+    grad_bound = _softcapped_glu_grad_bound(gate_cap, up_cap)
+
+    seed_counter = _get_sr_seed_counter(d_mid.device)
+    seed_counter.add_(1)
+
+    amax_dmid_i32 = _launch_weighted_absmax_i32(d_mid_c, row_weights if has_rw else None, num_sms)
+    pts_dgu = torch.empty((1,), dtype=torch.float32, device=d_mid.device)
+    qdgu_u8 = torch.empty((total_m, half_out), dtype=torch.uint8, device=d_mid.device)
+    total_padded_rm = (total_m + num_experts * 128) // 128
+    sfa_blocked = torch.zeros(
+        (1, total_padded_rm, out_features // 64, 32, 4, 4),
+        dtype=torch.float8_e4m3fn,
+        device=d_mid.device,
+    )
+    _fused_softcapped_glu_bwd_varlen_nvfp4_kernel[(num_progs,)](
+        gu_c,
+        gu_sc_c,
+        d_mid_c,
+        rw_c,
+        wt_g_ratio,
+        amax_dmid_i32,
+        pts_dgu,
+        qdgu_u8,
+        sfa_blocked,
+        offs_c,
+        seed_counter,
+        float(gate_cap),
+        float(up_cap),
+        float(grad_bound),
+        K=k_mid,
+        NUM_EXPERTS=num_experts,
+        NUM_PROGS=num_progs,
+        SAVED_FP8_GU=saved_fp8_gu,
+        HAS_ROW_WEIGHT=has_rw,
+        USE_G_RATIO=True,
+        USE_MS_EDEN=use_ms_eden,
+        num_warps=8,
+        num_stages=2,
+    )
+
+    op_a = BlockScaledOperand(
+        qdata=qdgu_u8.view(NVFP4.qdata_dtype),
+        scale=sfa_blocked,
+        format=NVFP4,
+        per_tensor_scale=pts_dgu,
+        orig_dtype=d_mid_c.dtype,
+        quant_dim=-1,
+    )
+    op_b = BlockScaledOperand(
+        qdata=wt_data_c.view(NVFP4.qdata_dtype),
+        scale=sfb_t_blocked,
+        format=NVFP4,
+        per_tensor_scale=wt_g_max,
+        orig_dtype=d_mid_c.dtype,
+        quant_dim=-1,
+    ).mT
+    return gi.gemm(
+        op_a,
+        op_b,
+        cu_seqlens_m=cu_seqlens_m,
+        out_dtype=d_mid_c.dtype,
+        tuned=True,
+    )
+
+
+@_sm120_w4a4_softcapped_glu_bwd_gate_up_op.register_fake
+def _sm120_w4a4_softcapped_glu_bwd_gate_up_fake(
+    gu_tensor: torch.Tensor,
+    gu_sc: torch.Tensor | None,
+    d_mid: torch.Tensor,
+    row_weights: torch.Tensor | None,
+    wt_data: torch.Tensor,
+    sfb_t_blocked: torch.Tensor,
+    wt_g_max: torch.Tensor,
+    wt_g_ratio: torch.Tensor,
+    offs: torch.Tensor,
+    gate_cap: float,
+    up_cap: float,
+    saved_fp8_gu: bool,
+) -> torch.Tensor:
+    return torch.empty((d_mid.shape[0], wt_data.shape[1]), dtype=d_mid.dtype, device=d_mid.device)
+
+
+def sm120_sonicmoe_bwd_glu_gate_up(
+    gu_tensor: torch.Tensor,
+    gu_sc: torch.Tensor | None,
+    d_mid: torch.Tensor,
+    row_weights: torch.Tensor | None,
+    w_data: torch.Tensor,
+    offs: torch.Tensor,
+    gate_cap: float,
+    up_cap: float,
+    quant_format: str,
+    *,
+    bank=None,
+    saved_fp8_gu: bool = False,
+) -> torch.Tensor | None:
+    """Reverse SonicMoE fused ``glu_bwd -> Philox-SR NVFP4`` + ``gate_up_proj`` W4A4 dgrad; None if unavailable."""
+    if bank is None or not _sonicmoe_epilogue_enabled():
+        return None
+    out_features = w_data.shape[1]
+    in_features = w_data.shape[2] * 2
+    if out_features % 128 != 0 or d_mid.shape[1] * 2 != out_features:
+        return None
+    if not supports_sm120_w4a4_bwd(d_mid, offs, quant_format, out_features, in_features):
+        return None
+    cached = get_or_build_w4a4_bwd_cache(bank)
+    if cached is None:
+        return None
+    wt_data, sfb_t_blocked, wt_g_max, wt_g_ratio = cached
+    return torch.ops.halo.sm120_w4a4_softcapped_glu_bwd_gate_up(
+        gu_tensor,
+        gu_sc,
+        d_mid,
+        row_weights,
+        wt_data,
+        sfb_t_blocked,
+        wt_g_max,
+        wt_g_ratio,
+        offs,
+        float(gate_cap),
+        float(up_cap),
+        saved_fp8_gu,
     )
 
 
