@@ -349,6 +349,33 @@ def test_hardware_predicates_distinguish_datacenter_and_workstation_blackwell(
 
 
 @pytest.mark.parametrize(
+    ("capability", "expected_enabled"),
+    [
+        ((8, 0), False),
+        ((9, 0), False),
+        ((10, 0), True),
+        ((10, 3), True),
+        ((11, 0), True),
+        ((12, 0), True),
+        ((12, 1), True),
+    ],
+    ids=lambda c: f"sm{c[0]}{c[1]}" if isinstance(c, tuple) else str(c),
+)
+def test_dsa_matmul_enabled_on_all_blackwell_including_sm120(monkeypatch, capability, expected_enabled):
+    """GLM-5 Next's DSA masked-matmul default is architecture-independent across Blackwell: stock SDPA takes the
+    DSA head to its mem-efficient kernel on sm_120 just as on sm_100, so the override stays on there."""
+    masked_matmul = _import_triton_backed_module("halo.models.attention.masked_matmul")
+    monkeypatch.delenv("HALO_DSA_MATMUL", raising=False)
+    monkeypatch.setattr(torch.cuda, "is_available", lambda: True)
+    monkeypatch.setattr(torch.cuda, "get_device_capability", lambda *a, **k: capability)
+    assert masked_matmul.dsa_matmul_enabled() is expected_enabled
+    monkeypatch.setenv("HALO_DSA_MATMUL", "0")
+    assert masked_matmul.dsa_matmul_enabled() is False
+    monkeypatch.setenv("HALO_DSA_MATMUL", "1")
+    assert masked_matmul.dsa_matmul_enabled() is True
+
+
+@pytest.mark.parametrize(
     ("capability", "expected_flash"),
     [
         ((8, 0), "flash_attention_2"),
