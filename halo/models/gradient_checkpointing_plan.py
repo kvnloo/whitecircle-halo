@@ -3,7 +3,8 @@ step. Policies replay the same forward, so losses and gradients match full check
 
 from __future__ import annotations
 
-from collections.abc import Sequence
+import functools
+from collections.abc import Callable, Sequence
 from dataclasses import dataclass, field
 from typing import Any
 
@@ -43,6 +44,9 @@ class StepMemory:
     reserved_peak: int
     non_torch_bytes: int
     per_layer_recompute_bytes: tuple[int, ...] = ()
+    per_call_recompute_bytes: tuple[tuple[int, ...], ...] = ()
+    coat_bf16_saved_bytes: int = 0
+    coat_fp32_saved_bytes: int = 0
 
 
 @dataclass(frozen=True)
@@ -259,6 +263,227 @@ def resolve_layer_mask(
         else:
             mask[idx] = True
     return tuple(mask), current_pred
+
+
+# Pass-aware checkpointing constants: on looped models where Pass 1+ carry MessageGate activations (~1.7x Pass 0),
+# fallback relative weight used only when per-call StepMemoryProbe readings were not collected.
+_LATE_PASS_FALLBACK_WEIGHT = 1.7
+# Conservative VRAM margin required before relaxing COAT from full -> fp32_only or off at 0/N ckpt.
+_COAT_RELAX_SAFETY_MARGIN_BYTES = 4 * 2**30
+
+
+def _resolved_per_call_costs(
+    step: StepMemory,
+    passes: Sequence[int],
+) -> tuple[tuple[int, ...], ...]:
+    """Return measured (or weighted-fallback) recompute bytes per ``(phys_layer, pass_idx)`` invocation."""
+    num_layers = len(passes)
+    if (
+        len(step.per_call_recompute_bytes) == num_layers
+        and all(len(c) == passes[i] for i, c in enumerate(step.per_call_recompute_bytes))
+    ):
+        return step.per_call_recompute_bytes
+    has_per_layer = len(step.per_layer_recompute_bytes) == num_layers
+    out: list[tuple[int, ...]] = []
+    for i, p_count in enumerate(passes):
+        layer_total = step.per_layer_recompute_bytes[i] if has_per_layer else step.layer_recompute_bytes * p_count
+        if p_count <= 1:
+            out.append((layer_total,))
+        else:
+            # Weight Pass 0 at 1.0 and Pass 1..P-1 at 1.7 while preserving the exact per-layer sum.
+            denom = 1.0 + _LATE_PASS_FALLBACK_WEIGHT * (p_count - 1)
+            p0 = int(round(layer_total / denom))
+            p_late = max((layer_total - p0) // (p_count - 1), 0)
+            rem = max(layer_total - p0 - p_late * (p_count - 1), 0)
+            out.append((p0, *(p_late + (1 if k < rem else 0) for k in range(p_count - 1))))
+    return tuple(out)
+
+
+def predict_peak_for_pass_mask(
+    step: StepMemory,
+    pass_mask: Sequence[Sequence[bool]],
+) -> int:
+    """Predict peak allocated bytes for a pass-aware ``(phys_layer, pass_idx)`` checkpointing mask."""
+    passes = tuple(len(layer_flags) for layer_flags in pass_mask)
+    call_costs = _resolved_per_call_costs(step, passes)
+    extra = 0
+    any_ckpt = False
+    for layer_flags, layer_costs in zip(pass_mask, call_costs, strict=True):
+        for is_ckpt, call_bytes in zip(layer_flags, layer_costs, strict=True):
+            if is_ckpt:
+                any_ckpt = True
+            else:
+                extra += max(call_bytes - step.layer_input_bytes, 0)
+    head_phase = step.head_phase_peak + extra
+    backward = step.backward_peak + extra - (0 if any_ckpt else step.layer_recompute_bytes)
+    return max(head_phase, backward, step.peak)
+
+
+def resolve_pass_mask(
+    step: StepMemory,
+    num_layers: int,
+    budget_bytes: int,
+    passes_per_layer: Sequence[int] | None = None,
+) -> tuple[tuple[tuple[bool, ...], ...], int]:
+    """Greedy pass-aware ``(phys_layer, pass_idx)`` checkpointing schedule maximizing uncheckpointed calls.
+
+    Per the Z3 Pass-Aware Theorem, Pass 1 & Pass 2 of looped layers carry ~1.7x more activations than Pass 0,
+    so checkpointing Pass 1/2 before Pass 0 strictly dominates monolithic physical-layer checkpointing.
+    """
+    if num_layers <= 0:
+        return (), step.peak
+    passes = (
+        tuple(passes_per_layer)
+        if passes_per_layer is not None and len(passes_per_layer) == num_layers
+        else (1,) * num_layers
+    )
+    all_off = tuple((False,) * p for p in passes)
+    pred_off = predict_peak_for_pass_mask(step, all_off)
+    if pred_off <= budget_bytes:
+        return all_off, pred_off
+
+    call_costs = _resolved_per_call_costs(step, passes)
+    # Sort effective invocations by ascending activation cost, breaking ties by earlier pass (Pass 0 first!)
+    # so Pass 0 is ALWAYS uncheckpointed before Pass 1 & Pass 2 (i.e. Pass 1 & 2 checkpointed before Pass 0).
+    calls = [
+        (call_costs[i][p], p, i)
+        for i in range(num_layers)
+        for p in range(passes[i])
+    ]
+    calls.sort()
+
+    mask = [[True] * p for p in passes]
+    current_pred = predict_peak_for_pass_mask(step, mask)
+    for _, pass_idx, layer_idx in calls:
+        mask[layer_idx][pass_idx] = False
+        pred = predict_peak_for_pass_mask(step, mask)
+        if pred <= budget_bytes:
+            current_pred = pred
+        else:
+            mask[layer_idx][pass_idx] = True
+    return tuple(tuple(row) for row in mask), current_pred
+
+
+def resolve_runtime_compression_override(
+    step: StepMemory,
+    budget_bytes: int,
+    predicted_peak: int,
+    *,
+    any_ckpt: bool,
+    compress_mode: str | None,
+    passes_per_layer: Sequence[int] | None = None,
+) -> str | None:
+    """Decide whether to auto-skip COAT (``'off'``) or prefer ``'fp32_only'`` COAT when ``0/N`` ckpt fits.
+
+    Uses exact Step-2 measured ``(coat_bf16_saved_bytes, coat_fp32_saved_bytes)`` when available (falling back
+    to conservative activation-ratio estimates otherwise), preserving ``_COAT_RELAX_SAFETY_MARGIN_BYTES`` headroom.
+    """
+    if any_ckpt or compress_mode is None:
+        return None
+    has_measured = step.coat_bf16_saved_bytes > 0 or step.coat_fp32_saved_bytes > 0
+    if has_measured:
+        extra_bf16 = step.coat_bf16_saved_bytes
+        extra_fp32 = step.coat_fp32_saved_bytes
+    else:
+        total_passes = sum(passes_per_layer) if passes_per_layer else max(len(step.per_layer_recompute_bytes), 1)
+        total_act = sum(step.per_layer_recompute_bytes) or (step.layer_recompute_bytes * total_passes)
+        extra_bf16 = int(0.6 * total_act)
+        extra_fp32 = int(0.6 * total_act)
+
+    estimated_raw_peak = predicted_peak + extra_bf16 + extra_fp32
+    if estimated_raw_peak + _COAT_RELAX_SAFETY_MARGIN_BYTES <= budget_bytes:
+        return "off"
+    estimated_fp32_only_peak = predicted_peak + extra_bf16
+    if extra_bf16 > 0 and estimated_fp32_only_peak + _COAT_RELAX_SAFETY_MARGIN_BYTES <= budget_bytes:
+        return "fp32_only"
+    return None
+
+
+def make_pass_selective_checkpoint(
+    base_checkpoint: Callable,
+    pass_mask: tuple[bool, ...],
+) -> Callable:
+    """Wrap a layer's ``_gradient_checkpointing_func`` to checkpoint only passes where ``pass_mask[p]`` is True.
+
+    Safe across CUDA Graph capture (no D2H syncs; counter advances strictly once per forward pass) and
+    ``use_reentrant=True/False``. Attach ``_halo_reset_pass_counter`` for deterministic step-start reset.
+    """
+    n_passes = len(pass_mask)
+    pass_counter = [0]
+
+    @functools.wraps(base_checkpoint)
+    def pass_selective(function: Callable, *args, **kwargs):
+        p = pass_counter[0]
+        pass_counter[0] = (p + 1) % n_passes
+        if pass_mask[p]:
+            return base_checkpoint(function, *args, **kwargs)
+        return function(*args, **kwargs)
+
+    def _reset() -> None:
+        pass_counter[0] = 0
+
+    pass_selective._halo_reset_pass_counter = _reset  # type: ignore[attr-defined]
+    pass_selective._halo_pass_mask = pass_mask  # type: ignore[attr-defined]
+    return pass_selective
+
+
+def reset_pass_checkpoint_counters(model: torch.nn.Module | None) -> None:
+    """Reset per-layer pass-selective checkpoint counters to pass 0 before a fresh forward pass or graph capture."""
+    if model is None:
+        return
+    for layer in plan_layers(model):
+        fn = getattr(layer, "_gradient_checkpointing_func", None)
+        reset_fn = getattr(fn, "_halo_reset_pass_counter", None)
+        if reset_fn is not None:
+            reset_fn()
+
+
+def apply_pass_checkpointing_mask(
+    model: torch.nn.Module,
+    pass_mask: Sequence[Sequence[bool]],
+) -> int:
+    """Apply a pass-aware ``(phys_layer, pass_idx)`` checkpointing mask without modifying model forward code.
+
+    Layers with uniform flags (all True / all False) run with zero wrapper overhead; looped layers with mixed
+    pass masks (e.g. Pass 0 off, Pass 1 & 2 on) wrap ``_gradient_checkpointing_func`` cleanly without double-wrapping.
+    Returns the total number of checkpointed effective layer invocations.
+    """
+    layers = plan_layers(model)
+    if not layers:
+        raise RuntimeError(
+            f"{type(model).__name__} has no text decoder GradientCheckpointingLayer to set a policy on."
+        )
+    if len(layers) != len(pass_mask):
+        raise ValueError(f"Expected pass_mask of length {len(layers)}, got {len(pass_mask)}")
+    ckpt_calls = 0
+    for layer, flags in zip(layers, pass_mask, strict=True):
+        flags_t = tuple(bool(f) for f in flags)
+        # Preserve the original base checkpoint function once so repeated tighten/relax never double-wraps.
+        if not hasattr(layer, "_halo_base_ckpt_func"):
+            layer._halo_base_ckpt_func = getattr(layer, "_gradient_checkpointing_func", None)
+        base_fn = layer._halo_base_ckpt_func
+
+        if not any(flags_t):
+            layer.gradient_checkpointing = False
+            if base_fn is not None:
+                layer._gradient_checkpointing_func = base_fn
+            layer._halo_ckpt_pass_mask = None
+        elif all(flags_t):
+            layer.gradient_checkpointing = True
+            if base_fn is not None:
+                layer._gradient_checkpointing_func = base_fn
+            layer._halo_ckpt_pass_mask = None
+            ckpt_calls += len(flags_t)
+        else:
+            if base_fn is None:
+                raise RuntimeError(
+                    f"Layer {type(layer).__name__} has no _gradient_checkpointing_func for pass-selective checkpointing."
+                )
+            layer.gradient_checkpointing = True
+            layer._gradient_checkpointing_func = make_pass_selective_checkpoint(base_fn, flags_t)
+            layer._halo_ckpt_pass_mask = flags_t
+            ckpt_calls += sum(flags_t)
+    return ckpt_calls
 
 
 def fingerprint_mismatches(saved: dict[str, Any], live: dict[str, Any]) -> list[str]:

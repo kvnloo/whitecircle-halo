@@ -25,6 +25,10 @@ from halo.hardware import is_sm120_gpu
 from halo.models.attention.inkling2_relative_triton import clear_capture_bounds_cache
 from halo.models.families import inkling2 as ink2
 from halo.models.gradient_checkpointing import scoped_checkpoint_func
+from halo.models.gradient_checkpointing_plan import (
+    make_pass_selective_checkpoint,
+    reset_pass_checkpoint_counters,
+)
 from halo.models.segment_markers import positions_restart
 
 try:
@@ -1587,15 +1591,18 @@ def _find_inkling2_text_model(model: nn.Module) -> nn.Module | None:
     return None
 
 
-def _layer_checkpoint_mask(text_model: nn.Module) -> tuple[bool, ...]:
+def _layer_checkpoint_mask(text_model: nn.Module) -> tuple[tuple[bool, tuple[bool, ...] | None], ...]:
     layers = getattr(text_model, "layers", None)
     if not layers:
-        return (bool(getattr(text_model, "gradient_checkpointing", False)),)
-    return tuple(bool(getattr(layer, "gradient_checkpointing", False)) for layer in layers)
+        return ((bool(getattr(text_model, "gradient_checkpointing", False)), None),)
+    return tuple(
+        (bool(getattr(layer, "gradient_checkpointing", False)), getattr(layer, "_halo_ckpt_pass_mask", None))
+        for layer in layers
+    )
 
 
 def _any_layer_checkpointed(text_model: nn.Module) -> bool:
-    return any(_layer_checkpoint_mask(text_model))
+    return any(flag for flag, _ in _layer_checkpoint_mask(text_model))
 
 
 def _is_memory_probe_active(text_model: nn.Module) -> bool:
@@ -1655,6 +1662,9 @@ def _graph_safe_checkpoint_context(backbone: nn.Module):
                 ckpt_kwargs["context_fn"] = kw["context_fn"]
             new_fn: Any = functools.partial(torch.utils.checkpoint.checkpoint, **ckpt_kwargs)
             new_fn = scoped_checkpoint_func(new_fn)
+            pass_mask = getattr(layer, "_halo_ckpt_pass_mask", None)
+            if pass_mask is not None:
+                new_fn = make_pass_selective_checkpoint(new_fn, pass_mask)
             layer._gradient_checkpointing_func = new_fn
         yield
     finally:
@@ -1762,7 +1772,7 @@ def install_inkling2_decoder_cuda_graphs(
     orig_forward = backbone.forward
     # key -> int (eager warmup count) | _CapturedEntry | _FAILED
     _graph_cache: dict[tuple, Any] = {}
-    _last_ckpt_mask: list[tuple[bool, ...] | None] = [None]
+    _last_ckpt_state: list[tuple[Any, str | None] | None] = [None]
 
     def _release_captured_graphs() -> None:
         had_captured = any(isinstance(v, _CapturedEntry) for v in _graph_cache.values())
@@ -1830,6 +1840,8 @@ def install_inkling2_decoder_cuda_graphs(
                 torch.cuda.stream(side_stream),
                 torch.amp.autocast("cuda", enabled=autocast_enabled, dtype=autocast_dtype, cache_enabled=False),
             ):
+                if use_ckpt_graph:
+                    reset_pass_checkpoint_counters(backbone)
                 w_out = orig_forward(
                     input_ids=None,
                     attention_mask=w_mask_map,
@@ -1922,6 +1934,8 @@ def install_inkling2_decoder_cuda_graphs(
                 capture_ckpt_ctx,
                 torch.amp.autocast("cuda", enabled=autocast_enabled, dtype=autocast_dtype, cache_enabled=False),
             ):
+                if use_ckpt_graph:
+                    reset_pass_checkpoint_counters(backbone)
                 with torch.cuda.graph(fwd_graph, pool=pool):
                     static_out = _run_fwd()
 
@@ -1974,11 +1988,13 @@ def install_inkling2_decoder_cuda_graphs(
         **kwargs,
     ):
         ckpt_mask = _layer_checkpoint_mask(self)
-        any_ckpt = any(ckpt_mask)
-        if _last_ckpt_mask[0] is not None and ckpt_mask != _last_ckpt_mask[0]:
-            # Dynamic checkpointing plan changed (relaxed or re-tightened): release old graph pool immediately.
+        any_ckpt = any(flag for flag, _ in ckpt_mask)
+        comp_override = getattr(self, "_halo_act_compress_override", None)
+        ckpt_state = (ckpt_mask, comp_override)
+        if _last_ckpt_state[0] is not None and ckpt_state != _last_ckpt_state[0]:
+            # Dynamic checkpointing or COAT override changed: release old graph pool immediately.
             _release_captured_graphs()
-        _last_ckpt_mask[0] = ckpt_mask
+        _last_ckpt_state[0] = ckpt_state
 
         allow_ckpt_graph = env_flag("HALO_DECODER_CUDA_GRAPHS_CKPT", True) and not _has_active_dropout(self)
         probe_active = _is_memory_probe_active(self)
@@ -2093,6 +2109,7 @@ def install_inkling2_decoder_cuda_graphs(
             position_ids.dtype,
             seed_bgt1_nonpacked,
             ckpt_mask,
+            comp_override,
             param_sig,
             tuple(full_mask.shape) if full_mask is not None else None,
             sliding_mask is full_mask,
@@ -2151,7 +2168,7 @@ def install_inkling2_decoder_cuda_graphs(
                     trainable_params=trainable_params,
                 )
                 _graph_cache[key] = entry
-                ckpt_phys = sum(ckpt_mask)
+                ckpt_phys = sum(1 for flag, _ in ckpt_mask if flag)
                 logger.info(
                     f"✓ Captured 48L Inkling2LoopTextModel CUDA Graph for shape={tuple(graph_inputs_embeds.shape)} "
                     f"(ckpt_phys={ckpt_phys}/{len(ckpt_mask)}, {len(entry.trainable_params)} trainable params, "
@@ -2160,7 +2177,7 @@ def install_inkling2_decoder_cuda_graphs(
             except Exception as exc:
                 logger.warning(
                     f"Inkling2LoopTextModel CUDA Graph capture skipped for shape={tuple(graph_inputs_embeds.shape)} "
-                    f"(ckpt_phys={sum(ckpt_mask)}/{len(ckpt_mask)}, falling back to eager): "
+                    f"(ckpt_phys={sum(1 for flag, _ in ckpt_mask if flag)}/{len(ckpt_mask)}, falling back to eager): "
                     f"{type(exc).__name__}: {exc}"
                 )
                 _graph_cache[key] = _FAILED

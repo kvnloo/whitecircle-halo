@@ -126,8 +126,41 @@ def get_valid_mask(attention_mask: torch.Tensor | None) -> torch.Tensor | None:
 
 # Zero-spill SM120 (99 KiB SMEM, 188 SMs) tile configs: (BLOCK_M, BLOCK_N, num_warps, num_stages)
 DEFAULT_SM120_FWD_CFG = (64, 32, 8, 2)
+# 1.5x occupancy (12 warps/SM, REG<=156, STACK:0) on sliding layers (D<=128): +14..22% on 1024x8, +8..14% on 1k/4k.
+DEFAULT_SM120_FWD_SLIDING_CFG = (32, 16, 4, 2)
 DEFAULT_SM120_BWD_DQ_CFG = (32, 32, 4, 2)
 DEFAULT_SM120_BWD_DKDV_CFG = (32, 32, 4, 2)
+# 1.5x occupancy (12 warps/SM, REG<=146, STACK:0, bit-exact) when 32x32 grid underfills 188 SMs (e.g. 1024x1: 128->256).
+DEFAULT_SM120_BWD_DKDV_SMALL_GRID_CFG = (32, 16, 4, 2)
+_SM120_DKDV_SMALL_GRID_SM_THRESHOLD = 188
+
+
+def _resolve_sm120_fwd_cfg(
+    fwd_cfg: tuple[int, int, int, int],
+    head_dim: int,
+    window_fits_extent: bool,
+) -> tuple[int, int, int, int]:
+    """Select the 1.5x-occupancy ``(32, 16, 4, 2)`` forward tile on sliding layers (``D <= 128``)."""
+    if fwd_cfg == DEFAULT_SM120_FWD_CFG and window_fits_extent and head_dim <= 128:
+        return DEFAULT_SM120_FWD_SLIDING_CFG
+    return fwd_cfg
+
+
+def _resolve_sm120_dkdv_cfg(
+    bwd_dkdv_cfg: tuple[int, int, int, int],
+    batch: int,
+    h_kv: int,
+    seq_len: int,
+    head_dim: int,
+) -> tuple[int, int, int, int]:
+    """Select the bit-exact 1.5x-occupancy ``(32, 16, 4, 2)`` dKdV tile when the 32-col grid underfills 188 SMs."""
+    if (
+        bwd_dkdv_cfg == DEFAULT_SM120_BWD_DKDV_CFG
+        and head_dim <= 128
+        and triton.cdiv(seq_len, 32) * batch * h_kv < _SM120_DKDV_SMALL_GRID_SM_THRESHOLD
+    ):
+        return DEFAULT_SM120_BWD_DKDV_SMALL_GRID_CFG
+    return bwd_dkdv_cfg
 
 
 def can_use_inkling2_relative_triton(
@@ -599,10 +632,9 @@ def _inkling2_attn_bwd_dkdv_kernel(
             offs_m = start_m + tl.arange(0, BLOCK_M)
             mask_m = offs_m < S
 
+            # Register recycling: load Q/lse2/first_k first, defer dO/Di until after QK^T/bias/exp2 die (STACK:0).
             q = tl.load(q_base + offs_m[:, None] * stride_qm + offs_d[None, :] * stride_qd, mask=mask_m[:, None], other=0.0)
-            do = tl.load(do_base + offs_m[:, None] * stride_dom + offs_d[None, :] * stride_dod, mask=mask_m[:, None], other=0.0)
             lse2 = tl.load(lse_base + offs_m * stride_lm, mask=mask_m, other=0.0)
-            Di = tl.load(del_base + offs_m * stride_delm, mask=mask_m, other=0.0)
             first_k = tl.load(fk_base + offs_m * stride_fm, mask=mask_m, other=S)
 
             qkT = tl.dot(k, tl.trans(q), out_dtype=tl.float32) * qk_scale
@@ -636,6 +668,9 @@ def _inkling2_attn_bwd_dkdv_kernel(
                     ).to(tl.float32)
                 qkT = qkT + relT * LOG2E
             pT = tl.where(valid_kq, tl.math.exp2(qkT - lse2[None, :]), 0.0)
+
+            do = tl.load(do_base + offs_m[:, None] * stride_dom + offs_d[None, :] * stride_dod, mask=mask_m[:, None], other=0.0)
+            Di = tl.load(del_base + offs_m * stride_delm, mask=mask_m, other=0.0)
 
             dv = tl.dot(pT.to(do.dtype), do, dv, out_dtype=tl.float32)
             dpT = tl.dot(v, tl.trans(do), out_dtype=tl.float32)
@@ -695,7 +730,8 @@ class _Inkling2RelativeTritonFn(torch.autograd.Function):
         has_valid = valid is not None
         valid_buf = valid if has_valid else first_k
 
-        bm, bn, nw, ns = fwd_cfg
+        bm, bn, nw, ns = _resolve_sm120_fwd_cfg(fwd_cfg, D, window_fits_extent)
+        fwd_extra = {"maxnreg": 168} if (bm, bn, nw, ns) == DEFAULT_SM120_FWD_SLIDING_CFG else {}
         grid = (triton.cdiv(S, bm), B * H)
         _inkling2_attn_fwd_kernel[grid](
             query, key, value, position_bias, sinks_3d, out, lse,
@@ -721,6 +757,7 @@ class _Inkling2RelativeTritonFn(torch.autograd.Function):
             BLOCK_N=bn,
             num_warps=nw,
             num_stages=ns,
+            **fwd_extra,
         )
 
         ctx.save_for_backward(query, key, value, position_bias, sinks_3d, out, lse, first_k, last_q, valid)
@@ -817,7 +854,8 @@ class _Inkling2RelativeTritonFn(torch.autograd.Function):
         if needs_dk or needs_dv:
             grad_k = torch.empty((B, H_KV, S, D), device=query.device, dtype=key.dtype)
             grad_v = torch.empty((B, H_KV, S, D), device=query.device, dtype=value.dtype)
-            bm, bn, nw, ns = ctx.bwd_dkdv_cfg
+            bm, bn, nw, ns = _resolve_sm120_dkdv_cfg(ctx.bwd_dkdv_cfg, B, H_KV, S, D)
+            dkdv_extra = {"maxnreg": 168} if (bm, bn, nw, ns) == DEFAULT_SM120_BWD_DKDV_SMALL_GRID_CFG else {}
             _inkling2_attn_bwd_dkdv_kernel[(triton.cdiv(S, bn), B * H_KV)](
                 query, key, value, position_bias, grad_out, lse, delta, grad_k, grad_v,
                 first_k, last_q, valid_buf,
@@ -845,6 +883,7 @@ class _Inkling2RelativeTritonFn(torch.autograd.Function):
                 BLOCK_N=bn,
                 num_warps=nw,
                 num_stages=ns,
+                **dkdv_extra,
             )
             if not needs_dk:
                 grad_k = None
@@ -1277,7 +1316,8 @@ class _Inkling2RelativeTritonFactoredFn(torch.autograd.Function):
             rel_c = rel_states if rel_states.is_contiguous() else rel_states.contiguous()
             bias_bsh = (rel_c.reshape(-1, D_REL) @ proj_c).view(B, S, H, E)
             bias = bias_bsh.transpose(1, 2)
-            bm, bn, nw, ns = DEFAULT_SM120_FWD_CFG
+            bm, bn, nw, ns = _resolve_sm120_fwd_cfg(DEFAULT_SM120_FWD_CFG, D, window_fits_extent)
+            fwd_extra = {"maxnreg": 168} if (bm, bn, nw, ns) == DEFAULT_SM120_FWD_SLIDING_CFG else {}
             _inkling2_attn_fwd_kernel[(triton.cdiv(S, bm), B * H)](
                 query, key, value, bias, sinks_3d, out, lse,
                 first_k, valid_buf,
@@ -1302,6 +1342,7 @@ class _Inkling2RelativeTritonFactoredFn(torch.autograd.Function):
                 BLOCK_N=bn,
                 num_warps=nw,
                 num_stages=ns,
+                **fwd_extra,
             )
             del bias_bsh, bias
         else:
@@ -1452,7 +1493,8 @@ class _Inkling2RelativeTritonFactoredFn(torch.autograd.Function):
             if needs_dk or needs_dv:
                 grad_k = torch.empty((B, H_KV, S, D), device=query.device, dtype=key.dtype)
                 grad_v = torch.empty((B, H_KV, S, D), device=query.device, dtype=value.dtype)
-                bm, bn, nw, ns = DEFAULT_SM120_BWD_DKDV_CFG
+                bm, bn, nw, ns = _resolve_sm120_dkdv_cfg(DEFAULT_SM120_BWD_DKDV_CFG, B, H_KV, S, D)
+                dkdv_extra = {"maxnreg": 168} if (bm, bn, nw, ns) == DEFAULT_SM120_BWD_DKDV_SMALL_GRID_CFG else {}
                 _inkling2_attn_bwd_dkdv_kernel[(triton.cdiv(S, bn), B * H_KV)](
                     query, key, value, bias, grad_out, lse, delta, grad_k, grad_v,
                     first_k, last_q, valid_buf,
@@ -1480,6 +1522,7 @@ class _Inkling2RelativeTritonFactoredFn(torch.autograd.Function):
                     BLOCK_N=bn,
                     num_warps=nw,
                     num_stages=ns,
+                    **dkdv_extra,
                 )
                 if not needs_dk:
                     grad_k = None

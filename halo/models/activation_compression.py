@@ -35,6 +35,9 @@ _LAYOUT_CHANNEL_LAST_3D = 2
 _SUPPORTED_MODES = frozenset({"off", "fp8", "nvfp4", "auto"})
 
 _local = threading.local()
+# Thread-safe Step-2 COAT savings probe state (autograd backward recompute runs on worker threads, not main thread!).
+_coat_probe_lock = threading.Lock()
+_coat_probe_state: dict[str, int] = {"active": 0, "bf16": 0, "fp32": 0}
 # Storage pointers of lazily allocated frozen weight caches (e.g. packed attention/gate weights) registered at creation
 # so they are never compressed even on Step 1 before Step 2 refreshes per-model static pointers.
 _global_static_ptrs: set[int] = set()
@@ -99,6 +102,52 @@ def current_activation_compression_config() -> ActivationCompressionConfig | Non
     return stack[-1] if stack else None
 
 
+def start_coat_savings_probe() -> None:
+    """Begin accumulating unique per-dtype COAT saved bytes across all threads (active only during Step 2 probe)."""
+    with _coat_probe_lock:
+        _coat_probe_state["active"] = 1
+        _coat_probe_state["bf16"] = 0
+        _coat_probe_state["fp32"] = 0
+
+
+def snapshot_and_reset_coat_savings() -> tuple[int, int]:
+    """Return ``(bf16_saved_bytes, fp32_saved_bytes)`` accumulated since last snapshot and reset to zero."""
+    with _coat_probe_lock:
+        if not _coat_probe_state["active"]:
+            return (0, 0)
+        out = (_coat_probe_state["bf16"], _coat_probe_state["fp32"])
+        _coat_probe_state["bf16"] = 0
+        _coat_probe_state["fp32"] = 0
+        return out
+
+
+def stop_coat_savings_probe() -> tuple[int, int]:
+    """Stop accumulating COAT saved bytes and return the final ``(bf16_saved_bytes, fp32_saved_bytes)``."""
+    with _coat_probe_lock:
+        if not _coat_probe_state["active"]:
+            return (0, 0)
+        out = (_coat_probe_state["bf16"], _coat_probe_state["fp32"])
+        _coat_probe_state["active"] = 0
+        _coat_probe_state["bf16"] = 0
+        _coat_probe_state["fp32"] = 0
+        return out
+
+
+def set_runtime_compression_override(model: nn.Module | None, override: str | None) -> None:
+    """Set a runtime COAT policy override on ``model`` (``None``, ``'off'``, or ``'fp32_only'``) from the dynamic
+    memory controller once Step-2 VRAM headroom proves full compression is unnecessary."""
+    if model is None:
+        return
+    if override not in (None, "off", "fp32_only"):
+        raise ValueError(f"Unsupported runtime compression override: {override!r}")
+    for mod in model.modules():
+        if override is None:
+            if hasattr(mod, "_halo_act_compress_override"):
+                delattr(mod, "_halo_act_compress_override")
+        else:
+            mod._halo_act_compress_override = override
+
+
 def build_compression_config(
     model: nn.Module | None,
     num_tokens: int,
@@ -107,12 +156,16 @@ def build_compression_config(
     allow_cpu: bool = False,
 ) -> ActivationCompressionConfig | None:
     """Resolve an :class:`ActivationCompressionConfig` for ``(model, num_tokens)``, or ``None`` if disabled."""
+    override = getattr(model, "_halo_act_compress_override", None) if model is not None else None
+    if mode is None and override == "off":
+        return None
     resolved = mode if mode is not None else resolve_compression_mode(num_tokens)
     if resolved is None or resolved == "off":
         return None
     if resolved not in ("fp8", "nvfp4"):
         raise ValueError(f"Unsupported activation compression mode: {resolved!r}")
     skip_ptrs = get_static_storage_ptrs(model) if model is not None else frozenset()
+    compress_bf16 = False if (mode is None and override == "fp32_only") else env_flag("HALO_ACT_COMPRESS_BF16", True)
     return ActivationCompressionConfig(
         mode=resolved,
         fp8_group_size=_fp8_group_size(),
@@ -121,7 +174,7 @@ def build_compression_config(
         compress_fp32=env_flag("HALO_ACT_COMPRESS_FP32", True),
         skip_ptrs=skip_ptrs,
         allow_cpu=allow_cpu,
-        compress_bf16=env_flag("HALO_ACT_COMPRESS_BF16", True),
+        compress_bf16=compress_bf16,
     )
 
 
@@ -704,6 +757,14 @@ def activation_compression_context_from_config(
             payload.last_pack_seq = seq
             return payload
         q, scales = pack_flat_tensor(base_tensor.reshape(-1), cfg.mode, cfg.fp8_group_size)
+        if _coat_probe_state["active"]:
+            saved = max(base_tensor.numel() * base_tensor.element_size() - (q.nbytes + scales.nbytes), 0)
+            with _coat_probe_lock:
+                if _coat_probe_state["active"]:
+                    if base_tensor.dtype == torch.float32:
+                        _coat_probe_state["fp32"] += saved
+                    else:
+                        _coat_probe_state["bf16"] += saved
         payload = _PackedPayload(
             q, scales, base_tensor.numel(), base_tensor.dtype, cfg.mode, cfg.fp8_group_size, pack_seq=seq
         )

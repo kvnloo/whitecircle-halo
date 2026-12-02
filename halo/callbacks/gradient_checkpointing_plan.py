@@ -20,11 +20,16 @@ from transformers import TrainerCallback
 from halo.checkpoint.atomic import staged_file
 from halo.checkpoint.format import RUN_PLAN_FILE
 from halo.distributed.parallelism_config import ParallelismConfig
+from halo.env import env_flag
 from halo.hardware import detect_gpu_model
 from halo.models.activation_compression import (
     estimate_compressed_bytes,
     invalidate_static_storage_ptrs,
     resolve_compression_mode,
+    set_runtime_compression_override,
+    snapshot_and_reset_coat_savings,
+    start_coat_savings_probe,
+    stop_coat_savings_probe,
 )
 from halo.models.gradient_checkpointing import apply_op_sac_to_layers, in_backward_pass
 from halo.models.gradient_checkpointing_plan import (
@@ -35,6 +40,7 @@ from halo.models.gradient_checkpointing_plan import (
     StepMemory,
     apply_checkpointing_mask,
     apply_checkpointing_policy,
+    apply_pass_checkpointing_mask,
     candidate_policies,
     dynamic_budget_bytes,
     fingerprint_mismatches,
@@ -42,8 +48,11 @@ from halo.models.gradient_checkpointing_plan import (
     plan_layers,
     recompute_floor_index,
     reject_unplannable_run,
+    reset_pass_checkpoint_counters,
     resolve_layer_mask,
+    resolve_pass_mask,
     resolve_policy,
+    resolve_runtime_compression_override,
 )
 from halo.models.introspection.loops import is_looped, layer_passes
 from halo.runtime.consensus import (
@@ -112,18 +121,39 @@ class StepMemoryProbe:
         layers = plan_layers(model)
         self._per_layer_recompute: list[int] = [0] * len(layers)
         self._micro_layer_recompute: list[int] = [0] * len(layers)
+        self._fwd_call_count: list[int] = [0] * len(layers)
+        self._micro_call_recompute: list[list[int]] = [[] for _ in layers]
+        self._per_call_recompute: list[list[int]] = [[] for _ in layers]
+        self._coat_bf16_saved = 0
+        self._coat_fp32_saved = 0
         self._checkpoint_funcs = {layer: layer._gradient_checkpointing_func for layer in layers}
         for layer_idx, (layer, checkpoint) in enumerate(self._checkpoint_funcs.items()):
             layer._gradient_checkpointing_func = self._measuring(layer_idx, checkpoint)
         self._early_stop = torch.utils.checkpoint.set_checkpoint_early_stop(False)
         self._early_stop.__enter__()
+        start_coat_savings_probe()
         reader.reset_peak()
 
-    def _flush_micro_recompute(self) -> None:
+    def _flush_micro_recompute(self, *, stop_coat: bool = False) -> None:
         for i, val in enumerate(self._micro_layer_recompute):
             if val > self._per_layer_recompute[i]:
                 self._per_layer_recompute[i] = val
             self._micro_layer_recompute[i] = 0
+            self._fwd_call_count[i] = 0
+            micro_calls = self._micro_call_recompute[i]
+            if micro_calls:
+                dest = self._per_call_recompute[i]
+                if len(dest) < len(micro_calls):
+                    dest.extend([0] * (len(micro_calls) - len(dest)))
+                for p_idx, p_val in enumerate(micro_calls):
+                    if p_val > dest[p_idx]:
+                        dest[p_idx] = p_val
+                micro_calls.clear()
+        bf16_saved, fp32_saved = stop_coat_savings_probe() if stop_coat else snapshot_and_reset_coat_savings()
+        if bf16_saved > self._coat_bf16_saved:
+            self._coat_bf16_saved = bf16_saved
+        if fp32_saved > self._coat_fp32_saved:
+            self._coat_fp32_saved = fp32_saved
 
     def mark_backward_end(self) -> None:
         """Take the peak of the step's forwards and backwards, before the optimizer step allocates its own."""
@@ -135,10 +165,15 @@ class StepMemoryProbe:
         for layer, checkpoint in self._checkpoint_funcs.items():
             layer._gradient_checkpointing_func = checkpoint
         self._early_stop.__exit__(None, None, None)
-        self._flush_micro_recompute()
+        self._flush_micro_recompute(stop_coat=True)
         if not self._recompute:
             return None
         peak = self._reader.peak()
+        per_call = (
+            tuple(tuple(row) for row in self._per_call_recompute)
+            if all(len(row) > 0 for row in self._per_call_recompute)
+            else ()
+        )
         return StepMemory(
             peak=peak,
             head_phase_peak=self._head_phase_peak,
@@ -148,6 +183,9 @@ class StepMemoryProbe:
             reserved_peak=self._reader.reserved_peak(),
             non_torch_bytes=self._reader.non_torch(),
             per_layer_recompute_bytes=tuple(self._per_layer_recompute),
+            per_call_recompute_bytes=per_call,
+            coat_bf16_saved_bytes=self._coat_bf16_saved,
+            coat_fp32_saved_bytes=self._coat_fp32_saved,
         )
 
     def _measuring(self, layer_idx: int, checkpoint: Callable) -> Callable:
@@ -155,11 +193,16 @@ class StepMemoryProbe:
 
         @functools.wraps(checkpoint)
         def measuring(function: Callable, *args, **kwargs):
-            return checkpoint(functools.partial(self._measure, layer_idx, function), *args, **kwargs)
+            if self._in_backward_recompute:
+                self._flush_micro_recompute()
+                self._in_backward_recompute = False
+            pass_idx = self._fwd_call_count[layer_idx]
+            self._fwd_call_count[layer_idx] = pass_idx + 1
+            return checkpoint(functools.partial(self._measure, layer_idx, pass_idx, function), *args, **kwargs)
 
         return measuring
 
-    def _measure(self, layer_idx: int, function: Callable, *args, **kwargs):
+    def _measure(self, layer_idx: int, pass_idx: int, function: Callable, *args, **kwargs):
         if not in_backward_pass():
             if self._in_backward_recompute:
                 self._flush_micro_recompute()
@@ -175,6 +218,10 @@ class StepMemoryProbe:
         delta = max(self._reader.allocated() - start, 0)
         self._recompute.append(delta)
         self._micro_layer_recompute[layer_idx] += delta
+        micro_calls = self._micro_call_recompute[layer_idx]
+        if len(micro_calls) <= pass_idx:
+            micro_calls.extend([0] * (pass_idx + 1 - len(micro_calls)))
+        micro_calls[pass_idx] += delta
         return output
 
 
@@ -413,6 +460,9 @@ class DynamicCheckpointingControllerCallback(TrainerCallback):
         self._reading: StepMemory | None = None
         self._budget_bytes: int = 0
         self._mask: tuple[bool, ...] | None = None
+        self._pass_mask: tuple[tuple[bool, ...], ...] | None = None
+        self._has_mixed_pass_ckpt: bool = False
+        self._pass_aware: bool = any(p > 1 for p in self.layer_passes) and env_flag("HALO_PASS_AWARE_CKPT", True)
         self._measured_tokens: int = 0
         self._tightened_for_tokens: int = 0
 
@@ -423,7 +473,7 @@ class DynamicCheckpointingControllerCallback(TrainerCallback):
             if num_tokens > self._measured_tokens:
                 self._measured_tokens = num_tokens
             return
-        if self._reading is None or self._mask is None or self._measured_tokens <= 0:
+        if self._reading is None or (self._mask is None and self._pass_mask is None) or self._measured_tokens <= 0:
             return
         if num_tokens <= max(self._measured_tokens, self._tightened_for_tokens):
             return
@@ -432,17 +482,40 @@ class DynamicCheckpointingControllerCallback(TrainerCallback):
             self._reading,
             layer_recompute_bytes=int(self._reading.layer_recompute_bytes * scale),
             per_layer_recompute_bytes=tuple(int(b * scale) for b in self._reading.per_layer_recompute_bytes),
+            per_call_recompute_bytes=tuple(
+                tuple(int(b * scale) for b in row) for row in self._reading.per_call_recompute_bytes
+            ),
         )
-        new_mask, _ = resolve_layer_mask(scaled, self.num_layers, self._budget_bytes, passes_per_layer=self.layer_passes)
-        # Monotonic tightening only: never relax further on an unexpectedly large micro-batch.
-        tightened = tuple(old or new for old, new in zip(self._mask, new_mask, strict=True))
-        if tightened != self._mask:
-            self._mask = tightened
-            apply_checkpointing_mask(model, tightened)
+        # Always revert any COAT relaxation when a micro-batch grows beyond the Step-2 measured token count.
+        set_runtime_compression_override(model, None)
+        if self._pass_mask is not None:
+            new_pm, _ = resolve_pass_mask(
+                scaled, self.num_layers, self._budget_bytes, passes_per_layer=self.layer_passes
+            )
+            tightened_pm = tuple(
+                tuple(old or new for old, new in zip(old_row, new_row, strict=True))
+                for old_row, new_row in zip(self._pass_mask, new_pm, strict=True)
+            )
+            if tightened_pm != self._pass_mask:
+                self._pass_mask = tightened_pm
+                self._mask = tuple(any(row) for row in tightened_pm)
+                self._has_mixed_pass_ckpt = any(any(row) and not all(row) for row in tightened_pm)
+                apply_pass_checkpointing_mask(model, tightened_pm)
+        elif self._mask is not None:
+            new_mask, _ = resolve_layer_mask(
+                scaled, self.num_layers, self._budget_bytes, passes_per_layer=self.layer_passes
+            )
+            # Monotonic tightening only: never relax further on an unexpectedly large micro-batch.
+            tightened = tuple(old or new for old, new in zip(self._mask, new_mask, strict=True))
+            if tightened != self._mask:
+                self._mask = tightened
+                apply_checkpointing_mask(model, tightened)
         self._tightened_for_tokens = num_tokens
 
     def on_step_begin(self, args, state, control, model=None, **kwargs):
         self._steps_begun += 1
+        if self._has_mixed_pass_ckpt and model is not None:
+            reset_pass_checkpoint_counters(model)
         if self._reading is None and self._steps_begun == MEASURE_STEP and model is not None:
             # Refresh cached parameter/buffer/lazy-weight storage pointers after Step 1 populated lazy caches.
             invalidate_static_storage_ptrs(model)
@@ -465,13 +538,39 @@ class DynamicCheckpointingControllerCallback(TrainerCallback):
                 return
             self._reading = reading
             self._budget_bytes = dynamic_budget_bytes(reading, self.total_device_bytes, self.ep_group_size)
-            mask, predicted = resolve_layer_mask(
-                reading, self.num_layers, self._budget_bytes, passes_per_layer=self.layer_passes
-            )
-            self._mask = mask
-            apply_checkpointing_mask(model, mask)
+            if self._pass_aware:
+                pass_mask, predicted = resolve_pass_mask(
+                    reading, self.num_layers, self._budget_bytes, passes_per_layer=self.layer_passes
+                )
+                self._pass_mask = pass_mask
+                self._mask = tuple(any(row) for row in pass_mask)
+                self._has_mixed_pass_ckpt = any(any(row) and not all(row) for row in pass_mask)
+                ckpt_calls = apply_pass_checkpointing_mask(model, pass_mask)
+                any_ckpt = ckpt_calls > 0
+                all_ckpt = all(all(row) for row in pass_mask)
+            else:
+                mask, predicted = resolve_layer_mask(
+                    reading, self.num_layers, self._budget_bytes, passes_per_layer=self.layer_passes
+                )
+                self._mask = mask
+                apply_checkpointing_mask(model, mask)
+                ckpt_calls = sum(p for flag, p in zip(mask, self.layer_passes, strict=True) if flag)
+                any_ckpt = any(mask)
+                all_ckpt = all(mask)
+
             sac_layers = 0
-            if all(mask):
+            compress_mode = resolve_compression_mode(self._measured_tokens) if self._measured_tokens > 0 else None
+            runtime_comp_override = resolve_runtime_compression_override(
+                reading,
+                self._budget_bytes,
+                predicted,
+                any_ckpt=any_ckpt,
+                compress_mode=compress_mode,
+                passes_per_layer=self.layer_passes,
+            )
+            if runtime_comp_override is not None:
+                set_runtime_compression_override(model, runtime_comp_override)
+            elif all_ckpt:
                 # Tight regime: only enable TorchTitan op-level SAC on non-reentrant layers when ample headroom exists.
                 total_act = sum(reading.per_layer_recompute_bytes) or (
                     reading.layer_recompute_bytes * sum(self.layer_passes)
@@ -481,44 +580,88 @@ class DynamicCheckpointingControllerCallback(TrainerCallback):
                     sac_layers = apply_op_sac_to_layers(plan_layers(model))
             if is_global_main_process():
                 gib = 2**30
-                ckpt_layers = sum(mask)
-                ckpt_calls = sum(p for flag, p in zip(mask, self.layer_passes, strict=True) if flag)
+                ckpt_layers = sum(self._mask) if self._mask is not None else 0
                 total_calls = sum(self.layer_passes)
                 sac_note = f", op-level SAC on {sac_layers} layers" if sac_layers else ""
-                compress_mode = resolve_compression_mode(self._measured_tokens) if self._measured_tokens > 0 else None
-                comp_note = f", act_compress={compress_mode}" if compress_mode else ""
+                eff_comp = runtime_comp_override if runtime_comp_override is not None else compress_mode
+                comp_note = f", act_compress={eff_comp}" if eff_comp else ""
+                pass_note = ""
+                if self._pass_mask is not None and any_ckpt and not all_ckpt:
+                    max_p = max(self.layer_passes)
+                    per_p = [
+                        f"P{p}={sum(1 for row in self._pass_mask if len(row) > 1 and p < len(row) and row[p])}/"
+                        f"{sum(1 for row in self._pass_mask if len(row) > 1 and p < len(row))}"
+                        for p in range(max_p)
+                    ]
+                    pass_note = f", pass-aware {' '.join(per_p)}"
                 logger.info(
                     f"Dynamic checkpointing at step {state.global_step}: checkpointing {ckpt_calls}/{total_calls} "
-                    f"effective layer calls ({ckpt_layers}/{self.num_layers} physical layers{sac_note}{comp_note}), "
+                    f"effective layer calls ({ckpt_layers}/{self.num_layers} physical layers"
+                    f"{pass_note}{sac_note}{comp_note}), "
                     f"predicted peak {predicted / gib:.2f} GiB vs {self._budget_bytes / gib:.2f} GiB budget "
                     f"(measured full-ckpt peak {reading.peak / gib:.2f} GiB, reserved {reading.reserved_peak / gib:.2f} GiB)."
                 )
             return
 
-        # Runtime safety guard on steps 3+: if reserved memory approaches device capacity, re-checkpoint more layers.
-        if self._mask is not None and not all(self._mask) and model is not None:
+        # Runtime safety guard on steps 3+: if reserved memory approaches device capacity, re-enable full COAT
+        # compression (if relaxed) and re-checkpoint more calls/layers (highest-cost Pass 1/2 calls first).
+        if model is None or (self._mask is None and self._pass_mask is None):
+            return
+        all_currently_ckpt = (
+            all(all(row) for row in self._pass_mask) if self._pass_mask is not None else all(self._mask or ())
+        )
+        if not all_currently_ckpt:
             reserved_peak = self.reader.reserved_peak()
             ceiling = int(self.total_device_bytes * _RUNTIME_TIGHTEN_RESERVED_FRACTION)
             if reserved_peak > ceiling:
-                unckpt = [i for i, flag in enumerate(self._mask) if not flag]
-                costs = (
-                    self._reading.per_layer_recompute_bytes
-                    if self._reading and len(self._reading.per_layer_recompute_bytes) == self.num_layers
-                    else tuple(self.layer_passes)
-                )
-                unckpt.sort(key=lambda i: (-costs[i], i))
-                updated = list(self._mask)
-                for idx in unckpt[: max(2, len(unckpt) // 4)]:
-                    updated[idx] = True
-                self._mask = tuple(updated)
-                apply_checkpointing_mask(model, self._mask)
-                if is_global_main_process():
-                    gib = 2**30
-                    logger.warning(
-                        f"Dynamic checkpointing tightened at step {state.global_step} "
-                        f"(reserved {reserved_peak / gib:.2f} GiB > {ceiling / gib:.2f} GiB): "
-                        f"now checkpointing {sum(self._mask)}/{self.num_layers} layers."
+                set_runtime_compression_override(model, None)
+                if self._pass_mask is not None:
+                    unckpt_calls: list[tuple[int, int, int]] = []
+                    per_call = self._reading.per_call_recompute_bytes if self._reading is not None else ()
+                    for i, row in enumerate(self._pass_mask):
+                        for p, flag in enumerate(row):
+                            if not flag:
+                                cost = (
+                                    per_call[i][p]
+                                    if len(per_call) == self.num_layers and p < len(per_call[i])
+                                    else (p + 1)
+                                )
+                                unckpt_calls.append((-cost, -p, i))
+                    unckpt_calls.sort()
+                    updated_pm = [list(row) for row in self._pass_mask]
+                    for _, neg_p, idx in unckpt_calls[: max(3, len(unckpt_calls) // 4)]:
+                        updated_pm[idx][-neg_p] = True
+                    self._pass_mask = tuple(tuple(row) for row in updated_pm)
+                    self._mask = tuple(any(row) for row in self._pass_mask)
+                    self._has_mixed_pass_ckpt = any(any(row) and not all(row) for row in self._pass_mask)
+                    ckpt_calls = apply_pass_checkpointing_mask(model, self._pass_mask)
+                    if is_global_main_process():
+                        gib = 2**30
+                        logger.warning(
+                            f"Dynamic checkpointing tightened at step {state.global_step} "
+                            f"(reserved {reserved_peak / gib:.2f} GiB > {ceiling / gib:.2f} GiB): "
+                            f"now checkpointing {ckpt_calls}/{sum(self.layer_passes)} effective calls."
+                        )
+                elif self._mask is not None:
+                    unckpt = [i for i, flag in enumerate(self._mask) if not flag]
+                    costs = (
+                        self._reading.per_layer_recompute_bytes
+                        if self._reading and len(self._reading.per_layer_recompute_bytes) == self.num_layers
+                        else tuple(self.layer_passes)
                     )
+                    unckpt.sort(key=lambda i: (-costs[i], i))
+                    updated = list(self._mask)
+                    for idx in unckpt[: max(2, len(unckpt) // 4)]:
+                        updated[idx] = True
+                    self._mask = tuple(updated)
+                    apply_checkpointing_mask(model, self._mask)
+                    if is_global_main_process():
+                        gib = 2**30
+                        logger.warning(
+                            f"Dynamic checkpointing tightened at step {state.global_step} "
+                            f"(reserved {reserved_peak / gib:.2f} GiB > {ceiling / gib:.2f} GiB): "
+                            f"now checkpointing {sum(self._mask)}/{self.num_layers} layers."
+                        )
 
 
 def build_gradient_checkpointing_plan_callback(
