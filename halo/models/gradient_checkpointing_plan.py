@@ -108,7 +108,7 @@ def refusal_reasons(ctx: PlanContext) -> list[str]:
         )
     if ctx.multimodal_rows:
         reasons.append("multimodal rows: vision activations do not scale with the measured text shape")
-    if ctx.looped_layers and not ctx.layer_passes:
+    if ctx.looped_layers:
         reasons.append(
             "the model loops some of its layers (Inkling-2-Mini): an unchecked looped layer keeps one activation set "
             "per pass, where the plan prices one per layer"
@@ -246,9 +246,9 @@ def resolve_layer_mask(
         if len(step.per_layer_recompute_bytes) == num_layers
         else tuple(step.layer_recompute_bytes * passes[i] for i in range(num_layers))
     )
-    # Prioritize layers with more passes (looped layers save 3x recompute per physical layer), then smaller activation
-    # footprint so we eliminate the maximum number of effective recompute calls within budget.
-    order = sorted(range(num_layers), key=lambda i: (-passes[i], costs[i], i))
+    # Prioritize layers with the lowest activation bytes per effective recompute call eliminated (breaking ties by
+    # higher loop pass count), maximizing total recompute calls eliminated within budget.
+    order = sorted(range(num_layers), key=lambda i: (costs[i] / max(passes[i], 1), -passes[i], i))
     mask = [True] * num_layers
     current_pred = predict_peak_for_mask(step, mask, passes_per_layer=passes_per_layer)
     for idx in order:

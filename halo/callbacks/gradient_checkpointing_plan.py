@@ -21,6 +21,11 @@ from halo.checkpoint.atomic import staged_file
 from halo.checkpoint.format import RUN_PLAN_FILE
 from halo.distributed.parallelism_config import ParallelismConfig
 from halo.hardware import detect_gpu_model
+from halo.models.activation_compression import (
+    estimate_compressed_bytes,
+    invalidate_static_storage_ptrs,
+    resolve_compression_mode,
+)
 from halo.models.gradient_checkpointing import apply_op_sac_to_layers, in_backward_pass
 from halo.models.gradient_checkpointing_plan import (
     PLAN_OFF_REMEDY,
@@ -160,7 +165,7 @@ class StepMemoryProbe:
                 self._flush_micro_recompute()
                 self._in_backward_recompute = False
             if args and isinstance(args[0], torch.Tensor):
-                self._layer_input = args[0].untyped_storage().nbytes()
+                self._layer_input = estimate_compressed_bytes(args[0])
             return function(*args, **kwargs)
         if not self._in_backward_recompute:
             self._head_phase_peak = max(self._head_phase_peak, self._reader.peak())
@@ -439,6 +444,8 @@ class DynamicCheckpointingControllerCallback(TrainerCallback):
     def on_step_begin(self, args, state, control, model=None, **kwargs):
         self._steps_begun += 1
         if self._reading is None and self._steps_begun == MEASURE_STEP and model is not None:
+            # Refresh cached parameter/buffer/lazy-weight storage pointers after Step 1 populated lazy caches.
+            invalidate_static_storage_ptrs(model)
             layers = plan_layers(model)
             if layers and all(layer.gradient_checkpointing for layer in layers):
                 self._probe = StepMemoryProbe(model, self.reader)
@@ -474,9 +481,11 @@ class DynamicCheckpointingControllerCallback(TrainerCallback):
                 ckpt_calls = sum(p for flag, p in zip(mask, self.layer_passes, strict=True) if flag)
                 total_calls = sum(self.layer_passes)
                 sac_note = f", op-level SAC on {sac_layers} layers" if sac_layers else ""
+                compress_mode = resolve_compression_mode(self._measured_tokens) if self._measured_tokens > 0 else None
+                comp_note = f", act_compress={compress_mode}" if compress_mode else ""
                 logger.info(
                     f"Dynamic checkpointing at step {state.global_step}: checkpointing {ckpt_calls}/{total_calls} "
-                    f"effective layer calls ({ckpt_layers}/{self.num_layers} physical layers{sac_note}), "
+                    f"effective layer calls ({ckpt_layers}/{self.num_layers} physical layers{sac_note}{comp_note}), "
                     f"predicted peak {predicted / gib:.2f} GiB vs {self._budget_bytes / gib:.2f} GiB budget "
                     f"(measured full-ckpt peak {reading.peak / gib:.2f} GiB, reserved {reading.reserved_peak / gib:.2f} GiB)."
                 )
