@@ -523,6 +523,18 @@ def test_eligibility_gates_reject_dropout_ep_loop_and_dynamic_moe(monkeypatch):
     v_cfg = resolve_cuda_graph_eligibility(cfg_drop, _make_args(), _make_parallelism(), require_cuda=False)
     assert not v_cfg.eligible and "attention_dropout" in v_cfg.reason
 
+    # A dropout module inside a checkpointed layer is rejected even with a dropout-free config.
+    inner_drop = _TinyDenseLoRALM()
+    inner_drop.layers[0].dropout.p = 0.05
+    inner_drop.set_gradient_checkpointing(True)
+    v_inner = resolve_cuda_graph_eligibility(inner_drop, _make_args(), _make_parallelism(), require_cuda=False)
+    assert not v_inner.eligible and "dropout" in v_inner.reason
+
+    # The same module placement is capture-safe once checkpointing is off.
+    inner_drop.set_gradient_checkpointing(False)
+    v_inner_off = resolve_cuda_graph_eligibility(inner_drop, _make_args(), _make_parallelism(), require_cuda=False)
+    assert v_inner_off.eligible, v_inner_off.reason
+
     ep_loop = _StubEPLayer(ep_size=1, grouped_mm=False)
     v_loop = resolve_cuda_graph_eligibility(ep_loop, _make_args(), _make_parallelism(), require_cuda=False)
     assert not v_loop.eligible and "grouped_mm=False" in v_loop.reason
@@ -1090,6 +1102,74 @@ def test_gpu_looped_moe_inkling_like_parity_and_speedup(use_gc: bool):
         use_gc=use_gc,
         use_reentrant=True,
     )
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required")
+def test_gpu_dropout_rng_advances_across_replays():
+    """``F.dropout`` captured in a CUDA graph replays correctly: PyTorch tracks the CUDA Philox RNG inside capture,
+    advancing the offset per replay, so each replay draws a fresh mask rather than freezing the capture-time one."""
+    device = torch.device("cuda:0")
+    torch.manual_seed(0)
+    dropout = nn.Dropout(0.5).to(device)
+    dropout.train()
+    static_x = torch.randn(64, 64, device=device)
+
+    side = torch.cuda.Stream(device=device)
+    side.wait_stream(torch.cuda.current_stream(device))
+    with torch.cuda.stream(side):
+        for _ in range(3):
+            dropout(static_x)
+    torch.cuda.current_stream(device).wait_stream(side)
+
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph):
+        static_out = dropout(static_x)
+
+    outs = []
+    for _ in range(4):
+        graph.replay()
+        outs.append(static_out.clone())
+
+    # The masks differ across replays: the RNG offset advances rather than freezing at capture time.
+    assert any(not torch.equal(outs[0], later) for later in outs[1:])
+    # Every replayed entry is still a valid dropout scaling of the input: zeroed or scaled by 1 / (1 - p).
+    for out in outs:
+        nonzero = out != 0
+        assert nonzero.any()
+        assert torch.allclose(out[nonzero], static_x[nonzero] / (1 - 0.5), atol=1e-5, rtol=1e-5)
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required")
+def test_gpu_runner_captures_uncheckpointed_dropout_model():
+    """A model carrying active dropout arms and captures when no dropout sits inside a checkpointed layer."""
+    device = torch.device("cuda:0")
+    torch.manual_seed(42)
+    model = _TinyDenseLoRALM(vocab=64, hidden=64, layers=4, rank=8)
+    for layer in model.layers:
+        layer.dropout.p = 0.05
+    model = model.to(device=device, dtype=torch.bfloat16)
+    model.set_gradient_checkpointing(False)
+
+    trainer = _FakeTrainer(model, ga_steps=1, model_accepts_loss_kwargs=True)
+    trainer.optimizer = torch.optim.AdamW([p for p in model.parameters() if p.requires_grad], lr=1e-3, fused=True)
+    runner = CudaGraphSftRunner(trainer, warmup_steps=2, side_stream_warmup_steps=2)
+
+    ids = torch.randint(0, 64, (1, 128), device=device)
+    labels = ids.clone()
+    num_items = (labels[:, 1:] != -100).sum().to(torch.float32)
+    batch = {"input_ids": ids, "labels": labels, "attention_mask": torch.ones_like(ids)}
+    for _ in range(4):
+        runner.step(
+            model,
+            batch,
+            num_items_in_batch=num_items,
+            eager_step=lambda: trainer.eager_step(model, batch, num_items_in_batch=num_items),
+        )
+        trainer.optimizer.step()
+        model.zero_grad()
+    assert runner.capture_count == 1
+    assert runner.capture_failures == 0
+    assert runner.replay_steps >= 1
 
 
 if __name__ == "__main__":

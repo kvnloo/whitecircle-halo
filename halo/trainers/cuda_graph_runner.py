@@ -603,6 +603,37 @@ def _prepare_grad_buffers_for_replay(grad_params: list[nn.Parameter], grad_buffe
         param.grad = buf
 
 
+def _pinned_stage(
+    staging: dict[tuple[str, int], torch.Tensor], key: tuple[str, int], like: torch.Tensor
+) -> torch.Tensor:
+    """The reusable pinned CPU buffer of ``like``'s shape and dtype, reallocated only when either changes."""
+    buf = staging.get(key)
+    if buf is None or buf.shape != like.shape or buf.dtype != like.dtype:
+        buf = torch.empty_like(like, device="cpu").pin_memory()
+        staging[key] = buf
+    return buf
+
+
+def _staged_copy_(
+    dst: torch.Tensor,
+    src: torch.Tensor,
+    *,
+    staging: dict[tuple[str, int], torch.Tensor] | None,
+    stage_key: tuple[str, int],
+) -> None:
+    """``dst.copy_(src)`` on CUDA, routed through a pinned staging buffer when ``src`` is pageable CPU memory.
+
+    Replay-time input copies run outside the capture context, where a pageable copy is legal but synchronous and
+    slow; routing it through a reusable pinned stage keeps every host-to-device copy on the replay path truly
+    asynchronous — and legal should a copy ever land inside a capture context.
+    """
+    if src.device.type == "cpu" and dst.device.type == "cuda" and staging is not None and not src.is_pinned():
+        stage = _pinned_stage(staging, stage_key, src)
+        stage.copy_(src)
+        src = stage
+    dst.copy_(src, non_blocking=True)
+
+
 def _copy_static_inputs(
     static_inputs: dict[str, torch.Tensor],
     inputs: Mapping[str, Any],
@@ -624,7 +655,7 @@ def _copy_static_inputs(
                 if num_items_in_batch.dtype == static_num_items.dtype
                 else num_items_in_batch.to(dtype=static_num_items.dtype)
             )
-            static_num_items.copy_(src, non_blocking=True)
+            _staged_copy_(static_num_items, src, staging=pinned_staging, stage_key=("num_items", id(static_num_items)))
         else:
             static_num_items.fill_(num_items_in_batch)
 
