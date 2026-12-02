@@ -34,6 +34,13 @@ _SUPPORTED_HEAD_DIMS = (64, 128, 256)
 _BOUNDS_CACHE_MAX = 8
 # Maps key -> (weakref_to_pos, first_k, last_q)
 _bounds_cache: dict[tuple, tuple[weakref.ref, torch.Tensor, torch.Tensor]] = {}
+# Capture-scoped bounds cache (populated on Layer 0 inside torch.cuda.graph capture and cleared immediately after).
+_capture_bounds_cache: dict[tuple, tuple[weakref.ref, torch.Tensor, torch.Tensor]] = {}
+
+
+def clear_capture_bounds_cache() -> None:
+    """Release any capture-scoped ``(first_k, last_q)`` tensors after CUDA Graph capture completes."""
+    _capture_bounds_cache.clear()
 
 # Zero-spill SM120 (99 KiB SMEM, 188 SMs) tile configs: (BLOCK_M, BLOCK_N, num_warps, num_stages)
 DEFAULT_SM120_FWD_CFG = (64, 32, 8, 2)
@@ -114,21 +121,25 @@ def get_key_query_bounds(
     batch: int,
     length: int,
 ) -> tuple[torch.Tensor, torch.Tensor]:
-    """O(1)-cached bounds across all layers sharing ``position_ids`` (bypassed during graph capture/compile)."""
-    compiling = torch.compiler.is_compiling()
-    capturing = position_ids.is_cuda and torch.cuda.is_current_stream_capturing()
-    if compiling or capturing:
+    """O(1)-cached bounds across all layers sharing ``position_ids``.
+
+    During CUDA Graph capture, caches into the capture-scoped ``_capture_bounds_cache`` so Layer 0 computes
+    ``(first_k, last_q)`` inside the graph once per window type and all remaining layers reuse it.
+    """
+    if torch.compiler.is_compiling():
         return compute_key_query_bounds(position_ids, window, batch, length)
 
+    capturing = position_ids.is_cuda and torch.cuda.is_current_stream_capturing()
+    cache = _capture_bounds_cache if capturing else _bounds_cache
     key = (id(position_ids), position_ids.data_ptr(), position_ids._version, window, batch, length)
-    entry = _bounds_cache.get(key)
+    entry = cache.get(key)
     if entry is not None and entry[0]() is position_ids:
         return entry[1], entry[2]
 
     first_k, last_q = compute_key_query_bounds(position_ids, window, batch, length)
-    if len(_bounds_cache) >= _BOUNDS_CACHE_MAX:
-        _bounds_cache.clear()
-    _bounds_cache[key] = (weakref.ref(position_ids), first_k, last_q)
+    if len(cache) >= _BOUNDS_CACHE_MAX:
+        cache.clear()
+    cache[key] = (weakref.ref(position_ids), first_k, last_q)
     return first_k, last_q
 
 
