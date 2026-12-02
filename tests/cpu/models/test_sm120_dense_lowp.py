@@ -567,6 +567,18 @@ def test_cache_skips_allocation_during_cuda_graph_capture_and_invalidates_on_mut
     assert count_after == 0 and bytes_after == 0
 
 
+def test_triton_quantize_kernels_avoid_scalar_int_to_calls():
+    """Triton ``equal_to_1`` specialization binds scalar ``RK=1`` (e.g. ``K=128``) as a Python ``int``, which
+    has no ``.to()`` method; verify both blocked-SF quantizers widen ``K`` and ``RK`` via ``tl.zeros``."""
+    import inspect  # noqa: PLC0415
+
+    src = inspect.getsource(sm120_dense_lowp)
+    assert "K.to(" not in src
+    assert "RK.to(" not in src
+    assert "tl.zeros((), dtype=tl.int64) + K" in src
+    assert "tl.zeros((), dtype=tl.int64) + RK" in src
+
+
 def test_cache_vram_headroom_guard_respects_min_free_gb(monkeypatch):
     clear_sm120_dense_weight_cache()
     w = torch.randn(256, 256, dtype=torch.bfloat16)

@@ -17,11 +17,13 @@ import torch.nn as nn
 import torch.utils.checkpoint as torch_checkpoint
 import transformers.masking_utils as masking_utils
 from torch.distributed.tensor import DTensor
+from transformers.modeling_layers import GradientCheckpointingLayer
 from trl.trainer.utils import entropy_from_logits
 
 from halo.callbacks.gradient_checkpointing_plan import GradientCheckpointingPlanCallback
 from halo.env import env_flag
 from halo.kernels.logprobs import LABEL_IGNORE_INDEX
+from halo.kernels.zero_sync_ce import zero_sync_ce_scope
 from halo.models.moe.balancing import BALANCING_BIASES_ATTR
 from halo.runtime.ranks import is_global_main_process, is_multi_rank_run
 from halo.trainers.metrics.world_metrics import WorldMetrics
@@ -131,6 +133,35 @@ def _config_dropout(config: Any) -> tuple[str, float] | None:
     return None
 
 
+def _active_checkpoint_modules(model: nn.Module) -> set[int]:
+    """Module IDs that actively checkpoint their own forward pass, excluding delegating container backbones.
+
+    HF ``PreTrainedModel.gradient_checkpointing_enable()`` sets ``gradient_checkpointing=True`` on container backbones
+    (such as ``Qwen3Model``) whose checkpointing is delegated entirely to ``GradientCheckpointingLayer`` children.
+    When ``GradientCheckpointingPlanCallback`` later disables every decoder layer's flag, the container flag stays
+    ``True`` without checkpointing anything, so non-layer ancestors of ``GradientCheckpointingLayer`` are excluded.
+    """
+    delegating_containers: set[int] = set()
+
+    def _mark_gc_ancestors(module: nn.Module) -> bool:
+        has_gc_descendant = False
+        for child in module.children():
+            if _mark_gc_ancestors(child):
+                has_gc_descendant = True
+        if has_gc_descendant and not isinstance(module, GradientCheckpointingLayer):
+            delegating_containers.add(id(module))
+        return has_gc_descendant or isinstance(module, GradientCheckpointingLayer)
+
+    _mark_gc_ancestors(model)
+    return {
+        id(module)
+        for module in model.modules()
+        if module is not model
+        and getattr(module, "gradient_checkpointing", False)
+        and id(module) not in delegating_containers
+    }
+
+
 def _dropout_checkpointing_conflict(model: nn.Module) -> str | None:
     """Why non-zero dropout on ``model`` cannot be captured, else None.
 
@@ -138,14 +169,11 @@ def _dropout_checkpointing_conflict(model: nn.Module) -> str | None:
     correctly with the offset advancing per replay (autograd saves the mask the backward graph reads back). Inside a
     gradient-checkpointed region the dropout mask is instead redrawn on the backward recompute, whose replayed draw
     cannot match the forward replay's draw — silently wrong gradients. So dropout is capture-safe exactly when no
-    dropout-carrying module sits inside a gradient-checkpointed module. Config-level dropout fields apply inside
-    every transformer layer, so they conflict with any checkpointed module.
+    dropout-carrying module sits inside an actively gradient-checkpointed module. Config-level dropout fields apply
+    inside every transformer layer, so they conflict with any active checkpointed module.
     """
-    checkpointed = [
-        name
-        for name, module in model.named_modules()
-        if module is not model and getattr(module, "gradient_checkpointing", False)
-    ]
+    active_ckpt = _active_checkpoint_modules(model)
+    checkpointed = [name for name, module in model.named_modules() if id(module) in active_ckpt]
     if not checkpointed:
         return None
     config_hit = _config_dropout(getattr(model, "config", None))
@@ -158,7 +186,7 @@ def _dropout_checkpointing_conflict(model: nn.Module) -> str | None:
     def walk(module: nn.Module, prefix: str, inside_checkpoint: bool) -> str | None:
         for child_name, child in module.named_children():
             name = f"{prefix}.{child_name}" if prefix else child_name
-            child_inside = inside_checkpoint or bool(getattr(child, "gradient_checkpointing", False))
+            child_inside = inside_checkpoint or (id(child) in active_ckpt)
             if child_inside:
                 rate = _module_dropout(child)
                 if rate > 0:
@@ -299,6 +327,7 @@ def resolve_cuda_graph_eligibility(
     label_smoother: Any = None,
     compute_loss_func: Any = None,
     require_cuda: bool = True,
+    checkpointing_plan_pending: bool = False,
 ) -> GraphEligibility:
     """Determine whether a single-GPU SFT run satisfies all zero-drift CUDA Graph capture preconditions."""
     if not cuda_graph_sft_enabled():
@@ -361,9 +390,10 @@ def resolve_cuda_graph_eligibility(
     if len(devices) > 1:
         return GraphEligibility(False, f"trainable parameters span multiple devices: {sorted(map(str, devices))}")
 
-    dropout_conflict = _dropout_checkpointing_conflict(model)
-    if dropout_conflict is not None:
-        return GraphEligibility(False, f"dropout inside gradient checkpointing ({dropout_conflict})")
+    if not checkpointing_plan_pending:
+        dropout_conflict = _dropout_checkpointing_conflict(model)
+        if dropout_conflict is not None:
+            return GraphEligibility(False, f"dropout inside gradient checkpointing ({dropout_conflict})")
 
     ep_reason = _ep_layer_ineligibility(model)
     if ep_reason is not None:
@@ -537,7 +567,8 @@ def _graph_capture_context(model: nn.Module) -> Iterator[None]:
     if has_packed_finder:
         masking_utils.find_packed_sequence_indices = lambda position_ids: None
     try:
-        yield
+        with zero_sync_ce_scope():
+            yield
     finally:
         if has_packed_finder:
             masking_utils.find_packed_sequence_indices = orig_find_packed
@@ -971,17 +1002,24 @@ class CudaGraphSftRunner:
 
                 # Capture forward and backward graphs sharing one private pool and side stream.
                 # Capture records the router-counter updates without executing them, so each later replay counts once.
-                with torch.cuda.graph(fwd_graph, pool=pool, stream=capture_stream, capture_error_mode="thread_local"):
-                    captured_loss, static_metrics = self._forward_and_scale(
-                        model,
-                        static_inputs,
-                        static_num_items=static_num_items,
-                        static_loss_scale=static_loss_scale,
-                        static_ga_divisor=static_ga_divisor,
-                        loss_is_scaled_for_ga=key.loss_is_scaled_for_ga,
-                    )
-                with torch.cuda.graph(bwd_graph, pool=pool, stream=capture_stream, capture_error_mode="thread_local"):
-                    captured_loss.backward()
+                # Keep an outer ``torch.cuda.stream(capture_stream)`` guard so a failed ``capture_end()`` inside
+                # ``torch.cuda.graph.__exit__`` can never leave ``capture_stream`` leaked as the thread's active stream.
+                with torch.cuda.stream(capture_stream):
+                    with torch.cuda.graph(
+                        fwd_graph, pool=pool, stream=capture_stream, capture_error_mode="thread_local"
+                    ):
+                        captured_loss, static_metrics = self._forward_and_scale(
+                            model,
+                            static_inputs,
+                            static_num_items=static_num_items,
+                            static_loss_scale=static_loss_scale,
+                            static_ga_divisor=static_ga_divisor,
+                            loss_is_scaled_for_ga=key.loss_is_scaled_for_ga,
+                        )
+                    with torch.cuda.graph(
+                        bwd_graph, pool=pool, stream=capture_stream, capture_error_mode="thread_local"
+                    ):
+                        captured_loss.backward()
 
             torch.cuda.current_stream(device).wait_stream(capture_stream)
             static_loss = captured_loss.detach()
@@ -1092,9 +1130,10 @@ class CudaGraphSftRunner:
             pinned_staging=self._pinned_staging,
         )
         ga_steps = max(1, int(getattr(trainer, "current_gradient_accumulation_steps", 1)))
-        entry.static_ga_divisor.fill_(float(ga_steps))
-        if not entry.key.loss_is_scaled_for_ga and ga_steps != entry.cached_ga_steps:
-            entry.static_loss_scale.fill_(1.0 / ga_steps)
+        if ga_steps != entry.cached_ga_steps:
+            entry.static_ga_divisor.fill_(float(ga_steps))
+            if not entry.key.loss_is_scaled_for_ga:
+                entry.static_loss_scale.fill_(1.0 / ga_steps)
             entry.cached_ga_steps = ga_steps
 
         _prepare_grad_buffers_for_replay(entry.grad_params, entry.grad_buffers)
@@ -1136,6 +1175,7 @@ def build_cuda_graph_runner(
         accelerator=getattr(trainer, "accelerator", None),
         label_smoother=getattr(trainer, "label_smoother", None),
         compute_loss_func=getattr(trainer, "compute_loss_func", None),
+        checkpointing_plan_pending=_checkpointing_plan_pending(trainer),
     )
     if not eligibility.eligible:
         if is_global_main_process():

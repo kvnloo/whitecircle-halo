@@ -16,7 +16,9 @@ import transformers.masking_utils as masking_utils
 
 from halo.callbacks.gradient_checkpointing_plan import GradientCheckpointingPlanCallback
 from halo.callbacks.moe_metrics import MoEMetricsCallback
+from halo.kernels.zero_sync_ce import is_zero_sync_ce_active
 from halo.models.gradient_checkpointing import _declares_non_reentrant, scoped_checkpoint_func
+from halo.models.gradient_checkpointing_plan import CHECKPOINTING_OFF, apply_checkpointing_policy
 from halo.models.moe.balancing import BALANCING_BIASES_ATTR
 from halo.trainers.cuda_graph_runner import (
     CudaGraphSftRunner,
@@ -25,12 +27,14 @@ from halo.trainers.cuda_graph_runner import (
     _checkpointing_signature,
     _compute_static_loss_metrics,
     _copy_static_inputs,
+    _dropout_checkpointing_conflict,
     _graph_capture_context,
     _prepare_grad_buffers_for_replay,
     _preserve_moe_router_counters,
     _record_replayed_loss_metrics,
     _StaticLossMetrics,
     apply_regional_compile,
+    build_cuda_graph_runner,
     cuda_graph_sft_enabled,
     regional_compile_enabled,
     resolve_batch_graph_key,
@@ -1170,6 +1174,121 @@ def test_gpu_runner_captures_uncheckpointed_dropout_model():
     assert runner.capture_count == 1
     assert runner.capture_failures == 0
     assert runner.replay_steps >= 1
+
+
+def test_qwen3_peft_lora_dropout_arms_with_pending_plan_and_ignores_container_gc_flag(monkeypatch):
+    """Real HF ``Qwen3ForCausalLM`` + PEFT LoRA (``lora_dropout=0.05``) + ``gradient_checkpointing_enable()``:
+    1. Build-time eligibility must defer the dropout-checkpointing check while ``GradientCheckpointingPlanCallback``
+       is pending (step 1) instead of permanently rejecting before step 2 disables layer checkpointing.
+    2. Once ``apply_checkpointing_policy(model, CHECKPOINTING_OFF)`` disables all ``Qwen3DecoderLayer`` flags,
+       container ``Qwen3Model.gradient_checkpointing`` remains ``True`` on HF transformers — ``_dropout_checkpointing_conflict``
+       must ignore the delegating container and allow capture, while still rejecting partial checkpointing (``every_n=2``)."""
+    from peft import LoraConfig, get_peft_model  # noqa: PLC0415
+    from transformers import Qwen3Config, Qwen3ForCausalLM  # noqa: PLC0415
+
+    monkeypatch.delenv("HALO_CUDA_GRAPH_SFT", raising=False)
+    torch.manual_seed(0)
+    cfg = Qwen3Config(
+        vocab_size=64,
+        hidden_size=32,
+        intermediate_size=64,
+        num_hidden_layers=2,
+        num_attention_heads=2,
+        num_key_value_heads=2,
+        head_dim=16,
+    )
+    base = Qwen3ForCausalLM(cfg)
+    base.gradient_checkpointing_enable(gradient_checkpointing_kwargs={"use_reentrant": False})
+    peft_model = get_peft_model(
+        base,
+        LoraConfig(
+            r=4,
+            lora_alpha=8,
+            lora_dropout=0.05,
+            target_modules=["q_proj", "k_proj", "v_proj", "o_proj", "gate_proj", "up_proj", "down_proj"],
+        ),
+    )
+
+    # Step 1 (all decoder layers checkpointed): rejected without a pending plan, accepted when a plan is pending.
+    v_no_plan = resolve_cuda_graph_eligibility(
+        peft_model, _make_args(), _make_parallelism(), require_cuda=False, checkpointing_plan_pending=False
+    )
+    assert not v_no_plan.eligible and "dropout" in v_no_plan.reason
+
+    v_pending = resolve_cuda_graph_eligibility(
+        peft_model, _make_args(), _make_parallelism(), require_cuda=False, checkpointing_plan_pending=True
+    )
+    assert v_pending.eligible, v_pending.reason
+
+    # Verify build_cuda_graph_runner arms cleanly when GradientCheckpointingPlanCallback is pending.
+    trainer = _FakeTrainer(peft_model, ga_steps=1)
+    plan_cb = GradientCheckpointingPlanCallback.__new__(GradientCheckpointingPlanCallback)
+    plan_cb.plan = None
+    trainer.callback_handler = SimpleNamespace(callbacks=[plan_cb])
+    monkeypatch.setattr(torch.cuda, "is_available", lambda: True)
+    # Bypass CUDA parameter device check for CPU unit test via resolve_cuda_graph_eligibility directly + runner step.
+    monkeypatch.setattr(
+        "halo.trainers.cuda_graph_runner.resolve_cuda_graph_eligibility",
+        lambda *a, **kw: resolve_cuda_graph_eligibility(*a, **{**kw, "require_cuda": False}),
+    )
+    runner = build_cuda_graph_runner(trainer, warmup_steps=2)
+    assert runner is not None
+
+    # End of step 2: checkpointing plan sets every_n_layers=0 (all decoder layers off, container Qwen3Model still True).
+    checkpointed_count = apply_checkpointing_policy(peft_model, CHECKPOINTING_OFF)
+    assert checkpointed_count == 0
+    assert peft_model.base_model.model.model.gradient_checkpointing is True
+    assert _dropout_checkpointing_conflict(peft_model) is None
+    v_after_off = resolve_cuda_graph_eligibility(
+        peft_model, _make_args(), _make_parallelism(), require_cuda=False, checkpointing_plan_pending=False
+    )
+    assert v_after_off.eligible, v_after_off.reason
+
+    # End-to-end runner step transition: steps 1-2 stay eager while plan is pending, step 3 captures & replays.
+    apply_checkpointing_policy(peft_model, 1)  # restore full checkpointing for steps 1-2
+    runner._try_capture = _install_cpu_fake_capture(runner, trainer)
+    ids = torch.randint(0, 64, (1, 12))
+    batch = {"input_ids": ids, "labels": ids.clone()}
+    for _ in range(2):
+        runner.step(
+            peft_model,
+            batch,
+            num_items_in_batch=torch.tensor(11.0),
+            eager_step=lambda: trainer.eager_step(peft_model, batch, num_items_in_batch=torch.tensor(11.0)),
+        )
+        peft_model.zero_grad()
+    assert runner.capture_count == 0 and runner.eager_steps == 2
+
+    # Plan resolves at end of step 2 -> all layers uncheckpointed, container Qwen3Model.gradient_checkpointing still True.
+    apply_checkpointing_policy(peft_model, CHECKPOINTING_OFF)
+    plan_cb.plan = object()
+    runner.step(
+        peft_model,
+        batch,
+        num_items_in_batch=torch.tensor(11.0),
+        eager_step=lambda: trainer.eager_step(peft_model, batch, num_items_in_batch=torch.tensor(11.0)),
+    )
+    peft_model.zero_grad()
+    assert runner.capture_count == 1
+    assert runner.replay_steps == 1
+
+    # Partial checkpointing (every_n_layers=2) STILL flags dropout conflict safely.
+    assert apply_checkpointing_policy(peft_model, 2) == 1
+    conflict = _dropout_checkpointing_conflict(peft_model)
+    assert conflict is not None and "dropout" in conflict
+
+
+def test_graph_capture_context_activates_zero_sync_ce_scope():
+    model = _TinyDenseLoRALM()
+    assert is_zero_sync_ce_active() is False
+    with _graph_capture_context(model):
+        assert is_zero_sync_ce_active() is True
+    assert is_zero_sync_ce_active() is False
+
+    with pytest.raises(RuntimeError, match="capture_err"), _graph_capture_context(model):
+        assert is_zero_sync_ce_active() is True
+        raise RuntimeError("capture_err")
+    assert is_zero_sync_ce_active() is False
 
 
 if __name__ == "__main__":

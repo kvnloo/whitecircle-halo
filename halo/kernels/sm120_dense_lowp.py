@@ -434,8 +434,8 @@ if _HAS_TRITON:
         Writes every byte of the blocked SF buffer including M-padding rows so callers allocate with ``torch.empty``."""
         pid_m = tl.program_id(0)
         rk_idx = tl.program_id(1).to(tl.int64)
-        k_i64 = K.to(tl.int64)
-        rk_i64 = RK.to(tl.int64)
+        k_i64 = tl.zeros((), dtype=tl.int64) + K
+        rk_i64 = tl.zeros((), dtype=tl.int64) + RK
 
         offs_r32 = tl.arange(0, 32)
         offs_k128 = tl.arange(0, 128)
@@ -483,9 +483,9 @@ if _HAS_TRITON:
         Writes every byte of the blocked SF buffer including M-padding rows so callers allocate with ``torch.empty``."""
         pid_m = tl.program_id(0)
         rk_idx = tl.program_id(1).to(tl.int64)
-        k_i64 = K.to(tl.int64)
+        k_i64 = tl.zeros((), dtype=tl.int64) + K
         k_half_i64 = k_i64 // 2
-        rk_i64 = RK.to(tl.int64)
+        rk_i64 = tl.zeros((), dtype=tl.int64) + RK
 
         inv_pts = 1.0 / tl.load(pts_ptr).to(tl.float32)
         sr_seed = tl.load(sr_seed_ptr) if USE_SR else 0

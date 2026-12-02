@@ -1,0 +1,374 @@
+"""CPU parity and zero-host-sync tests for ``halo.kernels.zero_sync_ce`` and its integration in
+``halo.model_loading.liger.compacted_loss``."""
+
+from __future__ import annotations
+
+import importlib.machinery
+import importlib.util
+import inspect
+import sys
+import types
+from dataclasses import dataclass
+
+import pytest
+import torch
+import torch.nn as nn
+import torch.nn.functional as F
+from peft import LoraConfig, get_peft_model
+from transformers import Qwen3Config, Qwen3ForCausalLM
+from transformers.loss.loss_utils import ForCausalLMLoss
+
+# On CPU-only hosts without liger_kernel installed, register minimal stand-in modules before importing
+# halo.model_loading.liger.*; inside the Halo Docker image the real liger_kernel package is used.
+if "liger_kernel" not in sys.modules and importlib.util.find_spec("liger_kernel") is None:
+
+    @dataclass
+    class _ShimCrossEntropyOutput:
+        loss: torch.Tensor
+        predicted_tokens: torch.Tensor | None = None
+
+    @dataclass
+    class _ShimMoeOutput:
+        loss: torch.Tensor | None = None
+        aux_loss: torch.Tensor | None = None
+        token_accuracy: torch.Tensor | None = None
+        logits: torch.Tensor | None = None
+        cache: object = None
+        hidden_states: object = None
+        attentions: object = None
+        router_logits: object = None
+
+    def _shim_liger_flce(*args, **kwargs):
+        raise RuntimeError("liger_fused_linear_cross_entropy requires CUDA and liger_kernel")
+
+    _liger_root = types.ModuleType("liger_kernel")
+    _liger_tf = types.ModuleType("liger_kernel.transformers")
+    _liger_tf.LigerCrossEntropyLoss = object
+    _liger_func = types.ModuleType("liger_kernel.transformers.functional")
+    _liger_func.CrossEntropyOutput = _ShimCrossEntropyOutput
+    _liger_func.liger_fused_linear_cross_entropy = _shim_liger_flce
+    _liger_model = types.ModuleType("liger_kernel.transformers.model")
+    _liger_loss = types.ModuleType("liger_kernel.transformers.model.loss_utils")
+    _liger_loss.LigerForCausalLMLoss = _shim_liger_flce
+    _liger_loss.unpack_cross_entropy_result = lambda result: (result, None, None, None)
+    _liger_out = types.ModuleType("liger_kernel.transformers.model.output_classes")
+    _liger_out.LigerMoeCausalLMOutputWithPast = _ShimMoeOutput
+
+    for _name, _mod in (
+        ("liger_kernel", _liger_root),
+        ("liger_kernel.transformers", _liger_tf),
+        ("liger_kernel.transformers.functional", _liger_func),
+        ("liger_kernel.transformers.model", _liger_model),
+        ("liger_kernel.transformers.model.loss_utils", _liger_loss),
+        ("liger_kernel.transformers.model.output_classes", _liger_out),
+    ):
+        _mod.__spec__ = importlib.machinery.ModuleSpec(_name, loader=None)
+        sys.modules.setdefault(_name, _mod)
+
+import halo.kernels.zero_sync_ce as zero_sync_ce_mod
+from halo.kernels.logprobs import LABEL_IGNORE_INDEX
+from halo.kernels.zero_sync_ce import is_zero_sync_ce_active, zero_sync_ce_scope, zero_sync_chunked_linear_ce
+from halo.model_loading.liger.compacted_loss import compacted_fused_causal_lm_loss
+from halo.models.head_transform import IDENTITY_HEAD_TRANSFORM, HeadTransform
+
+
+def _masked_labels(batch: int, seq: int, vocab: int, ignore_frac: float, seed: int = 7) -> torch.Tensor:
+    gen = torch.Generator().manual_seed(seed)
+    labels = torch.randint(0, vocab, (batch, seq), generator=gen)
+    if ignore_frac > 0.0:
+        mask = torch.rand((batch, seq), generator=gen) < ignore_frac
+        labels[mask] = LABEL_IGNORE_INDEX
+        if ignore_frac < 1.0:
+            labels[0, -1] = 1
+    return labels
+
+
+def test_zero_sync_ce_scope_nests_and_restores_on_exception():
+    assert is_zero_sync_ce_active() is False
+    with zero_sync_ce_scope():
+        assert is_zero_sync_ce_active() is True
+        with zero_sync_ce_scope():
+            assert is_zero_sync_ce_active() is True
+        assert is_zero_sync_ce_active() is True
+    assert is_zero_sync_ce_active() is False
+
+    with pytest.raises(RuntimeError, match="boom"), zero_sync_ce_scope():
+        assert is_zero_sync_ce_active() is True
+        raise RuntimeError("boom")
+    assert is_zero_sync_ce_active() is False
+
+
+@pytest.mark.parametrize("ignore_frac", [0.0, 0.5, 0.85])
+@pytest.mark.parametrize("chunk_rows", [1024, 7])
+@pytest.mark.parametrize("dtype", [torch.float32, torch.bfloat16])
+@pytest.mark.parametrize("frozen_head", [False, True])
+def test_zero_sync_compacted_loss_matches_for_causal_lm_loss(ignore_frac, chunk_rows, dtype, frozen_head):
+    torch.manual_seed(0)
+    batch, seq, hidden_dim, vocab = 2, 25, 32, 97
+    head_ref = nn.Linear(hidden_dim, vocab, bias=False).to(dtype)
+    head_opt = nn.Linear(hidden_dim, vocab, bias=False).to(dtype)
+    with torch.no_grad():
+        head_opt.weight.copy_(head_ref.weight)
+    head_ref.weight.requires_grad_(not frozen_head)
+    head_opt.weight.requires_grad_(not frozen_head)
+
+    hidden_base = torch.randn(batch, seq, hidden_dim, dtype=dtype)
+    h_ref = hidden_base.clone().requires_grad_(True)
+    h_opt = hidden_base.clone().requires_grad_(True)
+    labels = _masked_labels(batch, seq, vocab, ignore_frac)
+
+    logits_ref = head_ref(h_ref)
+    loss_ref = ForCausalLMLoss(logits_ref, labels, vocab_size=vocab)
+    loss_ref.backward()
+
+    with zero_sync_ce_scope():
+        loss_opt, acc_opt = compacted_fused_causal_lm_loss(
+            types.SimpleNamespace(lm_head=head_opt),
+            IDENTITY_HEAD_TRANSFORM,
+            h_opt,
+            labels,
+            None,
+            {"return_token_accuracy": True},
+            chunk_rows=chunk_rows,
+        )
+        loss_opt.backward()
+
+    with torch.no_grad():
+        shift_logits = logits_ref[:, :-1, :].detach()
+        shift_labels = labels[:, 1:]
+        valid = shift_labels != LABEL_IGNORE_INDEX
+        expected_acc = ((shift_logits.argmax(dim=-1) == shift_labels) & valid).float().sum() / valid.sum()
+
+    tol = {"rtol": 1e-5, "atol": 1e-5} if dtype == torch.float32 else {"rtol": 2e-2, "atol": 2e-2}
+    torch.testing.assert_close(loss_opt, loss_ref, **tol)
+    torch.testing.assert_close(acc_opt, expected_acc, rtol=1e-5, atol=1e-5)
+    torch.testing.assert_close(h_opt.grad, h_ref.grad, **tol)
+    if frozen_head:
+        assert head_opt.weight.grad is None
+    else:
+        torch.testing.assert_close(head_opt.weight.grad, head_ref.weight.grad, **tol)
+
+
+@pytest.mark.parametrize("use_bias", [False, True])
+@pytest.mark.parametrize("use_token_scaling", [False, True])
+@pytest.mark.parametrize("num_items_in_batch", [None, 40, torch.tensor(40)])
+def test_zero_sync_compacted_loss_handles_bias_dft_and_num_items(use_bias, use_token_scaling, num_items_in_batch):
+    torch.manual_seed(3)
+    batch, seq, hidden_dim, vocab = 2, 19, 24, 64
+    head_ref = nn.Linear(hidden_dim, vocab, bias=use_bias)
+    head_opt = nn.Linear(hidden_dim, vocab, bias=use_bias)
+    head_opt.load_state_dict(head_ref.state_dict())
+
+    h_base = torch.randn(batch, seq, hidden_dim)
+    h_ref = h_base.clone().requires_grad_(True)
+    h_opt = h_base.clone().requires_grad_(True)
+    labels = _masked_labels(batch, seq, vocab, 0.55)
+
+    logits_ref = head_ref(h_ref)[:, :-1, :].reshape(-1, vocab).float()
+    targets_ref = labels[:, 1:].reshape(-1)
+    if use_token_scaling:
+        per_tok = F.cross_entropy(logits_ref, targets_ref, ignore_index=LABEL_IGNORE_INDEX, reduction="none")
+        valid = targets_ref != LABEL_IGNORE_INDEX
+        loss_sum = (per_tok[valid] * torch.exp(-per_tok[valid].detach())).sum()
+        denom = valid.sum() if num_items_in_batch is None else num_items_in_batch
+        loss_ref = loss_sum / denom
+    else:
+        loss_ref = ForCausalLMLoss(head_ref(h_ref), labels, vocab_size=vocab, num_items_in_batch=num_items_in_batch)
+    loss_ref.backward()
+
+    with zero_sync_ce_scope():
+        loss_opt, _ = compacted_fused_causal_lm_loss(
+            types.SimpleNamespace(lm_head=head_opt),
+            IDENTITY_HEAD_TRANSFORM,
+            h_opt,
+            labels,
+            None,
+            {"num_items_in_batch": num_items_in_batch, "use_token_scaling": use_token_scaling},
+            chunk_rows=5,
+        )
+        loss_opt.backward()
+
+    torch.testing.assert_close(loss_opt, loss_ref, rtol=1e-5, atol=1e-5)
+    torch.testing.assert_close(h_opt.grad, h_ref.grad, rtol=1e-5, atol=1e-5)
+    torch.testing.assert_close(head_opt.weight.grad, head_ref.weight.grad, rtol=1e-5, atol=1e-5)
+    if use_bias:
+        torch.testing.assert_close(head_opt.bias.grad, head_ref.bias.grad, rtol=1e-5, atol=1e-5)
+
+
+def test_zero_sync_compacted_loss_handles_softcap_and_head_transform():
+    torch.manual_seed(5)
+    batch, seq, hidden_dim, vocab = 2, 14, 24, 64
+    transform = HeadTransform(hidden_scale=0.5, logit_scale=0.25, softcap=15.0)
+    head_ref = nn.Linear(hidden_dim, vocab, bias=False)
+    head_opt = nn.Linear(hidden_dim, vocab, bias=False)
+    head_opt.load_state_dict(head_ref.state_dict())
+
+    h_base = torch.randn(batch, seq, hidden_dim)
+    h_ref = h_base.clone().requires_grad_(True)
+    h_opt = h_base.clone().requires_grad_(True)
+    labels = _masked_labels(batch, seq, vocab, 0.4)
+
+    logits_ref = transform.project(head_ref, h_ref)
+    loss_ref = ForCausalLMLoss(logits_ref, labels, vocab_size=vocab)
+    loss_ref.backward()
+
+    with zero_sync_ce_scope():
+        loss_opt, _ = compacted_fused_causal_lm_loss(
+            types.SimpleNamespace(lm_head=head_opt),
+            transform,
+            h_opt,
+            labels,
+            None,
+            {"return_token_accuracy": True},
+            chunk_rows=6,
+        )
+        loss_opt.backward()
+
+    torch.testing.assert_close(loss_opt, loss_ref, rtol=1e-5, atol=1e-5)
+    torch.testing.assert_close(h_opt.grad, h_ref.grad, rtol=1e-5, atol=1e-5)
+    torch.testing.assert_close(head_opt.weight.grad, head_ref.weight.grad, rtol=1e-5, atol=1e-5)
+
+
+def test_zero_sync_compacted_loss_all_ignored_returns_finite_zero_without_nan():
+    torch.manual_seed(9)
+    head = nn.Linear(16, 48, bias=True)
+    h = torch.randn(2, 10, 16, requires_grad=True)
+    labels = torch.full((2, 10), LABEL_IGNORE_INDEX, dtype=torch.long)
+
+    with zero_sync_ce_scope():
+        loss, acc = compacted_fused_causal_lm_loss(
+            types.SimpleNamespace(lm_head=head),
+            IDENTITY_HEAD_TRANSFORM,
+            h,
+            labels,
+            None,
+            {"return_token_accuracy": True},
+            chunk_rows=5,
+        )
+        loss.backward()
+
+    assert loss.dtype == torch.float32 and loss.item() == 0.0 and torch.isfinite(loss)
+    assert acc is not None and acc.item() == 0.0 and torch.isfinite(acc)
+    assert h.grad is not None and torch.equal(h.grad, torch.zeros_like(h))
+    assert head.weight.grad is not None and torch.equal(head.weight.grad, torch.zeros_like(head.weight))
+    assert head.bias.grad is not None and torch.equal(head.bias.grad, torch.zeros_like(head.bias))
+
+
+def test_zero_sync_multichunk_bf16_weight_bias_grads_match_single_shot():
+    batch, seq, hidden_dim, vocab = 4, 512, 128, 1024
+    chunk_rows = 7
+
+    def run(chunk_rows_arg: int):
+        torch.manual_seed(11)
+        head = nn.Linear(hidden_dim, vocab, bias=True).to(torch.bfloat16)
+        torch.manual_seed(12)
+        hidden = torch.randn(batch, seq, hidden_dim, dtype=torch.bfloat16).requires_grad_(True)
+        labels = _masked_labels(batch, seq, vocab, 0.3)
+        with zero_sync_ce_scope():
+            loss, _ = compacted_fused_causal_lm_loss(
+                types.SimpleNamespace(lm_head=head),
+                IDENTITY_HEAD_TRANSFORM,
+                hidden,
+                labels,
+                None,
+                {"return_token_accuracy": False},
+                chunk_rows=chunk_rows_arg,
+            )
+            loss.backward()
+        return head.weight.grad.float(), head.bias.grad.float()
+
+    dw_single, db_single = run(10_000_000)
+    dw_multi, db_multi = run(chunk_rows)
+
+    # At ~1,430 valid tokens, 1 bf16 ULP of dW is 2^-15 (3.05e-5); fp32 accumulation stays within <= 1 ULP.
+    assert (dw_multi - dw_single).abs().max().item() < 5e-5
+    assert (db_multi - db_single).abs().max().item() < 5e-5
+
+
+def test_zero_sync_compacted_loss_performs_zero_nonzero_or_host_sync_calls(monkeypatch):
+    """Under ``zero_sync_ce_scope()``, neither direct linear nor PEFT-head fallback may call
+    ``torch.nonzero``, ``Tensor.item``, or ``Tensor.cpu`` (all illegal under CUDA Graph capture)."""
+    torch.manual_seed(17)
+    head = nn.Linear(32, 96, bias=False)
+    head.weight.requires_grad_(False)
+    h = torch.randn(2, 20, 32, requires_grad=True)
+    labels_partial = _masked_labels(2, 20, 96, 0.5)
+    labels_all_ignored = torch.full((2, 20), LABEL_IGNORE_INDEX, dtype=torch.long)
+    num_items = torch.tensor(19.0)
+
+    qwen = Qwen3ForCausalLM(
+        Qwen3Config(
+            hidden_size=32,
+            intermediate_size=64,
+            num_hidden_layers=1,
+            num_attention_heads=2,
+            num_key_value_heads=2,
+            head_dim=16,
+            vocab_size=96,
+        )
+    )
+    peft_qwen = get_peft_model(qwen, LoraConfig(r=4, lora_alpha=8, lora_dropout=0.0, target_modules=["lm_head"]))
+    h_peft = torch.randn(2, 20, 32, requires_grad=True)
+
+    def _forbid(name: str):
+        def _boom(*args, **kwargs):
+            raise AssertionError(f"{name} must never run inside zero_sync_ce_scope()")
+
+        return _boom
+
+    monkeypatch.setattr(torch, "nonzero", _forbid("torch.nonzero"))
+    monkeypatch.setattr(torch.Tensor, "nonzero", _forbid("Tensor.nonzero"))
+    monkeypatch.setattr(torch.Tensor, "item", _forbid("Tensor.item"))
+    monkeypatch.setattr(torch.Tensor, "cpu", _forbid("Tensor.cpu"))
+
+    with zero_sync_ce_scope():
+        for lbls, n_items in (
+            (labels_partial, num_items),
+            (labels_partial, None),
+            (labels_all_ignored, None),
+        ):
+            h.grad = None
+            loss, acc = compacted_fused_causal_lm_loss(
+                types.SimpleNamespace(lm_head=head),
+                IDENTITY_HEAD_TRANSFORM,
+                h,
+                lbls,
+                None,
+                {"return_token_accuracy": True, "num_items_in_batch": n_items},
+                chunk_rows=7,
+            )
+            loss.backward()
+            assert acc is not None
+
+        # PEFT-adapted lm_head fallback path must also avoid nonzero/item/cpu.
+        loss_peft, acc_peft = compacted_fused_causal_lm_loss(
+            peft_qwen.base_model.model,
+            IDENTITY_HEAD_TRANSFORM,
+            h_peft,
+            labels_partial,
+            None,
+            {"return_token_accuracy": True},
+            chunk_rows=7,
+        )
+        loss_peft.backward()
+        assert acc_peft is not None
+
+
+def test_zero_sync_chunked_linear_ce_empty_rows():
+    w = torch.randn(32, 16, requires_grad=True)
+    h = torch.empty((0, 16), requires_grad=True)
+    t = torch.empty((0,), dtype=torch.long)
+    loss_sum, hits = zero_sync_chunked_linear_ce(h, w, None, t, return_token_accuracy=True)
+    loss_sum.backward()
+    assert loss_sum.item() == 0.0 and hits.item() == 0.0
+    assert h.grad is not None and h.grad.shape == (0, 16)
+    assert w.grad is not None and torch.equal(w.grad, torch.zeros_like(w))
+
+
+def test_zero_sync_triton_kernel_avoids_scalar_int_to_calls():
+    """Guard against Triton ``equal_to_1`` specialization crashes where scalar int params lack ``.to()``."""
+    src = inspect.getsource(zero_sync_ce_mod)
+    assert "stride_x_row.to(" not in src
+    assert "n_rows.to(" not in src
+    assert "n_cols.to(" not in src
+    assert "ignore_index.to(" not in src

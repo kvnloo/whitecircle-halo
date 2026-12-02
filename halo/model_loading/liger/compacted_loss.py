@@ -13,6 +13,7 @@ from liger_kernel.transformers import LigerCrossEntropyLoss
 from torch.utils.checkpoint import checkpoint
 
 from halo.kernels.logprobs import LABEL_IGNORE_INDEX
+from halo.kernels.zero_sync_ce import is_zero_sync_ce_active, zero_sync_chunked_linear_ce
 from halo.models.head_transform import HeadTransform
 
 # Captured before any scoped CE override so CPU and DFT paths cannot recurse.
@@ -248,6 +249,8 @@ def _checkpointed_chunked_head_ce(
     return_token_accuracy: bool,
     use_token_scaling: bool,
     chunk_rows: int,
+    n_valid: torch.Tensor | int | None = None,
+    allow_liger_ce: bool = True,
 ) -> tuple[torch.Tensor, torch.Tensor | None]:
     """Fallback for PEFT-wrapped, sharded-DTensor, or biased-with-logit-scale heads: still compacts active
     tokens and bounds logit memory with per-chunk activation checkpointing."""
@@ -257,12 +260,14 @@ def _checkpointed_chunked_head_ce(
         logits = transform.project(head, c_hidden)
         if return_token_accuracy and chunk_index not in correct_by_chunk:
             with torch.no_grad():
-                correct_by_chunk[chunk_index] = (logits.detach().argmax(dim=-1) == c_targets).sum()
+                correct_by_chunk[chunk_index] = (
+                    (logits.detach().argmax(dim=-1) == c_targets) & (c_targets != ignore_index)
+                ).sum()
         return _chunk_ce_loss(
             logits,
             c_targets,
             ignore_index=ignore_index,
-            use_liger_ce=logits.is_cuda and not use_token_scaling,
+            use_liger_ce=allow_liger_ce and logits.is_cuda and not use_token_scaling,
             use_token_scaling=use_token_scaling,
         )
 
@@ -285,7 +290,16 @@ def _checkpointed_chunked_head_ce(
     if return_token_accuracy:
         with torch.no_grad():
             correct = sum(correct_by_chunk.values(), active_hidden.new_zeros((), dtype=torch.float32))
-            token_accuracy = correct.float() / active_targets.shape[0]
+            if torch.is_tensor(n_valid):
+                n_valid_f = n_valid.to(device=total.device, dtype=torch.float32)
+                token_accuracy = torch.where(
+                    n_valid_f > 0.0,
+                    correct.float() / n_valid_f.clamp_min(1.0),
+                    active_hidden.new_zeros((), dtype=torch.float32),
+                )
+            else:
+                denom = active_targets.shape[0] if n_valid is None else n_valid
+                token_accuracy = correct.float() / denom
     return total, token_accuracy
 
 
@@ -301,6 +315,22 @@ def _normalize_loss(
     return loss_sum / num_items_in_batch
 
 
+def _normalize_loss_zero_sync(
+    loss_sum: torch.Tensor,
+    n_valid: torch.Tensor,
+    num_items_in_batch: torch.Tensor | int | None,
+) -> torch.Tensor:
+    """Device-only loss normalization safe for static CUDA Graph capture (zero host syncs, zero NaN on 0 valid)."""
+    if num_items_in_batch is None:
+        denom = n_valid.to(device=loss_sum.device, dtype=loss_sum.dtype)
+    elif torch.is_tensor(num_items_in_batch):
+        denom = num_items_in_batch.to(device=loss_sum.device, dtype=loss_sum.dtype)
+    else:
+        val = float(num_items_in_batch)
+        return loss_sum / val if val > 0.0 else loss_sum * 0.0
+    return torch.where(denom > 0.0, loss_sum / denom.clamp_min(1.0), loss_sum * 0.0)
+
+
 def compacted_fused_causal_lm_loss(
     model: nn.Module,
     transform: HeadTransform,
@@ -313,7 +343,8 @@ def compacted_fused_causal_lm_loss(
 ) -> tuple[torch.Tensor, torch.Tensor | None]:
     """Compacted causal-LM loss and optional token accuracy for standard and logit-scaled Liger heads.
     Drops ``ignore_index`` rows before the ``lm_head`` GEMM and scores active rows in Tensor-Core-sized chunks
-    without materializing a full ``[N, V]`` fp32 logits plane."""
+    without materializing a full ``[N, V]`` fp32 logits plane; switches to zero-sync masked chunked CE when
+    capturing or warming up a static CUDA Graph."""
     head = model.lm_head
     ignore_index = int(kwargs.get("ignore_index", LABEL_IGNORE_INDEX))
     return_token_accuracy = bool(kwargs.get("return_token_accuracy", False))
@@ -321,6 +352,59 @@ def compacted_fused_causal_lm_loss(
     num_items_in_batch = kwargs.get("num_items_in_batch")
 
     flat_hidden, flat_targets = _align_hidden_and_targets(hidden_states, labels, shift_labels)
+    out_features = getattr(head, "out_features", None)
+    if out_features is None:
+        out_features = getattr(getattr(head, "base_layer", None), "out_features", None)
+    vocab_size = transform.vocab_size or out_features or 1
+    resolved_chunk_rows = (
+        chunk_rows if chunk_rows is not None else resolve_compacted_chunk_rows(vocab_size, flat_hidden.dtype)
+    )
+
+    if is_zero_sync_ce_active():
+        n_valid = (flat_targets != ignore_index).sum()
+        can_fold_direct_zs = _is_plain_unsharded_linear(head, model) and (
+            transform.logit_scale is None or head.bias is None
+        )
+        if can_fold_direct_zs:
+            weight, bias = transform.kept_rows(head.weight, head.bias)
+            fused_hidden = transform.scale_hidden(flat_hidden)
+            if transform.logit_scale is not None:
+                fused_hidden = fused_hidden * transform.logit_scale
+            loss_sum, raw_hits = zero_sync_chunked_linear_ce(
+                fused_hidden,
+                weight,
+                bias,
+                flat_targets,
+                ignore_index=ignore_index,
+                softcap=transform.softcap,
+                return_token_accuracy=return_token_accuracy,
+                use_token_scaling=use_token_scaling,
+                chunk_rows=resolved_chunk_rows,
+            )
+            if return_token_accuracy:
+                n_valid_f = n_valid.to(device=loss_sum.device, dtype=torch.float32)
+                token_accuracy = torch.where(
+                    n_valid_f > 0.0,
+                    raw_hits / n_valid_f.clamp_min(1.0),
+                    loss_sum.new_zeros((), dtype=torch.float32),
+                )
+            else:
+                token_accuracy = None
+        else:
+            loss_sum, token_accuracy = _checkpointed_chunked_head_ce(
+                head,
+                transform,
+                flat_hidden,
+                flat_targets,
+                ignore_index=ignore_index,
+                return_token_accuracy=return_token_accuracy,
+                use_token_scaling=use_token_scaling,
+                chunk_rows=resolved_chunk_rows,
+                n_valid=n_valid,
+                allow_liger_ce=False,
+            )
+        return _normalize_loss_zero_sync(loss_sum, n_valid, num_items_in_batch), token_accuracy
+
     valid_indices = torch.nonzero(flat_targets != ignore_index, as_tuple=False).squeeze(-1)
     num_valid = int(valid_indices.shape[0])
     if num_valid == 0:
@@ -333,14 +417,6 @@ def compacted_fused_causal_lm_loss(
         active_targets = flat_targets.index_select(0, valid_indices)
     else:
         active_hidden, active_targets = flat_hidden, flat_targets
-
-    out_features = getattr(head, "out_features", None)
-    if out_features is None:
-        out_features = getattr(getattr(head, "base_layer", None), "out_features", None)
-    vocab_size = transform.vocab_size or out_features or 1
-    resolved_chunk_rows = (
-        chunk_rows if chunk_rows is not None else resolve_compacted_chunk_rows(vocab_size, active_hidden.dtype)
-    )
 
     can_fold_direct = (
         _is_plain_unsharded_linear(head, model)
