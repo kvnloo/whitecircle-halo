@@ -6,6 +6,9 @@ from __future__ import annotations
 
 import copy
 import gc
+import importlib
+import sys
+import types
 from contextlib import contextmanager
 
 import pytest
@@ -14,7 +17,9 @@ import torch.nn as nn
 import torch.nn.functional as F
 from peft import LoraConfig, get_peft_model
 from transformers import Qwen3Config, Qwen3ForCausalLM
+from trl import SFTConfig
 
+from halo.distributed.parallelism_config import ParallelismConfig
 from halo.env import (
     env_pinned,
     sm120_dense_lowp_bwd_sr,
@@ -24,6 +29,7 @@ from halo.env import (
 )
 from halo.kernels import fused_lora, fused_transformer, sm120_dense_lowp
 from halo.kernels.fused_lora import (
+    _packed_weight_cache,
     clear_packed_weight_cache,
     fused_grouped_projection,
     patch_peft_lora_linear,
@@ -647,6 +653,272 @@ def test_sm120_frozen_linear_does_not_save_activations_and_skips_base_wgrad(monk
     assert calls["fwd"] == 1 and calls["bwd"] == 1
     assert x.grad is not None and torch.isfinite(x.grad).all()
     assert w.grad is None
+
+
+def _has_real_pkg(name: str) -> bool:
+    mod = sys.modules.get(name)
+    if mod is not None:
+        return getattr(mod, "__file__", None) is not None
+    return importlib.util.find_spec(name) is not None
+
+
+def _ensure_stub_module(monkeypatch, name: str, attrs: dict[str, object]) -> types.ModuleType:
+    mod = sys.modules.get(name)
+    if mod is None:
+        mod = types.ModuleType(name)
+        mod.__spec__ = importlib.machinery.ModuleSpec(name, None)
+        mod.__path__ = []
+        monkeypatch.setitem(sys.modules, name, mod)
+    for k, v in attrs.items():
+        if not hasattr(mod, k):
+            monkeypatch.setattr(mod, k, v, raising=False)
+    return mod
+
+
+def _import_distributed_sft_trainer(monkeypatch):
+    """Import ``DistributedSFTTrainer`` on hosts without CUDA-only packages by stubbing import-time symbols."""
+    if not _has_real_pkg("triton"):
+        import torch._inductor.compile_fx  # noqa: F401, PLC0415
+        from trl import SFTTrainer as _SftTrainer  # noqa: F401, PLC0415
+
+        class _Constexpr:
+            def __init__(self, value=None):
+                self.value = value
+
+        libdevice_mod = _ensure_stub_module(monkeypatch, "triton.language.extra.libdevice", {"tanh": lambda x: x})
+        extra_mod = _ensure_stub_module(monkeypatch, "triton.language.extra", {"libdevice": libdevice_mod})
+        tl_mod = _ensure_stub_module(
+            monkeypatch, "triton.language", {"constexpr": _Constexpr, "dtype": object, "extra": extra_mod}
+        )
+        jit_mod = _ensure_stub_module(monkeypatch, "triton.runtime.jit", {"JITFunction": type("JITFunction", (), {})})
+        autotuner_mod = _ensure_stub_module(
+            monkeypatch, "triton.runtime.autotuner", {"Autotuner": type("Autotuner", (), {})}
+        )
+        runtime_mod = _ensure_stub_module(
+            monkeypatch, "triton.runtime", {"jit": jit_mod, "autotuner": autotuner_mod}
+        )
+        errors_mod = _ensure_stub_module(
+            monkeypatch, "triton.errors", {"TritonError": type("TritonError", (Exception,), {})}
+        )
+        _ensure_stub_module(
+            monkeypatch,
+            "triton",
+            {
+                "__version__": "0.0.0",
+                "jit": lambda fn=None, **_kw: fn if fn is not None else (lambda f: f),
+                "autotune": lambda **_kw: (lambda f: f),
+                "constexpr_function": lambda f: f,
+                "Config": lambda *args, **kw: (args, kw),
+                "language": tl_mod,
+                "runtime": runtime_mod,
+                "errors": errors_mod,
+            },
+        )
+    if not _has_real_pkg("gram_newton_schulz"):
+        for mod_name, attrs in (
+            ("gram_newton_schulz", {"Muon": type("Muon", (torch.optim.Optimizer,), {})}),
+            ("gram_newton_schulz.muon", {}),
+            ("gram_newton_schulz.muon.muon_utils", {}),
+            (
+                "gram_newton_schulz.muon.muon_utils.muon_matrix_split_utils",
+                {"get_newton_schulz_inputs_from_gradients": lambda *a, **k: ()},
+            ),
+            ("gram_newton_schulz.muon.muon_utils.muon_opt_utils", {"adjust_lr_rms_norm": lambda *a, **k: 1.0}),
+        ):
+            _ensure_stub_module(monkeypatch, mod_name, attrs)
+    if not _has_real_pkg("liger_kernel"):
+
+        def _noop_liger(*_a, **_k):
+            return None
+
+        class _LigerRegistry(dict):
+            def get(self, _key, _default=None):
+                return _noop_liger
+
+        _ensure_stub_module(monkeypatch, "liger_kernel", {})
+        _ensure_stub_module(
+            monkeypatch,
+            "liger_kernel.transformers",
+            {
+                "LigerCrossEntropyLoss": type("LigerCrossEntropyLoss", (nn.Module,), {}),
+                "LigerRMSNorm": type("LigerRMSNorm", (nn.Module,), {}),
+            },
+        )
+        _ensure_stub_module(
+            monkeypatch, "liger_kernel.transformers.auto_model", {"MODEL_TYPE_TO_APPLY_LIGER_FN": _LigerRegistry()}
+        )
+        _ensure_stub_module(
+            monkeypatch, "liger_kernel.transformers.functional", {"liger_fused_linear_cross_entropy": lambda *a, **k: None}
+        )
+        _ensure_stub_module(monkeypatch, "liger_kernel.transformers.rope", {"liger_rotary_pos_emb": lambda *a, **k: None})
+        smolvlm_mod = _ensure_stub_module(monkeypatch, "liger_kernel.transformers.model.smolvlm", {})
+        _ensure_stub_module(
+            monkeypatch,
+            "liger_kernel.transformers.model.loss_utils",
+            {"LigerForCausalLMLoss": lambda *a, **k: None, "unpack_cross_entropy_result": lambda x: (x, None, None)},
+        )
+        out_mod = _ensure_stub_module(
+            monkeypatch,
+            "liger_kernel.transformers.model.output_classes",
+            {
+                "LigerCausalLMOutputWithPast": type("LigerCausalLMOutputWithPast", (), {}),
+                "LigerMoeCausalLMOutputWithPast": type("LigerMoeCausalLMOutputWithPast", (), {}),
+            },
+        )
+        _ensure_stub_module(
+            monkeypatch,
+            "liger_kernel.transformers.model",
+            {"output_classes": out_mod, "smolvlm": smolvlm_mod},
+        )
+    if not _has_real_pkg("fla"):
+        _ensure_stub_module(monkeypatch, "fla", {})
+        _ensure_stub_module(
+            monkeypatch,
+            "fla.modules",
+            {
+                "FusedRMSNormGated": type("FusedRMSNormGated", (nn.Module,), {}),
+                "l2norm": types.SimpleNamespace(),
+            },
+        )
+    from halo.trainers.sft import DistributedSFTTrainer  # noqa: PLC0415
+
+    return DistributedSFTTrainer
+
+
+@pytest.mark.parametrize("lora_dropout", [0.0, 0.05])
+def test_sft_trainer_post_peft_wrap_prewarms_sm120_before_capture(monkeypatch, tmp_path, lora_dropout):
+    """Simulate ``scripts/training/sft.py`` handing ``peft_config`` directly to ``DistributedSFTTrainer``:
+    pre-PEFT load warmup caches nothing, then trainer post-PEFT setup packs QKV/Gate+Up, populates all 8 SM120
+    weight caches, and precompiles kernels so an immediate CUDA Graph capture hits 100% cache with zero BF16 fallback."""
+    distributed_sft_trainer = _import_distributed_sft_trainer(monkeypatch)
+    apply_qwen3_patches()
+    clear_packed_weight_cache()
+    clear_sm120_dense_weight_cache()
+
+    base = _tiny_qwen3(seed=41, num_hidden_layers=2).to(torch.bfloat16)
+    lora_cfg = LoraConfig(
+        r=8,
+        lora_alpha=16,
+        lora_dropout=lora_dropout,
+        target_modules=["q_proj", "k_proj", "v_proj", "o_proj", "gate_proj", "up_proj", "down_proj"],
+    )
+
+    kernel_warms: list[tuple[str, str, bool]] = []
+    quack_calls = {"count": 0}
+    capturing = {"active": False}
+
+    def fake_supports_weight(weight, *, mode=None):
+        return (
+            weight.ndim == 2
+            and not weight.requires_grad
+            and weight.dtype == torch.bfloat16
+            and weight.shape[0] % 128 == 0
+            and weight.shape[1] % 128 == 0
+        )
+
+    def fake_supports_op(x_2d, weight, bias=None, *, mode=None):
+        return x_2d.ndim == 2 and x_2d.shape[0] >= sm120_dense_lowp_min_rows() and fake_supports_weight(weight)
+
+    def fake_quant_cuda(x_2d, fmt, *, use_sr=False):
+        if fmt == "mxfp8":
+            q, sf = quantize_mxfp8_blocked_ref(x_2d)
+            return sm120_dense_lowp._QuantizedMatrix(qdata=q, scale=sf, quant_format="mxfp8")
+        q, sf, pts = quantize_nvfp4_blocked_ref(x_2d, use_sr=use_sr)
+        return sm120_dense_lowp._QuantizedMatrix(qdata=q, scale=sf, quant_format="nvfp4", per_tensor_scale=pts)
+
+    def fake_quack_mm(a_q, b_q, *, out_dtype, bias=None):
+        quack_calls["count"] += 1
+        if a_q.quant_format == "mxfp8":
+            a_f = dequantize_mxfp8_blocked_ref(a_q.qdata, a_q.scale)
+            b_f = dequantize_mxfp8_blocked_ref(b_q.qdata, b_q.scale)
+        else:
+            a_f = dequantize_nvfp4_blocked_ref(a_q.qdata, a_q.scale, a_q.per_tensor_scale)
+            b_f = dequantize_nvfp4_blocked_ref(b_q.qdata, b_q.scale, b_q.per_tensor_scale)
+        out = torch.mm(a_f, b_f.t())
+        if bias is not None:
+            out = out + bias.float()
+        return out.to(out_dtype)
+
+    def fake_warm_kernels(_device, fwd_fmt, bwd_fmt, *, has_bias):
+        kernel_warms.append((fwd_fmt, bwd_fmt, has_bias))
+
+    def guarded_mem_get_info(_device):
+        if capturing["active"]:
+            raise AssertionError("CUDA Graph capture must never query mem_get_info on pre-warmed weights")
+        return (80_000_000_000, 96_000_000_000)
+
+    monkeypatch.setattr(sm120_dense_lowp, "_HAS_TRITON", True)
+    monkeypatch.setattr(sm120_dense_lowp, "_has_quack_blockscaled", lambda: True)
+    monkeypatch.setattr(sm120_dense_lowp, "supports_sm120_dense_lowp_weight", fake_supports_weight)
+    monkeypatch.setattr(sm120_dense_lowp, "supports_sm120_dense_lowp", fake_supports_op)
+    monkeypatch.setattr(fused_lora, "supports_sm120_dense_lowp", fake_supports_op)
+    monkeypatch.setattr(sm120_dense_lowp, "_quantize_2d_cuda", fake_quant_cuda)
+    monkeypatch.setattr(sm120_dense_lowp, "_quack_blockscaled_mm", fake_quack_mm)
+    monkeypatch.setattr(sm120_dense_lowp, "_warm_sm120_dense_kernels", fake_warm_kernels)
+    monkeypatch.setattr(torch.cuda, "is_current_stream_capturing", lambda: capturing["active"])
+    monkeypatch.setattr(torch.cuda, "mem_get_info", guarded_mem_get_info)
+    monkeypatch.setattr(torch.cuda, "memory_reserved", lambda _d: 0)
+    monkeypatch.setattr(torch.cuda, "memory_allocated", lambda _d: 0)
+
+    from datasets import Dataset  # noqa: PLC0415
+    from tokenizers import Tokenizer  # noqa: PLC0415
+    from tokenizers.models import WordLevel  # noqa: PLC0415
+    from transformers import PreTrainedTokenizerFast  # noqa: PLC0415
+
+    vocab = {"<pad>": 0, "<eos>": 1, **{f"t{i}": i for i in range(2, 16)}}
+    dummy_tok = PreTrainedTokenizerFast(
+        tokenizer_object=Tokenizer(WordLevel(vocab=vocab, unk_token="<pad>")),
+        pad_token="<pad>",
+        eos_token="<eos>",
+    )
+
+    sft_args = SFTConfig(
+        output_dir=str(tmp_path / "out"),
+        use_cpu=True,
+        bf16=False,
+        use_liger_kernel=False,
+        per_device_train_batch_size=1,
+        max_steps=1,
+        report_to="none",
+        dataset_kwargs={"skip_prepare_dataset": True},
+    )
+    train_rows = Dataset.from_list([{"input_ids": [1, 2, 3, 4, 5, 6, 7, 8], "attention_mask": [1] * 8}])
+
+    with (
+        env_pinned("HALO_QWEN3_FUSED_OPS", "1"),
+        env_pinned("HALO_QWEN3_FUSED_WEIGHTS", "1"),
+        env_pinned("HALO_SM120_DENSE_LOWP", "hybrid"),
+        env_pinned("HALO_SM120_DENSE_LOWP_MIN_ROWS", "1"),
+    ):
+        # Step 1 (model load): pre-PEFT warm_qwen3_kernels sees no PeftLoraLinear -> 0 caches built.
+        warm_qwen3_kernels(base)
+        assert sm120_dense_weight_cache_stats() == (0, 0)
+
+        # Step 2 (SFT trainer init): TRL wraps PEFT in super().__init__(), then _configure_wrapped_model() warms SM120.
+        trainer = distributed_sft_trainer(
+            model=base,
+            args=sft_args,
+            train_dataset=train_rows,
+            processing_class=dummy_tok,
+            peft_config=lora_cfg,
+            parallelism_config=ParallelismConfig(),
+        )
+        # All 2 layers x 4 projections (QKV, O, Gate+Up, Down) pre-packed & pre-quantized before step 1!
+        assert sm120_dense_weight_cache_stats()[0] == 8
+        assert len(_packed_weight_cache) == 4  # 2 self_attn (qkv) + 2 mlp (gate_up)
+        assert kernel_warms == [("mxfp8", "nvfp4", False)]
+
+        # Step 3 (immediate CUDA Graph capture on step 1): 100% cache hit, zero mem_get_info, zero BF16 fallback!
+        capturing["active"] = True
+        ids = torch.randint(0, 192, (2, 16))
+        loss = trainer.model(input_ids=ids, labels=ids).loss
+        loss.backward()
+        assert torch.isfinite(loss)
+        # 2 layers x 4 fwd (8) + 2 layers x 4 bwd minus layer-0 QKV onto frozen embeddings (7) = 15 native GEMMs.
+        assert quack_calls["count"] == 15
+
+    clear_sm120_dense_weight_cache()
+    clear_packed_weight_cache()
 
 
 # ---------------------------------------------------------------------------
