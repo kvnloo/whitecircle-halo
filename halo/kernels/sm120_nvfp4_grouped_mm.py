@@ -607,11 +607,15 @@ def _quantize_nvfp4_46_tile_f32(
     amax_y,
     SCALE_MODE: tl.constexpr,
     USE_PTX: tl.constexpr,
+    EXACT_F32_CANDIDATES: tl.constexpr = False,
 ):
     """Four-over-Six (``4/6``) adaptive MSE block quantization returning ``(q_u8, sc_f32)``."""
     # Candidate 6: max E2M1 = 6.0
-    sc6_fp8 = tl.minimum(tl.maximum(amax_y * (1.0 / 6.0), 0.001953125), 448.0).to(tl.float8e4nv)
-    sc6_f32 = sc6_fp8.to(tl.float32)
+    if EXACT_F32_CANDIDATES:
+        sc6_f32 = tl.maximum(amax_y * (1.0 / 6.0), 1e-12)
+    else:
+        sc6_fp8 = tl.minimum(tl.maximum(amax_y * (1.0 / 6.0), 0.001953125), 448.0).to(tl.float8e4nv)
+        sc6_f32 = sc6_fp8.to(tl.float32)
     x6_scaled = y_blk * (1.0 / sc6_f32)[:, :, None]
     lo6, hi6 = tl.split(tl.reshape(x6_scaled, [32, 32, 2]))
     q6_u8 = _pack_e2m1x2(lo6, hi6, USE_PTX)
@@ -621,8 +625,11 @@ def _quantize_nvfp4_46_tile_f32(
     err6 = tl.sum(d6 * d6, axis=2)
 
     # Candidate 4: max E2M1 = 4.0 (avoids coarse [4, 6] interval when block values are near-uniform)
-    sc4_fp8 = tl.minimum(tl.maximum(amax_y * 0.25, 0.001953125), 448.0).to(tl.float8e4nv)
-    sc4_f32 = sc4_fp8.to(tl.float32)
+    if EXACT_F32_CANDIDATES:
+        sc4_f32 = tl.maximum(amax_y * 0.25, 1e-12)
+    else:
+        sc4_fp8 = tl.minimum(tl.maximum(amax_y * 0.25, 0.001953125), 448.0).to(tl.float8e4nv)
+        sc4_f32 = sc4_fp8.to(tl.float32)
     x4_scaled = y_blk * (1.0 / sc4_f32)[:, :, None]
     lo4, hi4 = tl.split(tl.reshape(x4_scaled, [32, 32, 2]))
     q4_u8 = _pack_e2m1x2(lo4, hi4, USE_PTX)
@@ -641,14 +648,16 @@ def _quantize_nvfp4_46_tile_f32(
         sc_init = tl.where(use4, sc4_f32, sc6_f32)
         yy = tl.sum(y_blk * y_blk, axis=2)
         qq = tl.sum(q_best * q_best, axis=2)
-        sc_f32 = tl.minimum(tl.maximum(tl.where(qq > 1e-12, tl.sqrt(yy / qq), sc_init), 0.001953125), 448.0)
+        sc_raw = tl.where(qq > 1e-12, tl.sqrt(yy / qq), sc_init)
+        sc_f32 = sc_raw if EXACT_F32_CANDIDATES else tl.minimum(tl.maximum(sc_raw, 0.001953125), 448.0)
     elif SCALE_MODE == 2:
         # EDEN dot-product scale correction: sc = (y . y) / (y . q).
         q_best = tl.where(use4[:, :, None], q4_f32, q6_f32)
         sc_init = tl.where(use4, sc4_f32, sc6_f32)
         yy = tl.sum(y_blk * y_blk, axis=2)
         yq = tl.sum(y_blk * q_best, axis=2)
-        sc_f32 = tl.minimum(tl.maximum(tl.where(yq > 1e-12, yy / yq, sc_init), 0.001953125), 448.0)
+        sc_raw = tl.where(yq > 1e-12, yy / yq, sc_init)
+        sc_f32 = sc_raw if EXACT_F32_CANDIDATES else tl.minimum(tl.maximum(sc_raw, 0.001953125), 448.0)
     else:
         sc_f32 = tl.where(use4, sc4_f32, sc6_f32)
     return q_u8, sc_f32
@@ -686,7 +695,8 @@ def _quantize_tokens_nvfp4_fwd_kernel(
     K_HALF: tl.constexpr = K // 2
     S_K: tl.constexpr = K // 16
 
-    PTS_DIV: tl.constexpr = 1.0 if USE_RHT else 6.0
+    # PTS_DIV=4.0 under 4/6 prevents candidate-4 (amax/4) and L2-norm scales from clamping at 448 before g_ratio!
+    PTS_DIV: tl.constexpr = 1.0 if USE_RHT else (4.0 if USE_46 else 6.0)
     amax_global = tl.load(amax_i32_ptr).to(tl.float32, bitcast=True)
     pts_a = tl.maximum(amax_global * (1.0 / (448.0 * PTS_DIV)), 1e-12)
     if pid_m == 0 and rk_idx == 0:
@@ -710,7 +720,9 @@ def _quantize_tokens_nvfp4_fwd_kernel(
     amax_y = tl.max(tl.abs(y_blk), axis=2)
 
     if USE_46:
-        q_u8, sc_f32 = _quantize_nvfp4_46_tile_f32(y_blk, amax_y, SCALE_MODE, USE_PTX)
+        q_u8, sc_f32 = _quantize_nvfp4_46_tile_f32(
+            y_blk, amax_y, SCALE_MODE, USE_PTX, EXACT_F32_CANDIDATES=True
+        )
     else:
         sc_fp8 = tl.minimum(tl.maximum(amax_y * (1.0 / 6.0), 0.001953125), 448.0).to(tl.float8e4nv)
         sc_f32 = sc_fp8.to(tl.float32)
