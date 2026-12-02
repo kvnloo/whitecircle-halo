@@ -21,6 +21,25 @@ WATCHDOG_WARN_FRACTION = 0.8
 DEFAULT_STORE_TIMEOUT_HOURS = 4
 # NFS's default ``acdirmax``: a cached negative lookup can hide a peer's new file this long.
 DEFAULT_FS_PROBE_TIMEOUT_SECONDS = 60
+_SM120_DENSE_LOWP_ALIASES = {
+    "0": "off",
+    "false": "off",
+    "off": "off",
+    "no": "off",
+    "none": "off",
+    "1": "hybrid",
+    "true": "hybrid",
+    "auto": "hybrid",
+    "hybrid": "hybrid",
+    "mxfp8_nvfp4": "hybrid",
+    "w8a8_w4a4": "hybrid",
+    "mxfp8": "mxfp8",
+    "w8a8": "mxfp8",
+    "fp8": "mxfp8",
+    "nvfp4": "nvfp4",
+    "w4a4": "nvfp4",
+    "fp4": "nvfp4",
+}
 
 # Per name, as some flags are read on every call.
 _warned_flags: set[str] = set()
@@ -114,6 +133,15 @@ def env_positive_float(name: str, default: float) -> float:
     return value
 
 
+def env_non_negative_float(name: str, default: float) -> float:
+    """Float env var that must be >= 0; a negative warns and falls back."""
+    value = env_float(name, default)
+    if value < 0:
+        logger.warning(f"Ignoring {name}={value!r} (expected a non-negative number); using {default}.")
+        return default
+    return value
+
+
 def nccl_timeout() -> timedelta:
     return timedelta(minutes=env_positive_int("DIST_NCCL_TIMEOUT_MINUTES", DEFAULT_NCCL_TIMEOUT_MINUTES))
 
@@ -137,6 +165,39 @@ def qwen3_fused_ops_enabled() -> bool:
 def qwen3_fused_weights_enabled() -> bool:
     """Cached packed frozen base weights (QKV, Gate+Up) with stacked LoRA-A GEMMs on dense Qwen3 layers."""
     return env_flag("HALO_QWEN3_FUSED_WEIGHTS", default=True)
+
+
+def sm120_dense_lowp_mode() -> str:
+    """Native SM120 block-scaled quantization mode for frozen dense LoRA base projections: ``hybrid``
+    (MXFP8 W8A8 forward + NVFP4 W4A4 stochastic-rounded backward), ``mxfp8`` (W8A8 both ways), ``nvfp4``
+    (W4A4 both ways), or ``off``."""
+    raw = env_str("HALO_SM120_DENSE_LOWP")
+    if not _is_set(raw):
+        return "hybrid"
+    resolved = _SM120_DENSE_LOWP_ALIASES.get(raw.strip().lower())
+    if resolved is not None:
+        return resolved
+    if "HALO_SM120_DENSE_LOWP" not in _warned_flags:
+        _warned_flags.add("HALO_SM120_DENSE_LOWP")
+        logger.warning(
+            f"Ignoring HALO_SM120_DENSE_LOWP={raw!r} (expected hybrid, mxfp8, nvfp4, or off); using 'hybrid'."
+        )
+    return "hybrid"
+
+
+def sm120_dense_lowp_bwd_sr() -> bool:
+    """Unbiased Philox stochastic rounding for SM120 dense low-precision backward ``dY`` quantization."""
+    return env_flag("HALO_SM120_DENSE_LOWP_BWD_SR", default=True)
+
+
+def sm120_dense_lowp_min_free_gb() -> float:
+    """Minimum free GPU memory (decimal GB) preserved after caching a quantized frozen dense base weight."""
+    return env_non_negative_float("HALO_SM120_DENSE_LOWP_MIN_FREE_GB", 8.0)
+
+
+def sm120_dense_lowp_min_rows() -> int:
+    """Minimum 2-D activation row count ``M`` dispatched to SM120 block-scaled dense Tensor Cores."""
+    return env_non_negative_int("HALO_SM120_DENSE_LOWP_MIN_ROWS", 128)
 
 
 def watchdog_bounded_seconds() -> float:

@@ -9,6 +9,8 @@ import torch
 import torch.nn.functional as F
 from torch.autograd.function import once_differentiable
 
+from halo.kernels.sm120_dense_lowp import sm120_dense_linear_bwd_dx, sm120_dense_linear_fwd
+
 try:
     import triton
     import triton.language as tl
@@ -1414,7 +1416,8 @@ def _down_proj_forward_and_meta(
     act_base = act if act.dtype == base_dtype else act.to(base_dtype)
     w_base = down_weight if down_weight.dtype == base_dtype else down_weight.to(base_dtype)
     b_base = None if down_bias is None else (down_bias if down_bias.dtype == base_dtype else down_bias.to(base_dtype))
-    out = F.linear(act_base, w_base, b_base)
+    base_is_frozen = not down_weight.requires_grad and (down_bias is None or not down_bias.requires_grad)
+    out = sm120_dense_linear_fwd(act_base, w_base, b_base) if base_is_frozen else F.linear(act_base, w_base, b_base)
     if lora_a_weight is None or lora_b_weight is None:
         return out, None, base_dtype, base_dtype
 
@@ -1498,7 +1501,7 @@ def _down_proj_backward_dact(
     d_act = None
     if need_dact:
         w_base = down_weight if down_weight.dtype == base_dtype else down_weight.to(base_dtype)
-        d_act = torch.mm(g_base, w_base)
+        d_act = sm120_dense_linear_bwd_dx(g_base, w_base) if not down_weight.requires_grad else torch.mm(g_base, w_base)
         if has_lora and grad_h is not None:
             w_a = lora_a_weight if lora_a_weight.dtype == lora_dtype else lora_a_weight.to(lora_dtype)
             if base_dtype == lora_dtype:
