@@ -29,7 +29,7 @@ _TOPK_WEIGHT_NORM_EPS = 1e-20
 _FUSED_BLOCK_RES_ENABLED = env_flag("HALO_FUSED_BLOCK_RES", True)
 _FUSED_L2_CLIP_ENABLED = env_flag("HALO_FUSED_L2_CLIP", True)
 _COMPACTED_FP32_CE_ENABLED = env_flag("HALO_COMPACTED_FP32_CE", True)
-_COMPACTED_CE_CHUNK_ROWS = 512
+_COMPACTED_CE_CHUNK_ROWS = 1024
 _L2_CLIP_EPS = 1e-6
 _LOSS_ONLY_KWARGS = ("return_token_accuracy", "use_token_scaling", "num_items_in_batch", "ignore_index")
 # Kept for the parity tests: this module is the only one that replaces them.

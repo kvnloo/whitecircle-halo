@@ -231,14 +231,22 @@ class DistributedSFTTrainer(DistributedTrainerMixin, SFTTrainer):
     @property
     def _has_compacted_fp32_ce(self) -> bool:
         """Whether the wrapped model installs Halo's exact-FP32 compacted chunked LM head (which consumes
-        ``skip_logits``/``return_token_accuracy`` without enabling Liger's BF16 FLCE)."""
-        if not env_flag("HALO_COMPACTED_FP32_CE", True):
-            return False
+        ``skip_logits``/``return_token_accuracy`` without enabling Liger's BF16 FLCE). Cached by ``id(model)`` so
+        ``base_transformers_model`` never walks the compiled submodule tree on every step."""
         model = getattr(self, "model", None)
         if not isinstance(model, torch.nn.Module):
             return False
-        base = base_transformers_model(model)
-        return bool(getattr(getattr(base, "forward", None), "_halo_compacted_fp32_ce", False))
+        cached = getattr(self, "_compacted_fp32_ce_cache", None)
+        model_id = id(model)
+        if cached is not None and cached[0] == model_id:
+            return cached[1]
+        if not env_flag("HALO_COMPACTED_FP32_CE", True):
+            result = False
+        else:
+            base = base_transformers_model(model)
+            result = bool(getattr(getattr(base, "forward", None), "_halo_compacted_fp32_ce", False))
+        self._compacted_fp32_ce_cache = (model_id, result)
+        return result
 
     def _add_trl_forward_inputs(self, inputs, prediction_loss_only: bool | None) -> None:
         """The forward inputs ``SFTTrainer.compute_loss`` adds: router logits where TRL weighs the aux loss and, under
@@ -286,7 +294,14 @@ class DistributedSFTTrainer(DistributedTrainerMixin, SFTTrainer):
         aux = outputs.get("aux_loss") if isinstance(outputs, dict) else None
         if aux is None or num_items_in_batch is None:
             return loss
-        weighted = require_router_aux_loss_coef(base_transformers_model(model).config) * aux.to(loss.dtype)
+        cached_coef = getattr(self, "_router_aux_loss_coef_cache", None)
+        model_id = id(model)
+        if cached_coef is not None and cached_coef[0] == model_id:
+            coef = cached_coef[1]
+        else:
+            coef = require_router_aux_loss_coef(base_transformers_model(model).config)
+            self._router_aux_loss_coef_cache = (model_id, coef)
+        weighted = coef * aux.to(loss.dtype)
         forward_added = weighted if self.label_smoother is None and self.compute_loss_func is None else 0.0
         target = weighted / self.current_gradient_accumulation_steps if model.training else weighted
         # The factor Trainer.compute_loss multiplies a loss by on the num_items_in_batch path.
