@@ -437,7 +437,7 @@ def get_dense_lowp_weight_pair(
     """Return cached ``DenseLowpWeightPair`` for frozen 2D BF16 weight ``w [N, K]``, or ``None``."""
     if mode == "off" or not _HAS_QUACK_BLOCKSCALED:
         return None
-    if not w.is_cuda or w.dtype != torch.bfloat16 or w.requires_grad or w.dim() != 2:
+    if not w.is_cuda or w.dtype != torch.bfloat16 or w.requires_grad or w.dim() != 2 or hasattr(w, "_local_tensor"):
         return None
     n_out, k_in = w.shape
     if n_out < 128 or k_in < 128 or (n_out % 8) != 0 or (k_in % 8) != 0:
