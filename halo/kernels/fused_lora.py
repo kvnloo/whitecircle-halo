@@ -1244,6 +1244,7 @@ def warm_sm120_dense_lora_model(model: nn.Module) -> tuple[int, int]:
         to_warm.append((base.weight, base.bias is not None))
         offload_members[id(base.weight)] = [(base, 0, int(base.weight.shape[0]))]
 
+    cuda_bf16_supported = bool(torch.cuda.is_bf16_supported())
     for (
         dev,
         base_dtype,
@@ -1255,12 +1256,19 @@ def warm_sm120_dense_lora_model(model: nn.Module) -> tuple[int, int]:
         has_b_biases,
         has_drop,
     ) in lora_triton_geoms:
-        lora_dtypes = [d for d in dict.fromkeys((base_dtype, weight_dtype)) if d in (torch.bfloat16, torch.float16)]
-        for lora_dtype in lora_dtypes:
+        dtype_pairs: list[tuple[torch.dtype, torch.dtype]] = []
+        for lora_dtype in dict.fromkeys((base_dtype, weight_dtype)):
+            if lora_dtype in (torch.bfloat16, torch.float16):
+                dtype_pairs.append((base_dtype, lora_dtype))
+        # Always include (bf16, bf16) when CUDA supports bf16 so fp32-stored base+adapter models
+        # trained under bf16 autocast precompile before static CUDA Graph capture.
+        if cuda_bf16_supported and (torch.bfloat16, torch.bfloat16) not in dtype_pairs:
+            dtype_pairs.append((torch.bfloat16, torch.bfloat16))
+        for eff_base_dtype, lora_dtype in dtype_pairs:
             for use_drop in ((False, True) if has_drop else (False,)):
                 warm_fused_lora_triton_kernels(
                     device=dev,
-                    base_dtype=base_dtype,
+                    base_dtype=eff_base_dtype,
                     lora_dtype=lora_dtype,
                     weight_dtype=weight_dtype,
                     rank=rank,

@@ -68,8 +68,8 @@ _offloaded_bf16_backups: dict[int, tuple[weakref.ReferenceType[torch.Tensor], to
 # Packed member slice mapping: id(member_weight) -> (weakref(packed_owner_weight), row_start, row_end).
 _packed_member_offloads: dict[int, tuple[weakref.ReferenceType[torch.Tensor], int, int]] = {}
 _sr_seed_counters: dict[int, torch.Tensor] = {}
-# Per-device static L2-coherent reduction scratch: device_idx -> (partial_amax[256] fp32, done_counter[1] int32).
-_nvfp4_amax_scratch: dict[int, tuple[torch.Tensor, torch.Tensor]] = {}
+# Per-(device, stream) static L2-coherent reduction scratch: (device_idx, stream_id) -> (partial_amax[256] fp32, done_counter[1] int32).
+_nvfp4_amax_scratch: dict[tuple[int, int], tuple[torch.Tensor, torch.Tensor]] = {}
 _warmed_gemm_variants: set[tuple[int, str, str, bool, bool, bool, bool]] = set()
 
 
@@ -708,12 +708,15 @@ def _get_sr_seed_counter(device: torch.device) -> torch.Tensor:
 
 def _get_nvfp4_amax_scratch(device: torch.device) -> tuple[torch.Tensor, torch.Tensor]:
     idx = device.index if device.index is not None else torch.cuda.current_device()
-    scratch = _nvfp4_amax_scratch.get(idx)
+    stream_id = int(torch.cuda.current_stream(device).cuda_stream)
+    key = (idx, stream_id)
+    scratch = _nvfp4_amax_scratch.get(key)
     if scratch is None:
         partial_amax = torch.empty((_NVFP4_AMAX_MAX_CTAS,), dtype=torch.float32, device=device)
         done_counter = torch.zeros((1,), dtype=torch.int32, device=device)
         scratch = (partial_amax, done_counter)
-        _nvfp4_amax_scratch[idx] = scratch
+        if not torch.cuda.is_current_stream_capturing():
+            _nvfp4_amax_scratch[key] = scratch
     return scratch
 
 

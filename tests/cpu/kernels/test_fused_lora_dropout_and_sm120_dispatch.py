@@ -3,8 +3,11 @@ fused NVFP4 per-tensor amax scaling, and Qwen3 default FA2 SDPA priority preserv
 
 from __future__ import annotations
 
+from types import SimpleNamespace
+
 import pytest
 import torch
+import torch.nn as nn
 import torch.nn.functional as F
 from peft import LoraConfig, get_peft_model
 from transformers import Qwen3Config, Qwen3ForCausalLM
@@ -371,6 +374,91 @@ def test_compute_nvfp4_per_tensor_scale_exact_and_edge_cases(e4m3_cap):
     x_nan[5, 7] = float("nan")
     pts_nan = compute_nvfp4_per_tensor_scale(x_nan, e4m3_cap=e4m3_cap, use_sr=False)
     assert torch.isnan(pts_nan).all()
+
+
+def test_warm_sm120_dense_lora_model_warms_bf16_triton_for_fp32_stored_weights(monkeypatch):
+    """When both stored base and LoRA weights are fp32 (e.g. trained under bf16 autocast),
+    ``warm_sm120_dense_lora_model`` must still precompile bf16 Triton LoRA kernels before capture."""
+
+    class _FakeCudaParam(nn.Parameter):
+        @property
+        def device(self):
+            return torch.device("cuda", 0)
+
+    base = _tiny_qwen3(seed=31, num_hidden_layers=1)  # stored in torch.float32
+    lora_cfg = LoraConfig(
+        r=8,
+        lora_alpha=16,
+        lora_dropout=0.05,
+        target_modules=["q_proj", "k_proj", "v_proj", "o_proj", "gate_proj", "up_proj", "down_proj"],
+    )
+    model = get_peft_model(base, lora_cfg)
+    for mod in model.modules():
+        if type(mod) is nn.Linear and mod.weight is not None:
+            assert mod.weight.dtype == torch.float32
+            mod._parameters["weight"] = _FakeCudaParam(mod.weight.data, requires_grad=mod.weight.requires_grad)
+
+    warmed_calls: list[dict] = []
+    monkeypatch.setattr(torch.cuda, "is_bf16_supported", lambda: True)
+    monkeypatch.setattr(fused_lora, "warm_fused_lora_triton_kernels", lambda **kw: warmed_calls.append(kw))
+    monkeypatch.setattr(fused_lora, "warm_sm120_dense_lowp_weights", lambda *_a, **_k: (0, 0))
+    monkeypatch.setattr(fused_lora, "_cached_packed_weights", lambda _o, _k, ws, _bs: (ws[0], None))
+
+    with env_pinned("HALO_QWEN3_FUSED_OPS", "1"), env_pinned("HALO_QWEN3_FUSED_WEIGHTS", "1"):
+        fused_lora.warm_sm120_dense_lora_model(model)
+
+    assert len(warmed_calls) > 0
+    assert all(c["base_dtype"] == torch.bfloat16 for c in warmed_calls)
+    assert all(c["lora_dtype"] == torch.bfloat16 for c in warmed_calls)
+    assert all(c["weight_dtype"] == torch.float32 for c in warmed_calls)
+    assert {c["n_branches"] for c in warmed_calls} == {1, 2, 3}
+    assert {c["use_dropout"] for c in warmed_calls} == {False, True}
+
+
+def test_nvfp4_amax_scratch_is_stream_keyed_and_skips_caching_during_capture(monkeypatch):
+    """Concurrent streams on the same device must receive independent amax scratch/counter tensors,
+    and unwarmed streams inside CUDA Graph capture must not leak graph-pool buffers into the global cache."""
+    scratch_cache: dict[tuple[int, int], tuple[torch.Tensor, torch.Tensor]] = {}
+    stream_state = {"id": 101, "capturing": False}
+    orig_empty = torch.empty
+    orig_zeros = torch.zeros
+
+    class _FakeCudaDevice:
+        type = "cuda"
+        index = 0
+
+    def _cpu_alloc(fn):
+        def _wrapped(*args, **kwargs):
+            if isinstance(kwargs.get("device"), _FakeCudaDevice):
+                kwargs = {**kwargs, "device": torch.device("cpu")}
+            return fn(*args, **kwargs)
+
+        return _wrapped
+
+    monkeypatch.setattr(sm120_dense_lowp, "_nvfp4_amax_scratch", scratch_cache)
+    monkeypatch.setattr(
+        torch.cuda, "current_stream", lambda _dev=None: SimpleNamespace(cuda_stream=stream_state["id"])
+    )
+    monkeypatch.setattr(torch.cuda, "is_current_stream_capturing", lambda: stream_state["capturing"])
+    monkeypatch.setattr(torch, "empty", _cpu_alloc(orig_empty))
+    monkeypatch.setattr(torch, "zeros", _cpu_alloc(orig_zeros))
+
+    dev = _FakeCudaDevice()
+    p1, c1 = sm120_dense_lowp._get_nvfp4_amax_scratch(dev)
+    p1_again, c1_again = sm120_dense_lowp._get_nvfp4_amax_scratch(dev)
+    assert p1_again is p1 and c1_again is c1
+    assert int(c1.item()) == 0
+
+    stream_state["id"] = 202
+    p2, c2 = sm120_dense_lowp._get_nvfp4_amax_scratch(dev)
+    assert p2 is not p1 and c2 is not c1
+    assert set(scratch_cache.keys()) == {(0, 101), (0, 202)}
+
+    stream_state["id"] = 303
+    stream_state["capturing"] = True
+    p3, c3 = sm120_dense_lowp._get_nvfp4_amax_scratch(dev)
+    assert p3 is not p1 and p3 is not p2 and int(c3.item()) == 0
+    assert (0, 303) not in scratch_cache
 
 
 # ---------------------------------------------------------------------------
