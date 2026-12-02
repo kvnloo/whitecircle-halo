@@ -1,0 +1,1427 @@
+"""LoRAFusion (arXiv:2510.00206, EuroSys 2026) single-read attention LoRA Triton kernels for sm_120:
+backward wide-dY fusion (dH + atomic-free split-K dB for single and packed multi-LoRA),
+backward wide-x/dX_base fusion (dA + in-place dX), and forward MXFP8 quant + LoRA-A fusion."""
+
+from __future__ import annotations
+
+import torch
+import triton
+import triton.language as tl
+
+# Static cached packed-LoRA tile metadata keyed by (col_offsets, widths, group_n, device).
+_packed_tile_meta_cache: dict[tuple, tuple[torch.Tensor, torch.Tensor, int]] = {}
+
+
+# ---------------------------------------------------------------------------
+# Helpers: split-M / split-K scheduling & packed-LoRA tile descriptor cache
+# ---------------------------------------------------------------------------
+
+
+def _choose_split_m(n_rows: int, block_m: int, n_col_blocks: int, target_ctas: int = 256, max_splits: int = 32) -> tuple[int, int]:
+    """Return ``(split_m, m_chunk)`` with ``split_m * m_chunk >= n_rows`` and every split non-empty."""
+    n_m_tiles = triton.cdiv(n_rows, block_m)
+    if n_m_tiles <= 1:
+        return 1, max(block_m, n_rows)
+    desired = max(1, triton.cdiv(target_ctas, max(1, n_col_blocks)))
+    split_m = min(max_splits, n_m_tiles, desired)
+    tiles_per_split = triton.cdiv(n_m_tiles, split_m)
+    m_chunk = tiles_per_split * block_m
+    actual_splits = triton.cdiv(n_rows, m_chunk)
+    return actual_splits, m_chunk
+
+
+def _get_packed_tile_meta(
+    col_offsets: tuple[int, ...],
+    widths: tuple[int, ...],
+    group_n: int,
+    device: torch.device,
+) -> tuple[torch.Tensor, torch.Tensor, int]:
+    """Return cached ``(group_meta [TOTAL_G, 4], lora_slots [L, 2], total_g)`` int32 tensors on ``device``."""
+    key = (col_offsets, widths, group_n, device)
+    cached = _packed_tile_meta_cache.get(key)
+    if cached is not None:
+        return cached
+
+    group_rows: list[list[int]] = []
+    lora_slots: list[list[int]] = []
+    b_row_cursor = 0
+    for lora_idx, (col_off, width) in enumerate(zip(col_offsets, widths, strict=True)):
+        slot_start = len(group_rows)
+        n_groups = triton.cdiv(width, group_n)
+        for g in range(n_groups):
+            g_off = g * group_n
+            col_len = min(group_n, width - g_off)
+            group_rows.append([col_off + g_off, col_len, b_row_cursor + g_off, lora_idx])
+        lora_slots.append([slot_start, n_groups])
+        b_row_cursor += width
+
+    group_meta = torch.tensor(group_rows, dtype=torch.int32, device=device)
+    lora_slot_t = torch.tensor(lora_slots, dtype=torch.int32, device=device)
+    total_g = len(group_rows)
+    if len(_packed_tile_meta_cache) >= 32:
+        _packed_tile_meta_cache.clear()
+    _packed_tile_meta_cache[key] = (group_meta, lora_slot_t, total_g)
+    return group_meta, lora_slot_t, total_g
+
+
+# ---------------------------------------------------------------------------
+# 1. Backward Wide-dY Single-Read Fusion: dH = dY @ B and dB = alpha * (dY^T @ h)
+# ---------------------------------------------------------------------------
+
+
+@triton.jit(do_not_specialize=["N", "M_CHUNK"])
+def _lora_bwd_dy_dh_db_single_kernel(
+    dy_ptr,
+    h_ptr,
+    b_ptr,
+    dh_out_ptr,
+    db_out_ptr,
+    scaling,
+    N,
+    N_out,
+    R,
+    M_CHUNK,
+    stride_dym,
+    stride_hm,
+    stride_bn,
+    stride_dh_s,
+    stride_dh_m,
+    stride_db_s,
+    stride_db_n,
+    BLOCK_M: tl.constexpr,
+    BLOCK_N: tl.constexpr,
+    G_N: tl.constexpr,
+    R_PAD: tl.constexpr,
+    DIRECT_DH: tl.constexpr,
+    DIRECT_DB: tl.constexpr,
+    COMPUTE_DH: tl.constexpr,
+    COMPUTE_DB: tl.constexpr,
+):
+    """Single-LoRA wide-dY single-read kernel: emits partial/direct ``dH`` and atomic-free split-M ``dB``."""
+    pid_s = tl.program_id(0)
+    pid_g = tl.program_id(1)
+
+    m_start = pid_s * M_CHUNK
+    m_end = tl.minimum(m_start + M_CHUNK, N)
+    m_iters = tl.cdiv(tl.maximum(m_end - m_start, 0), BLOCK_M)
+
+    n_base0 = pid_g * (G_N * BLOCK_N)
+    offs_n0 = n_base0 + tl.arange(0, BLOCK_N)
+    n_mask0 = offs_n0 < N_out
+    offs_r = tl.arange(0, R_PAD)
+    r_mask = offs_r < R
+
+    if COMPUTE_DH:
+        b0 = tl.load(
+            b_ptr + offs_n0[:, None].to(tl.int64) * stride_bn + offs_r[None, :],
+            mask=n_mask0[:, None] & r_mask[None, :],
+            other=0.0,
+        )
+    if COMPUTE_DB:
+        db0 = tl.zeros((BLOCK_N, R_PAD), dtype=tl.float32)
+
+    if G_N == 2:
+        offs_n1 = n_base0 + BLOCK_N + tl.arange(0, BLOCK_N)
+        n_mask1 = offs_n1 < N_out
+        if COMPUTE_DH:
+            b1 = tl.load(
+                b_ptr + offs_n1[:, None].to(tl.int64) * stride_bn + offs_r[None, :],
+                mask=n_mask1[:, None] & r_mask[None, :],
+                other=0.0,
+            )
+        if COMPUTE_DB:
+            db1 = tl.zeros((BLOCK_N, R_PAD), dtype=tl.float32)
+
+    dh_base = dh_out_ptr if DIRECT_DH else (dh_out_ptr + pid_g.to(tl.int64) * stride_dh_s)
+
+    for it in range(m_iters):
+        offs_m = m_start + it * BLOCK_M + tl.arange(0, BLOCK_M)
+        m_mask = offs_m < m_end
+        offs_m64 = offs_m.to(tl.int64)
+
+        if COMPUTE_DB:
+            h_tile = tl.load(
+                h_ptr + offs_m64[:, None] * stride_hm + offs_r[None, :],
+                mask=m_mask[:, None] & r_mask[None, :],
+                other=0.0,
+            )
+
+        dy0 = tl.load(
+            dy_ptr + offs_m64[:, None] * stride_dym + offs_n0[None, :],
+            mask=m_mask[:, None] & n_mask0[None, :],
+            other=0.0,
+        )
+        if COMPUTE_DB:
+            db0 = tl.dot(tl.trans(dy0), h_tile, db0, input_precision="ieee", out_dtype=tl.float32)
+        if COMPUTE_DH:
+            dh_acc = tl.dot(dy0, b0, input_precision="ieee", out_dtype=tl.float32)
+
+        if G_N == 2:
+            dy1 = tl.load(
+                dy_ptr + offs_m64[:, None] * stride_dym + offs_n1[None, :],
+                mask=m_mask[:, None] & n_mask1[None, :],
+                other=0.0,
+            )
+            if COMPUTE_DB:
+                db1 = tl.dot(tl.trans(dy1), h_tile, db1, input_precision="ieee", out_dtype=tl.float32)
+            if COMPUTE_DH:
+                dh_acc = tl.dot(dy1, b1, dh_acc, input_precision="ieee", out_dtype=tl.float32)
+
+        if COMPUTE_DH:
+            dh_val = dh_acc.to(dh_out_ptr.dtype.element_ty) if DIRECT_DH else dh_acc
+            tl.store(
+                dh_base + offs_m64[:, None] * stride_dh_m + offs_r[None, :],
+                dh_val,
+                mask=m_mask[:, None] & r_mask[None, :],
+            )
+
+    if COMPUTE_DB:
+        db_base = db_out_ptr if DIRECT_DB else (db_out_ptr + pid_s.to(tl.int64) * stride_db_s)
+        db0_scaled = db0 * scaling
+        db0_out = db0_scaled.to(db_out_ptr.dtype.element_ty) if DIRECT_DB else db0_scaled
+        tl.store(
+            db_base + offs_n0[:, None].to(tl.int64) * stride_db_n + offs_r[None, :],
+            db0_out,
+            mask=n_mask0[:, None] & r_mask[None, :],
+        )
+        if G_N == 2:
+            db1_scaled = db1 * scaling
+            db1_out = db1_scaled.to(db_out_ptr.dtype.element_ty) if DIRECT_DB else db1_scaled
+            tl.store(
+                db_base + offs_n1[:, None].to(tl.int64) * stride_db_n + offs_r[None, :],
+                db1_out,
+                mask=n_mask1[:, None] & r_mask[None, :],
+            )
+
+
+@triton.jit(do_not_specialize=["N", "M_CHUNK"])
+def _lora_bwd_dy_dh_db_packed_kernel(
+    dy_ptr,
+    h_ptr,
+    b_ptr,
+    meta_ptr,
+    dh_part_ptr,
+    db_out_ptr,
+    scaling,
+    N,
+    R,
+    M_CHUNK,
+    stride_dym,
+    stride_hm,
+    stride_bn,
+    stride_dhp_g,
+    stride_dhp_m,
+    stride_db_s,
+    stride_db_n,
+    BLOCK_M: tl.constexpr,
+    BLOCK_N: tl.constexpr,
+    G_N: tl.constexpr,
+    R_PAD: tl.constexpr,
+    ALIGNED_COLS: tl.constexpr,
+    DIRECT_DB: tl.constexpr,
+    COMPUTE_DH: tl.constexpr,
+    COMPUTE_DB: tl.constexpr,
+):
+    """Packed multi-LoRA wide-dY single-read kernel: processes all active LoRA slices in one launch."""
+    pid_s = tl.program_id(0)
+    pid_g = tl.program_id(1)
+
+    dy_col_start = tl.load(meta_ptr + pid_g * 4 + 0)
+    col_len = tl.load(meta_ptr + pid_g * 4 + 1)
+    b_row_start = tl.load(meta_ptr + pid_g * 4 + 2)
+    lora_idx = tl.load(meta_ptr + pid_g * 4 + 3)
+
+    if ALIGNED_COLS:
+        dy_col_start = tl.multiple_of(dy_col_start, 8)
+        col_len = tl.multiple_of(col_len, 8)
+        b_row_start = tl.multiple_of(b_row_start, 8)
+
+    dy_slice_ptr = dy_ptr + dy_col_start.to(tl.int64)
+    b_slice_ptr = b_ptr + b_row_start.to(tl.int64) * stride_bn
+    h_slice_ptr = h_ptr + (lora_idx * R).to(tl.int64)
+    dh_base = dh_part_ptr + pid_g.to(tl.int64) * stride_dhp_g
+
+    m_start = pid_s * M_CHUNK
+    m_end = tl.minimum(m_start + M_CHUNK, N)
+    m_iters = tl.cdiv(tl.maximum(m_end - m_start, 0), BLOCK_M)
+
+    local_n0 = tl.arange(0, BLOCK_N)
+    n_mask0 = local_n0 < col_len
+    offs_r = tl.arange(0, R_PAD)
+    r_mask = offs_r < R
+
+    if COMPUTE_DH:
+        b0 = tl.load(
+            b_slice_ptr + local_n0[:, None].to(tl.int64) * stride_bn + offs_r[None, :],
+            mask=n_mask0[:, None] & r_mask[None, :],
+            other=0.0,
+        )
+    if COMPUTE_DB:
+        db0 = tl.zeros((BLOCK_N, R_PAD), dtype=tl.float32)
+
+    if G_N == 2:
+        local_n1 = BLOCK_N + tl.arange(0, BLOCK_N)
+        n_mask1 = local_n1 < col_len
+        if COMPUTE_DH:
+            b1 = tl.load(
+                b_slice_ptr + local_n1[:, None].to(tl.int64) * stride_bn + offs_r[None, :],
+                mask=n_mask1[:, None] & r_mask[None, :],
+                other=0.0,
+            )
+        if COMPUTE_DB:
+            db1 = tl.zeros((BLOCK_N, R_PAD), dtype=tl.float32)
+
+    for it in range(m_iters):
+        offs_m = m_start + it * BLOCK_M + tl.arange(0, BLOCK_M)
+        m_mask = offs_m < m_end
+        offs_m64 = offs_m.to(tl.int64)
+
+        if COMPUTE_DB:
+            h_tile = tl.load(
+                h_slice_ptr + offs_m64[:, None] * stride_hm + offs_r[None, :],
+                mask=m_mask[:, None] & r_mask[None, :],
+                other=0.0,
+            )
+
+        dy0 = tl.load(
+            dy_slice_ptr + offs_m64[:, None] * stride_dym + local_n0[None, :],
+            mask=m_mask[:, None] & n_mask0[None, :],
+            other=0.0,
+        )
+        if COMPUTE_DB:
+            db0 = tl.dot(tl.trans(dy0), h_tile, db0, input_precision="ieee", out_dtype=tl.float32)
+        if COMPUTE_DH:
+            dh_acc = tl.dot(dy0, b0, input_precision="ieee", out_dtype=tl.float32)
+
+        if G_N == 2:
+            dy1 = tl.load(
+                dy_slice_ptr + offs_m64[:, None] * stride_dym + local_n1[None, :],
+                mask=m_mask[:, None] & n_mask1[None, :],
+                other=0.0,
+            )
+            if COMPUTE_DB:
+                db1 = tl.dot(tl.trans(dy1), h_tile, db1, input_precision="ieee", out_dtype=tl.float32)
+            if COMPUTE_DH:
+                dh_acc = tl.dot(dy1, b1, dh_acc, input_precision="ieee", out_dtype=tl.float32)
+
+        if COMPUTE_DH:
+            tl.store(
+                dh_base + offs_m64[:, None] * stride_dhp_m + offs_r[None, :],
+                dh_acc,
+                mask=m_mask[:, None] & r_mask[None, :],
+            )
+
+    if COMPUTE_DB:
+        db_base = (db_out_ptr if DIRECT_DB else (db_out_ptr + pid_s.to(tl.int64) * stride_db_s)) + (
+            b_row_start.to(tl.int64) * stride_db_n
+        )
+        db0_scaled = db0 * scaling
+        db0_out = db0_scaled.to(db_out_ptr.dtype.element_ty) if DIRECT_DB else db0_scaled
+        tl.store(
+            db_base + local_n0[:, None].to(tl.int64) * stride_db_n + offs_r[None, :],
+            db0_out,
+            mask=n_mask0[:, None] & r_mask[None, :],
+        )
+        if G_N == 2:
+            db1_scaled = db1 * scaling
+            db1_out = db1_scaled.to(db_out_ptr.dtype.element_ty) if DIRECT_DB else db1_scaled
+            tl.store(
+                db_base + local_n1[:, None].to(tl.int64) * stride_db_n + offs_r[None, :],
+                db1_out,
+                mask=n_mask1[:, None] & r_mask[None, :],
+            )
+
+
+@triton.jit(do_not_specialize=["N", "N_DB", "N_DH_BLOCKS", "SPLIT_M"])
+def _reduce_dh_db_fused_kernel(
+    dh_part_ptr,
+    dh_out_ptr,
+    lora_slots_ptr,
+    db_part_ptr,
+    db_out_ptr,
+    N,
+    N_DB,
+    R,
+    N_LORAS,
+    N_DH_BLOCKS,
+    DH_BLOCKS_PER_LORA,
+    SPLIT_M,
+    stride_dhp_g,
+    stride_dhp_m,
+    stride_dho_m,
+    stride_dbp_s,
+    stride_dbp_n,
+    stride_dbo_n,
+    BLOCK_ROW: tl.constexpr,
+    R_PAD: tl.constexpr,
+    REDUCE_DH: tl.constexpr,
+    REDUCE_DB: tl.constexpr,
+):
+    """Single-launch atomic-free reduction of ``dH_partials -> dH`` and ``dB_partials -> dB``."""
+    pid = tl.program_id(0).to(tl.int64)
+    offs_r = tl.arange(0, R_PAD).to(tl.int64)
+    r_mask = offs_r < R
+
+    if REDUCE_DH and pid < N_DH_BLOCKS:
+        lora_idx = pid // DH_BLOCKS_PER_LORA
+        row_blk = pid % DH_BLOCKS_PER_LORA
+        offs_m = row_blk * BLOCK_ROW + tl.arange(0, BLOCK_ROW).to(tl.int64)
+        m_mask = offs_m < N
+
+        slot_start = tl.load(lora_slots_ptr + lora_idx * 2 + 0).to(tl.int64)
+        n_slots = tl.load(lora_slots_ptr + lora_idx * 2 + 1).to(tl.int64)
+
+        acc = tl.zeros((BLOCK_ROW, R_PAD), dtype=tl.float32)
+        for s in range(n_slots):
+            g = slot_start + s
+            acc += tl.load(
+                dh_part_ptr + g * stride_dhp_g + offs_m[:, None] * stride_dhp_m + offs_r[None, :],
+                mask=m_mask[:, None] & r_mask[None, :],
+                other=0.0,
+            )
+
+        out_col_off = lora_idx * R
+        tl.store(
+            dh_out_ptr + offs_m[:, None] * stride_dho_m + (out_col_off + offs_r[None, :]),
+            acc.to(dh_out_ptr.dtype.element_ty),
+            mask=m_mask[:, None] & r_mask[None, :],
+        )
+        return
+
+    if REDUCE_DB:
+        db_blk = pid - N_DH_BLOCKS
+        offs_n = db_blk * BLOCK_ROW + tl.arange(0, BLOCK_ROW).to(tl.int64)
+        n_mask = offs_n < N_DB
+        acc = tl.zeros((BLOCK_ROW, R_PAD), dtype=tl.float32)
+        for s in range(SPLIT_M):
+            acc += tl.load(
+                db_part_ptr + s * stride_dbp_s + offs_n[:, None] * stride_dbp_n + offs_r[None, :],
+                mask=n_mask[:, None] & r_mask[None, :],
+                other=0.0,
+            )
+        tl.store(
+            db_out_ptr + offs_n[:, None] * stride_dbo_n + offs_r[None, :],
+            acc.to(db_out_ptr.dtype.element_ty),
+            mask=n_mask[:, None] & r_mask[None, :],
+        )
+
+
+def fused_lora_bwd_dy_dh_db(
+    dy: torch.Tensor,
+    h: torch.Tensor,
+    lora_b: torch.Tensor,
+    scaling: float,
+    *,
+    compute_dh: bool = True,
+    compute_db: bool = True,
+) -> tuple[torch.Tensor | None, torch.Tensor | None]:
+    """Single-LoRA backward wide-dY single-read fusion: ``dH = dy @ B``, ``dB = scaling * (dy^T @ h)``."""
+    dy_c = dy if dy.stride(-1) == 1 else dy.contiguous()
+    h_c = h if h.stride(-1) == 1 else h.contiguous()
+    b_c = lora_b if lora_b.stride(-1) == 1 else lora_b.contiguous()
+    n_rows, n_out = dy_c.shape
+    r = b_c.shape[1]
+
+    if n_rows == 0:
+        dh_empty = torch.empty((0, r), device=dy_c.device, dtype=dy_c.dtype) if compute_dh else None
+        db_zero = torch.zeros((n_out, r), device=dy_c.device, dtype=b_c.dtype) if compute_db else None
+        return dh_empty, db_zero
+
+    if not compute_dh and not compute_db:
+        return None, None
+
+    if r > 64:
+        # Clean exact fallback for unusually wide ranks r > 64.
+        dh = torch.mm(dy_c, b_c) if compute_dh else None
+        db = (torch.mm(dy_c.t(), h_c) * scaling).to(b_c.dtype) if compute_db else None
+        return dh, db
+
+    r_pad = max(16, triton.next_power_of_2(r))
+    block_m = 64
+    block_n = 128
+    g_n = 2 if (r_pad <= 32 and n_out > block_n) else 1
+    group_n = g_n * block_n
+    split_n = triton.cdiv(n_out, group_n)
+    split_m, m_chunk = _choose_split_m(n_rows, block_m, split_n, target_ctas=256, max_splits=32)
+
+    direct_dh = split_n == 1
+    direct_db = split_m == 1
+
+    dh_out = torch.empty((n_rows, r), device=dy_c.device, dtype=dy_c.dtype) if compute_dh else None
+    db_out = torch.empty((n_out, r), device=dy_c.device, dtype=b_c.dtype) if compute_db else None
+
+    if compute_dh:
+        dh_buf = dh_out if direct_dh else torch.empty((split_n, n_rows, r), device=dy_c.device, dtype=torch.float32)
+    else:
+        dh_buf = dy_c  # Unused dummy pointer when COMPUTE_DH=False.
+    if compute_db:
+        db_buf = db_out if direct_db else torch.empty((split_m, n_out, r), device=dy_c.device, dtype=torch.float32)
+    else:
+        db_buf = dy_c  # Unused dummy pointer when COMPUTE_DB=False.
+
+    num_warps = 8
+    _lora_bwd_dy_dh_db_single_kernel[(split_m, split_n)](
+        dy_c,
+        h_c,
+        b_c,
+        dh_buf,
+        db_buf,
+        float(scaling),
+        n_rows,
+        n_out,
+        r,
+        m_chunk,
+        dy_c.stride(0),
+        h_c.stride(0),
+        b_c.stride(0),
+        dh_buf.stride(0) if (compute_dh and not direct_dh) else 0,
+        dh_buf.stride(1) if (compute_dh and not direct_dh) else (dh_buf.stride(0) if compute_dh else 0),
+        db_buf.stride(0) if (compute_db and not direct_db) else 0,
+        db_buf.stride(1) if (compute_db and not direct_db) else (db_buf.stride(0) if compute_db else 0),
+        BLOCK_M=block_m,
+        BLOCK_N=block_n,
+        G_N=g_n,
+        R_PAD=r_pad,
+        DIRECT_DH=direct_dh,
+        DIRECT_DB=direct_db,
+        COMPUTE_DH=compute_dh,
+        COMPUTE_DB=compute_db,
+        num_warps=num_warps,
+        num_stages=2,
+    )
+
+    reduce_dh = compute_dh and not direct_dh
+    reduce_db = compute_db and not direct_db
+    if reduce_dh or reduce_db:
+        block_row = 64
+        dh_blocks = triton.cdiv(n_rows, block_row) if reduce_dh else 0
+        db_blocks = triton.cdiv(n_out, block_row) if reduce_db else 0
+        _, lora_slots, _ = _get_packed_tile_meta((0,), (n_out,), group_n, dy_c.device)
+        _reduce_dh_db_fused_kernel[(dh_blocks + db_blocks,)](
+            dh_buf,
+            dh_out if compute_dh else dy_c,
+            lora_slots,
+            db_buf,
+            db_out if compute_db else dy_c,
+            n_rows,
+            n_out,
+            r,
+            1,
+            dh_blocks,
+            max(1, dh_blocks),
+            split_m,
+            dh_buf.stride(0) if reduce_dh else 0,
+            dh_buf.stride(1) if reduce_dh else 0,
+            dh_out.stride(0) if compute_dh else 0,
+            db_buf.stride(0) if reduce_db else 0,
+            db_buf.stride(1) if reduce_db else 0,
+            db_out.stride(0) if compute_db else 0,
+            BLOCK_ROW=block_row,
+            R_PAD=r_pad,
+            REDUCE_DH=reduce_dh,
+            REDUCE_DB=reduce_db,
+            num_warps=4,
+        )
+
+    return dh_out, db_out
+
+
+def fused_lora_bwd_dy_dh_db_packed(
+    dy_all: torch.Tensor,
+    h_all: torch.Tensor,
+    b_weights: tuple[torch.Tensor, ...] | list[torch.Tensor],
+    splits: tuple[int, ...],
+    lora_indices: tuple[int, ...],
+    scaling: float,
+    *,
+    compute_dh: bool = True,
+    compute_db: bool = True,
+) -> tuple[torch.Tensor | None, list[torch.Tensor | None]]:
+    """Packed multi-LoRA backward wide-dY single-read fusion across ``lora_indices`` slices of ``dy_all``.
+
+    Returns ``(dh_all [N, sum(r_k)], [dB_0, ..., dB_{L-1}])``.
+    """
+    n_lora = len(lora_indices)
+    if n_lora == 0:
+        return None, []
+
+    dy_c = dy_all if dy_all.stride(-1) == 1 else dy_all.contiguous()
+    h_c = h_all if h_all.stride(-1) == 1 else h_all.contiguous()
+    n_rows = dy_c.shape[0]
+    ranks = tuple(b.shape[1] for b in b_weights)
+
+    # Compute column offsets of each split in dy_all.
+    all_offsets: list[int] = []
+    cur = 0
+    for s in splits:
+        all_offsets.append(cur)
+        cur += s
+    col_offsets = tuple(all_offsets[idx] for idx in lora_indices)
+    widths = tuple(splits[idx] for idx in lora_indices)
+
+    if n_rows == 0:
+        dh_empty = torch.empty((0, sum(ranks)), device=dy_c.device, dtype=dy_c.dtype) if compute_dh else None
+        dbs_zero = [torch.zeros_like(b) if compute_db else None for b in b_weights]
+        return dh_empty, dbs_zero
+
+    if not compute_dh and not compute_db:
+        return None, [None] * n_lora
+
+    # Non-uniform rank or single-LoRA or r > 64: dispatch to single-LoRA fused kernel per slice.
+    uniform_r = ranks[0]
+    if n_lora == 1 or any(rk != uniform_r for rk in ranks) or uniform_r > 64:
+        dh_parts: list[torch.Tensor] = []
+        dbs: list[torch.Tensor | None] = []
+        h_off = 0
+        for col_off, width, rk, b_w in zip(col_offsets, widths, ranks, b_weights, strict=True):
+            dy_i = dy_c[:, col_off : col_off + width]
+            h_i = h_c[:, h_off : h_off + rk]
+            h_off += rk
+            dh_i, db_i = fused_lora_bwd_dy_dh_db(
+                dy_i, h_i, b_w, scaling, compute_dh=compute_dh, compute_db=compute_db
+            )
+            if compute_dh and dh_i is not None:
+                dh_parts.append(dh_i)
+            dbs.append(db_i)
+        dh_all = (torch.cat(dh_parts, dim=-1) if len(dh_parts) > 1 else dh_parts[0]) if compute_dh else None
+        return dh_all, dbs
+
+    r = uniform_r
+    r_pad = max(16, triton.next_power_of_2(r))
+    block_m = 64
+    block_n = 128
+    g_n = 2 if r_pad <= 32 else 1
+    group_n = g_n * block_n
+
+    group_meta, lora_slots, total_g = _get_packed_tile_meta(col_offsets, widths, group_n, dy_c.device)
+    split_m, m_chunk = _choose_split_m(n_rows, block_m, total_g, target_ctas=288, max_splits=24)
+
+    b_cat = torch.cat([b if b.stride(-1) == 1 else b.contiguous() for b in b_weights], dim=0)
+    n_db_total = b_cat.shape[0]
+    direct_db = split_m == 1
+
+    dh_all = torch.empty((n_rows, n_lora * r), device=dy_c.device, dtype=dy_c.dtype) if compute_dh else None
+    db_cat = torch.empty((n_db_total, r), device=dy_c.device, dtype=b_cat.dtype) if compute_db else None
+
+    dh_part = torch.empty((total_g, n_rows, r), device=dy_c.device, dtype=torch.float32) if compute_dh else dy_c
+    if compute_db:
+        db_buf = db_cat if direct_db else torch.empty((split_m, n_db_total, r), device=dy_c.device, dtype=torch.float32)
+    else:
+        db_buf = dy_c
+
+    aligned_cols = all((off % 8) == 0 for off in col_offsets) and all((w % 8) == 0 for w in widths)
+    num_warps = 8
+    _lora_bwd_dy_dh_db_packed_kernel[(split_m, total_g)](
+        dy_c,
+        h_c,
+        b_cat,
+        group_meta,
+        dh_part,
+        db_buf,
+        float(scaling),
+        n_rows,
+        r,
+        m_chunk,
+        dy_c.stride(0),
+        h_c.stride(0),
+        b_cat.stride(0),
+        dh_part.stride(0) if compute_dh else 0,
+        dh_part.stride(1) if compute_dh else 0,
+        db_buf.stride(0) if (compute_db and not direct_db) else 0,
+        db_buf.stride(1) if (compute_db and not direct_db) else (db_buf.stride(0) if compute_db else 0),
+        BLOCK_M=block_m,
+        BLOCK_N=block_n,
+        G_N=g_n,
+        R_PAD=r_pad,
+        ALIGNED_COLS=aligned_cols,
+        DIRECT_DB=direct_db,
+        COMPUTE_DH=compute_dh,
+        COMPUTE_DB=compute_db,
+        num_warps=num_warps,
+        num_stages=2,
+    )
+
+    reduce_dh = compute_dh
+    reduce_db = compute_db and not direct_db
+    if reduce_dh or reduce_db:
+        block_row = 64
+        dh_blocks_per_lora = triton.cdiv(n_rows, block_row)
+        dh_blocks = n_lora * dh_blocks_per_lora if reduce_dh else 0
+        db_blocks = triton.cdiv(n_db_total, block_row) if reduce_db else 0
+        _reduce_dh_db_fused_kernel[(dh_blocks + db_blocks,)](
+            dh_part,
+            dh_all if compute_dh else dy_c,
+            lora_slots,
+            db_buf,
+            db_cat if compute_db else dy_c,
+            n_rows,
+            n_db_total,
+            r,
+            n_lora,
+            dh_blocks,
+            dh_blocks_per_lora,
+            split_m,
+            dh_part.stride(0) if reduce_dh else 0,
+            dh_part.stride(1) if reduce_dh else 0,
+            dh_all.stride(0) if compute_dh else 0,
+            db_buf.stride(0) if reduce_db else 0,
+            db_buf.stride(1) if reduce_db else 0,
+            db_cat.stride(0) if compute_db else 0,
+            BLOCK_ROW=block_row,
+            R_PAD=r_pad,
+            REDUCE_DH=reduce_dh,
+            REDUCE_DB=reduce_db,
+            num_warps=4,
+        )
+
+    dbs_out: list[torch.Tensor | None] = (
+        list(db_cat.split(widths, dim=0)) if (compute_db and db_cat is not None) else [None] * n_lora
+    )
+    return dh_all, dbs_out
+
+
+# ---------------------------------------------------------------------------
+# 2. Backward Wide-x & dX_base Single-Read Fusion: dA = alpha*(dH^T @ x), dX = dX_base + alpha*(dH @ A)
+# ---------------------------------------------------------------------------
+
+
+@triton.jit(do_not_specialize=["N", "M_CHUNK"])
+def _lora_bwd_da_dx_kernel(
+    x_ptr,
+    dx_base_ptr,
+    dh_ptr,
+    a_ptr,
+    dx_out_ptr,
+    da_out_ptr,
+    scaling,
+    N,
+    K,
+    R,
+    M_CHUNK,
+    stride_xm,
+    stride_dxbm,
+    stride_dhm,
+    stride_ar,
+    stride_dxom,
+    stride_da_s,
+    stride_da_r,
+    BLOCK_M: tl.constexpr,
+    BLOCK_K: tl.constexpr,
+    R_PAD: tl.constexpr,
+    DIRECT_DA: tl.constexpr,
+    COMPUTE_DA: tl.constexpr,
+    COMPUTE_DX: tl.constexpr,
+):
+    """Single-read wide-x + wide-dX_base kernel computing ``dA`` partials and direct (optionally in-place) ``dX``."""
+    pid_s = tl.program_id(0)
+    pid_k = tl.program_id(1)
+
+    m_start = pid_s * M_CHUNK
+    m_end = tl.minimum(m_start + M_CHUNK, N)
+    m_iters = tl.cdiv(tl.maximum(m_end - m_start, 0), BLOCK_M)
+
+    offs_k = pid_k * BLOCK_K + tl.arange(0, BLOCK_K)
+    k_mask = offs_k < K
+    offs_r = tl.arange(0, R_PAD)
+    r_mask = offs_r < R
+
+    if COMPUTE_DX:
+        a_tile = tl.load(
+            a_ptr + offs_r[:, None].to(tl.int64) * stride_ar + offs_k[None, :],
+            mask=r_mask[:, None] & k_mask[None, :],
+            other=0.0,
+        )
+    if COMPUTE_DA:
+        da_acc = tl.zeros((R_PAD, BLOCK_K), dtype=tl.float32)
+
+    for it in range(m_iters):
+        offs_m = m_start + it * BLOCK_M + tl.arange(0, BLOCK_M)
+        m_mask = offs_m < m_end
+        offs_m64 = offs_m.to(tl.int64)
+
+        dh_tile = tl.load(
+            dh_ptr + offs_m64[:, None] * stride_dhm + offs_r[None, :],
+            mask=m_mask[:, None] & r_mask[None, :],
+            other=0.0,
+        )
+
+        if COMPUTE_DA:
+            x_tile = tl.load(
+                x_ptr + offs_m64[:, None] * stride_xm + offs_k[None, :],
+                mask=m_mask[:, None] & k_mask[None, :],
+                other=0.0,
+            )
+            da_acc = tl.dot(tl.trans(dh_tile), x_tile, da_acc, input_precision="ieee", out_dtype=tl.float32)
+
+        if COMPUTE_DX:
+            dx_delta = tl.dot(dh_tile, a_tile, input_precision="ieee", out_dtype=tl.float32)
+            dx_b = tl.load(
+                dx_base_ptr + offs_m64[:, None] * stride_dxbm + offs_k[None, :],
+                mask=m_mask[:, None] & k_mask[None, :],
+                other=0.0,
+            ).to(tl.float32)
+            dx_val = (dx_b + scaling * dx_delta).to(dx_out_ptr.dtype.element_ty)
+            tl.store(
+                dx_out_ptr + offs_m64[:, None] * stride_dxom + offs_k[None, :],
+                dx_val,
+                mask=m_mask[:, None] & k_mask[None, :],
+            )
+
+    if COMPUTE_DA:
+        da_base = da_out_ptr if DIRECT_DA else (da_out_ptr + pid_s.to(tl.int64) * stride_da_s)
+        da_scaled = da_acc * scaling
+        da_val = da_scaled.to(da_out_ptr.dtype.element_ty) if DIRECT_DA else da_scaled
+        tl.store(
+            da_base + offs_r[:, None].to(tl.int64) * stride_da_r + offs_k[None, :],
+            da_val,
+            mask=r_mask[:, None] & k_mask[None, :],
+        )
+
+
+@triton.jit(do_not_specialize=["ROWS", "SPLITS"])
+def _reduce_splits_2d_kernel(
+    part_ptr,
+    out_ptr,
+    ROWS,
+    COLS,
+    SPLITS,
+    stride_ps,
+    stride_pr,
+    stride_or,
+    BLOCK_R: tl.constexpr,
+    BLOCK_C: tl.constexpr,
+):
+    """Atomic-free FP32 reduction along dim 0 of ``[SPLITS, ROWS, COLS] -> [ROWS, COLS]``."""
+    pid_r = tl.program_id(0)
+    pid_c = tl.program_id(1)
+
+    offs_r = pid_r * BLOCK_R + tl.arange(0, BLOCK_R)
+    offs_c = pid_c * BLOCK_C + tl.arange(0, BLOCK_C)
+    r_mask = offs_r < ROWS
+    c_mask = offs_c < COLS
+    offs_r64 = offs_r.to(tl.int64)
+
+    acc = tl.zeros((BLOCK_R, BLOCK_C), dtype=tl.float32)
+    for s in range(SPLITS):
+        acc += tl.load(
+            part_ptr + s * stride_ps + offs_r64[:, None] * stride_pr + offs_c[None, :],
+            mask=r_mask[:, None] & c_mask[None, :],
+            other=0.0,
+        )
+
+    tl.store(
+        out_ptr + offs_r64[:, None] * stride_or + offs_c[None, :],
+        acc.to(out_ptr.dtype.element_ty),
+        mask=r_mask[:, None] & c_mask[None, :],
+    )
+
+
+def _fused_lora_bwd_da_dx_chunk(
+    x_c: torch.Tensor,
+    dx_base_c: torch.Tensor | None,
+    dh_c: torch.Tensor,
+    a_c: torch.Tensor | None,
+    scaling: float,
+    *,
+    inplace: bool,
+    compute_da: bool,
+    compute_dx: bool,
+) -> tuple[torch.Tensor | None, torch.Tensor | None]:
+    """Run ``_lora_bwd_da_dx_kernel`` for a single chunk with ``R <= 64``."""
+    n_rows, k_dim = x_c.shape
+    r_dim = dh_c.shape[1]
+    r_pad = max(16, triton.next_power_of_2(r_dim))
+
+    block_m = 64
+    block_k = 128
+    n_k_blocks = triton.cdiv(k_dim, block_k)
+    max_splits = 16 if r_pad <= 32 else 12
+    split_m, m_chunk = _choose_split_m(n_rows, block_m, n_k_blocks, target_ctas=288, max_splits=max_splits)
+    direct_da = split_m == 1
+
+    if compute_dx:
+        assert dx_base_c is not None and a_c is not None
+        dx_out = dx_base_c if inplace else torch.empty_like(dx_base_c)
+    else:
+        dx_out = None
+
+    da_dtype = a_c.dtype if a_c is not None else x_c.dtype
+    da_out = torch.empty((r_dim, k_dim), device=x_c.device, dtype=da_dtype) if compute_da else None
+    if compute_da:
+        da_buf = da_out if direct_da else torch.empty((split_m, r_dim, k_dim), device=x_c.device, dtype=torch.float32)
+    else:
+        da_buf = x_c
+
+    num_warps = 8
+    _lora_bwd_da_dx_kernel[(split_m, n_k_blocks)](
+        x_c,
+        dx_base_c if compute_dx and dx_base_c is not None else x_c,
+        dh_c,
+        a_c if compute_dx and a_c is not None else x_c,
+        dx_out if compute_dx and dx_out is not None else x_c,
+        da_buf,
+        float(scaling),
+        n_rows,
+        k_dim,
+        r_dim,
+        m_chunk,
+        x_c.stride(0),
+        dx_base_c.stride(0) if (compute_dx and dx_base_c is not None) else 0,
+        dh_c.stride(0),
+        a_c.stride(0) if (compute_dx and a_c is not None) else 0,
+        dx_out.stride(0) if (compute_dx and dx_out is not None) else 0,
+        da_buf.stride(0) if (compute_da and not direct_da) else 0,
+        da_buf.stride(1) if (compute_da and not direct_da) else (da_buf.stride(0) if compute_da else 0),
+        BLOCK_M=block_m,
+        BLOCK_K=block_k,
+        R_PAD=r_pad,
+        DIRECT_DA=direct_da,
+        COMPUTE_DA=compute_da,
+        COMPUTE_DX=compute_dx,
+        num_warps=num_warps,
+        num_stages=2,
+    )
+
+    if compute_da and not direct_da and da_out is not None:
+        block_r_red = min(32, r_pad)
+        block_c_red = 128
+        _reduce_splits_2d_kernel[(triton.cdiv(r_dim, block_r_red), triton.cdiv(k_dim, block_c_red))](
+            da_buf,
+            da_out,
+            r_dim,
+            k_dim,
+            split_m,
+            da_buf.stride(0),
+            da_buf.stride(1),
+            da_out.stride(0),
+            BLOCK_R=block_r_red,
+            BLOCK_C=block_c_red,
+            num_warps=4,
+        )
+
+    return da_out, dx_out
+
+
+def fused_lora_bwd_da_dx(
+    x: torch.Tensor,
+    dx_base: torch.Tensor | None,
+    dh: torch.Tensor,
+    lora_a: torch.Tensor | None,
+    scaling: float,
+    *,
+    inplace: bool = False,
+    compute_da: bool = True,
+    compute_dx: bool = True,
+) -> tuple[torch.Tensor | None, torch.Tensor | None]:
+    """Single-read wide-x & wide-dX_base fusion: ``dA = scaling * (dH^T @ x)``, ``dX = dX_base + scaling * (dH @ A)``."""
+    x_c = x if x.stride(-1) == 1 else x.contiguous()
+    dh_c = dh if dh.stride(-1) == 1 else dh.contiguous()
+    dx_base_c = None
+    if compute_dx:
+        if dx_base is None or lora_a is None:
+            raise ValueError("dx_base and lora_a are required when compute_dx=True")
+        dx_base_c = dx_base if dx_base.stride(-1) == 1 else dx_base.contiguous()
+    a_c = (lora_a if lora_a.stride(-1) == 1 else lora_a.contiguous()) if lora_a is not None else None
+
+    n_rows, k_dim = x_c.shape
+    r_tot = dh_c.shape[1]
+
+    if n_rows == 0:
+        da_dtype = a_c.dtype if a_c is not None else x_c.dtype
+        da_zero = torch.zeros((r_tot, k_dim), device=x_c.device, dtype=da_dtype) if compute_da else None
+        dx_empty = (dx_base_c if inplace else torch.empty_like(dx_base_c)) if (compute_dx and dx_base_c is not None) else None
+        return da_zero, dx_empty
+
+    if not compute_da and not compute_dx:
+        return None, None
+
+    if r_tot <= 64:
+        return _fused_lora_bwd_da_dx_chunk(
+            x_c,
+            dx_base_c,
+            dh_c,
+            a_c,
+            scaling,
+            inplace=inplace,
+            compute_da=compute_da,
+            compute_dx=compute_dx,
+        )
+
+    # Arbitrary R_tot > 64: tile along rank in chunks of 64, accumulating dX in-place after chunk 0.
+    da_chunks: list[torch.Tensor] = []
+    cur_dx = dx_base_c
+    for r0 in range(0, r_tot, 64):
+        r1 = min(r0 + 64, r_tot)
+        da_i, cur_dx = _fused_lora_bwd_da_dx_chunk(
+            x_c,
+            cur_dx,
+            dh_c[:, r0:r1].contiguous(),
+            a_c[r0:r1] if a_c is not None else None,
+            scaling,
+            inplace=(inplace or r0 > 0),
+            compute_da=compute_da,
+            compute_dx=compute_dx,
+        )
+        if compute_da and da_i is not None:
+            da_chunks.append(da_i)
+    da_out = torch.cat(da_chunks, dim=0) if compute_da else None
+    return da_out, cur_dx
+
+
+# ---------------------------------------------------------------------------
+# 3. Forward Wide-x Single-Read Fusion: MXFP8 Blocked Quant + LoRA A (h = x @ A^T)
+# ---------------------------------------------------------------------------
+
+
+@triton.jit
+def _e8m0_rceil_scale_and_inv(amax_f32):
+    """OCP MX RCEIL E8M0 scale matching ``quack.to_mx(scaling_mode='rceil')`` and exact ``inv_scale``."""
+    ratio_i32 = (amax_f32 * (1.0 / 448.0)).to(tl.int32, bitcast=True)
+    exp_biased = (ratio_i32 >> 23) & 0xFF
+    has_frac = (ratio_i32 & 0x7FFFFF) != 0
+    raw_code = tl.minimum(exp_biased + has_frac.to(tl.int32), 254)
+    is_zero = amax_f32 == 0.0
+    code = tl.where(is_zero, 0, tl.maximum(raw_code, 1))
+    safe_code = tl.minimum(tl.maximum(code, 1), 253)
+    inv_scale = tl.where(is_zero, 0.0, ((254 - safe_code) << 23).to(tl.float32, bitcast=True))
+    return code.to(tl.uint8), inv_scale
+
+
+@triton.jit(do_not_specialize=["M", "K", "RM", "RK", "RK_CHUNK"])
+def _fused_mxfp8_quant_and_lora_a_kernel(
+    x_ptr,
+    a_ptr,
+    q_ptr,
+    sf_ptr,
+    h_out_ptr,
+    M,
+    K,
+    R,
+    RM,
+    RK,
+    RK_CHUNK,
+    stride_xm,
+    stride_ar,
+    stride_hs,
+    stride_hm,
+    R_PAD: tl.constexpr,
+    DIRECT_H: tl.constexpr,
+):
+    """Single-read BF16/FP32 -> MXFP8 E4M3 + ``(RM, RK, 32, 4, 4)`` E8M0 blocked SF AND ``h = x @ A^T``."""
+    pid_m = tl.program_id(0)
+    pid_sk = tl.program_id(1)
+
+    rk_start = pid_sk * RK_CHUNK
+    rk_end = tl.minimum(rk_start + RK_CHUNK, RK)
+    rk_iters = tl.maximum(rk_end - rk_start, 0)
+
+    offs_r32 = tl.arange(0, 32)
+    offs_k128 = tl.arange(0, 128)
+    offs_k4 = tl.arange(0, 4)
+    offs_rank = tl.arange(0, R_PAD)
+
+    rows = pid_m * 32 + offs_r32
+    rows64 = rows.to(tl.int64)
+    m_mask = rows < M
+    r_mask = offs_rank < R
+
+    rm_idx = (pid_m // 4).to(tl.int64)
+    r4 = (pid_m % 4).to(tl.int64)
+    k_pad = RK * 128
+
+    h_acc = tl.zeros((32, R_PAD), dtype=tl.float32)
+
+    for it in range(rk_iters):
+        rk_idx = rk_start + it
+        cols = rk_idx * 128 + offs_k128
+        k_mask = cols < K
+
+        x_raw = tl.load(
+            x_ptr + rows64[:, None] * stride_xm + cols[None, :],
+            mask=m_mask[:, None] & k_mask[None, :],
+            other=0.0,
+        )
+
+        # Fused LoRA-A projection FIRST so x_raw dies before FP32 MXFP8 expansion (zero register spill).
+        a_tile = tl.load(
+            a_ptr + offs_rank[:, None].to(tl.int64) * stride_ar + cols[None, :],
+            mask=r_mask[:, None] & k_mask[None, :],
+            other=0.0,
+        )
+        h_acc = tl.dot(x_raw, tl.trans(a_tile), h_acc, input_precision="ieee", out_dtype=tl.float32)
+
+        # Bit-exact OCP MXFP8 E4M3 quantization + sm_120 (RM, RK, 32, 4, 4) blocked E8M0 scales.
+        x_blk = tl.reshape(x_raw.to(tl.float32), [32, 4, 32])
+        amax = tl.max(tl.abs(x_blk), axis=2)
+        code_u8, inv_scale = _e8m0_rceil_scale_and_inv(amax)
+        q_f8 = tl.reshape(
+            tl.minimum(tl.maximum(x_blk * inv_scale[:, :, None], -448.0), 448.0),
+            [32, 128],
+        ).to(tl.float8e4nv)
+        tl.store(q_ptr + rows64[:, None] * k_pad + cols[None, :], q_f8, mask=m_mask[:, None])
+
+        sf_base = (rm_idx * RK + rk_idx) * 512 + r4 * 4
+        sf_ptrs = sf_ptr + sf_base + offs_r32[:, None].to(tl.int64) * 16 + offs_k4[None, :]
+        sc_out = tl.where(m_mask[:, None], code_u8, tl.zeros((32, 4), dtype=tl.uint8))
+        tl.store(sf_ptrs, sc_out)
+
+    h_base = h_out_ptr if DIRECT_H else (h_out_ptr + pid_sk.to(tl.int64) * stride_hs)
+    h_val = h_acc.to(h_out_ptr.dtype.element_ty) if DIRECT_H else h_acc
+    tl.store(
+        h_base + rows64[:, None] * stride_hm + offs_rank[None, :],
+        h_val,
+        mask=m_mask[:, None] & r_mask[None, :],
+    )
+
+
+def fused_mxfp8_quant_and_lora_a(
+    x: torch.Tensor,
+    a_cat: torch.Tensor,
+    *,
+    return_operand: bool = False,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor] | tuple[object, torch.Tensor]:
+    """Read wide ``x [M, K]`` ONCE to emit MXFP8 ``(q_fp8, sf_blocked)`` AND ``h = x @ a_cat^T [M, R_tot]``.
+
+    When ``return_operand=True``, returns ``(BlockScaledOperand(q_fp8, sf_blocked, MXFP8_E4M3), h)``.
+    """
+    x_c = x if x.stride(-1) == 1 else x.contiguous()
+    a_c = a_cat if a_cat.stride(-1) == 1 else a_cat.contiguous()
+    m_rows, k_dim = x_c.shape
+    r_tot = a_c.shape[0]
+
+    rm = triton.cdiv(m_rows, 128)
+    rk = triton.cdiv(k_dim, 128)
+    k_pad = rk * 128
+    q = torch.empty((m_rows, k_pad), device=x_c.device, dtype=torch.float8_e4m3fn)
+    sf = torch.empty((rm, rk, 32, 4, 4), device=x_c.device, dtype=torch.uint8)
+
+    if m_rows == 0:
+        h_empty = torch.empty((0, r_tot), device=x_c.device, dtype=x_c.dtype)
+        if return_operand:
+            from quack.blockscaled.operand import MXFP8_E4M3, BlockScaledOperand  # noqa: PLC0415
+
+            return BlockScaledOperand(q, sf, MXFP8_E4M3), h_empty
+        return q, sf, h_empty
+
+    r_fast = min(r_tot, 64)
+    r_pad = max(16, triton.next_power_of_2(r_fast))
+    m_blocks = rm * 4
+    if m_blocks >= 192:
+        target_sk = 1
+    elif m_blocks >= 96:
+        target_sk = 2
+    else:
+        target_sk = 4
+    split_k = min(target_sk, rk)
+    rk_chunk = triton.cdiv(rk, split_k)
+    actual_sk = triton.cdiv(rk, rk_chunk)
+    direct_h = actual_sk == 1
+
+    h_fast = torch.empty((m_rows, r_fast), device=x_c.device, dtype=x_c.dtype)
+    h_buf = h_fast if direct_h else torch.empty((actual_sk, m_rows, r_fast), device=x_c.device, dtype=torch.float32)
+
+    _fused_mxfp8_quant_and_lora_a_kernel[(m_blocks, actual_sk)](
+        x_c,
+        a_c[:r_fast],
+        q,
+        sf,
+        h_buf,
+        m_rows,
+        k_dim,
+        r_fast,
+        rm,
+        rk,
+        rk_chunk,
+        x_c.stride(0),
+        a_c.stride(0),
+        h_buf.stride(0) if not direct_h else 0,
+        h_buf.stride(1) if not direct_h else h_buf.stride(0),
+        R_PAD=r_pad,
+        DIRECT_H=direct_h,
+        num_warps=4 if r_pad <= 32 else 8,
+    )
+
+    if not direct_h:
+        block_r_red = 64
+        _reduce_splits_2d_kernel[(triton.cdiv(m_rows, block_r_red), 1)](
+            h_buf,
+            h_fast,
+            m_rows,
+            r_fast,
+            actual_sk,
+            h_buf.stride(0),
+            h_buf.stride(1),
+            h_fast.stride(0),
+            BLOCK_R=block_r_red,
+            BLOCK_C=r_pad,
+            num_warps=4,
+        )
+
+    if r_tot > r_fast:
+        h_tail = torch.mm(x_c, a_c[r_fast:].t())
+        h_out = torch.cat((h_fast, h_tail), dim=-1)
+    else:
+        h_out = h_fast
+
+    if return_operand:
+        from quack.blockscaled.operand import MXFP8_E4M3, BlockScaledOperand  # noqa: PLC0415
+
+        return BlockScaledOperand(q, sf, MXFP8_E4M3), h_out
+    return q, sf, h_out
+
+
+# ---------------------------------------------------------------------------
+# 4. Modular Drop-In Autograd Functions (Single & Packed Attention LoRA)
+# ---------------------------------------------------------------------------
+
+
+@triton.jit(do_not_specialize=["M", "K", "RM", "RK"])
+def _mxfp8_quant_only_blocked_kernel(
+    x_ptr,
+    q_ptr,
+    sf_ptr,
+    M,
+    K,
+    RM,
+    RK,
+    stride_xm,
+):
+    """Self-contained 2D BF16/FP32 -> MXFP8 E4M3 + ``(RM, RK, 32, 4, 4)`` E8M0 blocked SF writer."""
+    pid_m = tl.program_id(0)
+    rk_idx = tl.program_id(1)
+
+    offs_r32 = tl.arange(0, 32)
+    offs_k128 = tl.arange(0, 128)
+    offs_k4 = tl.arange(0, 4)
+
+    rows = pid_m * 32 + offs_r32
+    cols = rk_idx * 128 + offs_k128
+    m_mask = rows < M
+    k_mask = cols < K
+    rows64 = rows.to(tl.int64)
+    k_pad = RK * 128
+
+    x = tl.load(
+        x_ptr + rows64[:, None] * stride_xm + cols[None, :],
+        mask=m_mask[:, None] & k_mask[None, :],
+        other=0.0,
+    ).to(tl.float32)
+
+    x_blk = tl.reshape(x, [32, 4, 32])
+    amax = tl.max(tl.abs(x_blk), axis=2)
+    code_u8, inv_scale = _e8m0_rceil_scale_and_inv(amax)
+    q_f8 = tl.reshape(
+        tl.minimum(tl.maximum(x_blk * inv_scale[:, :, None], -448.0), 448.0),
+        [32, 128],
+    ).to(tl.float8e4nv)
+    tl.store(q_ptr + rows64[:, None] * k_pad + cols[None, :], q_f8, mask=m_mask[:, None])
+
+    rm_idx = (pid_m // 4).to(tl.int64)
+    r4 = (pid_m % 4).to(tl.int64)
+    sf_base = (rm_idx * RK + rk_idx) * 512 + r4 * 4
+    sf_ptrs = sf_ptr + sf_base + offs_r32[:, None].to(tl.int64) * 16 + offs_k4[None, :]
+    sc_out = tl.where(m_mask[:, None], code_u8, tl.zeros((32, 4), dtype=tl.uint8))
+    tl.store(sf_ptrs, sc_out)
+
+
+def _mxfp8_gemm_from_operand(op_x, op_w_t) -> torch.Tensor:
+    """Run ``quack`` native ``sm_120`` ``MmaMXF8Op`` GEMM from a pre-quantized ``BlockScaledOperand``."""
+    import quack.gemm_interface as gi  # noqa: PLC0415
+
+    return gi.gemm(op_x, op_w_t, out_dtype=torch.bfloat16, tuned=False)
+
+
+def _mxfp8_quant_only(x_2d: torch.Tensor):
+    """Quantize ``x_2d`` into a ``quack`` ``BlockScaledOperand(MXFP8_E4M3)`` (zero trainer-layer import)."""
+    from quack.blockscaled.operand import MXFP8_E4M3, BlockScaledOperand  # noqa: PLC0415
+
+    x_c = x_2d if x_2d.stride(-1) == 1 else x_2d.contiguous()
+    m_rows, k_dim = x_c.shape
+    rm = triton.cdiv(m_rows, 128)
+    rk = triton.cdiv(k_dim, 128)
+    q = torch.empty((m_rows, rk * 128), device=x_c.device, dtype=torch.float8_e4m3fn)
+    sf = torch.empty((rm, rk, 32, 4, 4), device=x_c.device, dtype=torch.uint8)
+    _mxfp8_quant_only_blocked_kernel[(rm * 4, rk)](x_c, q, sf, m_rows, k_dim, rm, rk, x_c.stride(0), num_warps=4)
+    return BlockScaledOperand(q, sf, MXFP8_E4M3)
+
+
+class LoRAFusionLinearFn(torch.autograd.Function):
+    """Drop-in single-LoRA autograd function using LoRAFusion single-read kernels (BF16 or MXFP8 base)."""
+
+    @staticmethod
+    def forward(
+        ctx,
+        x: torch.Tensor,
+        base_w: torch.Tensor,
+        lora_a_w: torch.Tensor,
+        lora_b_w: torch.Tensor,
+        scaling: float,
+        op_w_fwd=None,
+        op_wt_bwd=None,
+    ) -> torch.Tensor:
+        x_shape = x.shape
+        x_2d = x.reshape(-1, x_shape[-1])
+        if op_w_fwd is not None:
+            op_x, h = fused_mxfp8_quant_and_lora_a(x_2d, lora_a_w, return_operand=True)
+            base_out = _mxfp8_gemm_from_operand(op_x, op_w_fwd)
+        else:
+            base_out = torch.mm(x_2d, base_w.t())
+            h = torch.mm(x_2d, lora_a_w.t())
+        out = torch.addmm(base_out, h, lora_b_w.t(), beta=1.0, alpha=scaling)
+        ctx.save_for_backward(x_2d, h, base_w, lora_a_w, lora_b_w)
+        ctx.x_shape = x_shape
+        ctx.scaling = float(scaling)
+        ctx.op_wt_bwd = op_wt_bwd
+        return out.reshape(*x_shape[:-1], base_w.shape[0])
+
+    @staticmethod
+    def backward(ctx, grad_out: torch.Tensor):
+        x_2d, h, base_w, lora_a_w, lora_b_w = ctx.saved_tensors
+        scaling = ctx.scaling
+        op_wt_bwd = ctx.op_wt_bwd
+        dy = grad_out.reshape(-1, grad_out.shape[-1])
+
+        need_dx = ctx.needs_input_grad[0]
+        need_da = ctx.needs_input_grad[2]
+        need_db = ctx.needs_input_grad[3]
+        need_dh = need_da or need_dx
+
+        dh, d_lora_b = fused_lora_bwd_dy_dh_db(
+            dy, h, lora_b_w, scaling, compute_dh=need_dh, compute_db=need_db
+        )
+
+        d_lora_a = None
+        dx = None
+        if need_dh and dh is not None:
+            dx_base = None
+            if need_dx:
+                dx_base = _mxfp8_gemm_from_operand(_mxfp8_quant_only(dy), op_wt_bwd) if op_wt_bwd is not None else torch.mm(dy, base_w)
+            d_lora_a, dx_2d = fused_lora_bwd_da_dx(
+                x_2d,
+                dx_base,
+                dh,
+                lora_a_w if need_dx else None,
+                scaling,
+                inplace=True,
+                compute_da=need_da,
+                compute_dx=need_dx,
+            )
+            if dx_2d is not None:
+                dx = dx_2d.reshape(ctx.x_shape)
+
+        return dx, None, d_lora_a, d_lora_b, None, None, None
+
+
+class LoRAFusionPackedLinearFn(torch.autograd.Function):
+    """Drop-in packed multi-LoRA autograd function using LoRAFusion single-read kernels (BF16 or MXFP8 base)."""
+
+    @staticmethod
+    def forward(
+        ctx,
+        x: torch.Tensor,
+        w_cat: torch.Tensor,
+        splits: tuple[int, ...],
+        lora_indices: tuple[int, ...],
+        scaling: float,
+        op_w_fwd,
+        op_wt_bwd,
+        *ab_weights: torch.Tensor,
+    ):
+        x_shape = x.shape
+        x_2d = x.reshape(-1, x_shape[-1])
+        n_lora = len(lora_indices)
+        a_ws = ab_weights[0::2]
+        b_ws = ab_weights[1::2]
+        ranks = tuple(a.shape[0] for a in a_ws)
+
+        if n_lora > 0:
+            a_cat = torch.cat(a_ws, dim=0) if n_lora > 1 else a_ws[0]
+            if op_w_fwd is not None:
+                op_x, h_all = fused_mxfp8_quant_and_lora_a(x_2d, a_cat, return_operand=True)
+                base_all = _mxfp8_gemm_from_operand(op_x, op_w_fwd)
+            else:
+                base_all = torch.mm(x_2d, w_cat.t())
+                h_all = torch.mm(x_2d, a_cat.t())
+            outs = list(base_all.split(splits, dim=-1))
+            h_list = h_all.split(ranks, dim=-1) if n_lora > 1 else (h_all,)
+            for idx, h_i, b_i in zip(lora_indices, h_list, b_ws, strict=True):
+                outs[idx] = torch.addmm(outs[idx], h_i, b_i.t(), beta=1.0, alpha=scaling)
+        else:
+            if op_w_fwd is not None:
+                base_all = _mxfp8_gemm_from_operand(_mxfp8_quant_only(x_2d), op_w_fwd)
+            else:
+                base_all = torch.mm(x_2d, w_cat.t())
+            outs = list(base_all.split(splits, dim=-1))
+            h_all = torch.empty(0, device=x.device, dtype=x.dtype)
+
+        ctx.save_for_backward(x_2d, w_cat, h_all, *ab_weights)
+        ctx.meta = (x_shape, splits, lora_indices, ranks, float(scaling))
+        ctx.op_wt_bwd = op_wt_bwd
+        return tuple(o.reshape(*x_shape[:-1], s) for o, s in zip(outs, splits, strict=True))
+
+    @staticmethod
+    def backward(ctx, *grad_outs: torch.Tensor):
+        saved = ctx.saved_tensors
+        x_2d, w_cat, h_all = saved[0], saved[1], saved[2]
+        ab_weights = saved[3:]
+        x_shape, splits, lora_indices, ranks, scaling = ctx.meta
+        op_wt_bwd = ctx.op_wt_bwd
+        n_lora = len(lora_indices)
+        a_ws = ab_weights[0::2]
+        b_ws = ab_weights[1::2]
+
+        dys = [g.reshape(-1, s) for g, s in zip(grad_outs, splits, strict=True)]
+        dy_all = torch.cat(dys, dim=-1)
+
+        need_dx = ctx.needs_input_grad[0]
+        dx_base = None
+        if need_dx:
+            dx_base = (
+                _mxfp8_gemm_from_operand(_mxfp8_quant_only(dy_all), op_wt_bwd)
+                if op_wt_bwd is not None
+                else torch.mm(dy_all, w_cat)
+            )
+
+        ab_grads: list[torch.Tensor | None] = [None] * (2 * n_lora)
+        dx = dx_base
+        if n_lora > 0:
+            need_das = tuple(ctx.needs_input_grad[7 + 2 * k] for k in range(n_lora))
+            need_dbs = tuple(ctx.needs_input_grad[7 + 2 * k + 1] for k in range(n_lora))
+            any_da = any(need_das)
+            any_db = any(need_dbs)
+            need_dh = any_da or need_dx
+
+            dh_all, db_list = fused_lora_bwd_dy_dh_db_packed(
+                dy_all,
+                h_all,
+                b_ws,
+                splits,
+                lora_indices,
+                scaling,
+                compute_dh=need_dh,
+                compute_db=any_db,
+            )
+            for k in range(n_lora):
+                if need_dbs[k]:
+                    ab_grads[2 * k + 1] = db_list[k]
+
+            if need_dh and dh_all is not None:
+                a_cat = (torch.cat(a_ws, dim=0) if n_lora > 1 else a_ws[0]) if need_dx else None
+                da_all, dx = fused_lora_bwd_da_dx(
+                    x_2d,
+                    dx_base,
+                    dh_all,
+                    a_cat,
+                    scaling,
+                    inplace=True,
+                    compute_da=any_da,
+                    compute_dx=need_dx,
+                )
+                if any_da and da_all is not None:
+                    da_splits = da_all.split(ranks, dim=0) if n_lora > 1 else (da_all,)
+                    for k in range(n_lora):
+                        if need_das[k]:
+                            ab_grads[2 * k] = da_splits[k]
+
+        dx_out = dx.reshape(x_shape) if dx is not None else None
+        return (dx_out, None, None, None, None, None, None, *ab_grads)
