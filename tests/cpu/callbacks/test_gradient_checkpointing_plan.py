@@ -369,6 +369,13 @@ def test_resolve_policy_takes_the_least_recompute_that_fits_a_reserved_and_non_t
     assert plan_budget_bytes(_memory(non_torch_bytes=100), 1000, ep_group_size=1) == 750
     # 25% fragmentation at the measured step: the device holds reserved bytes, so the allocated budget shrinks.
     assert plan_budget_bytes(_memory(reserved_peak=125), 1000, ep_group_size=1) == 680
+    # Single-GPU non-EP carries no NCCL/FSDP2/DeepEP overhead; multi-GPU and EP stay conservative.
+    assert plan_budget_bytes(step, 1000, ep_group_size=1, packed_rows=True, world_size=1) == 920
+    assert plan_budget_bytes(step, 1000, ep_group_size=1, packed_rows=False, world_size=1) == 900
+    assert plan_budget_bytes(step, 1000, ep_group_size=1, packed_rows=True, world_size=8) == 850
+    assert plan_budget_bytes(step, 1000, ep_group_size=1, packed_rows=False, world_size=8) == 800
+    assert plan_budget_bytes(step, 1000, ep_group_size=8, packed_rows=True, world_size=8) == 750
+    assert plan_budget_bytes(step, 1000, ep_group_size=8, packed_rows=False, world_size=8) == 700
 
 
 _CLEAN = PlanContext(
@@ -981,6 +988,64 @@ def _sft_main_rows(tmp_path, yaml_body: str, *, preprocessed_packed: bool | None
 def test_sft_hands_the_plan_the_rows_its_collator_builds(tmp_path, yaml_body, preprocessed_packed, vlm, packed_rows):
     captured = _sft_main_rows(tmp_path, yaml_body, preprocessed_packed=preprocessed_packed, vlm=vlm)
     assert captured == {"packed_rows": packed_rows, "multimodal_rows": vlm}
+
+
+@pytest.mark.parametrize(
+    ("peak_gb", "reserved_gb", "recompute_gb", "seq", "batch", "min_skip", "max_skip"),
+    [
+        (57.53, 58.35, 0.714, 1024, 1, 45, 48),
+        (71.61, 73.63, 2.852, 1024, 4, 5, 7),
+        (90.37, 94.10, 5.712, 8192, 1, 0, 0),
+    ],
+    ids=["1024x1", "1024x4", "8192x1"],
+)
+def test_callback_applies_calibrated_single_gpu_budget_and_keeps_multi_gpu_conservative(
+    tmp_path, peak_gb, reserved_gb, recompute_gb, seq, batch, min_skip, max_skip
+):
+    """``GradientCheckpointingPlanCallback`` threads ``context.world_size`` into ``plan_budget_bytes`` so a single
+    102.6 GB non-EP GPU resolves 45-48 skipped invocations at 1024x1, 5-7 at 1024x4, and 0 at 8192x1, while a
+    multi-GPU context stays on the conservative 80% unpacked cap."""
+    gb = 1_000_000_000
+    total_vram = int(102.6 * gb)
+    passes = (1,) * 6 + (3,) * 12 + (1,) * 6
+    reading = StepMemory(
+        peak=int(peak_gb * gb),
+        head_phase_peak=int(peak_gb * gb),
+        backward_peak=int(peak_gb * gb),
+        layer_recompute_bytes=int(recompute_gb * gb),
+        layer_input_bytes=batch * seq * 2304 * 2,
+        reserved_peak=int(reserved_gb * gb),
+        non_torch_bytes=int(1.2 * gb),
+    )
+
+    def _run(world_size: int) -> int:
+        ctx = dataclasses.replace(
+            _CLEAN,
+            num_layers=24,
+            packed_rows=False,
+            looped_layers=True,
+            layer_passes=passes,
+            max_tokens_per_micro_batch=batch * seq,
+            world_size=world_size,
+        )
+        cb = GradientCheckpointingPlanCallback(ctx, total_device_bytes=total_vram)
+        fake_probe = SimpleNamespace(
+            close=lambda: reading,
+            measured_tokens=batch * seq,
+            static_bytes=int(52.84 * gb),
+        )
+        cb._probe = fake_probe
+        with mock.patch.object(plan_callback, "apply_invocation_plan", return_value=0):
+            cb.on_step_end(_Args(str(tmp_path / f"w{world_size}")), _State(2), None, model=mock.Mock())
+        assert cb.plan is not None and cb.plan.checkpointed_invocations is not None
+        return sum(passes) - cb.plan.checkpointed_invocations
+
+    single_skipped = _run(world_size=1)
+    assert min_skip <= single_skipped <= max_skip
+    multi_skipped = _run(world_size=8)
+    assert multi_skipped <= single_skipped
+    if max_skip > 0:
+        assert multi_skipped < single_skipped
 
 
 if __name__ == "__main__":

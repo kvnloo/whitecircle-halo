@@ -305,6 +305,7 @@ def build_plan_context(
         max_tokens_per_micro_batch=max_tokens,
         attn_implementation=str(getattr(model.config, "_attn_implementation", "") or ""),
         preserve_rng_state=bool(gc_kwargs.get("preserve_rng_state", True)),
+        world_size=parallelism_config.world_size,
     )
 
 
@@ -384,7 +385,12 @@ class GradientCheckpointingPlanCallback(TrainerCallback):
         if _uses_invocation_plan(self.context):
             self._apply_invocation_step_plan(args, state, model, world, probe)
             return
-        budget = plan_budget_bytes(world, self.total_device_bytes, self.context.ep_group_size)
+        budget = plan_budget_bytes(
+            world,
+            self.total_device_bytes,
+            self.context.ep_group_size,
+            world_size=self.context.world_size,
+        )
         every_n, predicted = resolve_policy(world, self.context.num_layers, budget, self.floor_index)
         self.plan = GradientCheckpointingPlan(every_n_layers=every_n, fingerprint=self.context.fingerprint)
         agree_plan(self.plan)
@@ -420,6 +426,7 @@ class GradientCheckpointingPlanCallback(TrainerCallback):
             self.total_device_bytes,
             self.context.ep_group_size,
             packed_rows=self.context.packed_rows,
+            world_size=self.context.world_size,
         )
         inv_plan = resolve_invocation_plan(
             budget_step,

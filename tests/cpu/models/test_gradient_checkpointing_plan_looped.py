@@ -36,6 +36,8 @@ from halo.models.gradient_checkpointing_plan import (
     CHECKPOINTING_OFF,
     DENSE_BUDGET_FRACTION,
     EP_BUDGET_FRACTION,
+    SINGLE_GPU_DENSE_BUDGET_FRACTION,
+    SINGLE_GPU_UNPACKED_DENSE_BUDGET_FRACTION,
     UNPACKED_DENSE_BUDGET_FRACTION,
     UNPACKED_EP_BUDGET_FRACTION,
     GradientCheckpointingPlan,
@@ -695,6 +697,91 @@ def test_unpacked_token_scaling_and_budget_safety_across_1k_to_32k_sweep():
     assert scale_step_memory_for_tokens(full_8k, measured_tokens=8192, max_tokens=2048) == full_8k
 
 
+def test_single_gpu_rtx_pro_6000_budget_calibration_and_multi_gpu_conservation():
+    """On a single 102.6 GB non-EP GPU (no NCCL/FSDP2/DeepEP overhead), unpacked planning reaches an ~88-90 GB
+    allocated budget while keeping >=10 GB unreserved headroom: 1024x1 skips 45-48/48 invocations, 1024x4 skips
+    5-7/48, and 8192x1 stays 48/48 checkpointed (0 skipped). Multi-GPU and EP keep their conservative caps."""
+    assert (
+        UNPACKED_EP_BUDGET_FRACTION
+        < EP_BUDGET_FRACTION
+        < UNPACKED_DENSE_BUDGET_FRACTION
+        < DENSE_BUDGET_FRACTION
+        < SINGLE_GPU_UNPACKED_DENSE_BUDGET_FRACTION
+        < SINGLE_GPU_DENSE_BUDGET_FRACTION
+    )
+
+    total_vram = int(102.6 * GB)
+    non_torch = int(1.2 * GB)
+    # Inkling-2-Mini hidden_size=2304 in bf16 -> 4.72 MB per 1k tokens.
+    inp_per_1k = 1024 * 2304 * 2
+
+    # Measured RTX PRO 6000 footprints: 1024x1 (57.53 GB base, 0.714 GB/invoc),
+    # 1024x4 (71.61 GB base, 2.852 GB/invoc), and 8192x1 (90.37 GB base, 94.1 GB reserved).
+    step_1024x1 = StepMemory(
+        peak=int(57.53 * GB),
+        head_phase_peak=int(57.53 * GB),
+        backward_peak=int(57.53 * GB),
+        layer_recompute_bytes=int(0.714 * GB),
+        layer_input_bytes=inp_per_1k,
+        reserved_peak=int(58.35 * GB),
+        non_torch_bytes=non_torch,
+    )
+    step_1024x4 = StepMemory(
+        peak=int(71.61 * GB),
+        head_phase_peak=int(71.61 * GB),
+        backward_peak=int(71.61 * GB),
+        layer_recompute_bytes=int(2.852 * GB),
+        layer_input_bytes=4 * inp_per_1k,
+        reserved_peak=int(73.63 * GB),
+        non_torch_bytes=non_torch,
+    )
+    step_8192x1 = StepMemory(
+        peak=int(90.37 * GB),
+        head_phase_peak=int(90.37 * GB),
+        backward_peak=int(90.37 * GB),
+        layer_recompute_bytes=int(5.712 * GB),
+        layer_input_bytes=8 * inp_per_1k,
+        reserved_peak=int(94.10 * GB),
+        non_torch_bytes=non_torch,
+    )
+
+    # Unreserved headroom below total device VRAM stays >= 10 GB on single-GPU unpacked runs.
+    assert total_vram - int(total_vram * SINGLE_GPU_UNPACKED_DENSE_BUDGET_FRACTION) >= 10 * GB
+
+    b_1024x1 = plan_budget_bytes(step_1024x1, total_vram, ep_group_size=1, packed_rows=False, world_size=1)
+    b_1024x4 = plan_budget_bytes(step_1024x4, total_vram, ep_group_size=1, packed_rows=False, world_size=1)
+    b_8192x1 = plan_budget_bytes(step_8192x1, total_vram, ep_group_size=1, packed_rows=False, world_size=1)
+    assert 88 * GB <= b_1024x1 <= 90 * GB
+    assert 88 * GB <= b_1024x4 <= 90 * GB
+    assert b_8192x1 < step_8192x1.peak
+
+    plan_1024x1 = resolve_invocation_plan(step_1024x1, INKLING2_MINI_PASSES, b_1024x1)
+    plan_1024x4 = resolve_invocation_plan(step_1024x4, INKLING2_MINI_PASSES, b_1024x4)
+    plan_8192x1 = resolve_invocation_plan(step_8192x1, INKLING2_MINI_PASSES, b_8192x1)
+
+    assert 45 <= plan_1024x1.skipped_invocations <= 48
+    assert plan_1024x1.predicted_peak_bytes <= b_1024x1
+    assert 5 <= plan_1024x4.skipped_invocations <= 7
+    assert plan_1024x4.predicted_peak_bytes <= b_1024x4
+    assert plan_8192x1.skipped_invocations == 0
+    assert plan_8192x1.checkpointed_invocations == 48
+
+    # Packed single-GPU non-EP allows slightly more than unpacked single-GPU non-EP.
+    assert plan_budget_bytes(step_1024x1, total_vram, ep_group_size=1, packed_rows=True, world_size=1) > b_1024x1
+
+    # Multi-GPU non-EP and EP stay on their conservative fractions (never inherit single-GPU relaxation).
+    b_multi_1024x1 = plan_budget_bytes(step_1024x1, total_vram, ep_group_size=1, packed_rows=False, world_size=8)
+    b_default_1024x1 = plan_budget_bytes(step_1024x1, total_vram, ep_group_size=1, packed_rows=False)
+    assert b_multi_1024x1 == b_default_1024x1 < b_1024x1
+    b_ep_unpacked = plan_budget_bytes(step_1024x1, total_vram, ep_group_size=8, packed_rows=False, world_size=8)
+    b_ep_packed = plan_budget_bytes(step_1024x1, total_vram, ep_group_size=8, packed_rows=True, world_size=8)
+    assert b_ep_unpacked < b_ep_packed < b_multi_1024x1
+    # EP fraction takes precedence even if world_size=1 were passed alongside ep_group_size > 1.
+    assert (
+        plan_budget_bytes(step_1024x1, total_vram, ep_group_size=2, packed_rows=False, world_size=1) == b_ep_unpacked
+    )
+
+
 def test_invocation_recompute_floor_ratchets_unfinished_runs_and_resets_when_finished():
     """An unfinished invocation plan tightens the floor by at least 1/8 of total invocations; a finished plan or
     mismatched fingerprint resets the floor to 0."""
@@ -767,6 +854,7 @@ def test_build_plan_context_and_fingerprint_include_looped_layer_passes(tmp_path
     assert ctx.looped_layers is True
     assert ctx.layer_passes == (1, 1, 3, 3, 1, 1)
     assert ctx.max_tokens_per_micro_batch == 32
+    assert ctx.world_size == 1
 
     with mock.patch.object(plan_callback, "detect_gpu_model", return_value="RTX 6000 PRO"):
         fp = build_plan_fingerprint(

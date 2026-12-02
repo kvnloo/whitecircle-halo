@@ -20,12 +20,16 @@ from halo.models.introspection.unwrapping import base_transformers_model
 RUN_PLAN_VERSION = 1
 CHECKPOINTING_OFF = 0
 # Device share a prediction may fill. Dropless EP routing moves the hot rank's receive count from step to
-# step, so an EP group plans with more headroom than its measured step showed. Unpacked runs carry an extra
-# headroom margin because variable padding and allocator fragmentation fluctuate more across steps.
+# step, so an EP group plans with more headroom than its measured step showed. Multi-rank non-EP runs keep
+# headroom for NCCL and FSDP2 collective buffers; a single non-EP GPU has neither, so it can fill closer to
+# the device ceiling while keeping a >=10% unpacked safety margin. Unpacked runs carry an extra headroom
+# margin over packed runs because variable padding and allocator fragmentation fluctuate more across steps.
 DENSE_BUDGET_FRACTION = 0.85
 EP_BUDGET_FRACTION = 0.75
 UNPACKED_DENSE_BUDGET_FRACTION = 0.80
 UNPACKED_EP_BUDGET_FRACTION = 0.70
+SINGLE_GPU_DENSE_BUDGET_FRACTION = 0.92
+SINGLE_GPU_UNPACKED_DENSE_BUDGET_FRACTION = 0.90
 PLAN_OFF_REMEDY = (
     "Set gradient_checkpointing_plan: off (with gradient_checkpointing_kwargs.every_n_layers for a fixed policy)"
 )
@@ -72,6 +76,7 @@ class PlanContext:
     max_tokens_per_micro_batch: int | None = None
     attn_implementation: str = ""
     preserve_rng_state: bool = True
+    world_size: int | None = None
 
 
 @dataclass(frozen=True)
@@ -384,13 +389,16 @@ def plan_budget_bytes(
     ep_group_size: int,
     *,
     packed_rows: bool = True,
+    world_size: int | None = None,
 ) -> int:
     """The budget fraction net of the memory outside the allocator, scaled by the measured allocated-to-reserved ratio,
     since the device holds what the allocator reserves, fragmentation included."""
-    if packed_rows:
-        fraction = EP_BUDGET_FRACTION if ep_group_size > 1 else DENSE_BUDGET_FRACTION
+    if ep_group_size > 1:
+        fraction = EP_BUDGET_FRACTION if packed_rows else UNPACKED_EP_BUDGET_FRACTION
+    elif world_size == 1:
+        fraction = SINGLE_GPU_DENSE_BUDGET_FRACTION if packed_rows else SINGLE_GPU_UNPACKED_DENSE_BUDGET_FRACTION
     else:
-        fraction = UNPACKED_EP_BUDGET_FRACTION if ep_group_size > 1 else UNPACKED_DENSE_BUDGET_FRACTION
+        fraction = DENSE_BUDGET_FRACTION if packed_rows else UNPACKED_DENSE_BUDGET_FRACTION
     device_share = max(int(total_device_bytes * fraction) - step.non_torch_bytes, 0)
     return device_share * step.peak // max(step.reserved_peak, step.peak, 1)
 
