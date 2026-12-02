@@ -1691,11 +1691,11 @@ class _CompactedChunkedSoftcapCE(torch.autograd.Function):
         softcap: float | None,
         return_token_accuracy: bool,
         chunk_rows: int,
+        grad_enabled: bool,
     ) -> tuple[torch.Tensor, torch.Tensor]:
         n_active = active_hidden.shape[0]
         vocab_size = weight.shape[0]
         device = active_hidden.device
-        grad_enabled = torch.is_grad_enabled()
         need_dh = grad_enabled and active_hidden.requires_grad
         need_dw = grad_enabled and weight.requires_grad
         need_db = grad_enabled and bias is not None and bias.requires_grad
@@ -1775,7 +1775,7 @@ class _CompactedChunkedSoftcapCE(torch.autograd.Function):
         dh = (grad_hidden * scale_f.to(grad_hidden.dtype)) if need_dh else None
         dw = (grad_weight * scale_f).to(w_dtype) if need_dw else None
         db = (grad_bias * scale_f).to(b_dtype) if need_db else None
-        return dh, dw, db, None, None, None, None, None
+        return dh, dw, db, None, None, None, None, None, None
 
 
 def _prepare_compacted_targets(
@@ -1887,6 +1887,7 @@ def _compacted_chunked_softcap_ce(
             softcap,
             return_token_accuracy,
             chunk_rows,
+            torch.is_grad_enabled(),
         )
         return loss, (acc if return_token_accuracy else None)
 

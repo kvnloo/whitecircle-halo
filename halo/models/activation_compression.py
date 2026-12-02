@@ -111,8 +111,8 @@ def build_compression_config(
     return ActivationCompressionConfig(
         mode=resolved,
         fp8_group_size=_fp8_group_size(),
-        min_bytes_bf16=env_int("HALO_ACT_COMPRESS_MIN_BYTES_BF16", 2 * 1024 * 1024),
-        min_bytes_fp32=env_int("HALO_ACT_COMPRESS_MIN_BYTES_FP32", 5 * 1024 * 1024),
+        min_bytes_bf16=env_int("HALO_ACT_COMPRESS_MIN_BYTES_BF16", 1024 * 1024),
+        min_bytes_fp32=env_int("HALO_ACT_COMPRESS_MIN_BYTES_FP32", 4 * 1024 * 1024),
         compress_fp32=env_flag("HALO_ACT_COMPRESS_FP32", True),
         skip_ptrs=skip_ptrs,
         allow_cpu=allow_cpu,

@@ -14,7 +14,7 @@ import torch.nn as nn
 from torch.utils._python_dispatch import TorchDispatchMode
 from torch.utils._pytree import tree_map
 from transformers.models.inkling2_loop.configuration_inkling2_loop import Inkling2LoopTextConfig
-from transformers.models.inkling2_loop.modeling_inkling2_loop import Inkling2LoopTextModel
+from transformers.models.inkling2_loop.modeling_inkling2_loop import Inkling2LoopForCausalLM, Inkling2LoopTextModel
 
 from halo.callbacks.gradient_checkpointing_plan import MemoryReader, StepMemoryProbe
 from halo.models.activation_compression import (
@@ -28,6 +28,7 @@ from halo.models.activation_compression import (
 )
 from halo.models.families.inkling2 import (
     _compacted_chunked_softcap_ce,
+    _CompactedChunkedSoftcapCE,
     _prepare_compacted_targets,
     apply_inkling2_patches,
 )
@@ -546,5 +547,38 @@ def test_torch_compile_inductor_sliced_view_stride_preserved():
     # Slices 0..2 had zero gradient, slice 3 received non-zero gradient.
     assert torch.all(messages.grad[..., :3, :] == 0)
     assert messages.grad[..., 3, :].abs().sum().item() > 0
+
+
+def test_compacted_ce_grad_enabled_flag_and_causal_lm_grad_norm():
+    """Regression test for #164: grad_enabled passed outside autograd.Function.forward gives non-zero grad_norm in
+    training while avoiding grad allocations under torch.no_grad()."""
+    # Direct check on _CompactedChunkedSoftcapCE forward signature & grad_enabled behavior
+    assert _CompactedChunkedSoftcapCE.forward.__code__.co_argcount == 10  # ctx + 9 args
+
+    apply_inkling2_patches()
+    cfg = _tiny_inkling2_loop().config
+    torch.manual_seed(17)
+    lm = Inkling2LoopForCausalLM(cfg).to(torch.bfloat16).train()
+    for p in lm.parameters():
+        p.requires_grad_(False)
+    for layer in lm.model.layers:
+        layer.self_attn.q_proj.linear.weight.requires_grad_(True)
+
+    ids = torch.randint(0, cfg.vocab_size, (1, 16))
+    labels = ids.clone()
+    labels[:, :4] = -100
+    out = lm(input_ids=ids, labels=labels, skip_logits=True, return_token_accuracy=True, use_cache=False)
+    assert out.logits is None and torch.isfinite(out.loss)
+    out.loss.backward()
+    grad_norm_sq = sum(p.grad.float().square().sum().item() for p in lm.parameters() if p.grad is not None)
+    assert grad_norm_sq > 0.0
+
+    # Under no_grad(), eval runs cleanly with skip_logits=True and produces no gradients.
+    lm.zero_grad(set_to_none=True)
+    lm.eval()
+    with torch.no_grad():
+        out_eval = lm(input_ids=ids, labels=labels, skip_logits=True, return_token_accuracy=True, use_cache=False)
+    assert torch.isfinite(out_eval.loss) and all(p.grad is None for p in lm.parameters())
+
 
 
