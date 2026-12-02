@@ -40,6 +40,18 @@ _SM120_DENSE_LOWP_ALIASES = {
     "w4a4": "nvfp4",
     "fp4": "nvfp4",
 }
+_COAT_ACTCOMP_ALIASES = {
+    "auto": "auto",
+    "1": "on",
+    "true": "on",
+    "yes": "on",
+    "on": "on",
+    "0": "off",
+    "false": "off",
+    "no": "off",
+    "off": "off",
+    "none": "off",
+}
 
 # Per name, as some flags are read on every call.
 _warned_flags: set[str] = set()
@@ -198,6 +210,31 @@ def sm120_dense_lowp_min_free_gb() -> float:
 def sm120_dense_lowp_min_rows() -> int:
     """Minimum 2-D activation row count ``M`` dispatched to SM120 block-scaled dense Tensor Cores."""
     return env_non_negative_int("HALO_SM120_DENSE_LOWP_MIN_ROWS", 128)
+
+
+def coat_actcomp_mode() -> str:
+    """Dynamic per-group FP8 saved-activation compression policy: ``auto`` (activates only when uncompressed
+    training would require activation checkpointing or exceed the VRAM budget), ``on``, or ``off``."""
+    raw = env_str("HALO_COAT_ACTCOMP")
+    if not _is_set(raw):
+        return "auto"
+    resolved = _COAT_ACTCOMP_ALIASES.get(raw.strip().lower())
+    if resolved is not None:
+        return resolved
+    if "HALO_COAT_ACTCOMP" not in _warned_flags:
+        _warned_flags.add("HALO_COAT_ACTCOMP")
+        logger.warning(f"Ignoring HALO_COAT_ACTCOMP={raw!r} (expected auto, on, or off); using 'auto'.")
+    return "auto"
+
+
+def fullstep_cuda_graph_enabled() -> bool:
+    """Whether single-GPU SFT captures one end-to-end full-step CUDA mega-graph including grad-norm and optimizer."""
+    return env_flag("HALO_FULLSTEP_CUDA_GRAPH", default=True)
+
+
+def deferred_metric_logging_enabled() -> bool:
+    """Whether single-GPU scalar loss/metric reads defer by one step via pinned async D2H copies."""
+    return env_flag("HALO_DEFERRED_METRIC_LOGGING", default=True)
 
 
 def watchdog_bounded_seconds() -> float:

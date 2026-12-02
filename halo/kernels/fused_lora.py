@@ -467,6 +467,18 @@ def clear_packed_weight_cache(owner: nn.Module | None = None) -> None:
         _packed_weight_cache.pop(owner, None)
 
 
+def packed_weight_storage_ptrs() -> frozenset[int]:
+    """Storage pointers of all cached packed frozen base weights/biases so activation hooks never quantize them."""
+    ptrs: set[int] = set()
+    for per_owner in _packed_weight_cache.values():
+        for _, packed_w, packed_b in per_owner.values():
+            if packed_w.device.type != "meta":
+                ptrs.add(packed_w.untyped_storage().data_ptr())
+            if packed_b is not None and packed_b.device.type != "meta":
+                ptrs.add(packed_b.untyped_storage().data_ptr())
+    return frozenset(ptrs)
+
+
 class _FusedGroupedLoraLinearFunction(torch.autograd.Function):
     """Grouped frozen-base projection with one base GEMM, one stacked LoRA-A GEMM, and strided in-place LoRA-B
     ``addmm_`` directly into output slices. Exact gradient parity with independent ``PeftLoraLinear`` calls."""

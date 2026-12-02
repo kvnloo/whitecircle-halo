@@ -18,8 +18,13 @@ from transformers import TrainerCallback
 from halo.checkpoint.atomic import staged_file
 from halo.checkpoint.format import RUN_PLAN_FILE
 from halo.distributed.parallelism_config import ParallelismConfig
-from halo.env import gradient_checkpointing_plan_auto
+from halo.env import coat_actcomp_mode, gradient_checkpointing_plan_auto
 from halo.hardware import detect_gpu_model
+from halo.kernels.coat_actcomp import (
+    coat_compressed_layer_bytes,
+    should_enable_coat_actcomp,
+    warm_coat_actcomp_kernels,
+)
 from halo.models.gradient_checkpointing import in_backward_pass
 from halo.models.gradient_checkpointing_plan import (
     CHECKPOINTING_OFF,
@@ -353,11 +358,14 @@ class GradientCheckpointingPlanCallback(TrainerCallback):
         total_device_bytes: int,
         floor_index: int = 0,
         reader: MemoryReader = CUDA_MEMORY,
+        allow_coat_actcomp: bool = False,
     ):
         self.context = context
         self.total_device_bytes = total_device_bytes
         self.floor_index = floor_index
         self.reader = reader
+        self.allow_coat_actcomp = allow_coat_actcomp
+        self.coat_actcomp_active: bool = allow_coat_actcomp and coat_actcomp_mode() == "on"
         self.plan: GradientCheckpointingPlan | None = None
         self._steps_begun = 0
         self._probe: StepMemoryProbe | None = None
@@ -392,6 +400,26 @@ class GradientCheckpointingPlanCallback(TrainerCallback):
             world_size=self.context.world_size,
         )
         every_n, predicted = resolve_policy(world, self.context.num_layers, budget, self.floor_index)
+        if self.allow_coat_actcomp and not self.coat_actcomp_active:
+            need_ckpt = 0 if every_n == CHECKPOINTING_OFF else 1
+            if should_enable_coat_actcomp(
+                coat_actcomp_mode(),
+                need_ckpt=need_ckpt,
+                predicted_peak_bytes=predicted,
+                budget_bytes=budget,
+            ):
+                self.coat_actcomp_active = True
+                if torch.cuda.is_available():
+                    warm_coat_actcomp_kernels(torch.device("cuda", torch.cuda.current_device()))
+                comp_recompute, transient_margin = coat_compressed_layer_bytes(
+                    world.layer_recompute_bytes, world.layer_input_bytes
+                )
+                compressed_world = replace(
+                    world,
+                    layer_recompute_bytes=comp_recompute,
+                    head_phase_peak=world.head_phase_peak + transient_margin,
+                )
+                every_n, predicted = resolve_policy(compressed_world, self.context.num_layers, budget, self.floor_index)
         self.plan = GradientCheckpointingPlan(every_n_layers=every_n, fingerprint=self.context.fingerprint)
         agree_plan(self.plan)
         apply_checkpointing_policy(model, every_n)
@@ -403,11 +431,13 @@ class GradientCheckpointingPlanCallback(TrainerCallback):
                 if self.floor_index
                 else ""
             )
+            coat_note = ", COAT FP8 actcomp=ON" if self.coat_actcomp_active else ""
             logger.info(
-                f"Checkpointing plan at step {state.global_step}: every_n_layers={every_n} (0 = off{floor}), "
-                f"predicted peak {predicted / gib:.2f} GiB allocated against a {budget / gib:.2f} GiB budget (fully "
-                f"checkpointed: peak {world.peak / gib:.2f} GiB, reserved {world.reserved_peak / gib:.2f} GiB, one "
-                f"layer's activations {world.layer_recompute_bytes / gib:.3f} GiB)."
+                f"Checkpointing plan at step {state.global_step}: every_n_layers={every_n} (0 = off{floor}"
+                f"{coat_note}), predicted peak {predicted / gib:.2f} GiB allocated against a {budget / gib:.2f} GiB "
+                f"budget (fully checkpointed: peak {world.peak / gib:.2f} GiB, reserved "
+                f"{world.reserved_peak / gib:.2f} GiB, one layer's activations "
+                f"{world.layer_recompute_bytes / gib:.3f} GiB)."
             )
 
     def _apply_invocation_step_plan(self, args, state, model, world: StepMemory, probe: StepMemoryProbe) -> None:
@@ -434,6 +464,29 @@ class GradientCheckpointingPlanCallback(TrainerCallback):
             budget,
             min_checkpointed_invocations=self.floor_index,
         )
+        if self.allow_coat_actcomp and not self.coat_actcomp_active and should_enable_coat_actcomp(
+            coat_actcomp_mode(),
+            need_ckpt=inv_plan.checkpointed_invocations,
+            predicted_peak_bytes=inv_plan.predicted_peak_bytes,
+            budget_bytes=budget,
+        ):
+            self.coat_actcomp_active = True
+            if torch.cuda.is_available():
+                warm_coat_actcomp_kernels(torch.device("cuda", torch.cuda.current_device()))
+            comp_recompute, transient_margin = coat_compressed_layer_bytes(
+                budget_step.layer_recompute_bytes, budget_step.layer_input_bytes
+            )
+            compressed_step = replace(
+                budget_step,
+                layer_recompute_bytes=comp_recompute,
+                head_phase_peak=budget_step.head_phase_peak + transient_margin,
+            )
+            inv_plan = resolve_invocation_plan(
+                compressed_step,
+                self.context.layer_passes,
+                budget,
+                min_checkpointed_invocations=self.floor_index,
+            )
         summary_every_n = CHECKPOINTING_OFF if inv_plan.checkpointed_invocations == 0 else 1
         self.plan = GradientCheckpointingPlan(
             every_n_layers=summary_every_n,
@@ -446,10 +499,11 @@ class GradientCheckpointingPlanCallback(TrainerCallback):
         if is_global_main_process():
             gb = 1e9
             floor = f", floored at {self.floor_index}/{inv_plan.total_invocations}" if self.floor_index else ""
+            coat_note = ", COAT FP8 actcomp=ON" if self.coat_actcomp_active else ""
             logger.info(
                 f"Checkpointing plan at step {state.global_step}: {inv_plan.checkpointed_invocations}/"
                 f"{inv_plan.total_invocations} invocations checkpointed ({inv_plan.skipped_invocations} skipped"
-                f"{floor}), predicted peak {inv_plan.predicted_peak_bytes / gb:.2f} GB allocated against a "
+                f"{floor}{coat_note}), predicted peak {inv_plan.predicted_peak_bytes / gb:.2f} GB allocated against a "
                 f"{budget / gb:.2f} GB budget (fully checkpointed: peak {world.peak / gb:.2f} GB, reserved "
                 f"{world.reserved_peak / gb:.2f} GB, one invocation's activations "
                 f"{world.layer_recompute_bytes / gb:.3f} GB)."
@@ -503,7 +557,13 @@ def build_gradient_checkpointing_plan_callback(
         )
     else:
         floor_index = restore_recompute_floor(training_config.output_dir, fingerprint, context.num_layers)
-    return GradientCheckpointingPlanCallback(context, total_device_bytes=total_device_bytes, floor_index=floor_index)
+    allow_coat = bool(getattr(trainer_cls, "SUPPORTS_COAT_ACTCOMP", False)) and coat_actcomp_mode() != "off"
+    return GradientCheckpointingPlanCallback(
+        context,
+        total_device_bytes=total_device_bytes,
+        floor_index=floor_index,
+        allow_coat_actcomp=allow_coat,
+    )
 
 
 def maybe_build_gradient_checkpointing_plan_callback(

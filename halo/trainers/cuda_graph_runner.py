@@ -8,6 +8,7 @@ import functools
 import inspect
 import logging
 import traceback
+from collections import deque
 from collections.abc import Callable, Iterator, Mapping
 from dataclasses import dataclass
 from typing import Any, NamedTuple
@@ -21,12 +22,23 @@ from transformers.modeling_layers import GradientCheckpointingLayer
 from trl.trainer.utils import entropy_from_logits
 
 from halo.callbacks.gradient_checkpointing_plan import GradientCheckpointingPlanCallback
-from halo.env import env_flag
+from halo.env import (
+    coat_actcomp_mode,
+    deferred_metric_logging_enabled,
+    env_flag,
+    fullstep_cuda_graph_enabled,
+)
+from halo.kernels.coat_actcomp import (
+    coat_actcomp_context,
+    collect_protected_storage_ptrs,
+    warm_coat_actcomp_kernels,
+)
 from halo.kernels.logprobs import LABEL_IGNORE_INDEX
 from halo.kernels.zero_sync_ce import zero_sync_ce_scope
 from halo.models.moe.balancing import BALANCING_BIASES_ATTR
 from halo.runtime.ranks import is_global_main_process, is_multi_rank_run
 from halo.trainers.metrics.world_metrics import WorldMetrics
+from halo.trainers.parallelism.grad_norm import clip_coefficient, is_clipping_enabled, local_grad_norm_sq
 
 logger = logging.getLogger(__name__)
 
@@ -53,6 +65,9 @@ _REGIONAL_COMPILE_SUFFIXES = (
 )
 # Submodule class-name prefixes that already run custom Triton/fused kernels and should not be re-wrapped by Inductor.
 _REGIONAL_COMPILE_SKIP_PREFIXES = ("Liger",)
+# Reusable pinned staging slots and scalar count for 1-step deferred metric logging.
+_PINNED_LOG_SLOTS = 4
+_DEFERRED_SCALAR_COUNT = 4  # [tr_loss, grad_norm, acc_num, acc_den]
 
 
 def cuda_graph_sft_enabled() -> bool:
@@ -94,9 +109,22 @@ class _StaticLossMetrics:
     aux_loss: torch.Tensor | None = None
 
 
+class FullStepResult(NamedTuple):
+    """Device-resident outputs produced by one single-launch full-step CUDA mega-graph replay."""
+
+    loss: torch.Tensor
+    grad_norm: torch.Tensor
+    skip: torch.Tensor
+    acc_num: torch.Tensor | None
+    acc_den: torch.Tensor | None
+    entropy_num: torch.Tensor | None
+    aux_loss: torch.Tensor | None
+    attended_tokens: int
+
+
 @dataclass
 class _CapturedGraph:
-    """Captured forward+backward CUDA graph pair and its fixed static buffers."""
+    """Captured forward+backward pair or single full-step mega-graph and its fixed static buffers."""
 
     key: GraphShapeKey
     pool: Any
@@ -112,6 +140,198 @@ class _CapturedGraph:
     static_metrics: _StaticLossMetrics
     grad_params: list[nn.Parameter]
     grad_buffers: list[torch.Tensor]
+    coat_actcomp_active: bool = False
+    mega_graph: Any = None
+    opt_plan: Any = None
+    static_grad_norm: torch.Tensor | None = None
+    static_skip: torch.Tensor | None = None
+    static_grad_scale: torch.Tensor | None = None
+    max_grad_norm: float = 0.0
+
+
+@dataclass
+class _PendingDeferredLog:
+    """One logging window queued for 1-step-deferred host read via pinned async D2H copy."""
+
+    step: int
+    epoch: float | None
+    window_steps: int
+    learning_rate: float | None
+    start_time: float | None
+    has_grad_norm: bool
+    has_token_acc: bool
+    attended_tokens: int
+    input_tokens_delta: int
+    output_tokens_delta: int
+    flos_delta: float
+    pinned_scalars: torch.Tensor
+    copied_event: torch.cuda.Event | None
+    settle_verdict: tuple[int, Any] | None
+
+
+class DeferredScalarLogger:
+    """1-step deferred scalar loss/grad_norm/metric logger using reusable pinned async D2H staging.
+
+    Eliminates per-step ``.item()`` / ``cudaStreamSynchronize`` stalls between ``optimizer.step()`` and the next
+    step's graph launch while preserving exact ``step``, ``epoch``, ``loss``, ``grad_norm``, ``total_loss_scalar``,
+    and ``NonFiniteStepGuardMixin`` semantics.
+    """
+
+    def __init__(self, *, max_depth: int = 1) -> None:
+        self._max_depth = max(1, max_depth)
+        self._queue: deque[_PendingDeferredLog] = deque()
+        self._free_pinned: list[torch.Tensor] = []
+
+    @property
+    def pending_count(self) -> int:
+        return len(self._queue)
+
+    def can_defer(self, trainer: Any, tr_loss: torch.Tensor) -> bool:
+        """Whether this logging window may defer its host read by one step."""
+        if not deferred_metric_logging_enabled():
+            return False
+        pc = getattr(trainer, "parallelism_config", None)
+        if pc is not None and pc.world_size != 1:
+            return False
+        if not isinstance(tr_loss, torch.Tensor):
+            return False
+        control = getattr(trainer, "control", None)
+        return not (
+            control is not None and (control.should_evaluate or control.should_save or control.should_training_stop)
+        )
+
+    def enqueue(
+        self,
+        *,
+        tr_loss: torch.Tensor,
+        grad_norm: torch.Tensor | float | None,
+        token_acc_num: torch.Tensor | float | None,
+        token_acc_den: torch.Tensor | float | None,
+        step: int,
+        epoch: float | None,
+        window_steps: int,
+        learning_rate: float | None,
+        start_time: float | None,
+        attended_tokens: int,
+        input_tokens_delta: int,
+        output_tokens_delta: int,
+        flos_delta: float,
+        settle_verdict: tuple[int, Any] | None = None,
+    ) -> None:
+        """Queue an async D2H copy of this window's device scalars and zero ``tr_loss`` without syncing."""
+        use_cuda = tr_loss.is_cuda
+        device = tr_loss.device
+        has_grad_norm = grad_norm is not None
+        has_token_acc = token_acc_num is not None and token_acc_den is not None
+
+        zero = torch.zeros((), device=device, dtype=torch.float64)
+        loss_t = tr_loss.detach().reshape(()).to(device=device, dtype=torch.float64)
+        gn_t = (
+            grad_norm.detach().reshape(()).to(device=device, dtype=torch.float64)
+            if isinstance(grad_norm, torch.Tensor)
+            else (torch.tensor(float(grad_norm), device=device, dtype=torch.float64) if has_grad_norm else zero)
+        )
+        acc_n_t = (
+            token_acc_num.detach().reshape(()).to(device=device, dtype=torch.float64)
+            if isinstance(token_acc_num, torch.Tensor)
+            else (torch.tensor(float(token_acc_num), device=device, dtype=torch.float64) if has_token_acc else zero)
+        )
+        acc_d_t = (
+            token_acc_den.detach().reshape(()).to(device=device, dtype=torch.float64)
+            if isinstance(token_acc_den, torch.Tensor)
+            else (torch.tensor(float(token_acc_den), device=device, dtype=torch.float64) if has_token_acc else zero)
+        )
+        packed = torch.stack((loss_t, gn_t, acc_n_t, acc_d_t))
+        pinned = self._acquire_pinned(use_cuda)
+        pinned.copy_(packed, non_blocking=use_cuda)
+
+        copied_event: torch.cuda.Event | None = None
+        if use_cuda:
+            copied_event = torch.cuda.Event()
+            copied_event.record(torch.cuda.current_stream(device))
+
+        tr_loss.zero_()
+
+        self._queue.append(
+            _PendingDeferredLog(
+                step=step,
+                epoch=epoch,
+                window_steps=window_steps,
+                learning_rate=learning_rate,
+                start_time=start_time,
+                has_grad_norm=has_grad_norm,
+                has_token_acc=has_token_acc,
+                attended_tokens=attended_tokens,
+                input_tokens_delta=input_tokens_delta,
+                output_tokens_delta=output_tokens_delta,
+                flos_delta=flos_delta,
+                pinned_scalars=pinned,
+                copied_event=copied_event,
+                settle_verdict=settle_verdict,
+            )
+        )
+
+    def flush_ready(self, emit_fn: Callable[[dict[str, Any]], None]) -> int:
+        """Flush any queued entries whose CUDA D2H event has already completed (zero blocking)."""
+        flushed = 0
+        while self._queue:
+            head = self._queue[0]
+            if head.copied_event is not None and not head.copied_event.query():
+                break
+            self._emit_entry(self._queue.popleft(), emit_fn)
+            flushed += 1
+        return flushed
+
+    def flush_if_full(self, emit_fn: Callable[[dict[str, Any]], None]) -> int:
+        """Ensure queue stays below ``max_depth`` by flushing the oldest entry."""
+        flushed = 0
+        while len(self._queue) >= self._max_depth:
+            self._emit_entry(self._queue.popleft(), emit_fn)
+            flushed += 1
+        return flushed
+
+    def flush_all(self, emit_fn: Callable[[dict[str, Any]], None]) -> int:
+        """Synchronously drain all pending deferred logs in FIFO order."""
+        flushed = 0
+        while self._queue:
+            self._emit_entry(self._queue.popleft(), emit_fn)
+            flushed += 1
+        return flushed
+
+    def _acquire_pinned(self, use_cuda: bool) -> torch.Tensor:
+        if self._free_pinned:
+            return self._free_pinned.pop()
+        return torch.empty((_DEFERRED_SCALAR_COUNT,), dtype=torch.float64, pin_memory=use_cuda)
+
+    def _release_pinned(self, buf: torch.Tensor) -> None:
+        if len(self._free_pinned) < _PINNED_LOG_SLOTS:
+            self._free_pinned.append(buf)
+
+    def _emit_entry(self, entry: _PendingDeferredLog, emit_fn: Callable[[dict[str, Any]], None]) -> None:
+        if entry.copied_event is not None:
+            entry.copied_event.synchronize()
+        vals = entry.pinned_scalars.tolist()
+        self._release_pinned(entry.pinned_scalars)
+
+        tr_loss_scalar, grad_norm_scalar, acc_num, acc_den = vals
+        payload = {
+            "step": entry.step,
+            "epoch": entry.epoch,
+            "window_steps": entry.window_steps,
+            "learning_rate": entry.learning_rate,
+            "start_time": entry.start_time,
+            "tr_loss_scalar": float(tr_loss_scalar),
+            "grad_norm": float(grad_norm_scalar) if entry.has_grad_norm else None,
+            "mean_token_accuracy": (float(acc_num) / float(acc_den) if acc_den > 0.0 else 0.0)
+            if entry.has_token_acc
+            else None,
+            "attended_tokens": entry.attended_tokens,
+            "input_tokens_delta": entry.input_tokens_delta,
+            "output_tokens_delta": entry.output_tokens_delta,
+            "flos_delta": entry.flos_delta,
+            "settle_verdict": entry.settle_verdict,
+        }
+        emit_fn(payload)
 
 
 def _module_dropout(module: nn.Module) -> float:
@@ -591,8 +811,9 @@ def _compute_static_loss_metrics(outputs: Any, labels: torch.Tensor | None) -> _
         result.entropy_num = (entropy_from_logits(shift_logits) * mask).sum()
     elif labels is not None and getattr(outputs, "token_accuracy", None) is not None:
         tokens = (labels[:, 1:] != LABEL_IGNORE_INDEX).sum()
-        result.acc_den = tokens
-        result.acc_num = outputs.token_accuracy * tokens
+        accuracy = torch.as_tensor(outputs.token_accuracy, device=tokens.device, dtype=torch.float32)
+        result.acc_den = tokens.to(torch.float32)
+        result.acc_num = torch.where(tokens > 0, accuracy * result.acc_den, accuracy.new_zeros(()))
 
     aux_loss = getattr(outputs, "aux_loss", None)
     if aux_loss is not None:
@@ -699,10 +920,32 @@ def _trainer_callbacks(trainer: Any) -> tuple[Any, ...]:
     return tuple(callbacks or ())
 
 
+def _stepped_optimizer(optimizer: Any) -> Any:
+    return getattr(optimizer, "optimizer", optimizer)
+
+
 def _checkpointing_plan_pending(trainer: Any) -> bool:
     """Whether an active auto checkpointing-plan callback can still mutate layer flags."""
     return any(
         isinstance(callback, GradientCheckpointingPlanCallback) and callback.plan is None
+        for callback in _trainer_callbacks(trainer)
+    )
+
+
+def is_coat_actcomp_active(trainer: Any) -> bool:
+    """Whether COAT FP8 saved-activation compression is active for ``trainer``'s current step.
+
+    ``off`` returns False, ``on`` returns True, and ``auto`` returns True only after a
+    :class:`GradientCheckpointingPlanCallback` determines that uncompressed training would require activation
+    checkpointing or exceed the VRAM budget.
+    """
+    mode = coat_actcomp_mode()
+    if mode == "off":
+        return False
+    if mode == "on":
+        return True
+    return any(
+        isinstance(callback, GradientCheckpointingPlanCallback) and getattr(callback, "coat_actcomp_active", False)
         for callback in _trainer_callbacks(trainer)
     )
 
@@ -765,9 +1008,11 @@ class CudaGraphSftRunner:
         self._accepts_pos_ids: dict[int, bool] = {}
 
         self.replay_steps: int = 0
+        self.fullstep_replay_steps: int = 0
         self.eager_steps: int = 0
         self.capture_count: int = 0
         self.capture_failures: int = 0
+        self.last_fullstep_result: FullStepResult | None = None
 
     @property
     def cached_shapes(self) -> tuple[GraphShapeKey, ...]:
@@ -780,6 +1025,24 @@ class CudaGraphSftRunner:
         self._failed_keys.clear()
         self._static_grads.clear()
         self._pinned_staging.clear()
+        self.last_fullstep_result = None
+
+    def _can_use_fullstep(self) -> bool:
+        """Whether this step qualifies for single-launch full-step mega-graph capture (including optimizer step)."""
+        if not fullstep_cuda_graph_enabled():
+            return False
+        trainer = self._trainer
+        args = getattr(trainer, "args", None)
+        if args is None or getattr(args, "gradient_accumulation_steps", 1) != 1:
+            return False
+        if max(1, int(getattr(trainer, "current_gradient_accumulation_steps", 1))) != 1:
+            return False
+        if not getattr(getattr(trainer, "accelerator", None), "sync_gradients", True):
+            return False
+        if getattr(trainer, "_materializing_optimizer_state", False):
+            return False
+        opt = _stepped_optimizer(getattr(trainer, "optimizer", None))
+        return opt is not None and hasattr(opt, "build_cuda_graph_plan")
 
     def step(
         self,
@@ -790,6 +1053,7 @@ class CudaGraphSftRunner:
         eager_step: Callable[[], torch.Tensor],
     ) -> torch.Tensor:
         """Run one SFT training microbatch via cached CUDA Graph replay, capture after warmup, or eager fallback."""
+        self.last_fullstep_result = None
         loss_is_scaled_for_ga = self._resolve_loss_is_scaled_for_ga(num_items_in_batch)
         key, drop_mask = resolve_batch_graph_key(
             inputs,
@@ -801,8 +1065,13 @@ class CudaGraphSftRunner:
             return eager_step()
 
         checkpoint_signature = _checkpointing_signature(model)
+        coat_active = is_coat_actcomp_active(self._trainer)
         entry = self._graphs.get(key)
-        if entry is not None and not _same_checkpointing_signature(entry.checkpoint_signature, checkpoint_signature):
+        if entry is not None and (
+            not _same_checkpointing_signature(entry.checkpoint_signature, checkpoint_signature)
+            or entry.coat_actcomp_active != coat_active
+            or (entry.mega_graph is not None and not self._can_use_fullstep())
+        ):
             del self._graphs[key]
             entry = None
         if entry is not None:
@@ -931,6 +1200,10 @@ class CudaGraphSftRunner:
         trainer = self._trainer
         device = trainable[0].device
         ga_steps = max(1, int(getattr(trainer, "current_gradient_accumulation_steps", 1)))
+        want_fullstep = self._can_use_fullstep()
+        coat_active = is_coat_actcomp_active(trainer)
+        max_grad_norm = float(getattr(getattr(trainer, "args", None), "max_grad_norm", 0.0) or 0.0)
+        optimizer = _stepped_optimizer(getattr(trainer, "optimizer", None))
         model.train()
         if hasattr(trainer.optimizer, "train") and callable(trainer.optimizer.train):
             trainer.optimizer.train()
@@ -948,11 +1221,19 @@ class CudaGraphSftRunner:
         scale_val = 1.0 if key.loss_is_scaled_for_ga else (1.0 / ga_steps)
         static_loss_scale = torch.tensor(scale_val, device=device, dtype=torch.float32)
         static_ga_divisor = torch.tensor(float(ga_steps), device=device, dtype=torch.float32)
+        protected_ptrs = collect_protected_storage_ptrs(model) if coat_active else None
+        if coat_active:
+            warm_coat_actcomp_kernels(device)
 
         capture_stream = torch.cuda.Stream(device=device)
         pool = torch.cuda.graph_pool_handle()
-        fwd_graph = torch.cuda.CUDAGraph()
-        bwd_graph = torch.cuda.CUDAGraph()
+        fwd_graph = None
+        bwd_graph = None
+        mega_graph = None
+        opt_plan = None
+        static_grad_norm: torch.Tensor | None = None
+        static_skip: torch.Tensor | None = None
+        static_grad_scale: torch.Tensor | None = None
         grad_params: list[nn.Parameter] = []
         grad_buffers: list[torch.Tensor] = []
 
@@ -964,14 +1245,15 @@ class CudaGraphSftRunner:
             ):
                 with torch.cuda.stream(capture_stream), _preserve_moe_router_counters(trainer):
                     # Pass 1 on side stream discovers active trainable parameters receiving gradients.
-                    loss, _ = self._forward_and_scale(
-                        model,
-                        static_inputs,
-                        static_num_items=static_num_items,
-                        static_loss_scale=static_loss_scale,
-                        static_ga_divisor=static_ga_divisor,
-                        loss_is_scaled_for_ga=key.loss_is_scaled_for_ga,
-                    )
+                    with coat_actcomp_context(model, enabled=coat_active, protected_storage_ptrs=protected_ptrs):
+                        loss, _ = self._forward_and_scale(
+                            model,
+                            static_inputs,
+                            static_num_items=static_num_items,
+                            static_loss_scale=static_loss_scale,
+                            static_ga_divisor=static_ga_divisor,
+                            loss_is_scaled_for_ga=key.loss_is_scaled_for_ga,
+                        )
                     loss.backward()
                     grad_params = [param for param in trainable if param.grad is not None]
                     grad_buffers = []
@@ -986,40 +1268,93 @@ class CudaGraphSftRunner:
                     if grad_buffers:
                         torch._foreach_zero_(grad_buffers)
 
-                    # Additional side-stream warmup passes prime AccumulateGrad in-place add_ kernels and allocator.
-                    for _ in range(max(1, self._side_stream_warmup_steps)):
-                        loss, _ = self._forward_and_scale(
-                            model,
-                            static_inputs,
-                            static_num_items=static_num_items,
-                            static_loss_scale=static_loss_scale,
-                            static_ga_divisor=static_ga_divisor,
-                            loss_is_scaled_for_ga=key.loss_is_scaled_for_ga,
+                    if want_fullstep and optimizer is not None and grad_buffers:
+                        # Initialize static_skip=True before capture so no live weight or opt_step_dev can ever be
+                        # mutated prior to first replay; inside the mega-graph static_skip is overwritten live.
+                        static_grad_norm = torch.zeros((), device=device, dtype=torch.float32)
+                        static_skip = torch.ones((), device=device, dtype=torch.bool)
+                        static_grad_scale = (
+                            torch.ones((), device=device, dtype=torch.float32)
+                            if is_clipping_enabled(max_grad_norm)
+                            else None
                         )
+                        opt_plan = optimizer.build_cuda_graph_plan(
+                            grad_scale_buf=static_grad_scale,
+                            skip_buf=static_skip,
+                        )
+                        if opt_plan is None:
+                            static_grad_norm = static_skip = static_grad_scale = None
+
+                    # Additional side-stream warmup passes prime AccumulateGrad in-place add_ kernels, grad-norm,
+                    # skipped AdamWBF16 launch (zero writes), and allocator pools before graph capture.
+                    w_skip_true = torch.ones((), device=device, dtype=torch.bool) if opt_plan is not None else None
+                    for _ in range(max(1, self._side_stream_warmup_steps)):
+                        with coat_actcomp_context(model, enabled=coat_active, protected_storage_ptrs=protected_ptrs):
+                            loss, _ = self._forward_and_scale(
+                                model,
+                                static_inputs,
+                                static_num_items=static_num_items,
+                                static_loss_scale=static_loss_scale,
+                                static_ga_divisor=static_ga_divisor,
+                                loss_is_scaled_for_ga=key.loss_is_scaled_for_ga,
+                            )
                         loss.backward()
+                        if opt_plan is not None:
+                            w_norm = local_grad_norm_sq(grad_buffers, device=device).sqrt()
+                            if static_grad_scale is not None:
+                                _ = clip_coefficient(max_grad_norm, w_norm)
+                            opt_plan.record_step(skip_override=w_skip_true)
                         if grad_buffers:
                             torch._foreach_zero_(grad_buffers)
 
-                # Capture forward and backward graphs sharing one private pool and side stream.
-                # Capture records the router-counter updates without executing them, so each later replay counts once.
                 # Keep an outer ``torch.cuda.stream(capture_stream)`` guard so a failed ``capture_end()`` inside
                 # ``torch.cuda.graph.__exit__`` can never leave ``capture_stream`` leaked as the thread's active stream.
                 with torch.cuda.stream(capture_stream):
-                    with torch.cuda.graph(
-                        fwd_graph, pool=pool, stream=capture_stream, capture_error_mode="thread_local"
-                    ):
-                        captured_loss, static_metrics = self._forward_and_scale(
-                            model,
-                            static_inputs,
-                            static_num_items=static_num_items,
-                            static_loss_scale=static_loss_scale,
-                            static_ga_divisor=static_ga_divisor,
-                            loss_is_scaled_for_ga=key.loss_is_scaled_for_ga,
-                        )
-                    with torch.cuda.graph(
-                        bwd_graph, pool=pool, stream=capture_stream, capture_error_mode="thread_local"
-                    ):
-                        captured_loss.backward()
+                    if opt_plan is not None and static_grad_norm is not None and static_skip is not None:
+                        mega_graph = torch.cuda.CUDAGraph()
+                        with torch.cuda.graph(
+                            mega_graph, pool=pool, stream=capture_stream, capture_error_mode="thread_local"
+                        ):
+                            if grad_buffers:
+                                torch._foreach_zero_(grad_buffers)
+                            with coat_actcomp_context(
+                                model, enabled=coat_active, protected_storage_ptrs=protected_ptrs
+                            ):
+                                captured_loss, static_metrics = self._forward_and_scale(
+                                    model,
+                                    static_inputs,
+                                    static_num_items=static_num_items,
+                                    static_loss_scale=static_loss_scale,
+                                    static_ga_divisor=static_ga_divisor,
+                                    loss_is_scaled_for_ga=key.loss_is_scaled_for_ga,
+                                )
+                            captured_loss.backward()
+                            total_norm = local_grad_norm_sq(grad_buffers, device=device).sqrt()
+                            static_grad_norm.copy_(total_norm)
+                            static_skip.copy_(torch.isfinite(total_norm).logical_not())
+                            if static_grad_scale is not None:
+                                static_grad_scale.copy_(clip_coefficient(max_grad_norm, total_norm))
+                            opt_plan.record_step()
+                    else:
+                        fwd_graph = torch.cuda.CUDAGraph()
+                        bwd_graph = torch.cuda.CUDAGraph()
+                        with torch.cuda.graph(
+                            fwd_graph, pool=pool, stream=capture_stream, capture_error_mode="thread_local"
+                        ), coat_actcomp_context(
+                            model, enabled=coat_active, protected_storage_ptrs=protected_ptrs
+                        ):
+                            captured_loss, static_metrics = self._forward_and_scale(
+                                model,
+                                static_inputs,
+                                static_num_items=static_num_items,
+                                static_loss_scale=static_loss_scale,
+                                static_ga_divisor=static_ga_divisor,
+                                loss_is_scaled_for_ga=key.loss_is_scaled_for_ga,
+                            )
+                        with torch.cuda.graph(
+                            bwd_graph, pool=pool, stream=capture_stream, capture_error_mode="thread_local"
+                        ):
+                            captured_loss.backward()
 
             torch.cuda.current_stream(device).wait_stream(capture_stream)
             static_loss = captured_loss.detach()
@@ -1028,9 +1363,11 @@ class CudaGraphSftRunner:
             for param in trainable:
                 param.grad = None
             if is_global_main_process():
+                kind = "single full-step CUDA mega-graph" if mega_graph is not None else "SFT CUDA graph pair"
+                coat_note = ", COAT FP8 actcomp=ON" if coat_active else ""
                 logger.info(
-                    f"Captured SFT CUDA graph pair for batch={key.batch_size}, seq={key.seq_len} "
-                    f"({len(grad_params)} trainable grad buffers)"
+                    f"Captured {kind} for batch={key.batch_size}, seq={key.seq_len} "
+                    f"({len(grad_params)} trainable grad buffers{coat_note})"
                 )
             return _CapturedGraph(
                 key=key,
@@ -1047,6 +1384,13 @@ class CudaGraphSftRunner:
                 static_metrics=static_metrics,
                 grad_params=grad_params,
                 grad_buffers=grad_buffers,
+                coat_actcomp_active=coat_active,
+                mega_graph=mega_graph,
+                opt_plan=opt_plan,
+                static_grad_norm=static_grad_norm,
+                static_skip=static_skip,
+                static_grad_scale=static_grad_scale,
+                max_grad_norm=max_grad_norm,
             )
         except Exception as exc:
             self.capture_failures += 1
@@ -1065,7 +1409,7 @@ class CudaGraphSftRunner:
                 )
                 for param in trainable:
                     param.grad = None
-            del fwd_graph, bwd_graph, static_inputs
+            del fwd_graph, bwd_graph, mega_graph, static_inputs
             if torch.cuda.is_available():
                 torch.cuda.synchronize(device)
                 torch.cuda.empty_cache()
@@ -1135,6 +1479,27 @@ class CudaGraphSftRunner:
             if not entry.key.loss_is_scaled_for_ga:
                 entry.static_loss_scale.fill_(1.0 / ga_steps)
             entry.cached_ga_steps = ga_steps
+
+        if entry.mega_graph is not None and entry.opt_plan is not None:
+            for param, buf in zip(entry.grad_params, entry.grad_buffers, strict=True):
+                if param.grad is not buf:
+                    param.grad = buf
+            entry.opt_plan.prepare_next_step()
+            entry.mega_graph.replay()
+            entry.opt_plan.commit_host_step(record_skip_rollback=True)
+            self.fullstep_replay_steps += 1
+            self.replay_steps += 1
+            self.last_fullstep_result = FullStepResult(
+                loss=entry.static_loss,
+                grad_norm=entry.static_grad_norm,
+                skip=entry.static_skip,
+                acc_num=entry.static_metrics.acc_num,
+                acc_den=entry.static_metrics.acc_den,
+                entropy_num=entry.static_metrics.entropy_num,
+                aux_loss=entry.static_metrics.aux_loss,
+                attended_tokens=entry.key.batch_size * entry.key.seq_len,
+            )
+            return entry.static_loss.detach()
 
         _prepare_grad_buffers_for_replay(entry.grad_params, entry.grad_buffers)
         entry.fwd_graph.replay()

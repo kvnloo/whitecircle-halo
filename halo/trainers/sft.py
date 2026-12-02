@@ -13,6 +13,7 @@ from trl import SFTTrainer
 from trl.trainer.utils import entropy_from_logits
 
 from halo.distributed.context_parallel.sequence_chunks import cp_local_targets, cp_shift_against_full_labels
+from halo.kernels.coat_actcomp import coat_actcomp_context
 from halo.kernels.logprobs import LABEL_IGNORE_INDEX
 from halo.model_loading.tokenizer_setup import resolve_tokenizer
 from halo.models.attention.tree_plan import TREE_ATTENTION_KEY
@@ -23,7 +24,11 @@ from halo.models.mtp.acceptance import MTP_ACCEPTANCE_GREEDY, MTP_ACCEPTANCE_TV,
 from halo.runtime.ranks import is_global_main_process
 from halo.trainers.construction.ctor_slots import get_ctor_arg, get_ctor_config, resolve_ctor_positions
 from halo.trainers.construction.trainer_rules import reject_cp_packed_collator, reject_multi_document_collator
-from halo.trainers.cuda_graph_runner import build_cuda_graph_runner, supports_cuda_graph_for_trainer
+from halo.trainers.cuda_graph_runner import (
+    build_cuda_graph_runner,
+    is_coat_actcomp_active,
+    supports_cuda_graph_for_trainer,
+)
 from halo.trainers.distributed_trainer import DistributedTrainerMixin
 from halo.trainers.metrics.world_metrics import WorldMetrics
 
@@ -140,6 +145,8 @@ class DistributedSFTTrainer(DistributedTrainerMixin, SFTTrainer):
     RECORDS_LOSS_METRICS: ClassVar[bool] = True
     # Direct opt-in: a subclass overriding compute_loss (e.g. self-distillation) must not inherit SFT graph capture.
     SUPPORTS_CUDA_GRAPH_SFT: ClassVar[bool] = True
+    # Wraps eager and graph forwards in COAT FP8 saved-activation hooks when the checkpointing plan activates them.
+    SUPPORTS_COAT_ACTCOMP: ClassVar[bool] = True
 
     def __init__(self, *args, **kwargs):
         _replace_chunked_nll_loss_type(get_ctor_config(args, kwargs, _CTOR_POSITIONS))
@@ -170,16 +177,24 @@ class DistributedSFTTrainer(DistributedTrainerMixin, SFTTrainer):
         return self._cuda_graph_runner
 
     def _run_training_step(self, model, inputs, num_items_in_batch=None):
+        coat_active = is_coat_actcomp_active(self)
         runner = self._ensure_cuda_graph_runner()
-        if runner is None:
-            return super()._run_training_step(model, inputs, num_items_in_batch)
         eager = super()._run_training_step
-        return runner.step(
+
+        def _eager_step():
+            with coat_actcomp_context(model, enabled=coat_active):
+                return eager(model, inputs, num_items_in_batch)
+
+        if runner is None:
+            return _eager_step()
+        loss = runner.step(
             model,
             inputs,
             num_items_in_batch=num_items_in_batch,
-            eager_step=lambda: eager(model, inputs, num_items_in_batch),
+            eager_step=_eager_step,
         )
+        self._fullstep_result = runner.last_fullstep_result
+        return loss
 
     def _forward_sft_loss(
         self,
