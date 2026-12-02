@@ -7,6 +7,7 @@ import contextlib
 import functools
 import inspect
 import logging
+import traceback
 from collections.abc import Callable, Iterator, Mapping
 from dataclasses import dataclass
 from typing import Any, NamedTuple
@@ -111,20 +112,66 @@ class _CapturedGraph:
     grad_buffers: list[torch.Tensor]
 
 
-def _has_active_dropout(model: nn.Module) -> str | None:
-    """Name the first module or config carrying non-zero dropout, else None."""
-    config = getattr(model, "config", None)
+def _module_dropout(module: nn.Module) -> float:
+    """The module's own non-zero dropout rate: a dropout layer's ``p`` or an attention block's ``attention_dropout``."""
+    if isinstance(module, nn.modules.dropout._DropoutNd) and module.p > 0:
+        return float(module.p)
+    attn_drop = getattr(module, "attention_dropout", None)
+    if isinstance(attn_drop, (int, float)) and attn_drop > 0:
+        return float(attn_drop)
+    return 0.0
+
+
+def _config_dropout(config: Any) -> tuple[str, float] | None:
+    """The first non-zero dropout field of a model config, which applies inside every transformer layer."""
     for field in ("attention_dropout", "hidden_dropout", "dropout", "resid_pdrop", "embd_pdrop", "attn_pdrop"):
         value = getattr(config, field, None)
         if isinstance(value, (int, float)) and value > 0:
-            return f"config.{field}={value}"
-    for name, module in model.named_modules():
-        if isinstance(module, nn.modules.dropout._DropoutNd) and module.p > 0:
-            return f"{name or type(module).__name__}.p={module.p}"
-        attn_drop = getattr(module, "attention_dropout", None)
-        if isinstance(attn_drop, (int, float)) and attn_drop > 0:
-            return f"{name or type(module).__name__}.attention_dropout={attn_drop}"
+            return field, value
     return None
+
+
+def _dropout_checkpointing_conflict(model: nn.Module) -> str | None:
+    """Why non-zero dropout on ``model`` cannot be captured, else None.
+
+    CUDA graph capture supports the CUDA Philox RNG natively, so ``F.dropout`` in an uncheckpointed forward replays
+    correctly with the offset advancing per replay (autograd saves the mask the backward graph reads back). Inside a
+    gradient-checkpointed region the dropout mask is instead redrawn on the backward recompute, whose replayed draw
+    cannot match the forward replay's draw — silently wrong gradients. So dropout is capture-safe exactly when no
+    dropout-carrying module sits inside a gradient-checkpointed module. Config-level dropout fields apply inside
+    every transformer layer, so they conflict with any checkpointed module.
+    """
+    checkpointed = [
+        name
+        for name, module in model.named_modules()
+        if module is not model and getattr(module, "gradient_checkpointing", False)
+    ]
+    if not checkpointed:
+        return None
+    config_hit = _config_dropout(getattr(model, "config", None))
+    if config_hit is not None:
+        return (
+            f"config.{config_hit[0]}={config_hit[1]} applies inside gradient-checkpointed layer {checkpointed[0]} "
+            "(dropout recompute in a captured backward cannot reproduce the forward's mask)"
+        )
+
+    def walk(module: nn.Module, prefix: str, inside_checkpoint: bool) -> str | None:
+        for child_name, child in module.named_children():
+            name = f"{prefix}.{child_name}" if prefix else child_name
+            child_inside = inside_checkpoint or bool(getattr(child, "gradient_checkpointing", False))
+            if child_inside:
+                rate = _module_dropout(child)
+                if rate > 0:
+                    return (
+                        f"{name} dropout rate {rate} sits inside a gradient-checkpointed module (dropout recompute "
+                        "in a captured backward cannot reproduce the forward's mask)"
+                    )
+            hit = walk(child, name, child_inside)
+            if hit is not None:
+                return hit
+        return None
+
+    return walk(model, "", False)
 
 
 def _has_mtp_hooks(model: nn.Module) -> bool:
@@ -314,9 +361,9 @@ def resolve_cuda_graph_eligibility(
     if len(devices) > 1:
         return GraphEligibility(False, f"trainable parameters span multiple devices: {sorted(map(str, devices))}")
 
-    dropout_source = _has_active_dropout(model)
-    if dropout_source is not None:
-        return GraphEligibility(False, f"non-zero dropout ({dropout_source})")
+    dropout_conflict = _dropout_checkpointing_conflict(model)
+    if dropout_conflict is not None:
+        return GraphEligibility(False, f"dropout inside gradient checkpointing ({dropout_conflict})")
 
     ep_reason = _ep_layer_ineligibility(model)
     if ep_reason is not None:
@@ -411,6 +458,67 @@ def _wrap_checkpoint_no_rng(orig_func: Callable) -> Callable:
     return _wrapped
 
 
+def _crosses_cpu_cuda(device_a: torch.device, device_b: torch.device) -> bool:
+    types = {device_a.type, device_b.type}
+    return "cpu" in types and "cuda" in types
+
+
+@contextlib.contextmanager
+def _host_copy_watchdog() -> Iterator[None]:
+    """Raise at the first CPU<->CUDA copy involving an unpinned CPU tensor, traceback pointing at its call site.
+
+    Diagnostic for "Cannot copy between CPU and CUDA tensors during CUDA graph capture unless the CPU tensor is
+    pinned": re-running a failed capture's forward under this guard names the exact op performing the copy. Patches
+    ``torch.Tensor`` copy entry points for the duration of the block; diagnosis-only, never active during capture.
+    """
+    orig_copy = torch.Tensor.copy_
+    orig_to = torch.Tensor.to
+    orig_cuda = torch.Tensor.cuda
+    orig_cpu = torch.Tensor.cpu
+
+    def raise_if_unpinned(cpu_tensor: torch.Tensor, other_device: torch.device, op: str) -> None:
+        if not cpu_tensor.is_pinned():
+            raise RuntimeError(
+                f"unpinned CPU<->CUDA copy in {op}: cpu tensor shape {tuple(cpu_tensor.shape)} "
+                f"dtype {cpu_tensor.dtype} -> device {other_device}"
+            )
+
+    def checking_copy(self, src, non_blocking=False):
+        if _crosses_cpu_cuda(self.device, src.device):
+            cpu_tensor = self if self.device.type == "cpu" else src
+            raise_if_unpinned(cpu_tensor, src.device if self.device.type == "cpu" else self.device, "Tensor.copy_")
+        return orig_copy(self, src, non_blocking=non_blocking)
+
+    def checking_to(self, *args, **kwargs):
+        result = orig_to(self, *args, **kwargs)
+        if self.device.type != result.device.type and _crosses_cpu_cuda(self.device, result.device):
+            cpu_tensor = self if self.device.type == "cpu" else result
+            raise_if_unpinned(cpu_tensor, result.device if self.device.type == "cpu" else self.device, "Tensor.to")
+        return result
+
+    def checking_cuda(self, *args, **kwargs):
+        if self.device.type == "cpu":
+            raise_if_unpinned(self, torch.device("cuda"), "Tensor.cuda")
+        return orig_cuda(self, *args, **kwargs)
+
+    def checking_cpu(self):
+        if self.device.type == "cuda":
+            raise RuntimeError(f"CUDA->CPU copy in Tensor.cpu: tensor shape {tuple(self.shape)} dtype {self.dtype}")
+        return orig_cpu(self)
+
+    torch.Tensor.copy_ = checking_copy
+    torch.Tensor.to = checking_to
+    torch.Tensor.cuda = checking_cuda
+    torch.Tensor.cpu = checking_cpu
+    try:
+        yield
+    finally:
+        torch.Tensor.copy_ = orig_copy
+        torch.Tensor.to = orig_to
+        torch.Tensor.cuda = orig_cuda
+        torch.Tensor.cpu = orig_cpu
+
+
 @contextlib.contextmanager
 def _graph_capture_context(model: nn.Module) -> Iterator[None]:
     """Suppress host-syncing guards proved redundant before capture (unpacked positions, zero-dropout checkpoint RNG)."""
@@ -501,11 +609,14 @@ def _copy_static_inputs(
     *,
     static_num_items: torch.Tensor | None,
     num_items_in_batch: torch.Tensor | int | float | None,
+    pinned_staging: dict[tuple[str, int], torch.Tensor] | None = None,
 ) -> None:
     """Copy incoming microbatch tensors into fixed-address static buffers ahead of graph replay."""
     for key in ("input_ids", "labels", "shift_labels"):
         if key in static_inputs:
-            static_inputs[key].copy_(inputs[key], non_blocking=True)
+            _staged_copy_(
+                static_inputs[key], inputs[key], staging=pinned_staging, stage_key=(key, id(static_inputs[key]))
+            )
     if static_num_items is not None and num_items_in_batch is not None:
         if isinstance(num_items_in_batch, torch.Tensor):
             src = (
@@ -588,6 +699,7 @@ class CudaGraphSftRunner:
         self._shape_counts: dict[GraphShapeKey, int] = {}
         self._failed_keys: set[GraphShapeKey] = set()
         self._static_grads: dict[int, torch.Tensor] = {}
+        self._pinned_staging: dict[tuple[str, int], torch.Tensor] = {}
         self._accepts_pos_ids: dict[int, bool] = {}
 
         self.replay_steps: int = 0
@@ -605,6 +717,7 @@ class CudaGraphSftRunner:
         self._shape_counts.clear()
         self._failed_keys.clear()
         self._static_grads.clear()
+        self._pinned_staging.clear()
 
     def step(
         self,
@@ -646,6 +759,16 @@ class CudaGraphSftRunner:
         trainable = [param for param in model.parameters() if param.requires_grad]
         # Only capture on microbatch 0 (no pre-existing grads) so warmup never perturbs accumulated gradients.
         if _has_any_grad(trainable) or _checkpointing_plan_pending(self._trainer):
+            self.eager_steps += 1
+            return eager_step()
+
+        # Re-checked at capture time: an auto checkpointing plan settles (and mutates layer flags) after the runner
+        # was built, so the build-time eligibility scan cannot see the final checkpointed layout.
+        dropout_conflict = _dropout_checkpointing_conflict(model)
+        if dropout_conflict is not None:
+            self._failed_keys.add(key)
+            if is_global_main_process():
+                logger.warning(f"CUDA Graph capture disabled for this shape: dropout conflict: {dropout_conflict}")
             self.eager_steps += 1
             return eager_step()
 
@@ -861,6 +984,18 @@ class CudaGraphSftRunner:
             self._failed_keys.add(key)
             for param in trainable:
                 param.grad = None
+            diagnosis = ""
+            if "pinned" in str(exc):
+                diagnosis = self._diagnose_host_copy(
+                    model,
+                    static_inputs,
+                    static_num_items=static_num_items,
+                    static_loss_scale=static_loss_scale,
+                    static_ga_divisor=static_ga_divisor,
+                    loss_is_scaled_for_ga=key.loss_is_scaled_for_ga,
+                )
+                for param in trainable:
+                    param.grad = None
             del fwd_graph, bwd_graph, static_inputs
             if torch.cuda.is_available():
                 torch.cuda.synchronize(device)
@@ -868,9 +1003,42 @@ class CudaGraphSftRunner:
             if is_global_main_process():
                 logger.warning(
                     f"CUDA Graph capture fell back to eager for batch={key.batch_size}, seq={key.seq_len}: "
-                    f"{type(exc).__name__}: {exc}"
+                    f"{type(exc).__name__}: {exc}{diagnosis}"
                 )
             return None
+
+    def _diagnose_host_copy(
+        self,
+        model: nn.Module,
+        static_inputs: dict[str, torch.Tensor],
+        *,
+        static_num_items: torch.Tensor | None,
+        static_loss_scale: torch.Tensor,
+        static_ga_divisor: torch.Tensor,
+        loss_is_scaled_for_ga: bool,
+    ) -> str:
+        """Re-run a pinned-copy capture failure's forward under :func:`_host_copy_watchdog` and name the exact copy.
+
+        Returns a ``" | host-copy diagnosis: ..."`` suffix for the fallback warning, or "" when the rerun cannot
+        localize the copy. Never raises: diagnosis must not mask the original capture failure.
+        """
+        try:
+            with _host_copy_watchdog():
+                self._forward_and_scale(
+                    model,
+                    static_inputs,
+                    static_num_items=static_num_items,
+                    static_loss_scale=static_loss_scale,
+                    static_ga_divisor=static_ga_divisor,
+                    loss_is_scaled_for_ga=loss_is_scaled_for_ga,
+                )
+        except RuntimeError as copy_exc:
+            frames = traceback.format_tb(copy_exc.__traceback__)
+            site = "".join(frames[-4:]).strip().replace("\n", " ; ")
+            return f" | host-copy diagnosis: {copy_exc} at {site}"
+        except Exception:
+            return " | host-copy diagnosis: rerun failed before reaching the copy"
+        return " | host-copy diagnosis: no unpinned copy in the forward — check the backward pass"
 
     def _replay(
         self,
@@ -890,6 +1058,7 @@ class CudaGraphSftRunner:
             inputs,
             static_num_items=entry.static_num_items,
             num_items_in_batch=num_items_in_batch,
+            pinned_staging=self._pinned_staging,
         )
         ga_steps = max(1, int(getattr(trainer, "current_gradient_accumulation_steps", 1)))
         entry.static_ga_divisor.fill_(float(ga_steps))
