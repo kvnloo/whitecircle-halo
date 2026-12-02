@@ -207,9 +207,12 @@ def sm120_dense_lowp_four_six() -> bool:
     return env_flag("HALO_SM120_DENSE_LOWP_FOUR_SIX", default=True)
 
 
-def sm120_dense_lowp_lm_head_enabled() -> bool:
-    """Device-predicated ``SWIZZLE_32_4_4`` MXFP8 weight cache for frozen BF16 ``lm_head`` projections on ``sm_120``."""
-    return env_flag("HALO_SM120_DENSE_LOWP_LM_HEAD", default=True)
+def zero_sync_ce_mxfp8_lm_head_enabled() -> bool:
+    """Opt-in ``SWIZZLE_32_4_4`` MXFP8 W8A16 ``lm_head`` weight cache for zero-sync CE on ``sm_120``.
+
+    Off by default so ``lm_head`` uses the exact device-predicated Triton BF16 path with zero CE drift.
+    """
+    return env_flag("HALO_ZERO_SYNC_CE_MXFP8_LM_HEAD", default=False)
 
 
 def sm120_dense_lowp_offload_bf16_enabled() -> bool:

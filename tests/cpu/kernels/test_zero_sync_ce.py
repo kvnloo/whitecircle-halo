@@ -433,5 +433,126 @@ def test_compact_indices_pytorch_deterministic_order_and_zero_tail(valid_frac):
     assert torch.equal(compact_lbls[nv:], torch.zeros(n - nv, dtype=torch.long))
 
 
+def test_warm_zero_sync_ce_kernels_precompiles_masked_ce_and_predicated_bf16_by_default(monkeypatch):
+    """``warm_zero_sync_ce_kernels`` warms ``_masked_ce_compacted_inplace_kernel`` with the runtime ``BLOCK_SIZE``
+    and ``num_warps`` (plus gather/scatter/predicated BF16) and skips MXFP8 unless ``use_mxfp8=True``."""
+    launched: list[tuple[str, dict]] = []
+
+    class _RecorderKernel:
+        def __init__(self, name: str):
+            self._name = name
+
+        def __getitem__(self, grid):
+            def _launch(*args, **kwargs):
+                launched.append((self._name, {"grid": grid, **kwargs}))
+
+            return _launch
+
+    def _next_pow2(n: int) -> int:
+        p = 1
+        while p < n:
+            p <<= 1
+        return p
+
+    class _FakeCudaDevice:
+        type = "cuda"
+        index = 0
+
+    orig_zeros = torch.zeros
+    orig_empty = torch.empty
+    orig_full = torch.full
+    orig_tensor = torch.tensor
+
+    def _cpu_device(kwargs: dict) -> dict:
+        if isinstance(kwargs.get("device"), _FakeCudaDevice):
+            kwargs = {**kwargs, "device": torch.device("cpu")}
+        return kwargs
+
+    monkeypatch.setattr(zero_sync_ce_mod, "_HAS_TRITON", True)
+    monkeypatch.setattr(zero_sync_ce_mod, "triton", types.SimpleNamespace(next_power_of_2=_next_pow2))
+    monkeypatch.setattr(zero_sync_ce_mod, "_warmed_ce_variants", set())
+    monkeypatch.setattr(torch.cuda, "is_current_stream_capturing", lambda: False)
+    monkeypatch.setattr(torch, "zeros", lambda *a, **k: orig_zeros(*a, **_cpu_device(k)))
+    monkeypatch.setattr(torch, "empty", lambda *a, **k: orig_empty(*a, **_cpu_device(k)))
+    monkeypatch.setattr(torch, "full", lambda *a, **k: orig_full(*a, **_cpu_device(k)))
+    monkeypatch.setattr(torch, "tensor", lambda *a, **k: orig_tensor(*a, **_cpu_device(k)))
+    monkeypatch.setattr(
+        zero_sync_ce_mod,
+        "_compact_indices_triton",
+        lambda labels, _ign: (
+            launched.append(("compact", {})) or torch.arange(labels.shape[0], dtype=torch.int32),
+            labels.clone(),
+            torch.tensor(labels.shape[0], dtype=torch.int64),
+        ),
+    )
+    monkeypatch.setattr(zero_sync_ce_mod, "_gather_chunk_hidden_kernel", _RecorderKernel("gather"), raising=False)
+    monkeypatch.setattr(zero_sync_ce_mod, "_scatter_chunk_grad_kernel", _RecorderKernel("scatter"), raising=False)
+    monkeypatch.setattr(
+        zero_sync_ce_mod, "_masked_ce_compacted_inplace_kernel", _RecorderKernel("masked_ce"), raising=False
+    )
+    monkeypatch.setattr(
+        zero_sync_ce_mod,
+        "_predicated_bf16_mm",
+        lambda a, _b, **kw: (launched.append(("bf16_mm", kw)), torch.zeros((a.shape[0], 128), dtype=a.dtype))[1],
+    )
+    monkeypatch.setattr(
+        zero_sync_ce_mod,
+        "_predicated_mxfp8_mm",
+        lambda a, _q, _sf, n_out, **kw: (
+            launched.append(("mxfp8_mm", kw)),
+            torch.zeros((a.shape[0], n_out), dtype=a.dtype),
+        )[1],
+    )
+
+    assert zero_sync_ce_mod.warm_zero_sync_ce_kernels(
+        _FakeCudaDevice(), torch.bfloat16, hidden_size=2560, vocab_size=151936
+    )
+
+    names = [n for n, _ in launched]
+    assert "compact" in names
+    assert "gather" in names
+    assert "scatter" in names
+    assert names.count("masked_ce") == 2
+    assert names.count("bf16_mm") == 2
+    assert "mxfp8_mm" not in names
+
+    gather_kw = next(kw for n, kw in launched if n == "gather")
+    assert gather_kw["BLOCK_H"] == 1024
+    ce_calls = [kw for n, kw in launched if n == "masked_ce"]
+    assert {kw["RETURN_HITS"] for kw in ce_calls} == {False, True}
+    assert all(kw["BLOCK_SIZE"] == 4096 and kw["num_warps"] == 8 and kw["COMPUTE_GRAD"] is True for kw in ce_calls)
+
+    # Opt-in use_mxfp8=True additionally warms the predicated MXFP8 GEMM.
+    launched.clear()
+    assert zero_sync_ce_mod.warm_zero_sync_ce_kernels(
+        _FakeCudaDevice(), torch.bfloat16, hidden_size=2560, vocab_size=151936, use_mxfp8=True
+    )
+    assert any(n == "mxfp8_mm" for n, _ in launched)
+
+
+def test_zero_sync_ce_mxfp8_lm_head_defaults_off_and_opts_in_via_env(monkeypatch):
+    """MXFP8 ``lm_head`` is off by default (exact device-predicated BF16) and activates only with
+    ``HALO_ZERO_SYNC_CE_MXFP8_LM_HEAD=1``."""
+    import halo.kernels.sm120_dense_lowp as lowp_mod  # noqa: PLC0415
+    from halo.env import env_pinned, zero_sync_ce_mxfp8_lm_head_enabled  # noqa: PLC0415
+
+    class _FakeCudaTensor:
+        ndim = 2
+        is_cuda = True
+        dtype = torch.bfloat16
+
+    w = torch.randn(128, 128, dtype=torch.bfloat16)
+    monkeypatch.setattr(lowp_mod, "supports_sm120_dense_lowp_weight", lambda _w, *, mode=None: True)
+
+    with env_pinned("HALO_ZERO_SYNC_CE_MXFP8_LM_HEAD", ""), env_pinned("HALO_SM120_DENSE_LOWP", "hybrid"):
+        assert zero_sync_ce_mxfp8_lm_head_enabled() is False
+        assert lowp_mod.supports_sm120_mxfp8_lm_head(_FakeCudaTensor(), w) is False
+        assert lowp_mod.get_or_build_sm120_mxfp8_weight(w) is None
+
+    with env_pinned("HALO_ZERO_SYNC_CE_MXFP8_LM_HEAD", "1"), env_pinned("HALO_SM120_DENSE_LOWP", "hybrid"):
+        assert zero_sync_ce_mxfp8_lm_head_enabled() is True
+        assert lowp_mod.supports_sm120_mxfp8_lm_head(_FakeCudaTensor(), w) is True
+
+
 if __name__ == "__main__":
     raise SystemExit(pytest.main([__file__, "-v"]))

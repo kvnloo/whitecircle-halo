@@ -30,7 +30,7 @@ except ImportError:
 # Thread-local nesting counter set during CUDA Graph side-stream warmup and capture so warmup
 # precompiles the exact zero-sync Triton kernels captured inside ``torch.cuda.graph``.
 _scope_state = threading.local()
-_warmed_ce_variants: set[tuple[int, torch.dtype, bool, bool]] = set()
+_warmed_ce_variants: set[tuple[int, torch.dtype, int, int, bool, bool, bool, bool, bool]] = set()
 
 
 def _scope_depth() -> int:
@@ -636,32 +636,94 @@ def warm_zero_sync_ce_kernels(
     device: torch.device,
     dtype: torch.dtype = torch.bfloat16,
     *,
+    hidden_size: int = 1024,
+    vocab_size: int = 4096,
     has_bias: bool = False,
-    use_mxfp8: bool = True,
+    has_softcap: bool = False,
+    use_token_scaling: bool = False,
+    zero_tail_raw: bool = False,
+    use_mxfp8: bool = False,
 ) -> bool:
-    """Precompile shape-polymorphic zero-sync compaction and predicated GEMM Triton kernels on tiny 128x128 tiles."""
+    """Precompile all shape-polymorphic zero-sync compaction, masked CE, and predicated GEMM Triton kernels before
+    training or CUDA Graph capture."""
     if not (_HAS_TRITON and device.type == "cuda") or torch.cuda.is_current_stream_capturing():
         return False
     dev_idx = device.index if device.index is not None else torch.cuda.current_device()
-    sig = (dev_idx, dtype, has_bias, use_mxfp8)
+    block_h = min(1024, max(128, triton.next_power_of_2(max(1, int(hidden_size)))))
+    block_size = min(4096, max(128, triton.next_power_of_2(max(1, int(vocab_size)))))
+    num_warps = 8 if block_size >= 2048 else 4
+    sig = (dev_idx, dtype, block_h, block_size, has_bias, has_softcap, use_token_scaling, zero_tail_raw, use_mxfp8)
     if sig in _warmed_ce_variants:
         return True
     with torch.no_grad():
-        h = torch.zeros((128, 128), device=device, dtype=dtype)
-        w = torch.zeros((128, 128), device=device, dtype=dtype)
-        b = torch.zeros((128,), device=device, dtype=dtype) if has_bias else None
-        labels = torch.zeros((128,), device=device, dtype=torch.long)
-        src_idx, _, n_valid = _compact_indices_triton(labels, -100)
-        h_c = torch.empty((128, 128), device=device, dtype=dtype)
-        _gather_chunk_hidden_kernel[(128,)](h, src_idx, n_valid, h_c, 0, 128, 128, 128, ZERO_TAIL=False, BLOCK_H=128)
-        _scatter_chunk_grad_kernel[(128,)](h_c, src_idx, n_valid, h, 0, 128, 128, 128, BLOCK_H=128)
+        h_gather = torch.zeros((4, block_h), device=device, dtype=dtype)
+        h_c_gather = torch.empty((4, block_h), device=device, dtype=dtype)
+        labels_4 = torch.zeros((4,), device=device, dtype=torch.long)
+        src_idx, compact_lbls, n_valid = _compact_indices_triton(labels_4, -100)
+        _gather_chunk_hidden_kernel[(4,)](
+            h_gather,
+            src_idx,
+            n_valid,
+            h_c_gather,
+            0,
+            block_h,
+            h_gather.stride(0),
+            h_c_gather.stride(0),
+            ZERO_TAIL=zero_tail_raw,
+            BLOCK_H=block_h,
+        )
+        _scatter_chunk_grad_kernel[(4,)](
+            h_c_gather,
+            src_idx,
+            n_valid,
+            h_gather,
+            0,
+            block_h,
+            h_c_gather.stride(0),
+            h_gather.stride(0),
+            BLOCK_H=block_h,
+        )
+
+        # Warm the exact masked CE inplace kernel variant (matching runtime BLOCK_SIZE and num_warps).
+        ce_cols = min(max(1, int(vocab_size)), block_size)
+        raw_ce = torch.zeros((4, ce_cols), device=device, dtype=dtype)
+        loss_1d = torch.empty((4,), device=device, dtype=torch.float32)
+        hit_1d = torch.empty((4,), device=device, dtype=torch.float32)
+        softcap_f = 30.0 if has_softcap else 0.0
+        for return_hits in (False, True):
+            _masked_ce_compacted_inplace_kernel[(4,)](
+                raw_ce,
+                compact_lbls,
+                loss_1d,
+                hit_1d if return_hits else loss_1d,
+                n_valid,
+                raw_ce.stride(0),
+                0,
+                4,
+                ce_cols,
+                softcap_f,
+                HAS_SOFTCAP=has_softcap,
+                USE_TOKEN_SCALING=use_token_scaling,
+                ZERO_TAIL_RAW=zero_tail_raw,
+                COMPUTE_GRAD=True,
+                RETURN_HITS=return_hits,
+                BLOCK_SIZE=block_size,
+                num_warps=num_warps,
+            )
+
+        h_mm = torch.zeros((128, 128), device=device, dtype=dtype)
+        w_mm = torch.zeros((128, 128), device=device, dtype=dtype)
+        b_mm = torch.zeros((128,), device=device, dtype=dtype) if has_bias else None
+        n_valid_mm = torch.tensor(128, device=device, dtype=torch.int64)
         if dtype in (torch.bfloat16, torch.float16):
-            _predicated_bf16_mm(h_c, w, transpose_b=True, n_valid=n_valid, row_offset=0, bias=b)
-            _predicated_bf16_mm(h_c, w, transpose_b=False, n_valid=n_valid, row_offset=0, bias=None)
+            _predicated_bf16_mm(h_mm, w_mm, transpose_b=True, n_valid=n_valid_mm, row_offset=0, bias=b_mm)
+            _predicated_bf16_mm(h_mm, w_mm, transpose_b=False, n_valid=n_valid_mm, row_offset=0, bias=None)
         if use_mxfp8 and dtype == torch.bfloat16:
             q_w = torch.zeros((128, 128), device=device, dtype=torch.float8_e4m3fn)
             sf_w = torch.full((1, 1, 32, 4, 4), 127, device=device, dtype=torch.uint8)
-            _predicated_mxfp8_mm(h_c, q_w, sf_w, 128, n_valid=n_valid, row_offset=0, bias=b)
+            _predicated_mxfp8_mm(h_mm, q_w, sf_w, 128, n_valid=n_valid_mm, row_offset=0, bias=b_mm)
+            if has_bias:
+                _predicated_mxfp8_mm(h_mm, q_w, sf_w, 128, n_valid=n_valid_mm, row_offset=0, bias=None)
     _warmed_ce_variants.add(sig)
     return True
 

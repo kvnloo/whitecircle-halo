@@ -15,7 +15,7 @@ import torch.nn.functional as F
 import transformers.models.qwen3.modeling_qwen3 as qwen3_modeling
 from transformers.modeling_utils import ALL_ATTENTION_FUNCTIONS
 
-from halo.env import qwen3_fused_ops_enabled, qwen3_fused_weights_enabled
+from halo.env import qwen3_fused_ops_enabled, qwen3_fused_weights_enabled, zero_sync_ce_mxfp8_lm_head_enabled
 from halo.kernels.fused_lora import (
     extract_vanilla_lora_parts,
     fused_grouped_projection,
@@ -201,12 +201,18 @@ def warm_qwen3_kernels(model: nn.Module) -> None:
         )
     warm_sm120_dense_lora_model(model)
     lm_head = getattr(model, "lm_head", None)
+    if not isinstance(lm_head, nn.Linear) and hasattr(model, "get_output_embeddings"):
+        lm_head = model.get_output_embeddings()
     if isinstance(lm_head, nn.Linear) and lm_head.weight.is_cuda:
+        head_trainable = lm_head.weight.requires_grad or (lm_head.bias is not None and lm_head.bias.requires_grad)
         warm_zero_sync_ce_kernels(
             lm_head.weight.device,
             lm_head.weight.dtype,
+            hidden_size=int(lm_head.weight.shape[1]),
+            vocab_size=int(lm_head.weight.shape[0]),
             has_bias=lm_head.bias is not None,
-            use_mxfp8=not lm_head.weight.requires_grad,
+            zero_tail_raw=head_trainable,
+            use_mxfp8=not lm_head.weight.requires_grad and zero_sync_ce_mxfp8_lm_head_enabled(),
         )
 
 

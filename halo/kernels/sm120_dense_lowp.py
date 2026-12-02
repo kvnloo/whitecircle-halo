@@ -17,11 +17,11 @@ import torch.nn.functional as F
 from halo.env import (
     sm120_dense_lowp_bwd_sr,
     sm120_dense_lowp_four_six,
-    sm120_dense_lowp_lm_head_enabled,
     sm120_dense_lowp_min_free_gb,
     sm120_dense_lowp_min_rows,
     sm120_dense_lowp_mode,
     sm120_dense_lowp_offload_bf16_enabled,
+    zero_sync_ce_mxfp8_lm_head_enabled,
 )
 
 try:
@@ -947,8 +947,8 @@ def get_or_build_sm120_dense_weight_cache(
 
 
 def supports_sm120_mxfp8_lm_head(x_2d: torch.Tensor, weight: torch.Tensor) -> bool:
-    """Whether frozen BF16 ``lm_head`` qualifies for device-predicated ``SWIZZLE_32_4_4`` MXFP8 execution."""
-    if not sm120_dense_lowp_lm_head_enabled() or sm120_dense_lowp_mode() == "off":
+    """Whether frozen BF16 ``lm_head`` qualifies for opt-in device-predicated ``SWIZZLE_32_4_4`` MXFP8 execution."""
+    if not zero_sync_ce_mxfp8_lm_head_enabled() or sm120_dense_lowp_mode() == "off":
         return False
     if x_2d.ndim != 2 or not x_2d.is_cuda or x_2d.dtype != torch.bfloat16:
         return False
@@ -956,8 +956,8 @@ def supports_sm120_mxfp8_lm_head(x_2d: torch.Tensor, weight: torch.Tensor) -> bo
 
 
 def get_or_build_sm120_mxfp8_weight(weight: torch.Tensor) -> _CachedDenseWeight | None:
-    """Return cached ``SWIZZLE_32_4_4`` MXFP8 forward/backward weight entry for frozen ``lm_head`` (O(1) on hit)."""
-    if not sm120_dense_lowp_lm_head_enabled() or sm120_dense_lowp_mode() == "off":
+    """Return cached ``SWIZZLE_32_4_4`` MXFP8 forward/backward weight entry for opt-in frozen ``lm_head`` (O(1) hit)."""
+    if not zero_sync_ce_mxfp8_lm_head_enabled() or sm120_dense_lowp_mode() == "off":
         return None
     return get_or_build_sm120_dense_weight_cache(weight, mode="mxfp8")
 

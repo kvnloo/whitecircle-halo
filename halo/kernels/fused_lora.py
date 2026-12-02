@@ -17,8 +17,8 @@ from peft.tuners.lora.layer import Linear as PeftLoraLinear
 from halo.env import (
     qwen3_fused_ops_enabled,
     qwen3_fused_weights_enabled,
-    sm120_dense_lowp_lm_head_enabled,
     sm120_dense_lowp_mode,
+    zero_sync_ce_mxfp8_lm_head_enabled,
 )
 from halo.kernels.sm120_dense_lowp import (
     RESTORE_HOOK_ATTR,
@@ -924,7 +924,7 @@ def warm_sm120_dense_lora_model(model: nn.Module) -> tuple[int, int]:
         on_offloaded=on_offloaded,
     )
 
-    if sm120_dense_lowp_lm_head_enabled() and sm120_dense_lowp_mode() != "off":
+    if zero_sync_ce_mxfp8_lm_head_enabled() and sm120_dense_lowp_mode() != "off":
         lm_head = _find_frozen_lm_head_linear(model)
         if lm_head is not None and id(lm_head.weight) not in grouped_weight_ids:
             lm_count, lm_bytes = warm_sm120_dense_lowp_weights(

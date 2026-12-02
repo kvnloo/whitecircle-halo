@@ -634,7 +634,11 @@ def test_warm_sm120_dense_lora_model_packs_qwen3_without_duplication(monkeypatch
         return len(weights), sum(w.numel() for w, _ in weights)
 
     monkeypatch.setattr(fused_lora, "warm_sm120_dense_lowp_weights", fake_warm_weights)
-    with env_pinned("HALO_QWEN3_FUSED_OPS", "1"), env_pinned("HALO_QWEN3_FUSED_WEIGHTS", "1"):
+    with (
+        env_pinned("HALO_QWEN3_FUSED_OPS", "1"),
+        env_pinned("HALO_QWEN3_FUSED_WEIGHTS", "1"),
+        env_pinned("HALO_ZERO_SYNC_CE_MXFP8_LM_HEAD", "0"),
+    ):
         count, _ = warm_sm120_dense_lora_model(model)
 
     # 2 layers x 4 weights per layer: packed QKV (512, 256), packed Gate+Up (1024, 256), o_proj (256, 256), down_proj (256, 512).
@@ -643,7 +647,17 @@ def test_warm_sm120_dense_lora_model_packs_qwen3_without_duplication(monkeypatch
     assert seen_shapes.count((1024, 256)) == 2
     assert seen_shapes.count((256, 256)) == 2
     assert seen_shapes.count((256, 512)) == 2
-    # Frozen lm_head is separately offered to the MXFP8 lm_head cache pass.
+    # Default keeps lm_head on exact device-predicated BF16 (no MXFP8 lm_head warmup).
+    assert seen_lm_head_shapes == []
+
+    # Opt-in HALO_ZERO_SYNC_CE_MXFP8_LM_HEAD=1 offers frozen lm_head to the MXFP8 cache pass.
+    seen_shapes.clear()
+    with (
+        env_pinned("HALO_QWEN3_FUSED_OPS", "1"),
+        env_pinned("HALO_QWEN3_FUSED_WEIGHTS", "1"),
+        env_pinned("HALO_ZERO_SYNC_CE_MXFP8_LM_HEAD", "1"),
+    ):
+        warm_sm120_dense_lora_model(model)
     assert seen_lm_head_shapes == [(192, 256)]
 
     # Non-Qwen3 dense model must NOT pack qkv/gate_up; it caches each projection individually.
