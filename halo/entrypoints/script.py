@@ -4,7 +4,6 @@ import asyncio
 import functools
 import inspect
 import logging
-import os
 from collections.abc import Callable, Sequence
 from datetime import timedelta
 from typing import Any, NamedTuple
@@ -30,7 +29,7 @@ from halo.distributed.parallelism_config import ParallelismConfig
 from halo.distributed.rank_uniform_env import agree_rank_uniform_env
 from halo.entrypoints.data_setup import carry_image_refusal_above_adapters
 from halo.entrypoints.run_setup import configure_training_run, install_log_tee, prepare_distributed_resume
-from halo.env import nccl_timeout
+from halo.env import env_flag, nccl_timeout
 from halo.kernels.sm120_nvfp4_grouped_mm import is_blackwell_cuda_device
 from halo.log import configure_training_logging
 from halo.model_loading.parallel.peft_setup import split_expert_lora_targets
@@ -135,7 +134,7 @@ def _should_auto_enable_frozen_experts(dist_args, model_config, pc: ParallelismC
         return False
     if differs_from_default(dist_args, "frozen_quantized_experts"):
         return False
-    if os.environ.get("HALO_AUTO_FROZEN_EXPERTS", "1").strip() == "0":
+    if not env_flag("HALO_AUTO_FROZEN_EXPERTS", True):
         return False
     if not is_blackwell_cuda_device():
         return False
@@ -146,6 +145,8 @@ def _should_auto_enable_frozen_experts(dist_args, model_config, pc: ParallelismC
     if pc.merge_expert_lora_on_save or not pc.ep_lazy_loading or pc.expert_tp_size != 1:
         return False
     if not pc.needs_ep_layers:
+        return False
+    if not (pc.ep_size >= 2 or (pc.world_size == 1 and pc.use_grouped_gemm)):
         return False
     if pc.lowp.enabled and pc.lowp.apply_moe_experts:
         return False

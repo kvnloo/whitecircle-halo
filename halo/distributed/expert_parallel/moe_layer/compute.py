@@ -28,7 +28,7 @@ logger = logging.getLogger(__name__)
 # (``do_not_specialize``), so one count compiles the binary every dispatch size runs.
 _WARMUP_TOKENS = 16
 # Unique (quant_format, num_experts, out_features, in_features, fused_gather) already warmed on this process.
-_WARMED_FROZEN_BANK_SHAPES: set[tuple[str, int, int, int, bool]] = set()
+_warmed_frozen_bank_shapes: set[tuple[str, int, int, int, bool]] = set()
 
 
 class EPExpertComputeMixin:
@@ -226,7 +226,7 @@ class EPExpertComputeMixin:
                     (b.quant_format, b.num_experts, b.out_features, b.in_features, fuse_gather and i == 0)
                     for i, b in enumerate(banks)
                 ]
-                if all(k in _WARMED_FROZEN_BANK_SHAPES for k in keys):
+                if all(k in _warmed_frozen_bank_shapes for k in keys):
                     return
                 with torch.random.fork_rng(devices=[device] if device.type == "cuda" else []):
                     rows = experts
@@ -244,7 +244,7 @@ class EPExpertComputeMixin:
                         else:
                             out = self._grouped_expert_ffn(tokens, offs, expert_ids, dtype)
                     torch.autograd.grad(out.sum(), [tokens], allow_unused=True)
-                _WARMED_FROZEN_BANK_SHAPES.update(keys)
+                _warmed_frozen_bank_shapes.update(keys)
                 return
 
         self._expert_adapters_enabled = True
