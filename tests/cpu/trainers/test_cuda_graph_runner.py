@@ -14,16 +14,20 @@ import torch.nn as nn
 import torch.nn.functional as F
 import transformers.masking_utils as masking_utils
 
+from halo.callbacks.gradient_checkpointing_plan import GradientCheckpointingPlanCallback
+from halo.callbacks.moe_metrics import MoEMetricsCallback
 from halo.models.gradient_checkpointing import _declares_non_reentrant, scoped_checkpoint_func
 from halo.models.moe.balancing import BALANCING_BIASES_ATTR
 from halo.trainers.cuda_graph_runner import (
     CudaGraphSftRunner,
     GraphShapeKey,
     _CapturedGraph,
+    _checkpointing_signature,
     _compute_static_loss_metrics,
     _copy_static_inputs,
     _graph_capture_context,
     _prepare_grad_buffers_for_replay,
+    _preserve_moe_router_counters,
     _record_replayed_loss_metrics,
     _StaticLossMetrics,
     apply_regional_compile,
@@ -198,6 +202,14 @@ class _TinyDenseLoRALM(nn.Module):
         return SimpleNamespace(loss=loss, logits=logits)
 
 
+class _TinyAuxLoRALM(_TinyDenseLoRALM):
+    def forward(self, input_ids: torch.Tensor, labels: torch.Tensor | None = None, **kwargs):
+        outputs = super().forward(input_ids, labels=labels, **kwargs)
+        if labels is not None:
+            outputs.aux_loss = self.layers[0].q_proj.lora_A.square().mean()
+        return outputs
+
+
 class _TinyLoopedMoELM(nn.Module):
     """Looped MoE stack mirroring Inkling-2-Mini (shared looped blocks, message gate, static top-k MoE, LoRA)."""
 
@@ -318,13 +330,28 @@ class _FakeTrainer:
     def compute_loss_context_manager(self):
         return contextlib.nullcontext()
 
-    def _forward_sft_loss(self, model, inputs, *, num_items_in_batch=None, record_metrics: bool = False):
+    def _forward_sft_loss(
+        self,
+        model,
+        inputs,
+        *,
+        num_items_in_batch=None,
+        record_metrics: bool = False,
+        accumulation_divisor: torch.Tensor | None = None,
+    ):
         del record_metrics
         call_inputs = dict(inputs)
         if self.model_accepts_loss_kwargs and num_items_in_batch is not None:
             call_inputs["num_items_in_batch"] = num_items_in_batch
         outputs = model(**call_inputs)
-        return outputs.loss, outputs
+        loss = outputs.loss
+        aux_loss = getattr(outputs, "aux_loss", None)
+        if self.aux_loss_enabled and aux_loss is not None and num_items_in_batch is not None:
+            divisor = (
+                self.current_gradient_accumulation_steps if accumulation_divisor is None else accumulation_divisor
+            )
+            loss = loss + aux_loss / divisor
+        return loss, outputs
 
     def eager_step(self, model, inputs, num_items_in_batch=None) -> torch.Tensor:
         prepared = self._prepare_inputs(inputs)
@@ -337,6 +364,77 @@ class _FakeTrainer:
             self._loss_metrics["train"], metrics, attended_tokens=prepared["input_ids"].numel()
         )
         return loss.detach()
+
+
+class _FakeReplayGraph:
+    def __init__(self, fn):
+        self._fn = fn
+
+    def replay(self):
+        self._fn()
+
+
+def _install_cpu_fake_capture(
+    target_runner: CudaGraphSftRunner, trainer: _FakeTrainer, *, fail_batch_size: int | None = None
+):
+    """Install a CPU closure double for capture: replay re-runs forward/backward through the same static buffers."""
+
+    def _fake_try_capture(key, model, inputs, *, trainable, num_items_in_batch, drop_mask):
+        if fail_batch_size is not None and key.batch_size == fail_batch_size:
+            target_runner.capture_failures += 1
+            target_runner._failed_keys.add(key)
+            return None
+        static_inputs = target_runner._build_static_inputs(
+            model, inputs, key, drop_mask=drop_mask, device=torch.device("cpu")
+        )
+        if isinstance(num_items_in_batch, torch.Tensor):
+            static_num_items = num_items_in_batch.detach().clone()
+        elif num_items_in_batch is not None:
+            static_num_items = torch.tensor(num_items_in_batch, dtype=torch.float32)
+        else:
+            static_num_items = None
+        ga_steps = trainer.current_gradient_accumulation_steps
+        static_loss_scale = torch.tensor(1.0 if key.loss_is_scaled_for_ga else 1.0 / ga_steps)
+        static_ga_divisor = torch.tensor(float(ga_steps))
+        grad_params = list(trainable)
+        grad_buffers = [torch.zeros_like(p) for p in grad_params]
+        state: dict = {"loss": torch.zeros(())}
+
+        def _fwd():
+            loss, metrics = target_runner._forward_and_scale(
+                model,
+                static_inputs,
+                static_num_items=static_num_items,
+                static_loss_scale=static_loss_scale,
+                static_ga_divisor=static_ga_divisor,
+                loss_is_scaled_for_ga=key.loss_is_scaled_for_ga,
+            )
+            state["raw_loss"] = loss
+            state["loss"].copy_(loss.detach())
+            entry.static_metrics = metrics
+
+        def _bwd():
+            state["raw_loss"].backward()
+
+        entry = _CapturedGraph(
+            key=key,
+            pool=None,
+            fwd_graph=_FakeReplayGraph(_fwd),
+            bwd_graph=_FakeReplayGraph(_bwd),
+            static_inputs=static_inputs,
+            static_num_items=static_num_items,
+            static_loss_scale=static_loss_scale,
+            static_ga_divisor=static_ga_divisor,
+            cached_ga_steps=ga_steps,
+            checkpoint_signature=_checkpointing_signature(model),
+            static_loss=state["loss"],
+            static_metrics=_StaticLossMetrics(),
+            grad_params=grad_params,
+            grad_buffers=grad_buffers,
+        )
+        return entry
+
+    return _fake_try_capture
 
 
 def test_env_flag_toggles(monkeypatch):
@@ -588,64 +686,8 @@ def test_runner_warmup_capture_replay_fallback_and_shape_cap_cpu(monkeypatch):
     trainer_graph = _FakeTrainer(model_graph, ga_steps=2, model_accepts_loss_kwargs=False)
     trainer_eager = _FakeTrainer(model_eager, ga_steps=2, model_accepts_loss_kwargs=False)
 
-    # Simulate captured forward/backward replay on CPU by recording and executing closures in-place.
-    class _FakeGraph:
-        def __init__(self, fn):
-            self._fn = fn
-
-        def replay(self):
-            self._fn()
-
     runner = CudaGraphSftRunner(trainer_graph, warmup_steps=2, max_cached_shapes=1)
-
-    def _make_fake_try_capture(target_runner: CudaGraphSftRunner):
-        def _fake_try_capture(key, model, inputs, *, trainable, num_items_in_batch, drop_mask):
-            if key.batch_size == 3:
-                target_runner.capture_failures += 1
-                target_runner._failed_keys.add(key)
-                return None
-            static_inputs = target_runner._build_static_inputs(
-                model, inputs, key, drop_mask=drop_mask, device=torch.device("cpu")
-            )
-            static_loss_scale = torch.tensor(1.0 / trainer_graph.current_gradient_accumulation_steps)
-            grad_params = list(trainable)
-            grad_buffers = [torch.zeros_like(p) for p in grad_params]
-            state: dict = {"loss": torch.zeros(())}
-
-            def _fwd():
-                loss, metrics = target_runner._forward_and_scale(
-                    model,
-                    static_inputs,
-                    static_num_items=None,
-                    static_loss_scale=static_loss_scale,
-                    loss_is_scaled_for_ga=key.loss_is_scaled_for_ga,
-                )
-                state["raw_loss"] = loss
-                state["loss"].copy_(loss.detach())
-                entry.static_metrics = metrics
-
-            def _bwd():
-                state["raw_loss"].backward()
-
-            entry = _CapturedGraph(
-                key=key,
-                pool=None,
-                fwd_graph=_FakeGraph(_fwd),
-                bwd_graph=_FakeGraph(_bwd),
-                static_inputs=static_inputs,
-                static_num_items=None,
-                static_loss_scale=static_loss_scale,
-                cached_ga_steps=trainer_graph.current_gradient_accumulation_steps,
-                static_loss=state["loss"],
-                static_metrics=_StaticLossMetrics(),
-                grad_params=grad_params,
-                grad_buffers=grad_buffers,
-            )
-            return entry
-
-        return _fake_try_capture
-
-    monkeypatch.setattr(runner, "_try_capture", _make_fake_try_capture(runner))
+    monkeypatch.setattr(runner, "_try_capture", _install_cpu_fake_capture(runner, trainer_graph, fail_batch_size=3))
 
     # 3 optimizer steps x 2 microbatches = 6 microbatches for shape (2, 8):
     # - microbatches 1, 2: warmup eager (step 1)
@@ -692,7 +734,9 @@ def test_runner_warmup_capture_replay_fallback_and_shape_cap_cpu(monkeypatch):
 
     # Capture failure pins shape into _failed_keys and never retries on subsequent steps.
     runner_fail = CudaGraphSftRunner(trainer_graph, warmup_steps=0, max_cached_shapes=4)
-    monkeypatch.setattr(runner_fail, "_try_capture", _make_fake_try_capture(runner_fail))
+    monkeypatch.setattr(
+        runner_fail, "_try_capture", _install_cpu_fake_capture(runner_fail, trainer_graph, fail_batch_size=3)
+    )
     model_graph.zero_grad()
     fail_batch = {"input_ids": torch.randint(0, 32, (3, 8)), "labels": torch.randint(0, 32, (3, 8))}
     for _ in range(3):
@@ -710,7 +754,7 @@ def test_runner_warmup_capture_replay_fallback_and_shape_cap_cpu(monkeypatch):
 
     # Mid-accumulation guard: capture is deferred while pre-existing gradients are present.
     runner_mid = CudaGraphSftRunner(trainer_graph, warmup_steps=0, max_cached_shapes=4)
-    monkeypatch.setattr(runner_mid, "_try_capture", _make_fake_try_capture(runner_mid))
+    monkeypatch.setattr(runner_mid, "_try_capture", _install_cpu_fake_capture(runner_mid, trainer_graph))
     mid_batch = {"input_ids": torch.randint(0, 32, (2, 8)), "labels": torch.randint(0, 32, (2, 8))}
     trainer_graph.eager_step(model_graph, mid_batch)  # leaves non-None grads on model_graph
     runner_mid.step(
@@ -730,6 +774,136 @@ def test_runner_warmup_capture_replay_fallback_and_shape_cap_cpu(monkeypatch):
     )
     assert runner_mid.capture_count == 1
     assert runner_mid.replay_steps == 1
+
+
+def _install_noop_capture(runner: CudaGraphSftRunner):
+    def _fake_try_capture(key, model, inputs, *, trainable, num_items_in_batch, drop_mask):
+        del trainable, num_items_in_batch
+        static_inputs = runner._build_static_inputs(
+            model, inputs, key, drop_mask=drop_mask, device=torch.device("cpu")
+        )
+        ga_steps = runner._trainer.current_gradient_accumulation_steps
+        return _CapturedGraph(
+            key=key,
+            pool=None,
+            fwd_graph=SimpleNamespace(replay=lambda: None),
+            bwd_graph=SimpleNamespace(replay=lambda: None),
+            static_inputs=static_inputs,
+            static_num_items=None,
+            static_loss_scale=torch.tensor(1.0 / ga_steps),
+            static_ga_divisor=torch.tensor(float(ga_steps)),
+            cached_ga_steps=ga_steps,
+            checkpoint_signature=_checkpointing_signature(model),
+            static_loss=torch.zeros(()),
+            static_metrics=_StaticLossMetrics(),
+            grad_params=[],
+            grad_buffers=[],
+        )
+
+    return _fake_try_capture
+
+
+def test_checkpoint_plan_gates_capture_and_flag_mutation_invalidates_graph(monkeypatch):
+    torch.manual_seed(0)
+    model = _TinyDenseLoRALM(vocab=32, hidden=16, layers=2, rank=4)
+    trainer = _FakeTrainer(model, ga_steps=2, model_accepts_loss_kwargs=False)
+    callback = object.__new__(GradientCheckpointingPlanCallback)
+    callback.plan = None
+    trainer.callback_handler = SimpleNamespace(callbacks=[callback])
+    runner = CudaGraphSftRunner(trainer, warmup_steps=0)
+    monkeypatch.setattr(runner, "_try_capture", _install_noop_capture(runner))
+    batch = {"input_ids": torch.randint(0, 32, (2, 8)), "labels": torch.randint(0, 32, (2, 8))}
+
+    def eager_step():
+        return torch.zeros(())
+
+    runner.step(model, batch, num_items_in_batch=None, eager_step=eager_step)
+    assert runner.capture_count == 0
+    assert runner.eager_steps == 1
+
+    callback.plan = object()
+    runner.step(model, batch, num_items_in_batch=None, eager_step=eager_step)
+    assert runner.capture_count == 1
+    key = next(iter(runner._graphs))
+    first_entry = runner._graphs[key]
+
+    model.layers[0].gradient_checkpointing = True
+    runner.step(model, batch, num_items_in_batch=None, eager_step=eager_step)
+    assert runner.capture_count == 2
+    assert runner._graphs[key] is not first_entry
+    assert runner._graphs[key].checkpoint_signature == _checkpointing_signature(model)
+
+    second_entry = runner._graphs[key]
+    model.layers[0]._gradient_checkpointing_func = functools.partial(
+        torch.utils.checkpoint.checkpoint, use_reentrant=False
+    )
+    runner.step(model, batch, num_items_in_batch=None, eager_step=eager_step)
+    assert runner.capture_count == 3
+    assert runner._graphs[key] is not second_entry
+
+
+def test_live_aux_loss_accumulation_divisor_matches_eager_windows(monkeypatch):
+    torch.manual_seed(0)
+    model_graph = _TinyAuxLoRALM(vocab=32, hidden=16, layers=2, rank=4)
+    model_eager = copy.deepcopy(model_graph)
+    trainer_graph = _FakeTrainer(model_graph, ga_steps=4)
+    trainer_eager = _FakeTrainer(model_eager, ga_steps=4)
+    trainer_graph.aux_loss_enabled = True
+    trainer_eager.aux_loss_enabled = True
+    runner = CudaGraphSftRunner(trainer_graph, warmup_steps=0)
+
+    monkeypatch.setattr(runner, "_try_capture", _install_cpu_fake_capture(runner, trainer_graph))
+
+    ids = torch.randint(0, 32, (2, 8))
+    batch = {"input_ids": ids, "labels": ids.clone(), "attention_mask": torch.ones_like(ids)}
+    num_items = torch.tensor(float((ids[:, 1:] != -100).sum()))
+
+    def _run_pair():
+        loss_graph = runner.step(
+            model_graph,
+            batch,
+            num_items_in_batch=num_items,
+            eager_step=lambda: trainer_graph.eager_step(model_graph, batch, num_items),
+        )
+        loss_eager = trainer_eager.eager_step(model_eager, batch, num_items)
+        assert torch.allclose(loss_graph, loss_eager, atol=1e-6)
+        for p_graph, p_eager in zip(model_graph.parameters(), model_eager.parameters(), strict=True):
+            if p_graph.requires_grad:
+                assert p_graph.grad is not None and p_eager.grad is not None
+                assert torch.allclose(p_graph.grad, p_eager.grad, atol=1e-6)
+
+    _run_pair()
+    assert runner.capture_count == 1
+
+    model_graph.zero_grad()
+    model_eager.zero_grad()
+    trainer_graph.current_gradient_accumulation_steps = 2
+    trainer_eager.current_gradient_accumulation_steps = 2
+    _run_pair()
+    entry = next(iter(runner._graphs.values()))
+    assert entry.static_ga_divisor.item() == 2.0
+    assert runner.capture_count == 1
+
+
+def test_capture_warmup_restores_moe_router_counters_without_changing_addresses():
+    model = _TinyDenseLoRALM(vocab=32, hidden=16, layers=2, rank=4)
+    trainer = _FakeTrainer(model)
+    callback = MoEMetricsCallback()
+    counter = torch.tensor([3.0, 1.0])
+    callback._counters = [counter, None]
+    trainer.callback_handler = SimpleNamespace(callbacks=[callback])
+    before = counter.clone()
+
+    with _preserve_moe_router_counters(trainer):
+        counter.add_(torch.tensor([5.0, 7.0]))
+        callback._counters[1] = torch.tensor([9.0, 9.0])
+
+    assert callback._counters[0] is counter
+    assert torch.equal(counter, before)
+    assert callback._counters[1] is None
+
+    counter.add_(torch.tensor([1.0, 0.0]))
+    assert torch.equal(counter, before + torch.tensor([1.0, 0.0]))
 
 
 def test_apply_regional_compile_targets_stateless_submodules_and_skips_liger(monkeypatch):

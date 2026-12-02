@@ -433,6 +433,33 @@ class MoEMetricsCallback(MoELoadMetricsBase):
                     self._counters[i], top_idx, logits.shape[-1], weights=resolve_expert_load_weights(top_idx)
                 )
 
+    def snapshot_router_counters(self) -> list[torch.Tensor | None]:
+        """Detach a value copy of the live per-step router counters."""
+        return [None if counter is None else counter.detach().clone() for counter in self._counters]
+
+    def restore_router_counters(self, snapshot: list[torch.Tensor | None]) -> None:
+        """Restore ``snapshot`` in place where possible, preserving counter addresses already captured into CUDA graphs."""
+        if len(snapshot) != len(self._counters):
+            raise RuntimeError(
+                f"MoEMetricsCallback router counter count changed during CUDA graph warm-up: "
+                f"{len(snapshot)} snapshotted, {len(self._counters)} live."
+            )
+        restored: list[torch.Tensor | None] = []
+        for current, saved in zip(self._counters, snapshot, strict=True):
+            if saved is None:
+                restored.append(None)
+            elif (
+                current is not None
+                and current.shape == saved.shape
+                and current.dtype == saved.dtype
+                and current.device == saved.device
+            ):
+                current.copy_(saved)
+                restored.append(current)
+            else:
+                restored.append(saved.clone())
+        self._counters = restored
+
     def _remove_hooks(self) -> None:
         for handle in self._hook_handles:
             handle.remove()

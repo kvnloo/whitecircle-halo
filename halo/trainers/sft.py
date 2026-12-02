@@ -173,14 +173,24 @@ class DistributedSFTTrainer(DistributedTrainerMixin, SFTTrainer):
             eager_step=lambda: eager(model, inputs, num_items_in_batch),
         )
 
-    def _forward_sft_loss(self, model, inputs, *, num_items_in_batch=None, record_metrics: bool = False):
+    def _forward_sft_loss(
+        self,
+        model,
+        inputs,
+        *,
+        num_items_in_batch=None,
+        record_metrics: bool = False,
+        accumulation_divisor: torch.Tensor | None = None,
+    ):
         """Non-CP SFT forward + router aux-loss weighting, shared by eager ``compute_loss`` and CUDA Graph capture."""
         tree_plan = inputs.get(TREE_ATTENTION_KEY)
         with expert_load_token_weights(None if tree_plan is None else tree_plan["leaf_count"]):
             loss, outputs = Trainer.compute_loss(
                 self, model, inputs, return_outputs=True, num_items_in_batch=num_items_in_batch
             )
-        loss = self._weigh_router_aux_loss(model, loss, outputs, num_items_in_batch)
+        loss = self._weigh_router_aux_loss(
+            model, loss, outputs, num_items_in_batch, accumulation_divisor=accumulation_divisor
+        )
         if record_metrics:
             training = self.model.training
             _record_loss_metrics(
@@ -258,7 +268,7 @@ class DistributedSFTTrainer(DistributedTrainerMixin, SFTTrainer):
             if key in inputs:
                 inputs[key] = torch.nn.functional.pad(inputs[key], (0, pad_len), value=fill)
 
-    def _weigh_router_aux_loss(self, model, loss, outputs, num_items_in_batch):
+    def _weigh_router_aux_loss(self, model, loss, outputs, num_items_in_batch, *, accumulation_divisor=None):
         """``coef x mean(aux)`` per optimizer step, ``coef x aux`` in an eval batch; HF's ``num_items_in_batch`` path
         would weigh the aux mean ``processes x accumulation`` times. The forward adds the term only when handed labels,
         which HF withholds under a label smoother or ``compute_loss_func``; it is then added here alone."""
@@ -267,7 +277,15 @@ class DistributedSFTTrainer(DistributedTrainerMixin, SFTTrainer):
             return loss
         weighted = require_router_aux_loss_coef(base_transformers_model(model).config) * aux.to(loss.dtype)
         forward_added = weighted if self.label_smoother is None and self.compute_loss_func is None else 0.0
-        target = weighted / self.current_gradient_accumulation_steps if model.training else weighted
+        if model.training:
+            divisor = (
+                self.current_gradient_accumulation_steps if accumulation_divisor is None else accumulation_divisor
+            )
+            if isinstance(divisor, torch.Tensor):
+                divisor = divisor.to(dtype=weighted.dtype)
+            target = weighted / divisor
+        else:
+            target = weighted
         # The factor Trainer.compute_loss multiplies a loss by on the num_items_in_batch path.
         if not self.args.average_tokens_across_devices:
             hf_loss_scale = 1

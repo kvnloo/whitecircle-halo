@@ -18,6 +18,7 @@ import transformers.masking_utils as masking_utils
 from torch.distributed.tensor import DTensor
 from trl.trainer.utils import entropy_from_logits
 
+from halo.callbacks.gradient_checkpointing_plan import GradientCheckpointingPlanCallback
 from halo.env import env_flag
 from halo.kernels.logprobs import LABEL_IGNORE_INDEX
 from halo.models.moe.balancing import BALANCING_BIASES_ATTR
@@ -101,7 +102,9 @@ class _CapturedGraph:
     static_inputs: dict[str, torch.Tensor]
     static_num_items: torch.Tensor | None
     static_loss_scale: torch.Tensor
+    static_ga_divisor: torch.Tensor
     cached_ga_steps: int
+    checkpoint_signature: tuple[tuple[bool, Callable | None], ...]
     static_loss: torch.Tensor
     static_metrics: _StaticLossMetrics
     grad_params: list[nn.Parameter]
@@ -515,6 +518,56 @@ def _copy_static_inputs(
             static_num_items.fill_(num_items_in_batch)
 
 
+def _trainer_callbacks(trainer: Any) -> tuple[Any, ...]:
+    handler = getattr(trainer, "callback_handler", None)
+    callbacks = getattr(handler, "callbacks", ())
+    if isinstance(callbacks, Mapping):
+        return tuple(callbacks.values())
+    return tuple(callbacks or ())
+
+
+def _checkpointing_plan_pending(trainer: Any) -> bool:
+    """Whether an active auto checkpointing-plan callback can still mutate layer flags."""
+    return any(
+        isinstance(callback, GradientCheckpointingPlanCallback) and callback.plan is None
+        for callback in _trainer_callbacks(trainer)
+    )
+
+
+def _checkpointing_signature(model: nn.Module) -> tuple[tuple[bool, Callable | None], ...]:
+    """The model's mutable checkpoint flags and installed checkpoint functions in stable module order."""
+    return tuple(
+        (bool(module.gradient_checkpointing), getattr(module, "_gradient_checkpointing_func", None))
+        for module in model.modules()
+        if hasattr(module, "gradient_checkpointing") or hasattr(module, "_gradient_checkpointing_func")
+    )
+
+
+def _same_checkpointing_signature(
+    left: tuple[tuple[bool, Callable | None], ...], right: tuple[tuple[bool, Callable | None], ...]
+) -> bool:
+    return len(left) == len(right) and all(
+        left_flag == right_flag and left_func is right_func
+        for (left_flag, left_func), (right_flag, right_func) in zip(left, right, strict=True)
+    )
+
+
+@contextlib.contextmanager
+def _preserve_moe_router_counters(trainer: Any) -> Iterator[None]:
+    """Undo router-counter writes made by graph-capture warm-up forwards, keeping counter addresses stable."""
+    snapshots: list[tuple[list[torch.Tensor | None], Callable[[list[torch.Tensor | None]], None]]] = []
+    for callback in _trainer_callbacks(trainer):
+        snapshot = getattr(callback, "snapshot_router_counters", None)
+        restore = getattr(callback, "restore_router_counters", None)
+        if callable(snapshot) and callable(restore):
+            snapshots.append((snapshot(), restore))
+    try:
+        yield
+    finally:
+        for snapshot, restore in snapshots:
+            restore(snapshot)
+
+
 class CudaGraphSftRunner:
     """Manages static-shape CUDA Graph forward+backward capture, replay, and automatic eager fallback for SFT."""
 
@@ -572,7 +625,11 @@ class CudaGraphSftRunner:
             self.eager_steps += 1
             return eager_step()
 
+        checkpoint_signature = _checkpointing_signature(model)
         entry = self._graphs.get(key)
+        if entry is not None and not _same_checkpointing_signature(entry.checkpoint_signature, checkpoint_signature):
+            del self._graphs[key]
+            entry = None
         if entry is not None:
             return self._replay(entry, model, inputs, num_items_in_batch=num_items_in_batch)
 
@@ -588,7 +645,7 @@ class CudaGraphSftRunner:
 
         trainable = [param for param in model.parameters() if param.requires_grad]
         # Only capture on microbatch 0 (no pre-existing grads) so warmup never perturbs accumulated gradients.
-        if _has_any_grad(trainable):
+        if _has_any_grad(trainable) or _checkpointing_plan_pending(self._trainer):
             self.eager_steps += 1
             return eager_step()
 
@@ -657,6 +714,7 @@ class CudaGraphSftRunner:
         *,
         static_num_items: torch.Tensor | None,
         static_loss_scale: torch.Tensor,
+        static_ga_divisor: torch.Tensor,
         loss_is_scaled_for_ga: bool,
     ) -> tuple[torch.Tensor, _StaticLossMetrics]:
         trainer = self._trainer
@@ -664,7 +722,11 @@ class CudaGraphSftRunner:
         trainer._add_trl_forward_inputs(call_inputs, None)
         with trainer.compute_loss_context_manager():
             loss, outputs = trainer._forward_sft_loss(
-                model, call_inputs, num_items_in_batch=static_num_items, record_metrics=False
+                model,
+                call_inputs,
+                num_items_in_batch=static_num_items,
+                record_metrics=False,
+                accumulation_divisor=static_ga_divisor,
             )
             if not loss_is_scaled_for_ga:
                 loss = loss * static_loss_scale.to(dtype=loss.dtype)
@@ -700,6 +762,7 @@ class CudaGraphSftRunner:
 
         scale_val = 1.0 if key.loss_is_scaled_for_ga else (1.0 / ga_steps)
         static_loss_scale = torch.tensor(scale_val, device=device, dtype=torch.float32)
+        static_ga_divisor = torch.tensor(float(ga_steps), device=device, dtype=torch.float32)
 
         capture_stream = torch.cuda.Stream(device=device)
         pool = torch.cuda.graph_pool_handle()
@@ -714,13 +777,14 @@ class CudaGraphSftRunner:
                 _graph_capture_context(model),
                 torch.random.fork_rng(devices=[device]),
             ):
-                with torch.cuda.stream(capture_stream):
+                with torch.cuda.stream(capture_stream), _preserve_moe_router_counters(trainer):
                     # Pass 1 on side stream discovers active trainable parameters receiving gradients.
                     loss, _ = self._forward_and_scale(
                         model,
                         static_inputs,
                         static_num_items=static_num_items,
                         static_loss_scale=static_loss_scale,
+                        static_ga_divisor=static_ga_divisor,
                         loss_is_scaled_for_ga=key.loss_is_scaled_for_ga,
                     )
                     loss.backward()
@@ -744,6 +808,7 @@ class CudaGraphSftRunner:
                             static_inputs,
                             static_num_items=static_num_items,
                             static_loss_scale=static_loss_scale,
+                            static_ga_divisor=static_ga_divisor,
                             loss_is_scaled_for_ga=key.loss_is_scaled_for_ga,
                         )
                         loss.backward()
@@ -751,12 +816,14 @@ class CudaGraphSftRunner:
                             torch._foreach_zero_(grad_buffers)
 
                 # Capture forward and backward graphs sharing one private pool and side stream.
+                # Capture records the router-counter updates without executing them, so each later replay counts once.
                 with torch.cuda.graph(fwd_graph, pool=pool, stream=capture_stream, capture_error_mode="thread_local"):
                     captured_loss, static_metrics = self._forward_and_scale(
                         model,
                         static_inputs,
                         static_num_items=static_num_items,
                         static_loss_scale=static_loss_scale,
+                        static_ga_divisor=static_ga_divisor,
                         loss_is_scaled_for_ga=key.loss_is_scaled_for_ga,
                     )
                 with torch.cuda.graph(bwd_graph, pool=pool, stream=capture_stream, capture_error_mode="thread_local"):
@@ -781,7 +848,9 @@ class CudaGraphSftRunner:
                 static_inputs=static_inputs,
                 static_num_items=static_num_items,
                 static_loss_scale=static_loss_scale,
+                static_ga_divisor=static_ga_divisor,
                 cached_ga_steps=ga_steps,
+                checkpoint_signature=_checkpointing_signature(model),
                 static_loss=static_loss,
                 static_metrics=static_metrics,
                 grad_params=grad_params,
@@ -822,11 +891,11 @@ class CudaGraphSftRunner:
             static_num_items=entry.static_num_items,
             num_items_in_batch=num_items_in_batch,
         )
-        if not entry.key.loss_is_scaled_for_ga:
-            ga_steps = max(1, int(getattr(trainer, "current_gradient_accumulation_steps", 1)))
-            if ga_steps != entry.cached_ga_steps:
-                entry.static_loss_scale.fill_(1.0 / ga_steps)
-                entry.cached_ga_steps = ga_steps
+        ga_steps = max(1, int(getattr(trainer, "current_gradient_accumulation_steps", 1)))
+        entry.static_ga_divisor.fill_(float(ga_steps))
+        if not entry.key.loss_is_scaled_for_ga and ga_steps != entry.cached_ga_steps:
+            entry.static_loss_scale.fill_(1.0 / ga_steps)
+            entry.cached_ga_steps = ga_steps
 
         _prepare_grad_buffers_for_replay(entry.grad_params, entry.grad_buffers)
         entry.fwd_graph.replay()
