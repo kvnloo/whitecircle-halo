@@ -1,7 +1,7 @@
 """Recompute scopes shared by an activation checkpoint's two passes, and the gradient-checkpointing enable that
 installs them. A scope makes the pass count an exact recompute signal and lets a layer replay first-pass results. Also
-the input a reentrant checkpoint needs for its layer's trainable parameters to take a gradient, and the forward
-replacement that keeps a transformers layer checkpointing."""
+the input a reentrant checkpoint needs for its layer's trainable parameters to take a gradient, the forward
+replacement that keeps a transformers layer checkpointing, and TorchTitan-style op-level SAC."""
 
 from __future__ import annotations
 
@@ -9,7 +9,7 @@ import functools
 import inspect
 import logging
 import threading
-from collections.abc import Callable
+from collections.abc import Callable, Sequence
 
 import torch
 import torch.nn as nn
@@ -19,6 +19,15 @@ from transformers.modeling_layers import GradientCheckpointingLayer
 logger = logging.getLogger(__name__)
 
 _local = threading.local()
+
+_OP_SAC_BASE_SAVE_OPS = frozenset(
+    {
+        torch.ops.aten.mm.default,
+        torch.ops.aten.bmm.default,
+        torch.ops.aten._scaled_dot_product_flash_attention.default,
+        torch.ops.aten._scaled_dot_product_efficient_attention.default,
+    }
+)
 
 
 def _stack() -> list[RecomputeScope]:
@@ -120,6 +129,56 @@ def scoped_checkpoint_func(inner: Callable) -> Callable:
 
     scoped._ep_scoped = True
     return scoped
+
+
+def create_op_sac_context_fn() -> Callable:
+    """TorchTitan-style op-level selective activation checkpointing context factory: ``MUST_SAVE`` expensive GEMMs
+    and FlexAttention/SDPA outputs while ``PREFER_RECOMPUTE`` cheap norms, gates, activations, and casts."""
+    from torch.utils.checkpoint import CheckpointPolicy, create_selective_checkpoint_contexts
+
+    save_ops = set(_OP_SAC_BASE_SAVE_OPS)
+    flex_op = getattr(torch.ops.higher_order, "flex_attention", None)
+    if flex_op is not None:
+        save_ops.add(flex_op)
+    grouped_op = getattr(getattr(torch.ops, "aten", None), "_grouped_mm", None)
+    if grouped_op is not None:
+        default_grouped = getattr(grouped_op, "default", None)
+        if default_grouped is not None:
+            save_ops.add(default_grouped)
+
+    def _policy(ctx, func, *args, **kwargs):
+        if (
+            func == torch.ops.aten._to_copy.default
+            and args
+            and isinstance(args[0], torch.Tensor)
+            and args[0].is_cuda
+            and str(kwargs.get("device", "")) == "cpu"
+        ):
+            return CheckpointPolicy.MUST_SAVE
+        if func in save_ops:
+            return CheckpointPolicy.MUST_SAVE
+        return CheckpointPolicy.PREFER_RECOMPUTE
+
+    return lambda: create_selective_checkpoint_contexts(_policy)
+
+
+def apply_op_sac_to_layers(layers: Sequence[GradientCheckpointingLayer]) -> int:
+    """Install non-reentrant op-level SAC on layers already configured for non-reentrant checkpointing, preserving
+    ``RecomputeScope`` wrapping."""
+    context_fn = create_op_sac_context_fn()
+    applied = 0
+    for layer in layers:
+        ckpt = getattr(layer, "_gradient_checkpointing_func", None)
+        if ckpt is None or not _declares_non_reentrant(ckpt):
+            continue
+        base_ckpt = functools.partial(
+            torch.utils.checkpoint.checkpoint,
+            use_reentrant=False,
+            context_fn=context_fn,
+        )
+        layer._gradient_checkpointing_func = scoped_checkpoint_func(base_ckpt)
+        applied += 1
+    return applied
 
 
 def install_recompute_scopes(model) -> int:

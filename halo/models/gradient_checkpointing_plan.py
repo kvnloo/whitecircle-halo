@@ -3,6 +3,7 @@ step. Policies replay the same forward, so losses and gradients match full check
 
 from __future__ import annotations
 
+from collections.abc import Sequence
 from dataclasses import dataclass, field
 from typing import Any
 
@@ -18,6 +19,9 @@ CHECKPOINTING_OFF = 0
 # step, so an EP group plans with more headroom than its measured step showed.
 DENSE_BUDGET_FRACTION = 0.85
 EP_BUDGET_FRACTION = 0.75
+# Single-GPU runtime relaxation budget: admits ~86 GiB on a 96 GiB device while keeping >= 6 GiB free headroom.
+DYNAMIC_SINGLE_GPU_BUDGET_FRACTION = 0.93
+DYNAMIC_SINGLE_GPU_MIN_FREE_BYTES = 6 * 2**30
 PLAN_OFF_REMEDY = (
     "Set gradient_checkpointing_plan: off (with gradient_checkpointing_kwargs.every_n_layers for a fixed policy)"
 )
@@ -27,7 +31,9 @@ PLAN_OFF_REMEDY = (
 class StepMemory:
     """Bytes. ``head_phase_peak`` is the peak before the first backward recompute, ``backward_peak`` before the
     optimizer step; ``layer_recompute_bytes`` is what one layer's recompute leaves allocated (its uncheckpointed saved
-    set) and ``non_torch_bytes`` the memory outside the allocator (CUDA context, DeepEP and NCCL buffers)."""
+    set), ``per_layer_recompute_bytes`` is the summed recompute delta per physical layer across all loop passes (empty
+    when not recorded), and ``non_torch_bytes`` the memory outside the allocator (CUDA context, DeepEP and NCCL
+    buffers)."""
 
     peak: int
     head_phase_peak: int
@@ -36,6 +42,7 @@ class StepMemory:
     layer_input_bytes: int
     reserved_peak: int
     non_torch_bytes: int
+    per_layer_recompute_bytes: tuple[int, ...] = ()
 
 
 @dataclass(frozen=True)
@@ -55,6 +62,7 @@ class PlanContext:
     ep_group_size: int
     looped_layers: bool
     fingerprint: dict[str, Any] = field(default_factory=dict)
+    layer_passes: tuple[int, ...] = ()
 
 
 @dataclass(frozen=True)
@@ -100,7 +108,7 @@ def refusal_reasons(ctx: PlanContext) -> list[str]:
         )
     if ctx.multimodal_rows:
         reasons.append("multimodal rows: vision activations do not scale with the measured text shape")
-    if ctx.looped_layers:
+    if ctx.looped_layers and not ctx.layer_passes:
         reasons.append(
             "the model loops some of its layers (Inkling-2-Mini): an unchecked looped layer keeps one activation set "
             "per pass, where the plan prices one per layer"
@@ -124,15 +132,45 @@ def checkpointed_layer_count(num_layers: int, every_n_layers: int) -> int:
     return -(-num_layers // every_n_layers)
 
 
-def predict_peak(step: StepMemory, num_layers: int, every_n_layers: int) -> int:
-    """A layer that stops being checkpointed holds ``layer_recompute_bytes - layer_input_bytes`` more through the
-    forward and the backward, and with no layer checkpointed the backward loses its recompute; the optimizer phase,
-    after the activations are freed, is the same under every policy."""
-    checkpointed = checkpointed_layer_count(num_layers, every_n_layers)
-    extra = (num_layers - checkpointed) * (step.layer_recompute_bytes - step.layer_input_bytes)
+def predict_peak_for_mask(
+    step: StepMemory,
+    checkpointed: Sequence[bool],
+    passes_per_layer: Sequence[int] | None = None,
+) -> int:
+    """Predict peak allocated bytes for an arbitrary per-layer checkpointing mask.
+
+    When ``step.per_layer_recompute_bytes`` was measured per physical layer (summed over all loop passes), each
+    uncheckpointed layer contributes its exact measured net activation delta; otherwise each uncheckpointed call
+    contributes ``layer_recompute_bytes - layer_input_bytes``, weighted by ``passes_per_layer``.
+    """
+    num_layers = len(checkpointed)
+    passes = passes_per_layer if passes_per_layer is not None and len(passes_per_layer) == num_layers else (1,) * num_layers
+    if len(step.per_layer_recompute_bytes) == num_layers:
+        extra = sum(
+            max(layer_bytes - step.layer_input_bytes * passes[i], 0)
+            for i, (is_ckpt, layer_bytes) in enumerate(zip(checkpointed, step.per_layer_recompute_bytes, strict=True))
+            if not is_ckpt
+        )
+    else:
+        uncheckpointed_calls = sum(p for is_ckpt, p in zip(checkpointed, passes, strict=True) if not is_ckpt)
+        extra = uncheckpointed_calls * (step.layer_recompute_bytes - step.layer_input_bytes)
+    any_ckpt = any(checkpointed)
     head_phase = step.head_phase_peak + extra
-    backward = step.backward_peak + extra - (step.layer_recompute_bytes if checkpointed == 0 else 0)
+    backward = step.backward_peak + extra - (0 if any_ckpt else step.layer_recompute_bytes)
     return max(head_phase, backward, step.peak)
+
+
+def predict_peak(
+    step: StepMemory,
+    num_layers: int,
+    every_n_layers: int,
+    passes_per_layer: Sequence[int] | None = None,
+) -> int:
+    """A layer that stops being checkpointed holds ``layer_recompute_bytes - layer_input_bytes`` more through the
+    forward and the backward (multiplied by its loop passes when looped), and with no layer checkpointed the backward
+    loses its recompute; the optimizer phase, after the activations are freed, is the same under every policy."""
+    mask = tuple(every_n_layers != CHECKPOINTING_OFF and i % every_n_layers == 0 for i in range(num_layers))
+    return predict_peak_for_mask(step, mask, passes_per_layer=passes_per_layer)
 
 
 def candidate_policies(num_layers: int) -> list[int]:
@@ -155,13 +193,72 @@ def plan_budget_bytes(step: StepMemory, total_device_bytes: int, ep_group_size: 
     return device_share * step.peak // max(step.reserved_peak, step.peak)
 
 
-def resolve_policy(step: StepMemory, num_layers: int, budget_bytes: int, floor_index: int = 0) -> tuple[int, int]:
+def dynamic_budget_bytes(step: StepMemory, total_device_bytes: int, ep_group_size: int) -> int:
+    """VRAM budget for runtime dynamic checkpointing relaxation on a single GPU, preserving at least
+    ``DYNAMIC_SINGLE_GPU_MIN_FREE_BYTES`` (or ``1 - DYNAMIC_SINGLE_GPU_BUDGET_FRACTION``) free headroom."""
+    if ep_group_size > 1:
+        return plan_budget_bytes(step, total_device_bytes, ep_group_size)
+    device_share = min(
+        int(total_device_bytes * DYNAMIC_SINGLE_GPU_BUDGET_FRACTION),
+        total_device_bytes - DYNAMIC_SINGLE_GPU_MIN_FREE_BYTES,
+    ) - step.non_torch_bytes
+    device_share = max(device_share, 0)
+    return device_share * step.peak // max(step.reserved_peak, step.peak)
+
+
+def resolve_policy(
+    step: StepMemory,
+    num_layers: int,
+    budget_bytes: int,
+    floor_index: int = 0,
+    passes_per_layer: Sequence[int] | None = None,
+) -> tuple[int, int]:
     """The least-recompute policy from ``floor_index`` on whose predicted peak fits, with that prediction."""
     for k in candidate_policies(num_layers)[floor_index:]:
-        predicted = predict_peak(step, num_layers, k)
+        predicted = predict_peak(step, num_layers, k, passes_per_layer=passes_per_layer)
         if predicted <= budget_bytes or k == 1:
             return k, predicted
     raise AssertionError("unreachable: full checkpointing is always a candidate")
+
+
+def resolve_layer_mask(
+    step: StepMemory,
+    num_layers: int,
+    budget_bytes: int,
+    passes_per_layer: Sequence[int] | None = None,
+) -> tuple[tuple[bool, ...], int]:
+    """Greedy per-layer checkpointing mask maximizing recompute calls eliminated within ``budget_bytes``.
+
+    Tries disabling checkpointing on all layers first (gaining the zero-recompute backward peak reduction); otherwise
+    greedily uncheckpoints layers prioritized by highest loop pass count (3x recompute saved per looped layer) and
+    lowest activation cost.
+    """
+    if num_layers <= 0:
+        return (), step.peak
+    all_off = (False,) * num_layers
+    pred_off = predict_peak_for_mask(step, all_off, passes_per_layer=passes_per_layer)
+    if pred_off <= budget_bytes:
+        return all_off, pred_off
+
+    passes = passes_per_layer if passes_per_layer is not None and len(passes_per_layer) == num_layers else (1,) * num_layers
+    costs = (
+        step.per_layer_recompute_bytes
+        if len(step.per_layer_recompute_bytes) == num_layers
+        else tuple(step.layer_recompute_bytes * passes[i] for i in range(num_layers))
+    )
+    # Prioritize layers with more passes (looped layers save 3x recompute per physical layer), then smaller activation
+    # footprint so we eliminate the maximum number of effective recompute calls within budget.
+    order = sorted(range(num_layers), key=lambda i: (-passes[i], costs[i], i))
+    mask = [True] * num_layers
+    current_pred = predict_peak_for_mask(step, mask, passes_per_layer=passes_per_layer)
+    for idx in order:
+        mask[idx] = False
+        pred = predict_peak_for_mask(step, mask, passes_per_layer=passes_per_layer)
+        if pred <= budget_bytes:
+            current_pred = pred
+        else:
+            mask[idx] = True
+    return tuple(mask), current_pred
 
 
 def fingerprint_mismatches(saved: dict[str, Any], live: dict[str, Any]) -> list[str]:
@@ -206,4 +303,18 @@ def apply_checkpointing_policy(model: torch.nn.Module, every_n_layers: int) -> i
         )
     for index, layer in enumerate(layers):
         layer.gradient_checkpointing = every_n_layers != CHECKPOINTING_OFF and index % every_n_layers == 0
+    return sum(layer.gradient_checkpointing for layer in layers)
+
+
+def apply_checkpointing_mask(model: torch.nn.Module, checkpointed: Sequence[bool]) -> int:
+    """Set per-layer ``gradient_checkpointing`` flags directly without replacing scoped checkpoint functions."""
+    layers = plan_layers(model)
+    if not layers:
+        raise RuntimeError(
+            f"{type(model).__name__} has no text decoder GradientCheckpointingLayer to set a policy on."
+        )
+    if len(layers) != len(checkpointed):
+        raise ValueError(f"Expected mask of length {len(layers)}, got {len(checkpointed)}")
+    for layer, flag in zip(layers, checkpointed, strict=True):
+        layer.gradient_checkpointing = bool(flag)
     return sum(layer.gradient_checkpointing for layer in layers)

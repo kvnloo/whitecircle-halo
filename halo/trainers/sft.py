@@ -12,15 +12,22 @@ from transformers import Trainer
 from trl import SFTTrainer
 from trl.trainer.utils import entropy_from_logits
 
+from halo.callbacks.gradient_checkpointing_plan import (
+    DynamicCheckpointingControllerCallback,
+    GradientCheckpointingPlanCallback,
+)
 from halo.distributed.context_parallel.sequence_chunks import cp_local_targets, cp_shift_against_full_labels
+from halo.env import env_flag
 from halo.kernels.logprobs import LABEL_IGNORE_INDEX
 from halo.model_loading.tokenizer_setup import resolve_tokenizer
 from halo.models.attention.tree_plan import TREE_ATTENTION_KEY
+from halo.models.gradient_checkpointing_plan import plan_layers
+from halo.models.introspection.loops import layer_passes
 from halo.models.introspection.unwrapping import base_transformers_model
 from halo.models.moe.balancing import expert_load_token_weights
 from halo.models.moe.config_fields import require_router_aux_loss_coef
 from halo.models.mtp.acceptance import MTP_ACCEPTANCE_GREEDY, MTP_ACCEPTANCE_TV, MTP_SCORED_POSITIONS, MTP_TOP1
-from halo.runtime.ranks import is_global_main_process
+from halo.runtime.ranks import get_global_world_size, is_global_main_process
 from halo.trainers.construction.ctor_slots import get_ctor_arg, get_ctor_config, resolve_ctor_positions
 from halo.trainers.construction.trainer_rules import reject_cp_packed_collator, reject_multi_document_collator
 from halo.trainers.distributed_trainer import DistributedTrainerMixin
@@ -145,9 +152,49 @@ class DistributedSFTTrainer(DistributedTrainerMixin, SFTTrainer):
         if self.parallelism_config.is_cp_mode:
             # The CP loss is its own mean: HF's num_items_in_batch scaling would inflate it cp_size x.
             self.model_accepts_loss_kwargs = False
+        gc_enabled_initial = bool(getattr(self.args, "gradient_checkpointing", False))
+        gc_kwargs_initial = dict(getattr(self.args, "gradient_checkpointing_kwargs", None) or {})
         self._configure_distributed_modes()
+        self._dynamic_ckpt_callback = self._maybe_attach_dynamic_checkpointing(gc_enabled_initial, gc_kwargs_initial)
 
         self._loss_metrics = {"train": WorldMetrics(), "eval": WorldMetrics()}
+
+    def _maybe_attach_dynamic_checkpointing(
+        self, gc_enabled_initial: bool, gc_kwargs_initial: dict
+    ) -> DynamicCheckpointingControllerCallback | None:
+        """Attach runtime VRAM-budget-aware checkpointing relaxation on single-GPU CUDA SFT runs when no explicit
+        plan or per-layer schedule was configured."""
+        if not env_flag("HALO_DYNAMIC_CKPT", True):
+            return None
+        if not torch.cuda.is_available() or getattr(self.args, "use_cpu", False):
+            return None
+        if get_global_world_size() != 1:
+            return None
+        if self.parallelism_config.pp_size > 1 or self.SYNCS_TO_EXTERNAL_GENERATOR:
+            return None
+        if getattr(self.args, "auto_find_batch_size", False) or getattr(self.args, "torch_compile", False):
+            return None
+        if "every_n_layers" in gc_kwargs_initial or gc_kwargs_initial.get("offload", False):
+            return None
+        existing = getattr(self.callback_handler, "callbacks", ())
+        if any(isinstance(cb, (GradientCheckpointingPlanCallback, DynamicCheckpointingControllerCallback)) for cb in existing):
+            return None
+        layers = plan_layers(self.model)
+        if not layers:
+            return None
+        if not (gc_enabled_initial or any(layer.gradient_checkpointing for layer in layers)):
+            return None
+        total_device_bytes = torch.cuda.get_device_properties(torch.cuda.current_device()).total_memory
+        base_config = getattr(base_transformers_model(self.model), "config", None)
+        passes = layer_passes(base_config) if base_config is not None else ()
+        callback = DynamicCheckpointingControllerCallback(
+            num_layers=len(layers),
+            layer_passes_tuple=passes,
+            total_device_bytes=total_device_bytes,
+            ep_group_size=self.parallelism_config.ep_group_size,
+        )
+        self.add_callback(callback)
+        return callback
 
     def compute_loss(self, model, inputs, return_outputs=False, num_items_in_batch=None):
         """Under CP, the wrapper's loss on this rank's chunk. Metrics are recorded for the once-per-log flush, where
@@ -155,6 +202,9 @@ class DistributedSFTTrainer(DistributedTrainerMixin, SFTTrainer):
         self._warn_once_on_empty_labels(inputs)
         prediction_loss_only = inputs.pop("_prediction_loss_only", None)
         inputs["use_cache"] = False
+        dynamic_ckpt = getattr(self, "_dynamic_ckpt_callback", None)
+        if dynamic_ckpt is not None and self.model.training and "input_ids" in inputs:
+            dynamic_ckpt.on_batch_tokens(inputs["input_ids"].numel(), model)
         config = self.parallelism_config
         cp_shard = (self.cp_config.cp_rank, config.cp_size) if config.is_cp_mode else None
         if cp_shard is not None:
