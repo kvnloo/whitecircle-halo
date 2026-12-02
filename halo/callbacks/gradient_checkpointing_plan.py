@@ -567,6 +567,7 @@ class DynamicCheckpointingControllerCallback(TrainerCallback):
                 any_ckpt=any_ckpt,
                 compress_mode=compress_mode,
                 passes_per_layer=self.layer_passes,
+                total_device_bytes=self.total_device_bytes,
             )
             if runtime_comp_override is not None:
                 set_runtime_compression_override(model, runtime_comp_override)
@@ -585,6 +586,11 @@ class DynamicCheckpointingControllerCallback(TrainerCallback):
                 sac_note = f", op-level SAC on {sac_layers} layers" if sac_layers else ""
                 eff_comp = runtime_comp_override if runtime_comp_override is not None else compress_mode
                 comp_note = f", act_compress={eff_comp}" if eff_comp else ""
+                coat_note = (
+                    f", coat_saved=({reading.coat_bf16_saved_bytes / gib:.2f}B/{reading.coat_fp32_saved_bytes / gib:.2f}F GiB)"
+                    if (reading.coat_bf16_saved_bytes > 0 or reading.coat_fp32_saved_bytes > 0)
+                    else ""
+                )
                 pass_note = ""
                 if self._pass_mask is not None and any_ckpt and not all_ckpt:
                     max_p = max(self.layer_passes)
@@ -597,7 +603,7 @@ class DynamicCheckpointingControllerCallback(TrainerCallback):
                 logger.info(
                     f"Dynamic checkpointing at step {state.global_step}: checkpointing {ckpt_calls}/{total_calls} "
                     f"effective layer calls ({ckpt_layers}/{self.num_layers} physical layers"
-                    f"{pass_note}{sac_note}{comp_note}), "
+                    f"{pass_note}{sac_note}{comp_note}{coat_note}), "
                     f"predicted peak {predicted / gib:.2f} GiB vs {self._budget_bytes / gib:.2f} GiB budget "
                     f"(measured full-ckpt peak {reading.peak / gib:.2f} GiB, reserved {reading.reserved_peak / gib:.2f} GiB)."
                 )

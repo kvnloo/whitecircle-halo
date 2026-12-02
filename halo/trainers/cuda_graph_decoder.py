@@ -1856,10 +1856,14 @@ def install_inkling2_decoder_cuda_graphs(
     # key -> int (eager warmup count) | _CapturedEntry | _FAILED
     _graph_cache: dict[tuple, Any] = {}
     _last_ckpt_state: list[tuple[Any, str | None] | None] = [None]
+    # Lazily cached ONLY after a CUDA Graph capture succeeds so steady-state replay checks ~240 trainable
+    # parameters in ~0.02 ms instead of walking all ~3,146 submodules via `self.parameters()` (~4.3-5.3 ms/step).
+    _cached_trainable: list[tuple[tuple[torch.Tensor, ...], tuple[int, ...]] | None] = [None]
 
     def _release_captured_graphs() -> None:
         had_captured = any(isinstance(v, _CapturedEntry) for v in _graph_cache.values())
         _graph_cache.clear()
+        _cached_trainable[0] = None
         clear_capture_bounds_cache()
         _clear_capture_batch_caches()
         if had_captured and torch.cuda.is_available():
@@ -2181,8 +2185,14 @@ def install_inkling2_decoder_cuda_graphs(
                 **kwargs,
             )
 
-        trainable_params = tuple(p for p in self.parameters() if p.requires_grad)
-        param_sig = tuple(id(p) for p in trainable_params)
+        cached_t = _cached_trainable[0]
+        if cached_t is not None and all(p.requires_grad for p in cached_t[0]):
+            trainable_params, param_sig = cached_t
+        else:
+            trainable_params = tuple(p for p in self.parameters() if p.requires_grad)
+            param_sig = tuple(id(p) for p in trainable_params)
+            if cached_t is not None:
+                _cached_trainable[0] = None
 
         key = (
             tuple(graph_inputs_embeds.shape),
@@ -2251,6 +2261,7 @@ def install_inkling2_decoder_cuda_graphs(
                     trainable_params=trainable_params,
                 )
                 _graph_cache[key] = entry
+                _cached_trainable[0] = (trainable_params, param_sig)
                 ckpt_phys = sum(1 for flag, _ in ckpt_mask if flag)
                 logger.info(
                     f"✓ Captured 48L Inkling2LoopTextModel CUDA Graph for shape={tuple(graph_inputs_embeds.shape)} "

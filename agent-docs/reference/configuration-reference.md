@@ -192,7 +192,7 @@ Read from the environment (not the YAML); set in the launch command / `.env`. To
 | `HALO_FUSED_MSG_MIX` | on | `0` disables the tiled exact-FP32 small-K batch-mix kernel replacing SIMT SGEMMs on Inkling2 message attention residuals (`halo/trainers/cuda_graph_decoder.py`). |
 | `HALO_FUSED_SIGMOID_GATE` | on | `0` disables the fused Triton sigmoid-gate kernel on Inkling2 (`halo/models/families/inkling2.py`). |
 | `HALO_FUSED_TF32_ROUTER` | on | `0` disables the fused TF32 Tensor-Core MoE router linear kernel for large token counts (`halo/trainers/cuda_graph_decoder.py`). |
-| `HALO_INKLING2_FACTORED_BIAS` | `auto` | Controls Inkling2 relative-attention bias storage (`auto`, `on`, `off`): `auto` switches to factored transient bias for `B * S >= 4096` (`halo/models/attention/inkling2_relative_triton.py`). |
+| `HALO_INKLING2_FACTORED_BIAS` | `auto` | Controls Inkling2 relative-attention bias storage (`auto`, `on`, `off`): `auto` activates causal-panel factored bias for `B * S >= 1024` (`halo/models/attention/inkling2_relative_triton.py`). |
 | `HALO_INKLING2_FACTORED_RECOMPUTE_BWD` | on | `0` disables transient-bias recomputation in Inkling2 factored relative-attention backward. |
 | `HALO_INKLING2_TRITON_ATTN` | on | `0` disables the fused Triton relative-bias attention kernel on Inkling2 and falls back to FlexAttention. |
 | `HALO_LM_HEAD_LOWP_MIN_TOKENS` | `2048` | Minimum active token count at which frozen SM120 MXFP8/NVFP4 `lm_head` projection helpers activate (`halo/kernels/sm120_nvfp4_dense.py`). |

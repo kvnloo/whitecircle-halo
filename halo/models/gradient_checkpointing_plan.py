@@ -268,8 +268,14 @@ def resolve_layer_mask(
 # Pass-aware checkpointing constants: on looped models where Pass 1+ carry MessageGate activations (~1.7x Pass 0),
 # fallback relative weight used only when per-call StepMemoryProbe readings were not collected.
 _LATE_PASS_FALLBACK_WEIGHT = 1.7
-# Conservative VRAM margin required before relaxing COAT from full -> fp32_only or off at 0/N ckpt.
-_COAT_RELAX_SAFETY_MARGIN_BYTES = 4 * 2**30
+# Headroom cushions for relaxing COAT at 0/N ckpt:
+# - full COAT -> "off" keeps 2 GiB below budget_bytes (which already holds >= 6 GiB free + reserved ratio margin).
+# - full COAT -> "fp32_only" allows up to 97% of (total_device_bytes - non_torch_bytes) because Step-2
+#   predicted_peak already over-predicts steady-state 0/N allocated peak by ~3-6 GiB and Step 3+ runtime
+#   tightening guards reserved memory at 95.5% of total_device_bytes.
+_COAT_RELAX_OFF_MARGIN_BYTES = 2 * 2**30
+_COAT_RELAX_FP32_ONLY_MARGIN_BYTES = 2 * 2**30
+_COAT_FP32_ONLY_DEVICE_FRACTION = 0.97
 
 
 def _resolved_per_call_costs(
@@ -372,11 +378,14 @@ def resolve_runtime_compression_override(
     any_ckpt: bool,
     compress_mode: str | None,
     passes_per_layer: Sequence[int] | None = None,
+    total_device_bytes: int | None = None,
 ) -> str | None:
     """Decide whether to auto-skip COAT (``'off'``) or prefer ``'fp32_only'`` COAT when ``0/N`` ckpt fits.
 
     Uses exact Step-2 measured ``(coat_bf16_saved_bytes, coat_fp32_saved_bytes)`` when available (falling back
-    to conservative activation-ratio estimates otherwise), preserving ``_COAT_RELAX_SAFETY_MARGIN_BYTES`` headroom.
+    to conservative activation-ratio estimates otherwise). ``'off'`` stays strictly inside ``budget_bytes``;
+    ``'fp32_only'`` accounts for Step-2's conservative over-prediction of steady-state ``0/N`` peaks while
+    respecting ``total_device_bytes - step.non_torch_bytes`` and Step 3+ runtime tightening.
     """
     if any_ckpt or compress_mode is None:
         return None
@@ -391,11 +400,19 @@ def resolve_runtime_compression_override(
         extra_fp32 = int(0.6 * total_act)
 
     estimated_raw_peak = predicted_peak + extra_bf16 + extra_fp32
-    if estimated_raw_peak + _COAT_RELAX_SAFETY_MARGIN_BYTES <= budget_bytes:
+    if estimated_raw_peak + _COAT_RELAX_OFF_MARGIN_BYTES <= budget_bytes:
         return "off"
     estimated_fp32_only_peak = predicted_peak + extra_bf16
-    if extra_bf16 > 0 and estimated_fp32_only_peak + _COAT_RELAX_SAFETY_MARGIN_BYTES <= budget_bytes:
-        return "fp32_only"
+    if extra_bf16 > 0:
+        if total_device_bytes is not None and total_device_bytes > step.non_torch_bytes:
+            fp32_only_ceiling = max(
+                budget_bytes,
+                int((total_device_bytes - step.non_torch_bytes) * _COAT_FP32_ONLY_DEVICE_FRACTION),
+            )
+            if estimated_fp32_only_peak <= fp32_only_ceiling:
+                return "fp32_only"
+        elif estimated_fp32_only_peak + _COAT_RELAX_FP32_ONLY_MARGIN_BYTES <= budget_bytes:
+            return "fp32_only"
     return None
 
 
