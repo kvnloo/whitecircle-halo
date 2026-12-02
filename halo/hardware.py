@@ -28,6 +28,14 @@ def is_blackwell_gpu() -> bool:
     return torch.cuda.is_available() and torch.cuda.get_device_capability()[0] >= 10
 
 
+def is_sm120_gpu(device: torch.device | int | None = None) -> bool:
+    """Blackwell workstation/consumer (SM120, e.g. GB202 / RTX PRO 6000 Blackwell), where PyTorch's
+    ``F.grouped_mm`` falls back to host-synced per-expert ``aten::mm`` launches."""
+    if not torch.cuda.is_available():
+        return False
+    return torch.cuda.get_device_capability(device) == (12, 0)
+
+
 def is_hopper_gpu() -> bool:
     """Hopper (SM90), the FA3 architecture."""
     return torch.cuda.is_available() and torch.cuda.get_device_capability()[0] == 9
