@@ -13,7 +13,6 @@ from typing import TYPE_CHECKING
 
 import torch
 import torch.nn as nn
-import torch.nn.functional as F
 from torch.autograd import Function
 
 from halo.kernels.grouped_mm import grouped_mm_forward, grouped_mm_grads
@@ -22,6 +21,7 @@ from halo.kernels.lowp.quantization import FORMAT_BLOCK_SIZE, BlockScaledTensor,
 from halo.kernels.lowp.spec import QuantFormat
 from halo.kernels.moe_permute import gather_reduce_rows
 from halo.kernels.sm120_nvfp4_grouped_mm import (
+    register_frozen_banks_order,
     sm120_frozen_grouped_mm_bwd,
     sm120_frozen_grouped_mm_fwd,
     supports_sm120_frozen_grouped_mm,
@@ -118,8 +118,10 @@ class FrozenExpertBank:
 def warm_fused_dequant_kernels(banks: Iterable[FrozenExpertBank]) -> None:
     """Launch the fused dequant on one expert of each format and ``K`` among ``banks``, as a kernel's first launch
     compiles it. A bank on the eager path launches nothing."""
+    bank_list = list(banks)
+    register_frozen_banks_order(bank_list)
     warmed = set()
-    for bank in banks:
+    for bank in bank_list:
         variant = (bank.quant_format, bank.in_features)
         if variant not in warmed and supports_fused_dequant(bank.data, bank.in_features):
             warmed.add(variant)
