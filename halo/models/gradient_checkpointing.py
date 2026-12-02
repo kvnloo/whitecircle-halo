@@ -17,6 +17,7 @@ from torch.utils._pytree import tree_leaves
 from torch.utils.checkpoint import CheckpointPolicy, create_selective_checkpoint_contexts
 from transformers.modeling_layers import GradientCheckpointingLayer
 
+from halo.kernels.sm120_ht_vjp_moe import register_recompute_scope_provider
 from halo.models.activation_compression import (
     activation_compression_context_from_config,
     current_activation_compression_config,
@@ -121,6 +122,9 @@ def in_backward_pass() -> bool:
 def active_recompute_scope() -> RecomputeScope | None:
     stack = _stack()
     return stack[-1] if stack else None
+
+
+register_recompute_scope_provider(active_recompute_scope)
 
 
 def counts_toward_expert_load() -> bool:

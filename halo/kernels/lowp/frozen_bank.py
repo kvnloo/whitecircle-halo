@@ -22,8 +22,12 @@ from halo.kernels.lowp.quantization import FORMAT_BLOCK_SIZE, BlockScaledTensor,
 from halo.kernels.lowp.spec import QuantFormat
 from halo.kernels.moe_permute import gather_reduce_rows
 from halo.kernels.sm120_ht_vjp_moe import (
+    active_ht_recompute_scope,
+    ht_vjp_prepack_enabled,
     ht_vjp_select_and_pack,
+    notify_ht_vjp_backward_pass,
     resolve_ht_vjp_config,
+    resolve_ht_vjp_invocation_seed,
     sm120_ht_vjp_bwd_glu_gate_up,
 )
 from halo.kernels.sm120_nvfp4_grouped_mm import (
@@ -323,6 +327,7 @@ class _FrozenBankSonicMoEFFN(Function):
         down_bank: FrozenExpertBank,
         gate_cap: float,
         up_cap: float,
+        grad_enabled: bool = True,
     ) -> torch.Tensor:
         offs_i32 = offs.to(torch.int32)
         sorted_token_idx_c = sorted_token_idx.contiguous()
@@ -333,7 +338,30 @@ class _FrozenBankSonicMoEFFN(Function):
         ctx.down_bank = down_bank
         ctx.gate_cap = float(gate_cap)
         ctx.up_cap = float(up_cap)
-        ctx.weight_grad = ctx.needs_input_grad[1]
+        ctx.weights_dtype = sorted_weights_c.dtype
+        need_tokens_grad = bool(grad_enabled) and ctx.needs_input_grad[0]
+        need_weights_grad = bool(grad_enabled) and ctx.needs_input_grad[1]
+        ctx.weight_grad = need_weights_grad
+        ctx.has_tokens_save = need_tokens_grad
+
+        scope = active_ht_recompute_scope()
+        discarded_ckpt_pass1 = scope is not None and not scope.is_recompute
+
+        ht_cfg = (
+            resolve_ht_vjp_config(inv_map_c.shape[0], inv_map_c.shape[1])
+            if sorted_token_idx_c.shape[0] == inv_map_c.shape[0] * inv_map_c.shape[1]
+            else None
+        )
+        ht_seed_counter: torch.Tensor | None = None
+        ht_call_salt = 0
+        if ht_cfg is not None:
+            ht_seed_counter, ht_call_salt = resolve_ht_vjp_invocation_seed(gate_up_bank, inv_map_c.device)
+
+        prepack_enabled = ht_cfg is not None and ht_vjp_prepack_enabled()
+        preselected = prepack_enabled and need_tokens_grad
+        ctx.ht_cfg = ht_cfg
+        ctx.ht_seed_counter = ht_seed_counter
+        ctx.ht_call_salt = ht_call_salt
 
         with torch.no_grad():
             if supports_sm120_frozen_grouped_mm(
@@ -355,15 +383,63 @@ class _FrozenBankSonicMoEFFN(Function):
                     sorted_tokens, gate_up_bank.dequantize_linear().to(tokens.dtype).transpose(1, 2), offs=offs_i32
                 )
 
+            use_sonicmoe_glu_down = (
+                down_bank.global_scale is not None
+                and supports_sm120_sonicmoe_glu_down_fwd(
+                    gate_up, offs_i32, down_bank.quant_format, down_bank.data, down_bank.global_scale
+                )
+            )
+            min_m = sonicmoe_fp8_gu_min_m()
+            want_fp8 = use_sonicmoe_glu_down and need_tokens_grad and min_m > 0 and gate_up.shape[0] >= min_m
+            m_bwd = inv_map_c.shape[0] * ht_cfg[0] if ht_cfg is not None else gate_up.shape[0]
+
+            bwd_token_idx: torch.Tensor | None = None
+            bwd_offs: torch.Tensor | None = None
+            bwd_weights: torch.Tensor | None = None
+            bwd_inv_map: torch.Tensor | None = None
+            bwd_fwd_row_idx: torch.Tensor | None = None
+            fwd_to_bwd_row: torch.Tensor | None = None
+            if preselected and not discarded_ckpt_pass1:
+                assert ht_cfg is not None
+                k_bwd, k_head = ht_cfg
+                if want_fp8:
+                    (
+                        bwd_token_idx,
+                        bwd_offs,
+                        bwd_weights,
+                        bwd_inv_map,
+                        bwd_fwd_row_idx,
+                        fwd_to_bwd_row,
+                    ) = ht_vjp_select_and_pack(
+                        inv_map_c,
+                        sorted_weights_c,
+                        sorted_token_idx_c,
+                        offs_i32,
+                        k_bwd=k_bwd,
+                        k_head=k_head,
+                        seed_counter=ht_seed_counter,
+                        seed_salt=ht_call_salt,
+                        return_fwd_to_bwd=True,
+                    )
+                else:
+                    bwd_token_idx, bwd_offs, bwd_weights, bwd_inv_map, bwd_fwd_row_idx = ht_vjp_select_and_pack(
+                        inv_map_c,
+                        sorted_weights_c,
+                        sorted_token_idx_c,
+                        offs_i32,
+                        k_bwd=k_bwd,
+                        k_head=k_head,
+                        seed_counter=ht_seed_counter,
+                        seed_salt=ht_call_salt,
+                    )
+
             gu_f8: torch.Tensor | None = None
             gu_sc: torch.Tensor | None = None
             saved_fp8 = False
+            gu_prepacked = False
             expert_out: torch.Tensor | None = None
-            if down_bank.global_scale is not None and supports_sm120_sonicmoe_glu_down_fwd(
-                gate_up, offs_i32, down_bank.quant_format, down_bank.data, down_bank.global_scale
-            ):
-                min_m = sonicmoe_fp8_gu_min_m()
-                want_fp8 = min_m > 0 and gate_up.shape[0] >= min_m
+            if use_sonicmoe_glu_down:
+                actual_save_fp8 = want_fp8 and not discarded_ckpt_pass1
                 res = sm120_sonicmoe_glu_down_fwd(
                     gate_up,
                     down_bank.data,
@@ -373,11 +449,28 @@ class _FrozenBankSonicMoEFFN(Function):
                     gate_cap,
                     up_cap,
                     bank=down_bank,
-                    save_fp8_gu=want_fp8,
+                    save_fp8_gu=actual_save_fp8,
+                    fwd_to_bwd_row=fwd_to_bwd_row if actual_save_fp8 else None,
+                    m_bwd=m_bwd if (actual_save_fp8 and fwd_to_bwd_row is not None) else None,
                 )
                 if res is not None:
                     expert_out, gu_f8, gu_sc = res
-                    saved_fp8 = want_fp8 and gu_f8 is not None and gu_sc is not None
+                    if actual_save_fp8 and gu_f8 is not None and gu_sc is not None:
+                        saved_fp8 = True
+                        gu_prepacked = fwd_to_bwd_row is not None
+                    elif want_fp8 and discarded_ckpt_pass1:
+                        # Non-reentrant checkpoint Pass 1: _CheckpointFrame immediately discards saved tensors, so
+                        # emit 1-byte expanded stubs matching Pass 2's exact (shape, dtype, device) with zero writes.
+                        in_features = down_bank.in_features
+                        gu_rows = m_bwd if preselected else gate_up.shape[0]
+                        gu_f8 = torch.empty((1,), dtype=torch.float8_e4m3fn, device=gate_up.device).expand(
+                            gu_rows, 2 * in_features
+                        )
+                        gu_sc = torch.empty((1,), dtype=torch.float16, device=gate_up.device).expand(
+                            gu_rows, 2 * (in_features // 64)
+                        )
+                        saved_fp8 = True
+                        gu_prepacked = preselected
 
             if expert_out is None:
                 combine = GluCombine.softcapped_silu(gate_cap, up_cap)
@@ -403,52 +496,148 @@ class _FrozenBankSonicMoEFFN(Function):
             out = gather_reduce_rows(expert_out_c, inv_map_c, sorted_weights_c)
 
         ctx.saved_fp8 = saved_fp8
-        saved_expert_out = expert_out_c if ctx.weight_grad else None
-        if saved_fp8:
+        ctx.gu_prepacked = gu_prepacked
+        ctx.preselected = preselected
+        if not (need_tokens_grad or need_weights_grad):
+            return out
+        saved_expert_out = expert_out_c if need_weights_grad else None
+        if not need_tokens_grad:
+            ctx.save_for_backward(sorted_token_idx_c, sorted_weights_c, saved_expert_out)
+            return out
+
+        if preselected:
+            if discarded_ckpt_pass1:
+                assert ht_cfg is not None
+                dev = inv_map_c.device
+                bwd_offs = torch.empty((1,), dtype=torch.int32, device=dev).expand(offs_i32.shape[0])
+                bwd_token_idx = torch.empty((1,), dtype=torch.long, device=dev).expand(m_bwd)
+                bwd_inv_map = torch.empty((1,), dtype=torch.long, device=dev).expand(inv_map_c.shape[0], ht_cfg[0])
+                bwd_weights = torch.empty((1,), dtype=torch.float32, device=dev).expand(m_bwd)
+                if not gu_prepacked:
+                    bwd_fwd_row_idx = torch.empty((1,), dtype=torch.long, device=dev).expand(m_bwd)
+            assert (
+                bwd_offs is not None
+                and bwd_token_idx is not None
+                and bwd_inv_map is not None
+                and bwd_weights is not None
+            )
+            if gu_prepacked:
+                assert gu_f8 is not None and gu_sc is not None
+                ctx.save_for_backward(
+                    gu_f8,
+                    gu_sc,
+                    bwd_offs,
+                    bwd_token_idx,
+                    bwd_inv_map,
+                    bwd_weights,
+                    sorted_token_idx_c,
+                    saved_expert_out,
+                )
+            else:
+                assert bwd_fwd_row_idx is not None
+                ctx.save_for_backward(
+                    gate_up,
+                    bwd_offs,
+                    bwd_token_idx,
+                    bwd_inv_map,
+                    bwd_weights,
+                    bwd_fwd_row_idx,
+                    sorted_token_idx_c,
+                    saved_expert_out,
+                )
+        elif saved_fp8:
             assert gu_f8 is not None and gu_sc is not None
-            ctx.save_for_backward(gu_f8, gu_sc, offs_i32, sorted_token_idx_c, inv_map_c, sorted_weights_c, saved_expert_out)
+            ctx.save_for_backward(
+                gu_f8, gu_sc, offs_i32, sorted_token_idx_c, inv_map_c, sorted_weights_c, saved_expert_out
+            )
         else:
             ctx.save_for_backward(gate_up, offs_i32, sorted_token_idx_c, inv_map_c, sorted_weights_c, saved_expert_out)
         return out
 
     @staticmethod
     def backward(ctx, grad_out: torch.Tensor):
+        notify_ht_vjp_backward_pass()
         needs_tokens = ctx.needs_input_grad[0]
         needs_weights = ctx.needs_input_grad[1]
-        if ctx.saved_fp8:
+        if not ctx.has_tokens_save:
+            sorted_token_idx, _sorted_weights, expert_out = ctx.saved_tensors
+            grad_weights = None
+            if needs_weights:
+                assert expert_out is not None
+                grad_weights = sm120_weighted_unpermute_dw(grad_out, expert_out, sorted_token_idx).to(
+                    ctx.weights_dtype
+                )
+            return None, grad_weights, None, None, None, None, None, None, None, None
+
+        if ctx.preselected:
+            if ctx.gu_prepacked:
+                (
+                    gu_f8,
+                    gu_sc,
+                    bwd_offs,
+                    bwd_token_idx,
+                    bwd_inv_map,
+                    bwd_weights,
+                    sorted_token_idx,
+                    expert_out,
+                ) = ctx.saved_tensors
+                gate_up = None
+                bwd_fwd_row_idx = None
+            else:
+                (
+                    gate_up,
+                    bwd_offs,
+                    bwd_token_idx,
+                    bwd_inv_map,
+                    bwd_weights,
+                    bwd_fwd_row_idx,
+                    sorted_token_idx,
+                    expert_out,
+                ) = ctx.saved_tensors
+                gu_f8 = gu_sc = None
+            offs = inv_map = sorted_weights = None
+        elif ctx.saved_fp8:
             gu_f8, gu_sc, offs, sorted_token_idx, inv_map, sorted_weights, expert_out = ctx.saved_tensors
             gate_up = None
+            bwd_offs = bwd_token_idx = bwd_inv_map = bwd_weights = bwd_fwd_row_idx = None
         else:
             gate_up, offs, sorted_token_idx, inv_map, sorted_weights, expert_out = ctx.saved_tensors
             gu_f8 = gu_sc = None
+            bwd_offs = bwd_token_idx = bwd_inv_map = bwd_weights = bwd_fwd_row_idx = None
 
         grad_weights = None
         if needs_weights:
             assert expert_out is not None
-            grad_weights = sm120_weighted_unpermute_dw(grad_out, expert_out, sorted_token_idx).to(sorted_weights.dtype)
+            grad_weights = sm120_weighted_unpermute_dw(grad_out, expert_out, sorted_token_idx).to(ctx.weights_dtype)
 
         if not needs_tokens:
-            return None, grad_weights, None, None, None, None, None, None, None
+            return None, grad_weights, None, None, None, None, None, None, None, None
 
         down_bank = ctx.down_bank
         gate_up_bank = ctx.gate_up_bank
-        ht_cfg = (
-            resolve_ht_vjp_config(inv_map.shape[0], inv_map.shape[1])
-            if sorted_token_idx.shape[0] == inv_map.shape[0] * inv_map.shape[1]
-            else None
-        )
-        if ht_cfg is not None:
-            k_bwd, k_head = ht_cfg
-            bwd_token_idx, bwd_offs, bwd_weights, bwd_inv_map, bwd_fwd_row_idx = ht_vjp_select_and_pack(
-                inv_map, sorted_weights, sorted_token_idx, offs, k_bwd=k_bwd, k_head=k_head
-            )
-        else:
-            bwd_token_idx = sorted_token_idx
-            bwd_offs = offs
-            bwd_weights = sorted_weights
-            bwd_inv_map = inv_map
-            bwd_fwd_row_idx = None
+        if not ctx.preselected:
+            assert inv_map is not None and sorted_weights is not None and offs is not None
+            ht_cfg = ctx.ht_cfg
+            if ht_cfg is not None:
+                k_bwd, k_head = ht_cfg
+                bwd_token_idx, bwd_offs, bwd_weights, bwd_inv_map, bwd_fwd_row_idx = ht_vjp_select_and_pack(
+                    inv_map,
+                    sorted_weights,
+                    sorted_token_idx,
+                    offs,
+                    k_bwd=k_bwd,
+                    k_head=k_head,
+                    seed_counter=ctx.ht_seed_counter,
+                    seed_salt=ctx.ht_call_salt,
+                )
+            else:
+                bwd_token_idx = sorted_token_idx
+                bwd_offs = offs
+                bwd_weights = sorted_weights
+                bwd_inv_map = inv_map
+                bwd_fwd_row_idx = None
 
+        assert bwd_offs is not None and bwd_token_idx is not None and bwd_weights is not None and bwd_inv_map is not None
         d_mid_unscaled = sm120_sonicmoe_bwd_down_gather(
             grad_out, down_bank.data, bwd_offs, bwd_token_idx, down_bank.quant_format, bank=down_bank
         )
@@ -537,7 +726,7 @@ class _FrozenBankSonicMoEFFN(Function):
                 d_tokens_sorted, _ = grouped_mm_grads(None, weight, d_gate_up, bwd_offs, needs_a=True, needs_b=False)
 
         grad_tokens = gather_reduce_rows(d_tokens_sorted, bwd_inv_map)
-        return grad_tokens, grad_weights, None, None, None, None, None, None, None
+        return grad_tokens, grad_weights, None, None, None, None, None, None, None, None
 
 
 def frozen_bank_grouped_mm(mat_a: torch.Tensor, bank: FrozenExpertBank, *, offs: torch.Tensor | None) -> torch.Tensor:
@@ -583,5 +772,14 @@ def frozen_bank_sonicmoe_ffn(
 ) -> torch.Tensor:
     """Fused SonicMoE forward + Reverse SonicMoE backward over ``gate_up_proj``, SoftcappedSwiGLU, and ``down_proj``."""
     return _FrozenBankSonicMoEFFN.apply(
-        tokens, sorted_weights, sorted_token_idx, inv_map, offs, gate_up_bank, down_bank, gate_cap, up_cap
+        tokens,
+        sorted_weights,
+        sorted_token_idx,
+        inv_map,
+        offs,
+        gate_up_bank,
+        down_bank,
+        gate_cap,
+        up_cap,
+        torch.is_grad_enabled(),
     )

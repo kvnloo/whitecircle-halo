@@ -6,14 +6,19 @@ Keeps forward exact Top-K while compacting MoE backward to ``K_bwd * N`` rows (d
 
 from __future__ import annotations
 
+import contextlib
 import logging
+import threading
+import weakref
+from collections.abc import Callable
+from typing import Any
 
 import torch
 import torch.nn.functional as F
 import triton
 import triton.language as tl
 
-from halo.env import env_int, env_non_negative_int, env_str
+from halo.env import env_flag, env_int, env_non_negative_int, env_str
 from halo.kernels import sm120_nvfp4_grouped_mm as _nvfp4
 from halo.kernels.sm120_nvfp4_grouped_mm import (
     _fast_tanh_f32,
@@ -33,12 +38,31 @@ _MAX_TOP_K = 16
 _AUTO_MIN_TOKENS = 2048
 _AUTO_K4_MIN_TOKENS = 10240
 
-# Per-device 1-element int32 seed counters incremented on-device (zero D2H sync, static CUDA-Graph safe).
+# Per-device 1-element int32 step counters incremented once per forward step on-device (zero D2H sync, CUDA-Graph safe).
 _ht_seed_counters: dict[int, torch.Tensor] = {}
+_ht_unregistered_bank_ids: dict[int, int] = {}
+_ht_next_unregistered_id: list[int] = [0]
+_ht_recompute_scope_provider: list[Callable[[], Any]] = []
+_ht_step_local = threading.local()
+
+
+def register_recompute_scope_provider(fn: Callable[[], Any]) -> None:
+    """Register the active ``RecomputeScope`` reader from L4 ``models`` so L3 kernels stay layer-acyclic."""
+    _ht_recompute_scope_provider[:] = [fn]
+
+
+def active_ht_recompute_scope() -> Any:
+    """Return the thread-local ``RecomputeScope`` if registered and active, else ``None``."""
+    return _ht_recompute_scope_provider[0]() if _ht_recompute_scope_provider else None
 _warned_invalid_head: set[tuple[int, int, int]] = set()
 _warned_invalid_k_bwd: set[str] = set()
 _warned_invalid_sampler: set[str] = set()
 _VALID_SAMPLERS = frozenset({"pps", "pps_h2", "pps_h3", "uniform"})
+
+
+def ht_vjp_prepack_enabled() -> bool:
+    """Whether HT-VJP runs selection in forward and directly pre-packs only ``K_bwd`` FP8 ``gate_up`` rows."""
+    return env_flag("HALO_MOE_HT_VJP_PREPACK", True)
 
 
 def ht_vjp_sampler() -> str:
@@ -144,13 +168,126 @@ def resolve_ht_vjp_config(n_tokens: int, top_k: int) -> tuple[int, int] | None:
 
 
 def get_ht_seed_counter(device: torch.device) -> torch.Tensor:
-    """Static per-device 1-element ``int32`` seed counter for zero-sync CUDA-Graph-safe Philox sampling."""
+    """Static per-device 1-element ``int32`` step/seed counter for zero-sync CUDA-Graph-safe Philox sampling."""
     idx = -1 if device.type == "cpu" else (device.index if device.index is not None else torch.cuda.current_device())
     counter = _ht_seed_counters.get(idx)
     if counter is None:
-        counter = torch.tensor([1], dtype=torch.int32, device=device)
+        counter = torch.tensor([0], dtype=torch.int32, device=device)
         _ht_seed_counters[idx] = counter
     return counter
+
+
+def _step_state():
+    state = getattr(_ht_step_local, "state", None)
+    if state is None:
+        state = {"in_forward": False, "pass_counts": {}, "recompute_salts": {}}
+        _ht_step_local.state = state
+    return state
+
+
+def _bank_identity(owner: object) -> tuple[int, int, int]:
+    """Return ``(bank_key, layer_idx, total_layers)`` for ``owner`` (a ``FrozenExpertBank`` or tensor)."""
+    data = getattr(owner, "data", owner)
+    tid = id(data)
+    pos = _nvfp4._bank_layer_position.get(tid)
+    if pos is not None:
+        return tid, pos[0], pos[1]
+    reg_id = _ht_unregistered_bank_ids.get(tid)
+    if reg_id is None:
+        reg_id = _ht_next_unregistered_id[0]
+        _ht_next_unregistered_id[0] = reg_id + 1
+        _ht_unregistered_bank_ids[tid] = reg_id
+        with contextlib.suppress(TypeError):
+            weakref.finalize(data, _ht_unregistered_bank_ids.pop, tid, None)
+    return tid, reg_id, 1
+
+
+def _make_call_salt(layer_idx: int, pass_idx: int) -> int:
+    """Deterministic non-zero 31-bit invocation salt unique per ``(layer_idx, pass_idx)``."""
+    raw = (((layer_idx + 1) * 0x9E3779B1) ^ ((pass_idx + 1) * 0x85EBCA6B)) & 0x7FFFFFFF
+    return raw | 1
+
+
+def _mix_seed_int(base_seed: int, seed_salt: int) -> int:
+    """Exact 32-bit avalanche mix matching :func:`_mix_seed_triton` (identity when ``seed_salt == 0``)."""
+    if seed_salt == 0:
+        return int(base_seed) & 0xFFFFFFFF
+    x = (((int(base_seed) & 0xFFFFFFFF) * 0x9E3779B1 + (int(seed_salt) & 0xFFFFFFFF)) & 0xFFFFFFFF) ^ 0x85EBCA6B
+    x = ((x ^ (x >> 16)) * 0x85EBCA6B) & 0xFFFFFFFF
+    x = ((x ^ (x >> 13)) * 0xC2B2AE35) & 0xFFFFFFFF
+    return (x ^ (x >> 16)) & 0xFFFFFFFF
+
+
+def resolve_ht_vjp_invocation_seed(owner: object, device: torch.device) -> tuple[torch.Tensor, int]:
+    """Return checkpoint-replay-stable, static-CUDA-Graph-safe ``(step_counter, call_salt)`` for this MoE invocation.
+
+    Increments the on-device ``step_counter`` once at the start of each outer forward step (never during checkpoint
+    recompute or backward) and pairs it with a deterministic ``(layer_idx, pass_idx)`` salt that replays identically
+    under ``RecomputeScope`` and standalone ``torch.utils.checkpoint`` (both ``use_reentrant=True`` and ``False``).
+    """
+    scope = active_ht_recompute_scope()
+    recomputing = (torch._C._current_graph_task_id() != -1) or (scope is not None and scope.is_recompute)
+    step_counter = get_ht_seed_counter(device)
+    state = _step_state()
+    bank_key, layer_idx, total_layers = _bank_identity(owner)
+
+    if not recomputing:
+        pass_counts: dict[int, int] = state["pass_counts"]
+        recompute_salts: dict[int, list[int]] = state["recompute_salts"]
+        is_new_step = (not state["in_forward"]) or (
+            total_layers > 1 and layer_idx == 0 and pass_counts.get(bank_key, 0) > 0
+        )
+        if is_new_step:
+            step_counter.add_(1)
+            pass_counts.clear()
+            recompute_salts.clear()
+            state["in_forward"] = True
+        pass_idx = pass_counts.get(bank_key, 0)
+        pass_counts[bank_key] = pass_idx + 1
+        call_salt = _make_call_salt(layer_idx, pass_idx)
+        if scope is not None:
+            scope.slot(owner, "ht_vjp_seed")["call_salt"] = call_salt
+        else:
+            recompute_salts.setdefault(bank_key, []).append(call_salt)
+        return step_counter, call_salt
+
+    state["in_forward"] = False
+    if scope is not None:
+        call_salt = int(scope.slot(owner, "ht_vjp_seed")["call_salt"])
+    else:
+        stack = state["recompute_salts"].get(bank_key)
+        call_salt = stack.pop() if stack else _make_call_salt(layer_idx, 0)
+    return step_counter, call_salt
+
+
+def notify_ht_vjp_backward_pass() -> None:
+    """Mark that backward has begun so the next outer forward pass starts a new logical step."""
+    _step_state()["in_forward"] = False
+
+
+def reset_ht_vjp_seed_state(device: torch.device | None = None, *, step: int = 0) -> None:
+    """Reset per-thread logical step tracking and (optionally) a device's on-device step counter."""
+    state = _step_state()
+    state["in_forward"] = False
+    state["pass_counts"].clear()
+    state["recompute_salts"].clear()
+    if device is not None:
+        get_ht_seed_counter(device).fill_(int(step))
+
+
+@triton.jit
+def _mix_seed_triton(base_seed, seed_salt):
+    """Bijective 32-bit avalanche mix of on-device step counter and invocation salt (identity when ``seed_salt == 0``)."""
+    mask32: tl.constexpr = 0xFFFFFFFF
+    salt_i32 = tl.full((), seed_salt, dtype=tl.int32)
+    base_i32 = base_seed.to(tl.int32)
+    u_base = base_i32.to(tl.uint32, bitcast=True).to(tl.uint64)
+    u_salt = salt_i32.to(tl.uint32, bitcast=True).to(tl.uint64)
+    x = ((u_base * 0x9E3779B1 + u_salt) & mask32) ^ 0x85EBCA6B
+    x = ((x ^ (x >> 16)) * 0x85EBCA6B) & mask32
+    x = ((x ^ (x >> 13)) * 0xC2B2AE35) & mask32
+    mixed = ((x ^ (x >> 16)) & mask32).to(tl.uint32).to(tl.int32, bitcast=True)
+    return tl.where(salt_i32 == 0, base_i32, mixed)
 
 
 # ---------------------------------------------------------------------------
@@ -158,7 +295,7 @@ def get_ht_seed_counter(device: torch.device) -> torch.Tensor:
 # ---------------------------------------------------------------------------
 
 
-@triton.jit(do_not_specialize=["n_tokens"])
+@triton.jit(do_not_specialize=["n_tokens", "seed_salt"])
 def _ht_vjp_select_kernel(
     inv_map_ptr,
     sorted_weights_ptr,
@@ -166,6 +303,7 @@ def _ht_vjp_select_kernel(
     keep_slot_ptr,
     ht_weight_ptr,
     n_tokens,
+    seed_salt,
     TOP_K: tl.constexpr,
     K_PAD: tl.constexpr,
     K_HEAD: tl.constexpr,
@@ -197,7 +335,7 @@ def _ht_vjp_select_kernel(
     slot_at_rank = s1 & 0xF
 
     rank = tl.arange(0, K_PAD)
-    seed = tl.load(seed_ptr)
+    seed = _mix_seed_triton(tl.load(seed_ptr), seed_salt)
 
     if K_TAIL == 1:
         u0 = tl.randint(seed, tok.to(tl.int32)).to(tl.uint32, bitcast=True)
@@ -239,7 +377,7 @@ def _ht_vjp_select_kernel(
     tl.store(ht_weight_ptr + r, ht_w, mask=slot_valid & keep_j)
 
 
-@triton.jit(do_not_specialize=["n_tokens"])
+@triton.jit(do_not_specialize=["n_tokens", "seed_salt"])
 def _ht_vjp_select_pps_kernel(
     inv_map_ptr,
     sorted_weights_ptr,
@@ -247,6 +385,7 @@ def _ht_vjp_select_pps_kernel(
     keep_slot_ptr,
     ht_weight_ptr,
     n_tokens,
+    seed_salt,
     TOP_K: tl.constexpr,
     K_PAD: tl.constexpr,
     K_BWD: tl.constexpr,
@@ -305,7 +444,7 @@ def _ht_vjp_select_pps_kernel(
     )
 
     # Single Philox uniform draw u in [0, 1 - 2^-32] per token; pick exact first rank with c_hi > k + u.
-    seed = tl.load(seed_ptr)
+    seed = _mix_seed_triton(tl.load(seed_ptr), seed_salt)
     u_i32 = tl.randint(seed, tok.to(tl.int32)).to(tl.uint32, bitcast=True)
     u = u_i32.to(tl.float64) * (1.0 / 4294967296.0)
 
@@ -388,9 +527,11 @@ def _ht_vjp_compact_kernel(
     bwd_ht_weight_ptr,
     bwd_inv_map_ptr,
     row_prefix_ptr,
+    fwd_to_bwd_row_ptr,
     m_fwd,
     K_BWD: tl.constexpr,
     BLOCK_M: tl.constexpr,
+    WRITE_FWD_TO_BWD: tl.constexpr = False,
 ):
     """Order-preserving stream compaction of expert-sorted rows -> compacted backward routing & ``bwd_inv_map``."""
     pid = tl.program_id(0).to(tl.int64)
@@ -403,6 +544,9 @@ def _ht_vjp_compact_kernel(
     cum = tl.cumsum(keep.to(tl.int32), axis=0)
     prefix = base + cum
     tl.store(row_prefix_ptr + rows, prefix, mask=in_range)
+    if WRITE_FWD_TO_BWD:
+        fwd_to_bwd = tl.where(keep, prefix - 1, -1)
+        tl.store(fwd_to_bwd_row_ptr + rows, fwd_to_bwd, mask=in_range)
 
     out_pos = (prefix - 1).to(tl.int64)
     tok = tl.load(sorted_token_idx_ptr + rows, mask=keep, other=0).to(tl.int64)
@@ -584,8 +728,10 @@ def ht_vjp_select_and_pack_triton(
     k_bwd: int,
     k_head: int,
     seed_counter: torch.Tensor | None = None,
+    seed_salt: int = 0,
     sampler: str | None = None,
-) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+    return_fwd_to_bwd: bool = False,
+) -> tuple[torch.Tensor, ...]:
     """Zero-sync Triton WOR/PPS selection + order-preserving compaction -> static ``K_bwd * N`` routing."""
     mode = ht_vjp_sampler() if sampler is None else sampler
     n_tokens, top_k = inv_map.shape
@@ -598,13 +744,16 @@ def ht_vjp_select_and_pack_triton(
     device = inv_map.device
 
     if n_tokens == 0:
-        return (
+        empty_5 = (
             torch.empty((0,), dtype=torch.long, device=device),
             torch.zeros((num_experts,), dtype=torch.int32, device=device),
             torch.empty((0,), dtype=torch.float32, device=device),
             torch.empty((0, k_bwd), dtype=torch.long, device=device),
             torch.empty((0,), dtype=torch.long, device=device),
         )
+        if return_fwd_to_bwd:
+            return (*empty_5, torch.empty((0,), dtype=torch.int32, device=device))
+        return empty_5
 
     inv_map_c = inv_map.contiguous()
     sorted_weights_c = sorted_weights.contiguous()
@@ -626,6 +775,7 @@ def ht_vjp_select_and_pack_triton(
             keep_slot,
             ht_weight,
             n_tokens,
+            int(seed_salt),
             TOP_K=top_k,
             K_PAD=k_pad,
             K_HEAD=k_head,
@@ -641,6 +791,7 @@ def ht_vjp_select_and_pack_triton(
             keep_slot,
             ht_weight,
             n_tokens,
+            int(seed_salt),
             TOP_K=top_k,
             K_PAD=k_pad,
             K_BWD=k_bwd,
@@ -664,6 +815,7 @@ def ht_vjp_select_and_pack_triton(
     bwd_ht_weights = torch.empty((m_bwd,), dtype=torch.float32, device=device)
     bwd_inv_map = torch.empty((n_tokens, k_bwd), dtype=torch.long, device=device)
     row_prefix = torch.empty((m_fwd,), dtype=torch.int32, device=device)
+    fwd_to_bwd_row = torch.empty((m_fwd,), dtype=torch.int32, device=device) if return_fwd_to_bwd else row_prefix
     _ht_vjp_compact_kernel[(n_blocks,)](
         keep_slot,
         block_offsets,
@@ -674,9 +826,11 @@ def ht_vjp_select_and_pack_triton(
         bwd_ht_weights,
         bwd_inv_map,
         row_prefix,
+        fwd_to_bwd_row,
         m_fwd,
         K_BWD=k_bwd,
         BLOCK_M=_COMPACT_BLOCK_M,
+        WRITE_FWD_TO_BWD=return_fwd_to_bwd,
         num_warps=4,
     )
 
@@ -684,6 +838,8 @@ def ht_vjp_select_and_pack_triton(
     _ht_vjp_gather_offs_kernel[(triton.cdiv(num_experts, _OFFS_BLOCK_E),)](
         offs_c, row_prefix, bwd_offs, num_experts, BLOCK_E=_OFFS_BLOCK_E, num_warps=4
     )
+    if return_fwd_to_bwd:
+        return bwd_sorted_token_idx, bwd_offs, bwd_ht_weights, bwd_inv_map, bwd_fwd_row_idx, fwd_to_bwd_row
     return bwd_sorted_token_idx, bwd_offs, bwd_ht_weights, bwd_inv_map, bwd_fwd_row_idx
 
 
@@ -696,8 +852,10 @@ def ht_vjp_select_and_pack_cpu(
     k_bwd: int,
     k_head: int,
     seed_counter: torch.Tensor | None = None,
+    seed_salt: int = 0,
     sampler: str | None = None,
-) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+    return_fwd_to_bwd: bool = False,
+) -> tuple[torch.Tensor, ...]:
     """Pure-PyTorch CPU reference for WOR/PPS HT-VJP selection & order-preserving compaction."""
     mode = ht_vjp_sampler() if sampler is None else sampler
     n_tokens, top_k = inv_map.shape
@@ -709,18 +867,22 @@ def ht_vjp_select_and_pack_cpu(
     device = inv_map.device
 
     if n_tokens == 0:
-        return (
+        empty_5 = (
             torch.empty((0,), dtype=torch.long, device=device),
             torch.zeros((num_experts,), dtype=torch.int32, device=device),
             torch.empty((0,), dtype=torch.float32, device=device),
             torch.empty((0, k_bwd), dtype=torch.long, device=device),
             torch.empty((0,), dtype=torch.long, device=device),
         )
+        if return_fwd_to_bwd:
+            return (*empty_5, torch.empty((0,), dtype=torch.int32, device=device))
+        return empty_5
 
     if seed_counter is None:
         seed_counter = get_ht_seed_counter(device)
         seed_counter.add_(1)
-    gen = torch.Generator(device="cpu").manual_seed(int(seed_counter.item()) & 0x7FFFFFFF)
+    mixed_seed = _mix_seed_int(int(seed_counter.item()), int(seed_salt))
+    gen = torch.Generator(device="cpu").manual_seed(mixed_seed & 0x7FFFFFFF)
 
     w_tok = sorted_weights[inv_map].float()  # [N, top_k]
     order = torch.argsort(w_tok, dim=1, descending=True, stable=True)  # [N, top_k]
@@ -812,6 +974,9 @@ def ht_vjp_select_and_pack_cpu(
     bwd_inv_map = torch.empty((n_tokens, k_bwd), dtype=torch.long)
     out_positions = torch.arange(bwd_fwd_row_idx.shape[0], dtype=torch.long)
     bwd_inv_map[bwd_sorted_token_idx, slot_code_flat[bwd_fwd_row_idx]] = out_positions
+    if return_fwd_to_bwd:
+        fwd_to_bwd_row = torch.where(keep_flat, row_prefix - 1, torch.full_like(row_prefix, -1))
+        return bwd_sorted_token_idx, bwd_offs, bwd_ht_weights, bwd_inv_map, bwd_fwd_row_idx, fwd_to_bwd_row
     return bwd_sorted_token_idx, bwd_offs, bwd_ht_weights, bwd_inv_map, bwd_fwd_row_idx
 
 
@@ -824,8 +989,10 @@ def ht_vjp_select_and_pack(
     k_bwd: int,
     k_head: int,
     seed_counter: torch.Tensor | None = None,
+    seed_salt: int = 0,
     sampler: str | None = None,
-) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+    return_fwd_to_bwd: bool = False,
+) -> tuple[torch.Tensor, ...]:
     """Build compacted ``K_bwd * N`` WOR/PPS HT-VJP backward routing (Triton on CUDA, PyTorch on CPU)."""
     if inv_map.is_cuda:
         return ht_vjp_select_and_pack_triton(
@@ -836,7 +1003,9 @@ def ht_vjp_select_and_pack(
             k_bwd=k_bwd,
             k_head=k_head,
             seed_counter=seed_counter,
+            seed_salt=seed_salt,
             sampler=sampler,
+            return_fwd_to_bwd=return_fwd_to_bwd,
         )
     return ht_vjp_select_and_pack_cpu(
         inv_map,
@@ -846,7 +1015,9 @@ def ht_vjp_select_and_pack(
         k_bwd=k_bwd,
         k_head=k_head,
         seed_counter=seed_counter,
+        seed_salt=seed_salt,
         sampler=sampler,
+        return_fwd_to_bwd=return_fwd_to_bwd,
     )
 
 

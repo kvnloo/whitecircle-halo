@@ -1257,6 +1257,7 @@ def _fused_softcapped_glu_varlen_nvfp4_kernel(
     gu_f8_ptr,
     gu_sc_ptr,
     offs_ptr,
+    fwd_to_bwd_row_ptr,
     gate_cap,
     up_cap,
     K: tl.constexpr,
@@ -1267,6 +1268,7 @@ def _fused_softcapped_glu_varlen_nvfp4_kernel(
     USE_RHT: tl.constexpr,
     SCALE_MODE: tl.constexpr,
     SAVE_FP8_GU: tl.constexpr,
+    PREPACK_BWD_MAP: tl.constexpr = False,
     USE_PTX: tl.constexpr = True,
 ):
     """SonicMoE fused SoftcappedSwiGLU -> Quartet II 4/6 NVFP4 + sm_120 blocked-SF (+ optional FP8 ``gate_up`` save)."""
@@ -1314,6 +1316,15 @@ def _fused_softcapped_glu_varlen_nvfp4_kernel(
                     cols = (rk_idx * 64 + offs_k64).to(tl.int64)
                     row_base = out_row[:, None] * TWO_K
 
+                    if SAVE_FP8_GU:
+                        if PREPACK_BWD_MAP:
+                            dst_row_i32 = tl.load(fwd_to_bwd_row_ptr + out_row, mask=m_mask, other=-1)
+                            pack_mask = m_mask & (dst_row_i32 >= 0)
+                            dst_row_safe = tl.where(pack_mask, dst_row_i32, 0).to(tl.int64)
+                        else:
+                            pack_mask = m_mask
+                            dst_row_safe = out_row
+
                     gate = tl.load(gu_ptr + row_base + cols[None, :], mask=m_mask[:, None], other=0.0).to(tl.float32)
                     if SAVE_FP8_GU:
                         # Clamp >= 2^-14 (exact FP16 min normal) so FP16 scales never underflow and match bwd bit-for-bit.
@@ -1321,9 +1332,12 @@ def _fused_softcapped_glu_varlen_nvfp4_kernel(
                         g_f8 = tl.minimum(tl.maximum(gate * (1.0 / g_sc.to(tl.float32)[:, None]), -448.0), 448.0).to(
                             tl.float8e4nv
                         )
-                        tl.store(gu_f8_ptr + row_base + cols[None, :], g_f8, mask=m_mask[:, None])
-                        tl.store(gu_sc_ptr + out_row * TWO_RK + rk_idx, g_sc, mask=m_mask)
-                    act = (gate_cap * tanh(gate * inv_gate_cap)) * tl.sigmoid(gate)
+                        tl.store(
+                            gu_f8_ptr + dst_row_safe[:, None] * TWO_K + cols[None, :], g_f8, mask=pack_mask[:, None]
+                        )
+                        tl.store(gu_sc_ptr + dst_row_safe * TWO_RK + rk_idx, g_sc, mask=pack_mask)
+                    tg_fwd = tanh(gate * inv_gate_cap) if USE_PTX else _fast_tanh_f32(gate * inv_gate_cap)
+                    act = (gate_cap * tg_fwd) * tl.sigmoid(gate)
 
                     up = tl.load(gu_ptr + row_base + K + cols[None, :], mask=m_mask[:, None], other=0.0).to(tl.float32)
                     if SAVE_FP8_GU:
@@ -1331,9 +1345,12 @@ def _fused_softcapped_glu_varlen_nvfp4_kernel(
                         u_f8 = tl.minimum(tl.maximum(up * (1.0 / u_sc.to(tl.float32)[:, None]), -448.0), 448.0).to(
                             tl.float8e4nv
                         )
-                        tl.store(gu_f8_ptr + row_base + K + cols[None, :], u_f8, mask=m_mask[:, None])
-                        tl.store(gu_sc_ptr + out_row * TWO_RK + RK + rk_idx, u_sc, mask=m_mask)
-                    x = act * (up_cap * tanh(up * inv_up_cap))
+                        tl.store(
+                            gu_f8_ptr + dst_row_safe[:, None] * TWO_K + K + cols[None, :], u_f8, mask=pack_mask[:, None]
+                        )
+                        tl.store(gu_sc_ptr + dst_row_safe * TWO_RK + RK + rk_idx, u_sc, mask=pack_mask)
+                    tu_fwd = tanh(up * inv_up_cap) if USE_PTX else _fast_tanh_f32(up * inv_up_cap)
+                    x = act * (up_cap * tu_fwd)
                     if USE_G_RATIO:
                         x = x * g_ratio
 
@@ -2470,6 +2487,9 @@ def _run_sonicmoe_glu_down_fwd(
     up_cap: float,
     use_rht: bool,
     save_fp8_gu: bool,
+    *,
+    fwd_to_bwd_row: torch.Tensor | None = None,
+    m_bwd: int | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor | None, torch.Tensor | None]:
     assert _quack_gemm is not None and _QUACK_NVFP4 is not None
     NVFP4 = _QUACK_NVFP4
@@ -2477,12 +2497,14 @@ def _run_sonicmoe_glu_down_fwd(
     num_experts, out_features, half_k = w_data.shape
     in_features = half_k * 2
     total_m = gate_up.shape[0]
+    prepack_bwd = save_fp8_gu and fwd_to_bwd_row is not None and m_bwd is not None
     if total_m == 0:
         out = torch.empty((0, out_features), dtype=gate_up.dtype, device=gate_up.device)
         if not save_fp8_gu:
             return out, None, None
-        gu_f8 = torch.empty((0, 2 * in_features), dtype=torch.float8_e4m3fn, device=gate_up.device)
-        gu_sc = torch.empty((0, 2 * (in_features // 64)), dtype=torch.float16, device=gate_up.device)
+        gu_rows = int(m_bwd) if prepack_bwd else 0
+        gu_f8 = torch.empty((gu_rows, 2 * in_features), dtype=torch.float8_e4m3fn, device=gate_up.device)
+        gu_sc = torch.empty((gu_rows, 2 * (in_features // 64)), dtype=torch.float16, device=gate_up.device)
         return out, gu_f8, gu_sc
 
     gu_c = gate_up.contiguous()
@@ -2505,15 +2527,18 @@ def _run_sonicmoe_glu_down_fwd(
         device=gate_up.device,
     )
     if save_fp8_gu:
-        gu_f8 = torch.empty((total_m, 2 * in_features), dtype=torch.float8_e4m3fn, device=gate_up.device)
-        gu_sc = torch.empty((total_m, 2 * (in_features // 64)), dtype=torch.float16, device=gate_up.device)
+        gu_rows = int(m_bwd) if prepack_bwd else total_m
+        gu_f8 = torch.empty((gu_rows, 2 * in_features), dtype=torch.float8_e4m3fn, device=gate_up.device)
+        gu_sc = torch.empty((gu_rows, 2 * (in_features // 64)), dtype=torch.float16, device=gate_up.device)
         gu_f8_arg = gu_f8
         gu_sc_arg = gu_sc
+        fwd_to_bwd_arg = fwd_to_bwd_row.to(torch.int32).contiguous() if prepack_bwd else offs_c
     else:
         gu_f8 = None
         gu_sc = None
         gu_f8_arg = sfa_blocked
         gu_sc_arg = pts_a
+        fwd_to_bwd_arg = offs_c
 
     _fused_softcapped_glu_varlen_nvfp4_kernel[(num_progs,)](
         gu_c,
@@ -2524,6 +2549,7 @@ def _run_sonicmoe_glu_down_fwd(
         gu_f8_arg,
         gu_sc_arg,
         offs_c,
+        fwd_to_bwd_arg,
         float(gate_cap),
         float(up_cap),
         K=in_features,
@@ -2534,6 +2560,7 @@ def _run_sonicmoe_glu_down_fwd(
         USE_RHT=use_rht,
         SCALE_MODE=scale_mode,
         SAVE_FP8_GU=save_fp8_gu,
+        PREPACK_BWD_MAP=prepack_bwd,
         num_warps=8,
         num_stages=2,
     )
@@ -2624,6 +2651,62 @@ def _sm120_w4a4_softcapped_glu_down_fp8_fwd_fake(
     )
 
 
+@torch.library.custom_op("halo::sm120_w4a4_softcapped_glu_down_fp8_prepack_fwd", mutates_args=())
+def _sm120_w4a4_softcapped_glu_down_fp8_prepack_fwd_op(
+    gate_up: torch.Tensor,
+    w_data: torch.Tensor,
+    sfb_blocked: torch.Tensor,
+    g_max: torch.Tensor,
+    g_ratio: torch.Tensor,
+    offs: torch.Tensor,
+    fwd_to_bwd_row: torch.Tensor,
+    m_bwd: int,
+    gate_cap: float,
+    up_cap: float,
+    use_rht: bool = False,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    out, gu_f8, gu_sc = _run_sonicmoe_glu_down_fwd(
+        gate_up,
+        w_data,
+        sfb_blocked,
+        g_max,
+        g_ratio,
+        offs,
+        gate_cap,
+        up_cap,
+        use_rht,
+        True,
+        fwd_to_bwd_row=fwd_to_bwd_row,
+        m_bwd=m_bwd,
+    )
+    assert gu_f8 is not None and gu_sc is not None
+    return out, gu_f8, gu_sc
+
+
+@_sm120_w4a4_softcapped_glu_down_fp8_prepack_fwd_op.register_fake
+def _sm120_w4a4_softcapped_glu_down_fp8_prepack_fwd_fake(
+    gate_up: torch.Tensor,
+    w_data: torch.Tensor,
+    sfb_blocked: torch.Tensor,
+    g_max: torch.Tensor,
+    g_ratio: torch.Tensor,
+    offs: torch.Tensor,
+    fwd_to_bwd_row: torch.Tensor,
+    m_bwd: int,
+    gate_cap: float,
+    up_cap: float,
+    use_rht: bool = False,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    total_m = gate_up.shape[0]
+    in_features = w_data.shape[2] * 2
+    gu_rows = int(m_bwd)
+    return (
+        torch.empty((total_m, w_data.shape[1]), dtype=gate_up.dtype, device=gate_up.device),
+        torch.empty((gu_rows, 2 * in_features), dtype=torch.float8_e4m3fn, device=gate_up.device),
+        torch.empty((gu_rows, 2 * (in_features // 64)), dtype=torch.float16, device=gate_up.device),
+    )
+
+
 def sm120_sonicmoe_glu_down_fwd(
     gate_up: torch.Tensor,
     w_data: torch.Tensor,
@@ -2635,6 +2718,8 @@ def sm120_sonicmoe_glu_down_fwd(
     *,
     bank=None,
     save_fp8_gu: bool = False,
+    fwd_to_bwd_row: torch.Tensor | None = None,
+    m_bwd: int | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor | None, torch.Tensor | None] | None:
     """Fused SonicMoE SoftcappedSwiGLU -> 4/6 NVFP4 ``down_proj`` forward; returns None if cache unavailable."""
     use_rht = bank is not None and _use_rht_for_proj(w_data.shape[1], w_data.shape[2] * 2, False)
@@ -2652,9 +2737,24 @@ def sm120_sonicmoe_glu_down_fwd(
         w_use = w_data
 
     if save_fp8_gu:
-        out, gu_f8, gu_sc = torch.ops.halo.sm120_w4a4_softcapped_glu_down_fp8_fwd(
-            gate_up, w_use, sfb_use, g_max, g_ratio, offs, float(gate_cap), float(up_cap), use_rht
-        )
+        if fwd_to_bwd_row is not None and m_bwd is not None:
+            out, gu_f8, gu_sc = torch.ops.halo.sm120_w4a4_softcapped_glu_down_fp8_prepack_fwd(
+                gate_up,
+                w_use,
+                sfb_use,
+                g_max,
+                g_ratio,
+                offs,
+                fwd_to_bwd_row,
+                int(m_bwd),
+                float(gate_cap),
+                float(up_cap),
+                use_rht,
+            )
+        else:
+            out, gu_f8, gu_sc = torch.ops.halo.sm120_w4a4_softcapped_glu_down_fp8_fwd(
+                gate_up, w_use, sfb_use, g_max, g_ratio, offs, float(gate_cap), float(up_cap), use_rht
+            )
         return out, gu_f8, gu_sc
     out = torch.ops.halo.sm120_w4a4_softcapped_glu_down_fwd(
         gate_up, w_use, sfb_use, g_max, g_ratio, offs, float(gate_cap), float(up_cap), use_rht
