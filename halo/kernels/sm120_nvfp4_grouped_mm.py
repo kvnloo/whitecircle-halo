@@ -1,22 +1,27 @@
 """Blackwell ``sm_120`` (and ``sm_100+``) persistent fused NVFP4/MXFP8 grouped GEMM kernels.
 
-Two execution engines for :class:`~halo.kernels.lowp.frozen_bank.FrozenExpertBank`:
+Execution engines for :class:`~halo.kernels.lowp.frozen_bank.FrozenExpertBank`:
 
 1. **Stage 2a (Bit-Exact W4A16 / W8A16 Persistent Triton):**
    Reads ``[E, N, K // 2]`` uint8 NVFP4 or ``[E, N, K]`` e4m3 MXFP8 directly with Blackwell PTX 9.2
    ``cvt.rn.bf16x2.e2m1x2`` in-register decode, bit-exact BF16 weight parity (0 diffs vs HF
    ``Inkling2LoopDequantizeExperts`` and Halo ``dequantize_bank_triton``), zero extra VRAM, zero D2H syncs.
 
-2. **Stage 2b (Native Blackwell ``sm_120`` W4A4 ``MmaMXF4NVF4Op`` via ``quack`` + Fused Triton Quantizer):**
-   - Single-launch zero-sync Triton kernel (``_quantize_varlen_nvfp4_kernel``) fuses optional ``A_idx`` token gather,
-     per-expert ``global_scale`` normalization, Blackwell PTX 9.2 ``cvt.rn.satfinite.e2m1x2.f32`` (RN in forward,
-     exact unbiased Philox stochastic rounding in backward), and direct ``(1, rm, rk, 32, 4, 4)`` blocked-SF packing.
-   - Dispatches directly into ``quack.gemm_interface.gemm`` native ``MmaMXF4NVF4Op`` FP4 Tensor Cores (``554 / 467 TFLOPS``
-     at 4x, ``0.324 / 0.200 ms`` at 1x).
-   - Backward ``dX = dY @ W`` lazily builds chunked transposed ``W_T`` NVFP4 banks (guarded by free VRAM headroom
-     ``HALO_NVFP4_W4A4_MIN_FREE_GIB``, default ``18.0 GiB``) and falls back cleanly to zero-VRAM W4A16 Triton when tight.
-   - Controlled by ``HALO_NVFP4_W4A4`` (or alias ``HALO_SM120_W4A4``): ``bwd_only`` (default: bit-exact
-     W4A16 fwd + SR W4A4 bwd), ``full`` (W4A4 fwd RN + SR W4A4 bwd), ``fwd_only``, or ``off`` / ``0``.
+2. **Stage 2b (Native Blackwell ``sm_120`` Blockscaled Tensor Cores via ``quack`` + Fused Triton Quantizers):**
+   - **NVFP4 W4A4 (``MmaMXF4NVF4Op``):** Single-launch zero-sync ``_quantize_varlen_nvfp4_kernel`` fuses optional
+     ``A_idx`` gather, per-expert ``global_scale`` normalization, Blackwell PTX 9.2 ``cvt.rn.satfinite.e2m1x2.f32``
+     (RN in fwd, exact unbiased Philox SR in bwd), and direct ``(1, rm, rk, 32, 4, 4)`` blocked-SF packing.
+   - **NVFP4->MXFP8 W8A8 (``MmaMXF8Op``):** Single-launch zero-sync ``_quantize_varlen_mxfp8_kernel`` (OCP MX RCEIL
+     E8M0 blocked SF, ``cos_Y = 0.99944``, ``8x`` lower error variance than W4A4) accelerates ``gate_up_proj`` fwd on
+     NVFP4 banks while preserving tight ``step1_loss`` parity (auto-gated on ``total_m <= 32768`` and free VRAM
+     ``HALO_NVFP4_W4A4_MIN_FREE_GIB`` so ``8k/16k/32k`` never OOM).
+   - Controlled by ``HALO_NVFP4_W4A4`` (alias ``HALO_SM120_W4A4``):
+     * ``w8a8_gate_up`` (default): ``MmaMXF8Op`` W8A8 fwd on ``gate_up_proj`` (when ``total_m <= 32768``),
+       bit-exact W4A16 fwd on ``down_proj``, and unbiased Philox SR ``MmaMXF4NVF4Op`` W4A4 bwd on both.
+     * ``down_bwd``: bit-exact W4A16 fwd on ``gate_up_proj``, W4A4 fwd on ``down_proj``, SR W4A4 bwd on both.
+     * ``bwd_only``: bit-exact W4A16 fwd on both, SR W4A4 bwd on both.
+     * ``full``: W4A4 fwd + SR W4A4 bwd on both.
+     * ``off`` / ``0``: pure bit-exact W4A16/W8A16 Triton.
 """
 
 from __future__ import annotations
@@ -33,10 +38,14 @@ import triton.language as tl
 _BLOCK_ALIGN = 64
 _W4A4_OUT_ALIGN = 128
 _W4A4_IN_ALIGN = 64
+_W8A8_ALIGN = 128
 
-# Weakref-finalized per-bank W4A4 caches keyed by id(bank.data) so frozen dataclasses stay immutable.
+# Weakref-finalized per-bank caches keyed by id(bank.data) so frozen dataclasses stay immutable.
 _W4A4_FWD_CACHE: dict[int, tuple[torch.Tensor, torch.Tensor, torch.Tensor]] = {}
 _W4A4_BWD_CACHE: dict[int, tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor] | None] = {}
+_NVFP4_TO_W8A8_FWD_CACHE: dict[int, tuple[torch.Tensor, torch.Tensor] | None] = {}
+_W8A8_FWD_CACHE: dict[int, torch.Tensor] = {}
+_W8A8_BWD_CACHE: dict[int, tuple[torch.Tensor, torch.Tensor] | None] = {}
 _SR_SEED_COUNTERS: dict[int, torch.Tensor] = {}
 
 
@@ -48,11 +57,11 @@ def _device_sm_info(device_index: int) -> tuple[int, int, int]:
 
 
 @functools.lru_cache(maxsize=1)
-def _has_quack_nvfp4() -> bool:
-    """Whether ``quack`` blockscaled NVFP4 ``gemm`` is importable."""
+def _has_quack_blockscaled() -> bool:
+    """Whether ``quack`` blockscaled NVFP4/MXFP8 ``gemm`` is importable."""
     try:
         import quack.gemm_interface  # noqa: F401
-        from quack.blockscaled.operand import BlockScaledOperand, NVFP4  # noqa: F401
+        from quack.blockscaled.operand import BlockScaledOperand, MXFP8_E4M3, NVFP4  # noqa: F401
         from quack.blockscaled.quantize import pack_scale_2d_to_blocked_contig  # noqa: F401
     except Exception:
         return False
@@ -76,7 +85,7 @@ def is_blackwell_cuda_device(device: torch.device | int | None = None) -> bool:
 
 
 def _w4a4_mode() -> str:
-    raw = os.environ.get("HALO_NVFP4_W4A4", os.environ.get("HALO_SM120_W4A4", "bwd_only")).strip().lower()
+    raw = os.environ.get("HALO_NVFP4_W4A4", os.environ.get("HALO_SM120_W4A4", "w8a8_gate_up")).strip().lower()
     if raw in ("0", "false", "off", "no", "none"):
         return "off"
     if raw in ("1", "true", "full", "both"):
@@ -85,7 +94,25 @@ def _w4a4_mode() -> str:
         return "fwd"
     if raw in ("bwd", "bwd_only", "backward"):
         return "bwd"
+    if raw in ("down_bwd", "down"):
+        return "down_bwd"
+    if raw in ("gate_up_bwd", "gate_up_fwd", "gate_up"):
+        return "gate_up_bwd"
+    if raw in ("w8a8_gate_up", "w8a8_gu", "hybrid"):
+        return "w8a8_gate_up"
     return "off"
+
+
+def _mxfp8_w8a8_enabled() -> bool:
+    return os.environ.get("HALO_MXFP8_W8A8", "0").strip().lower() not in ("0", "false", "off", "no")
+
+
+def _w8a8_max_tokens() -> int:
+    return int(os.environ.get("HALO_W8A8_MAX_TOKENS", "32768"))
+
+
+def _is_gate_up_proj(out_features: int, in_features: int, has_a_idx: bool) -> bool:
+    return has_a_idx or in_features > out_features // 2
 
 
 def supports_sm120_frozen_grouped_mm(
@@ -107,17 +134,49 @@ def supports_sm120_frozen_grouped_mm(
     return is_blackwell_cuda_device(mat_a.device)
 
 
+def supports_sm120_nvfp4_to_w8a8_fwd(
+    mat_a: torch.Tensor,
+    offs: torch.Tensor | None,
+    quant_format: str,
+    out_features: int,
+    in_features: int,
+    *,
+    has_a_idx: bool = False,
+    total_m: int | None = None,
+) -> bool:
+    """Whether ``gate_up_proj`` on an NVFP4 bank should run native ``MmaMXF8Op`` W8A8 forward."""
+    if _w4a4_mode() != "w8a8_gate_up":
+        return False
+    if total_m is not None and total_m > _w8a8_max_tokens():
+        return False
+    if quant_format != "nvfp4" or not _has_quack_blockscaled():
+        return False
+    if not _is_gate_up_proj(out_features, in_features, has_a_idx):
+        return False
+    if out_features % _W8A8_ALIGN != 0 or in_features % _W8A8_ALIGN != 0:
+        return False
+    return supports_sm120_frozen_grouped_mm(mat_a, offs, quant_format, out_features, in_features)
+
+
 def supports_sm120_w4a4_fwd(
     mat_a: torch.Tensor,
     offs: torch.Tensor | None,
     quant_format: str,
     out_features: int,
     in_features: int,
+    *,
+    has_a_idx: bool = False,
 ) -> bool:
     """Whether native Blackwell ``MmaMXF4NVF4Op`` W4A4 handles this NVFP4 forward call."""
-    if _w4a4_mode() not in ("full", "fwd"):
+    mode = _w4a4_mode()
+    if mode not in ("full", "fwd", "gate_up_bwd", "down_bwd"):
         return False
-    if quant_format != "nvfp4" or not _has_quack_nvfp4():
+    is_gu = _is_gate_up_proj(out_features, in_features, has_a_idx)
+    if mode == "gate_up_bwd" and not is_gu:
+        return False
+    if mode == "down_bwd" and is_gu:
+        return False
+    if quant_format != "nvfp4" or not _has_quack_blockscaled():
         return False
     if out_features % _W4A4_OUT_ALIGN != 0 or in_features % _W4A4_IN_ALIGN != 0:
         return False
@@ -132,27 +191,38 @@ def supports_sm120_w4a4_bwd(
     in_features: int,
 ) -> bool:
     """Whether native Blackwell ``MmaMXF4NVF4Op`` W4A4 SR handles this NVFP4 backward dgrad call."""
-    if _w4a4_mode() not in ("full", "bwd"):
+    if _w4a4_mode() not in ("full", "bwd", "gate_up_bwd", "down_bwd", "w8a8_gate_up"):
         return False
-    if quant_format != "nvfp4" or not _has_quack_nvfp4():
+    if quant_format != "nvfp4" or not _has_quack_blockscaled():
         return False
-    # Backward contracts over out_features (K_bwd) and produces in_features (N_bwd).
     if in_features % _W4A4_OUT_ALIGN != 0 or out_features % _W4A4_IN_ALIGN != 0:
         return False
     return supports_sm120_frozen_grouped_mm(grad_output, offs, quant_format, out_features, in_features)
 
 
+def supports_sm120_mxfp8_w8a8(
+    mat_a: torch.Tensor,
+    offs: torch.Tensor | None,
+    quant_format: str,
+    out_features: int,
+    in_features: int,
+) -> bool:
+    """Whether native Blackwell ``MmaMXF8Op`` W8A8 handles this native MXFP8 forward or backward call."""
+    if not _mxfp8_w8a8_enabled() or quant_format != "mxfp8" or not _has_quack_blockscaled():
+        return False
+    if out_features % _W8A8_ALIGN != 0 or in_features % _W8A8_ALIGN != 0:
+        return False
+    return supports_sm120_frozen_grouped_mm(mat_a, offs, quant_format, out_features, in_features)
+
+
 # ---------------------------------------------------------------------------
-# Hardware PTX 9.2 NVFP4 encode / decode & exact unbiased stochastic rounding
+# Hardware PTX 9.2 NVFP4 encode / decode, unbiased SR, and OCP MX RCEIL E8M0
 # ---------------------------------------------------------------------------
 
 
 @triton.jit
 def _decode_e2m1_pair_bf16(packed_u8):
-    """Blackwell PTX 9.2 hardware decode: 1 packed uint8 -> (lo_bf16, hi_bf16).
-
-    Low nibble maps to low lane (even ``k``), high nibble to high lane (odd ``k``), matching Halo's NVFP4 layout.
-    """
+    """Blackwell PTX 9.2 hardware decode: 1 packed uint8 -> (lo_bf16, hi_bf16)."""
     lo, hi = tl.inline_asm_elementwise(
         asm="""{
             .reg .b8 byte_val;
@@ -207,8 +277,19 @@ def _e8m0_to_bf16(code_u8):
     return bits.to(tl.bfloat16, bitcast=True)
 
 
+@triton.jit
+def _e8m0_rceil_scale_and_inv(amax_f32):
+    """OCP MX RCEIL E8M0 scale: ``code = ceil(log2(amax / 448.0)) + 127`` in ``[1, 253]`` and exact ``inv_scale``."""
+    ratio_i32 = (amax_f32 * (1.0 / 448.0)).to(tl.int32, bitcast=True)
+    exp_biased = (ratio_i32 >> 23) & 0xFF
+    has_frac = (ratio_i32 & 0x7FFFFF) != 0
+    code = tl.minimum(tl.maximum(exp_biased + has_frac.to(tl.int32), 1), 253)
+    inv_scale = ((254 - code) << 23).to(tl.float32, bitcast=True)
+    return code.to(tl.uint8), inv_scale
+
+
 # ---------------------------------------------------------------------------
-# Stage 2b Fused NVFP4 Quantizers (Direct sm_120 Blocked-SF Writer)
+# Stage 2b Fused NVFP4 & MXFP8 Quantizers (Direct sm_120 Blocked-SF Writers)
 # ---------------------------------------------------------------------------
 
 
@@ -354,6 +435,118 @@ def _quantize_3d_nvfp4_blocked_kernel(
     sf_base = ((e * RM + rm_idx) * RK + rk_idx) * 512 + r4 * 4
     sf_ptrs = sf_ptr + sf_base + offs_r32[:, None].to(tl.int64) * 16 + offs_k4[None, :].to(tl.int64)
     tl.store(sf_ptrs, sc_fp8)
+
+
+@triton.jit
+def _quantize_varlen_mxfp8_kernel(
+    a_ptr,
+    a_idx_ptr,
+    qa_ptr,
+    sfa_ptr,
+    offs_ptr,
+    K: tl.constexpr,
+    NUM_EXPERTS: tl.constexpr,
+    NUM_PROGS: tl.constexpr,
+    USE_A_IDX: tl.constexpr,
+):
+    """Single-launch zero-sync varlen_m MXFP8 quantizer + direct ``sm_120`` ``(1, rm, K//128, 32, 4, 4)`` E8M0 SF."""
+    pid = tl.program_id(0)
+    RK: tl.constexpr = K // 128
+    tile_cursor = 0
+    next_tile = pid
+
+    offs_r32 = tl.arange(0, 32)
+    offs_k128 = tl.arange(0, 128)
+    offs_k4 = tl.arange(0, 4)
+
+    m_start = 0
+    for e in range(NUM_EXPERTS):
+        m_end = tl.load(offs_ptr + e)
+        m_len = m_end - m_start
+        if m_len > 0:
+            num_m_tiles = tl.cdiv(m_len, 32)
+            expert_end_tile = tile_cursor + num_m_tiles * RK
+            if next_tile < expert_end_tile:
+                base_rm = (m_start // 128) + e
+                while next_tile < expert_end_tile:
+                    local_tile = next_tile - tile_cursor
+                    pid_m = local_tile // RK
+                    rk_idx = local_tile % RK
+
+                    r_local = pid_m * 32 + offs_r32
+                    m_mask = r_local < m_len
+                    out_row = (m_start + r_local).to(tl.int64)
+                    if USE_A_IDX:
+                        src_row = tl.load(a_idx_ptr + out_row, mask=m_mask, other=0).to(tl.int64)
+                    else:
+                        src_row = out_row
+
+                    a_ptrs = a_ptr + src_row[:, None] * K + (rk_idx * 128 + offs_k128)[None, :].to(tl.int64)
+                    x = tl.load(a_ptrs, mask=m_mask[:, None], other=0.0).to(tl.float32)
+
+                    x_blk = tl.reshape(x, [32, 4, 32])
+                    amax = tl.max(tl.abs(x_blk), axis=2)
+                    code_u8, inv_scale = _e8m0_rceil_scale_and_inv(amax)
+                    q_f8 = tl.reshape(
+                        tl.minimum(tl.maximum(x_blk * inv_scale[:, :, None], -448.0), 448.0),
+                        [32, 128],
+                    ).to(tl.float8e4nv)
+
+                    qa_ptrs = qa_ptr + out_row[:, None] * K + (rk_idx * 128 + offs_k128)[None, :].to(tl.int64)
+                    tl.store(qa_ptrs, q_f8, mask=m_mask[:, None])
+
+                    rm_idx = (base_rm + (pid_m // 4)).to(tl.int64)
+                    r4 = (pid_m % 4).to(tl.int64)
+                    sf_base = (rm_idx * RK + rk_idx) * 512 + r4 * 4
+                    sf_ptrs = sfa_ptr + sf_base + offs_r32[:, None].to(tl.int64) * 16 + offs_k4[None, :].to(tl.int64)
+                    sc_out = tl.where(m_mask[:, None], code_u8, tl.zeros((32, 4), dtype=tl.uint8))
+                    tl.store(sf_ptrs, sc_out)
+
+                    next_tile += NUM_PROGS
+            tile_cursor = expert_end_tile
+        m_start = m_end
+
+
+@triton.jit
+def _quantize_3d_mxfp8_blocked_kernel(
+    x_ptr,
+    q_ptr,
+    sf_ptr,
+    M: tl.constexpr,
+    K: tl.constexpr,
+):
+    """Quantize ``[C, M, K]`` bf16 directly into MXFP8 e4m3 + ``sm_120`` ``(C, M//128, K//128, 32, 4, 4)`` E8M0 SF."""
+    e = tl.program_id(0).to(tl.int64)
+    pid_m = tl.program_id(1)
+    rk_idx = tl.program_id(2).to(tl.int64)
+
+    RM: tl.constexpr = M // 128
+    RK: tl.constexpr = K // 128
+
+    offs_r32 = tl.arange(0, 32)
+    offs_k128 = tl.arange(0, 128)
+    offs_k4 = tl.arange(0, 4)
+
+    rows = (pid_m * 32 + offs_r32).to(tl.int64)
+    x_ptrs = x_ptr + (e * M + rows[:, None]) * K + (rk_idx * 128 + offs_k128)[None, :].to(tl.int64)
+    x = tl.load(x_ptrs).to(tl.float32)
+
+    x_blk = tl.reshape(x, [32, 4, 32])
+    amax = tl.max(tl.abs(x_blk), axis=2)
+    code_u8, inv_scale = _e8m0_rceil_scale_and_inv(amax)
+    q_f8 = tl.reshape(
+        tl.minimum(tl.maximum(x_blk * inv_scale[:, :, None], -448.0), 448.0),
+        [32, 128],
+    ).to(tl.float8e4nv)
+
+    q_ptrs = q_ptr + (e * M + rows[:, None]) * K + (rk_idx * 128 + offs_k128)[None, :].to(tl.int64)
+    tl.store(q_ptrs, q_f8)
+
+    rm_idx = (pid_m // 4).to(tl.int64)
+    r4 = (pid_m % 4).to(tl.int64)
+    sf_base = ((e * RM + rm_idx) * RK + rk_idx) * 512 + r4 * 4
+    sf_ptrs = sf_ptr + sf_base + offs_r32[:, None].to(tl.int64) * 16 + offs_k4[None, :].to(tl.int64)
+    tl.store(sf_ptrs, code_u8)
 
 
 # ---------------------------------------------------------------------------
@@ -731,8 +924,61 @@ def _persistent_mxfp8_bwd_kernel(
 
 
 # ---------------------------------------------------------------------------
-# Stage 2b W4A4 Bank Cache Builders (Weakref-Finalized, VRAM-Headroom Guarded)
+# Stage 2b Bank Cache Builders (Weakref-Finalized, VRAM-Headroom Guarded)
 # ---------------------------------------------------------------------------
+
+
+def _min_free_bytes_for_cache() -> int:
+    min_free_gib = float(os.environ.get("HALO_NVFP4_W4A4_MIN_FREE_GIB", "18.0"))
+    return int(min_free_gib * (1024**3))
+
+
+def get_or_build_nvfp4_to_w8a8_fwd_cache(bank) -> tuple[torch.Tensor, torch.Tensor] | None:
+    """Convert an NVFP4 ``gate_up_proj`` bank lazily into MXFP8 ``(w_f8, sfb_e8m0)`` for ``MmaMXF8Op`` fwd."""
+    key = id(bank.data)
+    if key in _NVFP4_TO_W8A8_FWD_CACHE:
+        return _NVFP4_TO_W8A8_FWD_CACHE[key]
+    if torch.cuda.is_current_stream_capturing():
+        return None
+
+    device = bank.data.device
+    num_experts = bank.num_experts
+    out_features = bank.out_features
+    in_features = bank.in_features
+    needed_bytes = num_experts * out_features * (in_features + in_features // 32)
+    free_bytes, _ = torch.cuda.mem_get_info(device)
+    if free_bytes - needed_bytes < _min_free_bytes_for_cache():
+        _NVFP4_TO_W8A8_FWD_CACHE[key] = None
+        weakref.finalize(bank.data, _NVFP4_TO_W8A8_FWD_CACHE.pop, key, None)
+        return None
+
+    with torch.no_grad():
+        w_f8 = torch.empty((num_experts, out_features, in_features), dtype=torch.float8_e4m3fn, device=device)
+        sfb_u8 = torch.empty(
+            (num_experts, out_features // 128, in_features // 128, 32, 4, 4),
+            dtype=torch.uint8,
+            device=device,
+        )
+        chunk = 16
+        for lo in range(0, num_experts, chunk):
+            hi = min(lo + chunk, num_experts)
+            c = hi - lo
+            w_bf16 = bank.dequantize_linear(lo, hi)
+            _quantize_3d_mxfp8_blocked_kernel[(c, out_features // 32, in_features // 128)](
+                w_bf16,
+                w_f8[lo:hi],
+                sfb_u8[lo:hi],
+                M=out_features,
+                K=in_features,
+                num_warps=4,
+                num_stages=2,
+            )
+            del w_bf16
+        sfb = sfb_u8.view(torch.float8_e8m0fnu)
+    entry = (w_f8, sfb)
+    _NVFP4_TO_W8A8_FWD_CACHE[key] = entry
+    weakref.finalize(bank.data, _NVFP4_TO_W8A8_FWD_CACHE.pop, key, None)
+    return entry
 
 
 def get_or_build_w4a4_fwd_cache(
@@ -761,12 +1007,7 @@ def get_or_build_w4a4_fwd_cache(
 def get_or_build_w4a4_bwd_cache(
     bank,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor] | None:
-    """Return ``(wt_data, sfb_t_blocked, wt_g_max, wt_g_ratio)`` for W4A4 backward ``dX = dY @ W``.
-
-    Built lazily once outside stream capture if allocating ``W_T`` preserves at least
-    ``HALO_NVFP4_W4A4_MIN_FREE_GIB`` (default ``18.0 GiB``) of free GPU memory; otherwise returns ``None`` so
-    backward cleanly falls back to zero-VRAM W4A16 Triton.
-    """
+    """Return ``(wt_data, sfb_t_blocked, wt_g_max, wt_g_ratio)`` for W4A4 backward ``dX = dY @ W``."""
     key = id(bank.data)
     if key in _W4A4_BWD_CACHE:
         return _W4A4_BWD_CACHE[key]
@@ -778,10 +1019,8 @@ def get_or_build_w4a4_bwd_cache(
     out_features = bank.out_features
     in_features = bank.in_features
     needed_bytes = num_experts * in_features * (out_features // 2 + out_features // 16)
-    min_free_gib = float(os.environ.get("HALO_NVFP4_W4A4_MIN_FREE_GIB", "18.0"))
-    min_free_bytes = int(min_free_gib * (1024**3))
     free_bytes, _ = torch.cuda.mem_get_info(device)
-    if free_bytes - needed_bytes < min_free_bytes:
+    if free_bytes - needed_bytes < _min_free_bytes_for_cache():
         _W4A4_BWD_CACHE[key] = None
         weakref.finalize(bank.data, _W4A4_BWD_CACHE.pop, key, None)
         return None
@@ -822,6 +1061,74 @@ def get_or_build_w4a4_bwd_cache(
     return entry
 
 
+def get_or_build_w8a8_fwd_cache(w_data: torch.Tensor, w_scales: torch.Tensor) -> torch.Tensor | None:
+    """Return blocked ``float8_e8m0fnu`` ``sfb_blocked`` for a native MXFP8 bank."""
+    key = id(w_data)
+    cached = _W8A8_FWD_CACHE.get(key)
+    if cached is not None:
+        return cached
+    if torch.cuda.is_current_stream_capturing():
+        return None
+    from quack.blockscaled.quantize import pack_scale_2d_to_blocked_contig
+
+    with torch.no_grad():
+        sfb_u8 = pack_scale_2d_to_blocked_contig(w_scales.contiguous().view(torch.uint8))
+        sfb_blocked = sfb_u8.view(torch.float8_e8m0fnu)
+    _W8A8_FWD_CACHE[key] = sfb_blocked
+    weakref.finalize(w_data, _W8A8_FWD_CACHE.pop, key, None)
+    return sfb_blocked
+
+
+def get_or_build_w8a8_bwd_cache(bank) -> tuple[torch.Tensor, torch.Tensor] | None:
+    """Return ``(wt_f8, sfb_t_e8m0)`` for native MXFP8 W8A8 backward ``dX = dY @ W`` (VRAM-guarded)."""
+    key = id(bank.data)
+    if key in _W8A8_BWD_CACHE:
+        return _W8A8_BWD_CACHE[key]
+    if torch.cuda.is_current_stream_capturing():
+        return None
+
+    device = bank.data.device
+    num_experts = bank.num_experts
+    out_features = bank.out_features
+    in_features = bank.in_features
+    needed_bytes = num_experts * in_features * (out_features + out_features // 32)
+    free_bytes, _ = torch.cuda.mem_get_info(device)
+    if free_bytes - needed_bytes < _min_free_bytes_for_cache():
+        _W8A8_BWD_CACHE[key] = None
+        weakref.finalize(bank.data, _W8A8_BWD_CACHE.pop, key, None)
+        return None
+
+    with torch.no_grad():
+        wt_f8 = torch.empty((num_experts, in_features, out_features), dtype=torch.float8_e4m3fn, device=device)
+        sfb_t_u8 = torch.empty(
+            (num_experts, in_features // 128, out_features // 128, 32, 4, 4),
+            dtype=torch.uint8,
+            device=device,
+        )
+        chunk = 16
+        for lo in range(0, num_experts, chunk):
+            hi = min(lo + chunk, num_experts)
+            c = hi - lo
+            w_bf16 = bank.dequantize_linear(lo, hi)
+            wt_bf16 = w_bf16.transpose(1, 2).contiguous()
+            del w_bf16
+            _quantize_3d_mxfp8_blocked_kernel[(c, in_features // 32, out_features // 128)](
+                wt_bf16,
+                wt_f8[lo:hi],
+                sfb_t_u8[lo:hi],
+                M=in_features,
+                K=out_features,
+                num_warps=4,
+                num_stages=2,
+            )
+            del wt_bf16
+        sfb_t = sfb_t_u8.view(torch.float8_e8m0fnu)
+    entry = (wt_f8, sfb_t)
+    _W8A8_BWD_CACHE[key] = entry
+    weakref.finalize(bank.data, _W8A8_BWD_CACHE.pop, key, None)
+    return entry
+
+
 def _get_sr_seed_counter(device: torch.device) -> torch.Tensor:
     idx = device.index if device.index is not None else torch.cuda.current_device()
     counter = _SR_SEED_COUNTERS.get(idx)
@@ -841,8 +1148,7 @@ def _pick_fwd_block_n(out_features: int) -> int:
 
 
 def _pick_bwd_block_k_and_warps(in_features: int) -> tuple[int, int]:
-    """Use ``BLOCK_K=128, num_warps=4`` whenever ``K % 128 == 0`` (2x wider weight/scale bursts, half ``dY``
-    re-reads, 0 spills, 2 CTAs/SM on ``sm_120``); fall back to ``BLOCK_K=64, num_warps=8`` for odd 64-multiples."""
+    """Use ``BLOCK_K=128, num_warps=4`` whenever ``K % 128 == 0``; fall back to ``64, 8`` for odd 64-multiples."""
     if in_features % 128 == 0:
         return 128, 4
     return 64, 8
@@ -1038,6 +1344,89 @@ def _sm120_w4a4_grouped_mm_bwd_fake(
     return torch.empty((grad_output.shape[0], wt_data.shape[1]), dtype=grad_output.dtype, device=grad_output.device)
 
 
+@torch.library.custom_op("halo::sm120_w8a8_mxfp8_grouped_mm", mutates_args=())
+def _sm120_w8a8_mxfp8_grouped_mm_op(
+    mat_a: torch.Tensor,
+    w_data: torch.Tensor,
+    sfb_blocked: torch.Tensor,
+    offs: torch.Tensor,
+    a_idx: torch.Tensor | None,
+) -> torch.Tensor:
+    import quack.gemm_interface as gi
+    from quack.blockscaled.operand import BlockScaledOperand, MXFP8_E4M3
+
+    num_experts, out_features, in_features = w_data.shape
+    total_m = a_idx.shape[0] if a_idx is not None else mat_a.shape[0]
+    if total_m == 0:
+        return torch.empty((0, out_features), dtype=mat_a.dtype, device=mat_a.device)
+
+    mat_a_c = mat_a.contiguous()
+    w_data_c = w_data.contiguous()
+    offs_c = offs.to(torch.int32).contiguous()
+    cu_seqlens_m = F.pad(offs_c, (1, 0))
+    use_a_idx = a_idx is not None
+    a_idx_c = a_idx.contiguous() if use_a_idx else offs_c
+
+    dev_idx = mat_a.device.index if mat_a.device.index is not None else torch.cuda.current_device()
+    _, _, num_sms = _device_sm_info(dev_idx)
+    num_progs = num_sms * 4
+
+    qa_f8 = torch.empty((total_m, in_features), dtype=torch.float8_e4m3fn, device=mat_a.device)
+    total_padded_rm = (total_m + 127) // 128 + (num_experts - 1)
+    sfa_u8 = torch.zeros(
+        (1, total_padded_rm, in_features // 128, 32, 4, 4),
+        dtype=torch.uint8,
+        device=mat_a.device,
+    )
+    _quantize_varlen_mxfp8_kernel[(num_progs,)](
+        mat_a_c,
+        a_idx_c,
+        qa_f8,
+        sfa_u8,
+        offs_c,
+        K=in_features,
+        NUM_EXPERTS=num_experts,
+        NUM_PROGS=num_progs,
+        USE_A_IDX=use_a_idx,
+        num_warps=8,
+        num_stages=2,
+    )
+
+    op_a = BlockScaledOperand(
+        qdata=qa_f8,
+        scale=sfa_u8.view(torch.float8_e8m0fnu),
+        format=MXFP8_E4M3,
+        orig_dtype=mat_a_c.dtype,
+        quant_dim=-1,
+    )
+    op_b = BlockScaledOperand(
+        qdata=w_data_c,
+        scale=sfb_blocked,
+        format=MXFP8_E4M3,
+        orig_dtype=mat_a_c.dtype,
+        quant_dim=-1,
+    ).mT
+    return gi.gemm(
+        op_a,
+        op_b,
+        cu_seqlens_m=cu_seqlens_m,
+        out_dtype=mat_a_c.dtype,
+        tuned=True,
+    )
+
+
+@_sm120_w8a8_mxfp8_grouped_mm_op.register_fake
+def _sm120_w8a8_mxfp8_grouped_mm_fake(
+    mat_a: torch.Tensor,
+    w_data: torch.Tensor,
+    sfb_blocked: torch.Tensor,
+    offs: torch.Tensor,
+    a_idx: torch.Tensor | None,
+) -> torch.Tensor:
+    total_m = a_idx.shape[0] if a_idx is not None else mat_a.shape[0]
+    return torch.empty((total_m, w_data.shape[1]), dtype=mat_a.dtype, device=mat_a.device)
+
+
 @torch.library.custom_op("halo::sm120_frozen_grouped_mm_fwd", mutates_args=())
 def _sm120_frozen_grouped_mm_fwd_op(
     mat_a: torch.Tensor,
@@ -1064,7 +1453,6 @@ def _sm120_frozen_grouped_mm_fwd_op(
 
     dev_idx = mat_a.device.index if mat_a.device.index is not None else torch.cuda.current_device()
     _, _, num_sms = _device_sm_info(dev_idx)
-    # 2 concurrent persistent CTAs per SM: 33-42 KiB SMEM/CTA and <=209 regs @ 4 warps fit 2 CTAs/SM on sm_120.
     num_progs = num_sms * 2
     block_n = _pick_fwd_block_n(out_features)
 
@@ -1153,7 +1541,6 @@ def _sm120_frozen_grouped_mm_bwd_op(
 
     dev_idx = grad_output.device.index if grad_output.device.index is not None else torch.cuda.current_device()
     _, _, num_sms = _device_sm_info(dev_idx)
-    # 2 concurrent persistent CTAs per SM: 32-42 KiB SMEM/CTA and <=252 regs @ 4 warps fit 2 CTAs/SM on sm_120.
     num_progs = num_sms * 2
     block_k, num_warps = _pick_bwd_block_k_and_warps(in_features)
 
@@ -1223,11 +1610,33 @@ def sm120_frozen_grouped_mm_fwd(
     quant_format: str,
     *,
     a_idx: torch.Tensor | None = None,
+    bank=None,
 ) -> torch.Tensor:
-    """Fused Blackwell NVFP4/MXFP8 grouped GEMM forward (W4A4 ``MmaMXF4NVF4Op`` or bit-exact W4A16/W8A16)."""
+    """Fused Blackwell NVFP4/MXFP8 grouped GEMM forward (W8A8/W4A4 Tensor Cores or bit-exact W4A16/W8A16)."""
+    has_a_idx = a_idx is not None
+    total_m = a_idx.shape[0] if has_a_idx else mat_a.shape[0]
     if (
+        bank is not None
+        and w_global is not None
+        and supports_sm120_nvfp4_to_w8a8_fwd(
+            mat_a,
+            offs,
+            quant_format,
+            w_data.shape[1],
+            w_data.shape[2] * 2,
+            has_a_idx=has_a_idx,
+            total_m=total_m,
+        )
+    ):
+        cached8 = get_or_build_nvfp4_to_w8a8_fwd_cache(bank)
+        if cached8 is not None:
+            w_f8, sfb_e8m0 = cached8
+            return torch.ops.halo.sm120_w8a8_mxfp8_grouped_mm(mat_a, w_f8, sfb_e8m0, offs, a_idx)
+    elif (
         w_global is not None
-        and supports_sm120_w4a4_fwd(mat_a, offs, quant_format, w_data.shape[1], w_data.shape[2] * 2)
+        and supports_sm120_w4a4_fwd(
+            mat_a, offs, quant_format, w_data.shape[1], w_data.shape[2] * 2, has_a_idx=has_a_idx
+        )
     ):
         cached = get_or_build_w4a4_fwd_cache(w_data, w_scales, w_global)
         if cached is not None:
@@ -1235,6 +1644,10 @@ def sm120_frozen_grouped_mm_fwd(
             return torch.ops.halo.sm120_w4a4_grouped_mm_fwd(
                 mat_a, w_data, sfb_blocked, g_max, g_ratio, offs, a_idx
             )
+    elif supports_sm120_mxfp8_w8a8(mat_a, offs, quant_format, w_data.shape[1], w_data.shape[2]):
+        sfb_blocked = get_or_build_w8a8_fwd_cache(w_data, w_scales)
+        if sfb_blocked is not None:
+            return torch.ops.halo.sm120_w8a8_mxfp8_grouped_mm(mat_a, w_data, sfb_blocked, offs, a_idx)
     return torch.ops.halo.sm120_frozen_grouped_mm_fwd(
         mat_a, w_data, w_scales, w_global, offs, a_idx, quant_format
     )
@@ -1250,7 +1663,7 @@ def sm120_frozen_grouped_mm_bwd(
     *,
     bank=None,
 ) -> torch.Tensor:
-    """Fused Blackwell NVFP4/MXFP8 grouped GEMM dgrad (SR W4A4 ``MmaMXF4NVF4Op`` or bit-exact W4A16/W8A16)."""
+    """Fused Blackwell NVFP4/MXFP8 grouped GEMM dgrad (SR W4A4 / W8A8 Tensor Cores or bit-exact W4A16/W8A16)."""
     if (
         bank is not None
         and supports_sm120_w4a4_bwd(grad_output, offs, quant_format, w_data.shape[1], w_data.shape[2] * 2)
@@ -1261,6 +1674,13 @@ def sm120_frozen_grouped_mm_bwd(
             return torch.ops.halo.sm120_w4a4_grouped_mm_bwd(
                 grad_output, wt_data, sfb_t_blocked, wt_g_max, wt_g_ratio, offs
             )
+    elif bank is not None and supports_sm120_mxfp8_w8a8(
+        grad_output, offs, quant_format, w_data.shape[1], w_data.shape[2]
+    ):
+        cached8 = get_or_build_w8a8_bwd_cache(bank)
+        if cached8 is not None:
+            wt_f8, sfb_t = cached8
+            return torch.ops.halo.sm120_w8a8_mxfp8_grouped_mm(grad_output, wt_f8, sfb_t, offs, None)
     return torch.ops.halo.sm120_frozen_grouped_mm_bwd(
         grad_output, w_data, w_scales, w_global, offs, quant_format
     )

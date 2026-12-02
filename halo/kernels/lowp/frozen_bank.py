@@ -154,7 +154,7 @@ class _FrozenBankGroupedMM(Function):
         ctx.save_for_backward(offs)
         if supports_sm120_frozen_grouped_mm(mat_a, offs, bank.quant_format, bank.out_features, bank.in_features):
             return sm120_frozen_grouped_mm_fwd(
-                mat_a, bank.data, bank.scales, bank.global_scale, offs, bank.quant_format
+                mat_a, bank.data, bank.scales, bank.global_scale, offs, bank.quant_format, bank=bank
             )
         return grouped_mm_forward(mat_a, bank.dequantize_linear().to(mat_a.dtype).transpose(1, 2), offs=offs)
 
@@ -192,7 +192,7 @@ class _FrozenBankGatherGroupedMM(Function):
         ctx.save_for_backward(offs, inv_map)
         if supports_sm120_frozen_grouped_mm(tokens, offs, bank.quant_format, bank.out_features, bank.in_features):
             return sm120_frozen_grouped_mm_fwd(
-                tokens, bank.data, bank.scales, bank.global_scale, offs, bank.quant_format, a_idx=a_idx
+                tokens, bank.data, bank.scales, bank.global_scale, offs, bank.quant_format, a_idx=a_idx, bank=bank
             )
         sorted_tokens = tokens.index_select(0, a_idx)
         return grouped_mm_forward(sorted_tokens, bank.dequantize_linear().to(tokens.dtype).transpose(1, 2), offs=offs)
