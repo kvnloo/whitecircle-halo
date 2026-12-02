@@ -1,0 +1,1797 @@
+"""Fused Triton transformer kernels for RMSNorm, Residual-Add+RMSNorm, QK/QKV-RMSNorm+RoPE+Transpose, and
+SwiGLU+down_proj activation recomputation. Pure-PyTorch CPU fallbacks share the same autograd contracts."""
+
+from __future__ import annotations
+
+import math
+
+import torch
+import torch.nn.functional as F
+from torch.autograd.function import once_differentiable
+
+try:
+    import triton
+    import triton.language as tl
+
+    _HAS_TRITON = True
+except ImportError:
+    triton = None
+    tl = None
+    _HAS_TRITON = False
+
+# Single-pass RMSNorm covers hidden sizes up to 4096 (~16 KB fp32 registers); wider norms tile in 1024-wide strips.
+_RMS_SINGLE_PASS_MAX = 4096
+_RMS_LOOP_BLOCK = 1024
+# Fixed persistent-style program count for atomic-free deterministic weight-gradient reductions.
+_BWD_DW_GROUPS = 128
+# Heads per Triton program in fused QK/QKV-Norm+RoPE so cos/sin/weight load once per head tile.
+_ROPE_HEAD_TILE = 8
+
+
+def _use_triton(tensor: torch.Tensor) -> bool:
+    if not tensor.is_cuda:
+        return False
+    if not _HAS_TRITON:
+        raise RuntimeError(
+            "CUDA fused transformer kernels require Triton, which is not importable in this environment."
+        )
+    return True
+
+
+def _next_pow2(n: int) -> int:
+    return 1 << (max(n, 1) - 1).bit_length()
+
+
+def _rms_num_warps(block_h: int) -> int:
+    return 8 if block_h >= 2048 else 4
+
+
+def _rope_num_warps(half_d_pad: int) -> int:
+    return 2 if half_d_pad <= 64 else 4
+
+
+def _as_contiguous_2d(x: torch.Tensor) -> torch.Tensor:
+    width = x.shape[-1]
+    rows = x.numel() // width if width > 0 else 0
+    return x.contiguous().view(rows, width)
+
+
+def _as_last_dim_contiguous_2d(x: torch.Tensor) -> torch.Tensor:
+    width = x.shape[-1]
+    rows = x.numel() // width if width > 0 else 0
+    if x.stride(-1) != 1 or x.ndim > 2:
+        x = x.contiguous()
+    return x.view(rows, width)
+
+
+def _normalize_cos_sin(
+    cos: torch.Tensor, sin: torch.Tensor, batch: int, seq_len: int, head_dim: int
+) -> tuple[torch.Tensor, torch.Tensor]:
+    if cos.ndim == 2:
+        cos = cos.unsqueeze(0)
+        sin = sin.unsqueeze(0)
+    if cos.ndim != 3 or sin.ndim != 3:
+        raise ValueError(f"cos/sin must be 2D or 3D, got {tuple(cos.shape)} and {tuple(sin.shape)}")
+    if cos.shape[0] not in (1, batch) or cos.shape[1] != seq_len or cos.shape[2] != head_dim:
+        raise ValueError(f"cos shape {tuple(cos.shape)} does not broadcast to ({batch}, {seq_len}, {head_dim})")
+    if sin.shape != cos.shape:
+        raise ValueError(f"sin shape {tuple(sin.shape)} does not match cos shape {tuple(cos.shape)}")
+    if cos.stride(-1) != 1:
+        cos = cos.contiguous()
+    if sin.stride(-1) != 1:
+        sin = sin.contiguous()
+    return cos, sin
+
+
+def _swiglu_launch(n_rows: int, width: int) -> tuple[tuple[int, int], int, int]:
+    block_m, rows = (1024, 4) if width <= 1024 else (512, 8)
+    return (math.ceil(n_rows / rows), math.ceil(width / block_m)), block_m, rows
+
+
+def _rms_norm_llama_eager(x: torch.Tensor, weight: torch.Tensor, eps: float) -> torch.Tensor:
+    x_f32 = x.to(torch.float32)
+    rstd = torch.rsqrt(x_f32.pow(2).mean(dim=-1, keepdim=True) + eps)
+    return weight * (x_f32 * rstd).to(x.dtype)
+
+
+def _rotate_half_eager(x: torch.Tensor) -> torch.Tensor:
+    half = x.shape[-1] // 2
+    return torch.cat((-x[..., half:], x[..., :half]), dim=-1)
+
+
+def _apply_rope_eager(x: torch.Tensor, cos: torch.Tensor, sin: torch.Tensor) -> torch.Tensor:
+    # x: [B, H, L, D], cos/sin: [B_or_1, L, D]
+    c = cos.unsqueeze(1)
+    s = sin.unsqueeze(1)
+    return (x * c) + (_rotate_half_eager(x) * s)
+
+
+if _HAS_TRITON:
+
+    @triton.jit(do_not_specialize=["n_rows"])
+    def _rms_norm_fwd_single_kernel(
+        x_ptr,
+        w_ptr,
+        out_ptr,
+        rstd_ptr,
+        n_rows,
+        hidden,
+        eps,
+        BLOCK_H: tl.constexpr,
+    ):
+        row = tl.program_id(0).to(tl.int64)
+        cols = tl.arange(0, BLOCK_H)
+        mask = cols < hidden
+        base = row * hidden + cols
+        x_raw = tl.load(x_ptr + base, mask=mask, other=0.0)
+        x_f32 = x_raw.to(tl.float32)
+        var = tl.sum(x_f32 * x_f32, axis=0) / hidden
+        rstd = tl.rsqrt(var + eps)
+        tl.store(rstd_ptr + row, rstd)
+        x_norm = (x_f32 * rstd).to(x_ptr.dtype.element_ty).to(tl.float32)
+        w = tl.load(w_ptr + cols, mask=mask, other=0.0).to(tl.float32)
+        tl.store(out_ptr + base, (x_norm * w).to(out_ptr.dtype.element_ty), mask=mask)
+
+    @triton.jit(do_not_specialize=["n_rows"])
+    def _rms_norm_fwd_loop_kernel(
+        x_ptr,
+        w_ptr,
+        out_ptr,
+        rstd_ptr,
+        n_rows,
+        hidden,
+        eps,
+        BLOCK_H: tl.constexpr,
+    ):
+        row = tl.program_id(0).to(tl.int64)
+        base = row * hidden
+        acc = tl.zeros((BLOCK_H,), dtype=tl.float32)
+        for start in range(0, hidden, BLOCK_H):
+            cols = start + tl.arange(0, BLOCK_H)
+            x_f32 = tl.load(x_ptr + base + cols, mask=cols < hidden, other=0.0).to(tl.float32)
+            acc += x_f32 * x_f32
+        rstd = tl.rsqrt(tl.sum(acc, axis=0) / hidden + eps)
+        tl.store(rstd_ptr + row, rstd)
+        for start in range(0, hidden, BLOCK_H):
+            cols = start + tl.arange(0, BLOCK_H)
+            mask = cols < hidden
+            x_f32 = tl.load(x_ptr + base + cols, mask=mask, other=0.0).to(tl.float32)
+            x_norm = (x_f32 * rstd).to(x_ptr.dtype.element_ty).to(tl.float32)
+            w = tl.load(w_ptr + cols, mask=mask, other=0.0).to(tl.float32)
+            tl.store(out_ptr + base + cols, (x_norm * w).to(out_ptr.dtype.element_ty), mask=mask)
+
+    @triton.jit(do_not_specialize=["n_rows"])
+    def _add_rms_norm_fwd_single_kernel(
+        res_ptr,
+        hid_ptr,
+        w_ptr,
+        norm_ptr,
+        upd_res_ptr,
+        rstd_ptr,
+        n_rows,
+        hidden,
+        eps,
+        BLOCK_H: tl.constexpr,
+    ):
+        row = tl.program_id(0).to(tl.int64)
+        cols = tl.arange(0, BLOCK_H)
+        mask = cols < hidden
+        base = row * hidden + cols
+        r_f32 = tl.load(res_ptr + base, mask=mask, other=0.0).to(tl.float32)
+        h_f32 = tl.load(hid_ptr + base, mask=mask, other=0.0).to(tl.float32)
+        s_typed = (r_f32 + h_f32).to(upd_res_ptr.dtype.element_ty)
+        tl.store(upd_res_ptr + base, s_typed, mask=mask)
+        s_f32 = s_typed.to(tl.float32)
+        var = tl.sum(s_f32 * s_f32, axis=0) / hidden
+        rstd = tl.rsqrt(var + eps)
+        tl.store(rstd_ptr + row, rstd)
+        s_norm = (s_f32 * rstd).to(upd_res_ptr.dtype.element_ty).to(tl.float32)
+        w = tl.load(w_ptr + cols, mask=mask, other=0.0).to(tl.float32)
+        tl.store(norm_ptr + base, (s_norm * w).to(norm_ptr.dtype.element_ty), mask=mask)
+
+    @triton.jit(do_not_specialize=["n_rows"])
+    def _add_rms_norm_fwd_loop_kernel(
+        res_ptr,
+        hid_ptr,
+        w_ptr,
+        norm_ptr,
+        upd_res_ptr,
+        rstd_ptr,
+        n_rows,
+        hidden,
+        eps,
+        BLOCK_H: tl.constexpr,
+    ):
+        row = tl.program_id(0).to(tl.int64)
+        base = row * hidden
+        acc = tl.zeros((BLOCK_H,), dtype=tl.float32)
+        for start in range(0, hidden, BLOCK_H):
+            cols = start + tl.arange(0, BLOCK_H)
+            mask = cols < hidden
+            r_f32 = tl.load(res_ptr + base + cols, mask=mask, other=0.0).to(tl.float32)
+            h_f32 = tl.load(hid_ptr + base + cols, mask=mask, other=0.0).to(tl.float32)
+            s_typed = (r_f32 + h_f32).to(upd_res_ptr.dtype.element_ty)
+            tl.store(upd_res_ptr + base + cols, s_typed, mask=mask)
+            s_f32 = s_typed.to(tl.float32)
+            acc += s_f32 * s_f32
+        rstd = tl.rsqrt(tl.sum(acc, axis=0) / hidden + eps)
+        tl.store(rstd_ptr + row, rstd)
+        for start in range(0, hidden, BLOCK_H):
+            cols = start + tl.arange(0, BLOCK_H)
+            mask = cols < hidden
+            s_f32 = tl.load(upd_res_ptr + base + cols, mask=mask, other=0.0).to(tl.float32)
+            s_norm = (s_f32 * rstd).to(upd_res_ptr.dtype.element_ty).to(tl.float32)
+            w = tl.load(w_ptr + cols, mask=mask, other=0.0).to(tl.float32)
+            tl.store(norm_ptr + base + cols, (s_norm * w).to(norm_ptr.dtype.element_ty), mask=mask)
+
+    @triton.jit(do_not_specialize=["n_rows"])
+    def _rms_norm_bwd_dx_single_kernel(
+        dy_ptr,
+        dres_ptr,
+        x_ptr,
+        w_ptr,
+        rstd_ptr,
+        dx_ptr,
+        n_rows,
+        hidden,
+        HAS_DRES: tl.constexpr,
+        BLOCK_H: tl.constexpr,
+    ):
+        row = tl.program_id(0).to(tl.int64)
+        cols = tl.arange(0, BLOCK_H)
+        mask = cols < hidden
+        base = row * hidden + cols
+        dy = tl.load(dy_ptr + base, mask=mask, other=0.0).to(tl.float32)
+        x = tl.load(x_ptr + base, mask=mask, other=0.0).to(tl.float32)
+        w = tl.load(w_ptr + cols, mask=mask, other=0.0).to(tl.float32)
+        rstd = tl.load(rstd_ptr + row)
+        m = dy * w
+        coeff = (rstd * rstd * rstd) * tl.sum(m * x, axis=0) / hidden
+        dx = m * rstd - x * coeff
+        if HAS_DRES:
+            dx = dx + tl.load(dres_ptr + base, mask=mask, other=0.0).to(tl.float32)
+        tl.store(dx_ptr + base, dx.to(dx_ptr.dtype.element_ty), mask=mask)
+
+    @triton.jit(do_not_specialize=["n_rows", "num_groups"])
+    def _rms_norm_bwd_dx_dw_single_kernel(
+        dy_ptr,
+        dres_ptr,
+        x_ptr,
+        w_ptr,
+        rstd_ptr,
+        dx_ptr,
+        partial_dw_ptr,
+        n_rows,
+        num_groups,
+        hidden,
+        HAS_DRES: tl.constexpr,
+        BLOCK_H: tl.constexpr,
+    ):
+        pid = tl.program_id(0).to(tl.int64)
+        cols = tl.arange(0, BLOCK_H)
+        mask = cols < hidden
+        w = tl.load(w_ptr + cols, mask=mask, other=0.0).to(tl.float32)
+        acc_dw = tl.zeros((BLOCK_H,), dtype=tl.float32)
+        row = pid
+        while row < n_rows:
+            base = row * hidden + cols
+            dy = tl.load(dy_ptr + base, mask=mask, other=0.0).to(tl.float32)
+            x = tl.load(x_ptr + base, mask=mask, other=0.0).to(tl.float32)
+            rstd = tl.load(rstd_ptr + row)
+            x_norm = (x * rstd).to(x_ptr.dtype.element_ty).to(tl.float32)
+            acc_dw += dy * x_norm
+            m = dy * w
+            coeff = (rstd * rstd * rstd) * tl.sum(m * x, axis=0) / hidden
+            dx = m * rstd - x * coeff
+            if HAS_DRES:
+                dx = dx + tl.load(dres_ptr + base, mask=mask, other=0.0).to(tl.float32)
+            tl.store(dx_ptr + base, dx.to(dx_ptr.dtype.element_ty), mask=mask)
+            row += num_groups
+        tl.store(partial_dw_ptr + pid * hidden + cols, acc_dw, mask=mask)
+
+    @triton.jit(do_not_specialize=["n_rows"])
+    def _rms_norm_bwd_dx_loop_kernel(
+        dy_ptr,
+        dres_ptr,
+        x_ptr,
+        w_ptr,
+        rstd_ptr,
+        dx_ptr,
+        n_rows,
+        hidden,
+        HAS_DRES: tl.constexpr,
+        BLOCK_H: tl.constexpr,
+    ):
+        row = tl.program_id(0).to(tl.int64)
+        base = row * hidden
+        rstd = tl.load(rstd_ptr + row)
+        dot = tl.zeros((BLOCK_H,), dtype=tl.float32)
+        for start in range(0, hidden, BLOCK_H):
+            cols = start + tl.arange(0, BLOCK_H)
+            mask = cols < hidden
+            dy = tl.load(dy_ptr + base + cols, mask=mask, other=0.0).to(tl.float32)
+            x = tl.load(x_ptr + base + cols, mask=mask, other=0.0).to(tl.float32)
+            w = tl.load(w_ptr + cols, mask=mask, other=0.0).to(tl.float32)
+            dot += dy * w * x
+        coeff = (rstd * rstd * rstd) * tl.sum(dot, axis=0) / hidden
+        for start in range(0, hidden, BLOCK_H):
+            cols = start + tl.arange(0, BLOCK_H)
+            mask = cols < hidden
+            dy = tl.load(dy_ptr + base + cols, mask=mask, other=0.0).to(tl.float32)
+            x = tl.load(x_ptr + base + cols, mask=mask, other=0.0).to(tl.float32)
+            w = tl.load(w_ptr + cols, mask=mask, other=0.0).to(tl.float32)
+            dx = dy * w * rstd - x * coeff
+            if HAS_DRES:
+                dx = dx + tl.load(dres_ptr + base + cols, mask=mask, other=0.0).to(tl.float32)
+            tl.store(dx_ptr + base + cols, dx.to(dx_ptr.dtype.element_ty), mask=mask)
+
+    @triton.jit(do_not_specialize=["n_rows", "num_groups"])
+    def _rms_norm_bwd_dw_loop_kernel(
+        dy_ptr,
+        x_ptr,
+        rstd_ptr,
+        partial_dw_ptr,
+        n_rows,
+        num_groups,
+        hidden,
+        BLOCK_H: tl.constexpr,
+    ):
+        pid_g = tl.program_id(0).to(tl.int64)
+        pid_c = tl.program_id(1).to(tl.int64)
+        cols = pid_c * BLOCK_H + tl.arange(0, BLOCK_H)
+        mask = cols < hidden
+        acc = tl.zeros((BLOCK_H,), dtype=tl.float32)
+        row = pid_g
+        while row < n_rows:
+            base = row * hidden + cols
+            dy = tl.load(dy_ptr + base, mask=mask, other=0.0).to(tl.float32)
+            x = tl.load(x_ptr + base, mask=mask, other=0.0).to(tl.float32)
+            rstd = tl.load(rstd_ptr + row)
+            x_norm = (x * rstd).to(x_ptr.dtype.element_ty).to(tl.float32)
+            acc += dy * x_norm
+            row += num_groups
+        tl.store(partial_dw_ptr + pid_g * hidden + cols, acc, mask=mask)
+
+    @triton.jit(do_not_specialize=["n_tokens", "seq_len"])
+    def _qk_norm_rope_fwd_kernel(
+        q_ptr,
+        k_ptr,
+        v_ptr,
+        qw_ptr,
+        kw_ptr,
+        cos_ptr,
+        sin_ptr,
+        q_out_ptr,
+        k_out_ptr,
+        v_out_ptr,
+        q_rstd_ptr,
+        k_rstd_ptr,
+        n_tokens,
+        seq_len,
+        num_q_heads,
+        num_kv_heads,
+        head_dim,
+        half_d,
+        q_stride_b,
+        q_stride_s,
+        q_stride_h,
+        k_stride_b,
+        k_stride_s,
+        k_stride_h,
+        v_stride_b,
+        v_stride_s,
+        v_stride_h,
+        cos_stride_b,
+        cos_stride_s,
+        sin_stride_b,
+        sin_stride_s,
+        eps,
+        num_q_tiles,
+        num_k_tiles,
+        COS_BROADCAST: tl.constexpr,
+        HAS_V: tl.constexpr,
+        HEAD_TILE: tl.constexpr,
+        HALF_D_PAD: tl.constexpr,
+    ):
+        tok = tl.program_id(0).to(tl.int64)
+        tile_id = tl.program_id(1)
+        b = tok // seq_len
+        s = tok % seq_len
+        offs = tl.arange(0, HALF_D_PAD)
+        mask = offs < half_d
+        if COS_BROADCAST:
+            cos_base = s * cos_stride_s
+            sin_base = s * sin_stride_s
+        else:
+            cos_base = b * cos_stride_b + s * cos_stride_s
+            sin_base = b * sin_stride_b + s * sin_stride_s
+
+        if tile_id < num_q_tiles:
+            cos_lo = tl.load(cos_ptr + cos_base + offs, mask=mask, other=0.0).to(tl.float32)
+            cos_hi = tl.load(cos_ptr + cos_base + half_d + offs, mask=mask, other=0.0).to(tl.float32)
+            sin_lo = tl.load(sin_ptr + sin_base + offs, mask=mask, other=0.0).to(tl.float32)
+            sin_hi = tl.load(sin_ptr + sin_base + half_d + offs, mask=mask, other=0.0).to(tl.float32)
+            w_lo = tl.load(qw_ptr + offs, mask=mask, other=0.0).to(tl.float32)
+            w_hi = tl.load(qw_ptr + half_d + offs, mask=mask, other=0.0).to(tl.float32)
+            h_start = tile_id * HEAD_TILE
+            for h_off in tl.static_range(HEAD_TILE):
+                h = h_start + h_off
+                if h < num_q_heads:
+                    in_base = b * q_stride_b + s * q_stride_s + h * q_stride_h
+                    x_lo = tl.load(q_ptr + in_base + offs, mask=mask, other=0.0).to(tl.float32)
+                    x_hi = tl.load(q_ptr + in_base + half_d + offs, mask=mask, other=0.0).to(tl.float32)
+                    var = (tl.sum(x_lo * x_lo, axis=0) + tl.sum(x_hi * x_hi, axis=0)) / head_dim
+                    rstd = tl.rsqrt(var + eps)
+                    tl.store(q_rstd_ptr + tok * num_q_heads + h, rstd)
+                    y_lo = (
+                        ((x_lo * rstd).to(q_ptr.dtype.element_ty).to(tl.float32) * w_lo)
+                        .to(q_out_ptr.dtype.element_ty)
+                        .to(tl.float32)
+                    )
+                    y_hi = (
+                        ((x_hi * rstd).to(q_ptr.dtype.element_ty).to(tl.float32) * w_hi)
+                        .to(q_out_ptr.dtype.element_ty)
+                        .to(tl.float32)
+                    )
+                    out_lo = y_lo * cos_lo - y_hi * sin_lo
+                    out_hi = y_hi * cos_hi + y_lo * sin_hi
+                    out_base = ((b * num_q_heads + h) * seq_len + s) * head_dim
+                    tl.store(q_out_ptr + out_base + offs, out_lo.to(q_out_ptr.dtype.element_ty), mask=mask)
+                    tl.store(q_out_ptr + out_base + half_d + offs, out_hi.to(q_out_ptr.dtype.element_ty), mask=mask)
+        elif tile_id < num_q_tiles + num_k_tiles:
+            cos_lo = tl.load(cos_ptr + cos_base + offs, mask=mask, other=0.0).to(tl.float32)
+            cos_hi = tl.load(cos_ptr + cos_base + half_d + offs, mask=mask, other=0.0).to(tl.float32)
+            sin_lo = tl.load(sin_ptr + sin_base + offs, mask=mask, other=0.0).to(tl.float32)
+            sin_hi = tl.load(sin_ptr + sin_base + half_d + offs, mask=mask, other=0.0).to(tl.float32)
+            w_lo = tl.load(kw_ptr + offs, mask=mask, other=0.0).to(tl.float32)
+            w_hi = tl.load(kw_ptr + half_d + offs, mask=mask, other=0.0).to(tl.float32)
+            h_start = (tile_id - num_q_tiles) * HEAD_TILE
+            for h_off in tl.static_range(HEAD_TILE):
+                h = h_start + h_off
+                if h < num_kv_heads:
+                    in_base = b * k_stride_b + s * k_stride_s + h * k_stride_h
+                    x_lo = tl.load(k_ptr + in_base + offs, mask=mask, other=0.0).to(tl.float32)
+                    x_hi = tl.load(k_ptr + in_base + half_d + offs, mask=mask, other=0.0).to(tl.float32)
+                    var = (tl.sum(x_lo * x_lo, axis=0) + tl.sum(x_hi * x_hi, axis=0)) / head_dim
+                    rstd = tl.rsqrt(var + eps)
+                    tl.store(k_rstd_ptr + tok * num_kv_heads + h, rstd)
+                    y_lo = (
+                        ((x_lo * rstd).to(k_ptr.dtype.element_ty).to(tl.float32) * w_lo)
+                        .to(k_out_ptr.dtype.element_ty)
+                        .to(tl.float32)
+                    )
+                    y_hi = (
+                        ((x_hi * rstd).to(k_ptr.dtype.element_ty).to(tl.float32) * w_hi)
+                        .to(k_out_ptr.dtype.element_ty)
+                        .to(tl.float32)
+                    )
+                    out_lo = y_lo * cos_lo - y_hi * sin_lo
+                    out_hi = y_hi * cos_hi + y_lo * sin_hi
+                    out_base = ((b * num_kv_heads + h) * seq_len + s) * head_dim
+                    tl.store(k_out_ptr + out_base + offs, out_lo.to(k_out_ptr.dtype.element_ty), mask=mask)
+                    tl.store(k_out_ptr + out_base + half_d + offs, out_hi.to(k_out_ptr.dtype.element_ty), mask=mask)
+        elif HAS_V:
+            h_start = (tile_id - num_q_tiles - num_k_tiles) * HEAD_TILE
+            for h_off in tl.static_range(HEAD_TILE):
+                h = h_start + h_off
+                if h < num_kv_heads:
+                    in_base = b * v_stride_b + s * v_stride_s + h * v_stride_h
+                    v_lo = tl.load(v_ptr + in_base + offs, mask=mask, other=0.0)
+                    v_hi = tl.load(v_ptr + in_base + half_d + offs, mask=mask, other=0.0)
+                    out_base = ((b * num_kv_heads + h) * seq_len + s) * head_dim
+                    tl.store(v_out_ptr + out_base + offs, v_lo, mask=mask)
+                    tl.store(v_out_ptr + out_base + half_d + offs, v_hi, mask=mask)
+
+    @triton.jit(do_not_specialize=["n_tokens", "seq_len", "num_groups"])
+    def _qk_norm_rope_bwd_kernel(
+        dq_out_ptr,
+        dk_out_ptr,
+        dv_out_ptr,
+        q_ptr,
+        k_ptr,
+        qw_ptr,
+        kw_ptr,
+        cos_ptr,
+        sin_ptr,
+        q_rstd_ptr,
+        k_rstd_ptr,
+        dq_ptr,
+        dk_ptr,
+        dv_ptr,
+        partial_dw_q_ptr,
+        partial_dw_k_ptr,
+        n_tokens,
+        num_groups,
+        seq_len,
+        num_q_heads,
+        num_kv_heads,
+        head_dim,
+        half_d,
+        q_stride_b,
+        q_stride_s,
+        q_stride_h,
+        k_stride_b,
+        k_stride_s,
+        k_stride_h,
+        dq_out_sb,
+        dq_out_sh,
+        dq_out_ss,
+        dk_out_sb,
+        dk_out_sh,
+        dk_out_ss,
+        dv_out_sb,
+        dv_out_sh,
+        dv_out_ss,
+        dq_sb,
+        dq_ss,
+        dq_sh,
+        dk_sb,
+        dk_ss,
+        dk_sh,
+        dv_sb,
+        dv_ss,
+        dv_sh,
+        cos_stride_b,
+        cos_stride_s,
+        sin_stride_b,
+        sin_stride_s,
+        num_q_tiles,
+        num_k_tiles,
+        COS_BROADCAST: tl.constexpr,
+        HAS_V: tl.constexpr,
+        COMPUTE_DW_Q: tl.constexpr,
+        COMPUTE_DW_K: tl.constexpr,
+        HEAD_TILE: tl.constexpr,
+        HALF_D_PAD: tl.constexpr,
+    ):
+        pid_tok = tl.program_id(0).to(tl.int64)
+        tile_id = tl.program_id(1)
+        offs = tl.arange(0, HALF_D_PAD)
+        mask = offs < half_d
+
+        if tile_id < num_q_tiles:
+            w_lo = tl.load(qw_ptr + offs, mask=mask, other=0.0).to(tl.float32)
+            w_hi = tl.load(qw_ptr + half_d + offs, mask=mask, other=0.0).to(tl.float32)
+            acc_dw_lo = tl.zeros((HALF_D_PAD,), dtype=tl.float32)
+            acc_dw_hi = tl.zeros((HALF_D_PAD,), dtype=tl.float32)
+            h_start = tile_id * HEAD_TILE
+            tok = pid_tok
+            while tok < n_tokens:
+                b = tok // seq_len
+                s = tok % seq_len
+                if COS_BROADCAST:
+                    cos_base = s * cos_stride_s
+                    sin_base = s * sin_stride_s
+                else:
+                    cos_base = b * cos_stride_b + s * cos_stride_s
+                    sin_base = b * sin_stride_b + s * sin_stride_s
+                cos_lo = tl.load(cos_ptr + cos_base + offs, mask=mask, other=0.0).to(tl.float32)
+                cos_hi = tl.load(cos_ptr + cos_base + half_d + offs, mask=mask, other=0.0).to(tl.float32)
+                sin_lo = tl.load(sin_ptr + sin_base + offs, mask=mask, other=0.0).to(tl.float32)
+                sin_hi = tl.load(sin_ptr + sin_base + half_d + offs, mask=mask, other=0.0).to(tl.float32)
+                for h_off in tl.static_range(HEAD_TILE):
+                    h = h_start + h_off
+                    if h < num_q_heads:
+                        g_base = b * dq_out_sb + h * dq_out_sh + s * dq_out_ss
+                        dout_lo = tl.load(dq_out_ptr + g_base + offs, mask=mask, other=0.0).to(tl.float32)
+                        dout_hi = tl.load(dq_out_ptr + g_base + half_d + offs, mask=mask, other=0.0).to(tl.float32)
+                        dy_lo = dout_lo * cos_lo + dout_hi * sin_hi
+                        dy_hi = dout_hi * cos_hi - dout_lo * sin_lo
+                        in_base = b * q_stride_b + s * q_stride_s + h * q_stride_h
+                        x_lo = tl.load(q_ptr + in_base + offs, mask=mask, other=0.0).to(tl.float32)
+                        x_hi = tl.load(q_ptr + in_base + half_d + offs, mask=mask, other=0.0).to(tl.float32)
+                        rstd = tl.load(q_rstd_ptr + tok * num_q_heads + h)
+                        if COMPUTE_DW_Q:
+                            xn_lo = (x_lo * rstd).to(q_ptr.dtype.element_ty).to(tl.float32)
+                            xn_hi = (x_hi * rstd).to(q_ptr.dtype.element_ty).to(tl.float32)
+                            acc_dw_lo += dy_lo * xn_lo
+                            acc_dw_hi += dy_hi * xn_hi
+                        m_lo = dy_lo * w_lo
+                        m_hi = dy_hi * w_hi
+                        dot = tl.sum(m_lo * x_lo, axis=0) + tl.sum(m_hi * x_hi, axis=0)
+                        coeff = (rstd * rstd * rstd) * dot / head_dim
+                        dx_lo = m_lo * rstd - x_lo * coeff
+                        dx_hi = m_hi * rstd - x_hi * coeff
+                        out_base = b * dq_sb + s * dq_ss + h * dq_sh
+                        tl.store(dq_ptr + out_base + offs, dx_lo.to(dq_ptr.dtype.element_ty), mask=mask)
+                        tl.store(dq_ptr + out_base + half_d + offs, dx_hi.to(dq_ptr.dtype.element_ty), mask=mask)
+                tok += num_groups
+            if COMPUTE_DW_Q:
+                slot = pid_tok * num_q_tiles + tile_id
+                tl.store(partial_dw_q_ptr + slot * head_dim + offs, acc_dw_lo, mask=mask)
+                tl.store(partial_dw_q_ptr + slot * head_dim + half_d + offs, acc_dw_hi, mask=mask)
+        elif tile_id < num_q_tiles + num_k_tiles:
+            k_tile = tile_id - num_q_tiles
+            w_lo = tl.load(kw_ptr + offs, mask=mask, other=0.0).to(tl.float32)
+            w_hi = tl.load(kw_ptr + half_d + offs, mask=mask, other=0.0).to(tl.float32)
+            acc_dw_lo = tl.zeros((HALF_D_PAD,), dtype=tl.float32)
+            acc_dw_hi = tl.zeros((HALF_D_PAD,), dtype=tl.float32)
+            h_start = k_tile * HEAD_TILE
+            tok = pid_tok
+            while tok < n_tokens:
+                b = tok // seq_len
+                s = tok % seq_len
+                if COS_BROADCAST:
+                    cos_base = s * cos_stride_s
+                    sin_base = s * sin_stride_s
+                else:
+                    cos_base = b * cos_stride_b + s * cos_stride_s
+                    sin_base = b * sin_stride_b + s * sin_stride_s
+                cos_lo = tl.load(cos_ptr + cos_base + offs, mask=mask, other=0.0).to(tl.float32)
+                cos_hi = tl.load(cos_ptr + cos_base + half_d + offs, mask=mask, other=0.0).to(tl.float32)
+                sin_lo = tl.load(sin_ptr + sin_base + offs, mask=mask, other=0.0).to(tl.float32)
+                sin_hi = tl.load(sin_ptr + sin_base + half_d + offs, mask=mask, other=0.0).to(tl.float32)
+                for h_off in tl.static_range(HEAD_TILE):
+                    h = h_start + h_off
+                    if h < num_kv_heads:
+                        g_base = b * dk_out_sb + h * dk_out_sh + s * dk_out_ss
+                        dout_lo = tl.load(dk_out_ptr + g_base + offs, mask=mask, other=0.0).to(tl.float32)
+                        dout_hi = tl.load(dk_out_ptr + g_base + half_d + offs, mask=mask, other=0.0).to(tl.float32)
+                        dy_lo = dout_lo * cos_lo + dout_hi * sin_hi
+                        dy_hi = dout_hi * cos_hi - dout_lo * sin_lo
+                        in_base = b * k_stride_b + s * k_stride_s + h * k_stride_h
+                        x_lo = tl.load(k_ptr + in_base + offs, mask=mask, other=0.0).to(tl.float32)
+                        x_hi = tl.load(k_ptr + in_base + half_d + offs, mask=mask, other=0.0).to(tl.float32)
+                        rstd = tl.load(k_rstd_ptr + tok * num_kv_heads + h)
+                        if COMPUTE_DW_K:
+                            xn_lo = (x_lo * rstd).to(k_ptr.dtype.element_ty).to(tl.float32)
+                            xn_hi = (x_hi * rstd).to(k_ptr.dtype.element_ty).to(tl.float32)
+                            acc_dw_lo += dy_lo * xn_lo
+                            acc_dw_hi += dy_hi * xn_hi
+                        m_lo = dy_lo * w_lo
+                        m_hi = dy_hi * w_hi
+                        dot = tl.sum(m_lo * x_lo, axis=0) + tl.sum(m_hi * x_hi, axis=0)
+                        coeff = (rstd * rstd * rstd) * dot / head_dim
+                        dx_lo = m_lo * rstd - x_lo * coeff
+                        dx_hi = m_hi * rstd - x_hi * coeff
+                        out_base = b * dk_sb + s * dk_ss + h * dk_sh
+                        tl.store(dk_ptr + out_base + offs, dx_lo.to(dk_ptr.dtype.element_ty), mask=mask)
+                        tl.store(dk_ptr + out_base + half_d + offs, dx_hi.to(dk_ptr.dtype.element_ty), mask=mask)
+                tok += num_groups
+            if COMPUTE_DW_K:
+                slot = pid_tok * num_k_tiles + k_tile
+                tl.store(partial_dw_k_ptr + slot * head_dim + offs, acc_dw_lo, mask=mask)
+                tl.store(partial_dw_k_ptr + slot * head_dim + half_d + offs, acc_dw_hi, mask=mask)
+        elif HAS_V:
+            h_start = (tile_id - num_q_tiles - num_k_tiles) * HEAD_TILE
+            tok = pid_tok
+            while tok < n_tokens:
+                b = tok // seq_len
+                s = tok % seq_len
+                for h_off in tl.static_range(HEAD_TILE):
+                    h = h_start + h_off
+                    if h < num_kv_heads:
+                        g_base = b * dv_out_sb + h * dv_out_sh + s * dv_out_ss
+                        gv_lo = tl.load(dv_out_ptr + g_base + offs, mask=mask, other=0.0)
+                        gv_hi = tl.load(dv_out_ptr + g_base + half_d + offs, mask=mask, other=0.0)
+                        out_base = b * dv_sb + s * dv_ss + h * dv_sh
+                        tl.store(dv_ptr + out_base + offs, gv_lo.to(dv_ptr.dtype.element_ty), mask=mask)
+                        tl.store(dv_ptr + out_base + half_d + offs, gv_hi.to(dv_ptr.dtype.element_ty), mask=mask)
+                tok += num_groups
+
+    @triton.jit(do_not_specialize=["n_rows"])
+    def _swiglu_fwd_kernel(
+        gate_ptr,
+        up_ptr,
+        out_ptr,
+        n_rows,
+        width,
+        stride_gate,
+        stride_up,
+        BLOCK_M: tl.constexpr,
+        ROWS: tl.constexpr,
+    ):
+        row0 = tl.program_id(0).to(tl.int64) * ROWS
+        cols = tl.program_id(1) * BLOCK_M + tl.arange(0, BLOCK_M)
+        col_mask = cols < width
+        for r in tl.static_range(ROWS):
+            row = row0 + r
+            mask = col_mask & (row < n_rows)
+            gate = tl.load(gate_ptr + row * stride_gate + cols, mask=mask, other=0.0).to(tl.float32)
+            up = tl.load(up_ptr + row * stride_up + cols, mask=mask, other=0.0).to(tl.float32)
+            out = gate * tl.sigmoid(gate) * up
+            tl.store(out_ptr + row * width + cols, out.to(out_ptr.dtype.element_ty), mask=mask)
+
+    @triton.jit(do_not_specialize=["n_rows"])
+    def _swiglu_bwd_recompute_kernel(
+        gate_ptr,
+        up_ptr,
+        dout_ptr,
+        dgate_ptr,
+        dup_ptr,
+        act_ptr,
+        n_rows,
+        width,
+        stride_gate,
+        stride_up,
+        stride_dgate,
+        stride_dup,
+        WRITE_ACT: tl.constexpr,
+        BLOCK_M: tl.constexpr,
+        ROWS: tl.constexpr,
+    ):
+        row0 = tl.program_id(0).to(tl.int64) * ROWS
+        cols = tl.program_id(1) * BLOCK_M + tl.arange(0, BLOCK_M)
+        col_mask = cols < width
+        for r in tl.static_range(ROWS):
+            row = row0 + r
+            mask = col_mask & (row < n_rows)
+            gate = tl.load(gate_ptr + row * stride_gate + cols, mask=mask, other=0.0).to(tl.float32)
+            up = tl.load(up_ptr + row * stride_up + cols, mask=mask, other=0.0).to(tl.float32)
+            dout = tl.load(dout_ptr + row * width + cols, mask=mask, other=0.0).to(tl.float32)
+            sig = tl.sigmoid(gate)
+            activated = gate * sig
+            dgate = dout * up * (sig * (1.0 + gate * (1.0 - sig)))
+            dup = dout * activated
+            tl.store(dgate_ptr + row * stride_dgate + cols, dgate.to(dgate_ptr.dtype.element_ty), mask=mask)
+            tl.store(dup_ptr + row * stride_dup + cols, dup.to(dup_ptr.dtype.element_ty), mask=mask)
+            if WRITE_ACT:
+                tl.store(act_ptr + row * width + cols, (activated * up).to(act_ptr.dtype.element_ty), mask=mask)
+
+
+def _rms_norm_bwd_cuda(
+    dy_2d: torch.Tensor,
+    dres_2d: torch.Tensor | None,
+    x_2d: torch.Tensor,
+    weight: torch.Tensor,
+    rstd: torch.Tensor,
+    *,
+    need_dx: bool,
+    need_dw: bool,
+) -> tuple[torch.Tensor | None, torch.Tensor | None]:
+    n_rows, hidden = x_2d.shape
+    dx = torch.empty_like(x_2d) if need_dx else None
+    dw = None
+    has_dres = dres_2d is not None
+    dres_arg = dres_2d if has_dres else x_2d
+    if hidden <= _RMS_SINGLE_PASS_MAX:
+        block_h = _next_pow2(hidden)
+        if need_dw:
+            num_groups = min(n_rows, _BWD_DW_GROUPS)
+            partial_dw = torch.empty((num_groups, hidden), device=x_2d.device, dtype=torch.float32)
+            dx_target = dx if dx is not None else torch.empty_like(x_2d)
+            _rms_norm_bwd_dx_dw_single_kernel[(num_groups,)](
+                dy_2d,
+                dres_arg,
+                x_2d,
+                weight,
+                rstd,
+                dx_target,
+                partial_dw,
+                n_rows,
+                num_groups,
+                hidden,
+                HAS_DRES=has_dres,
+                BLOCK_H=block_h,
+                num_warps=_rms_num_warps(block_h),
+            )
+            dw = partial_dw.sum(dim=0).to(weight.dtype)
+        elif need_dx:
+            _rms_norm_bwd_dx_single_kernel[(n_rows,)](
+                dy_2d,
+                dres_arg,
+                x_2d,
+                weight,
+                rstd,
+                dx,
+                n_rows,
+                hidden,
+                HAS_DRES=has_dres,
+                BLOCK_H=block_h,
+                num_warps=_rms_num_warps(block_h),
+            )
+    else:
+        if need_dx:
+            _rms_norm_bwd_dx_loop_kernel[(n_rows,)](
+                dy_2d,
+                dres_arg,
+                x_2d,
+                weight,
+                rstd,
+                dx,
+                n_rows,
+                hidden,
+                HAS_DRES=has_dres,
+                BLOCK_H=_RMS_LOOP_BLOCK,
+            )
+        if need_dw:
+            num_groups = min(n_rows, _BWD_DW_GROUPS)
+            partial_dw = torch.empty((num_groups, hidden), device=x_2d.device, dtype=torch.float32)
+            grid = (num_groups, math.ceil(hidden / _RMS_LOOP_BLOCK))
+            _rms_norm_bwd_dw_loop_kernel[grid](
+                dy_2d, x_2d, rstd, partial_dw, n_rows, num_groups, hidden, BLOCK_H=_RMS_LOOP_BLOCK
+            )
+            dw = partial_dw.sum(dim=0).to(weight.dtype)
+    return dx, dw
+
+
+class _FusedRMSNormFunction(torch.autograd.Function):
+    @staticmethod
+    def forward(ctx, x: torch.Tensor, weight: torch.Tensor, eps: float) -> torch.Tensor:
+        orig_shape = x.shape
+        x_2d = _as_contiguous_2d(x)
+        w = weight.contiguous()
+        n_rows, hidden = x_2d.shape
+        out_dtype = torch.promote_types(x_2d.dtype, w.dtype)
+        out = torch.empty((n_rows, hidden), device=x_2d.device, dtype=out_dtype)
+        rstd = torch.empty((n_rows,), device=x_2d.device, dtype=torch.float32)
+        if n_rows > 0 and hidden > 0:
+            if hidden <= _RMS_SINGLE_PASS_MAX:
+                block_h = _next_pow2(hidden)
+                _rms_norm_fwd_single_kernel[(n_rows,)](
+                    x_2d, w, out, rstd, n_rows, hidden, eps, BLOCK_H=block_h, num_warps=_rms_num_warps(block_h)
+                )
+            else:
+                _rms_norm_fwd_loop_kernel[(n_rows,)](x_2d, w, out, rstd, n_rows, hidden, eps, BLOCK_H=_RMS_LOOP_BLOCK)
+        ctx.save_for_backward(x_2d, w, rstd)
+        ctx.orig_shape = orig_shape
+        return out.view(orig_shape)
+
+    @staticmethod
+    @once_differentiable
+    def backward(ctx, grad_out: torch.Tensor):
+        x_2d, w, rstd = ctx.saved_tensors
+        need_dx, need_dw, _ = ctx.needs_input_grad
+        n_rows, hidden = x_2d.shape
+        if n_rows == 0 or hidden == 0:
+            dx = torch.empty(ctx.orig_shape, device=x_2d.device, dtype=x_2d.dtype) if need_dx else None
+            dw = torch.zeros_like(w) if need_dw else None
+            return dx, dw, None
+        dy_2d = _as_contiguous_2d(grad_out)
+        dx, dw = _rms_norm_bwd_cuda(dy_2d, None, x_2d, w, rstd, need_dx=need_dx, need_dw=need_dw)
+        return (dx.view(ctx.orig_shape) if dx is not None else None), dw, None
+
+
+class _FusedAddRMSNormFunction(torch.autograd.Function):
+    @staticmethod
+    def forward(
+        ctx, residual: torch.Tensor, hidden: torch.Tensor, weight: torch.Tensor, eps: float
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        orig_shape = residual.shape
+        res_2d = _as_contiguous_2d(residual)
+        hid_2d = _as_contiguous_2d(hidden)
+        w = weight.contiguous()
+        n_rows, width = res_2d.shape
+        sum_dtype = torch.promote_types(res_2d.dtype, hid_2d.dtype)
+        norm_dtype = torch.promote_types(sum_dtype, w.dtype)
+        normed = torch.empty((n_rows, width), device=res_2d.device, dtype=norm_dtype)
+        updated_res = torch.empty((n_rows, width), device=res_2d.device, dtype=sum_dtype)
+        rstd = torch.empty((n_rows,), device=res_2d.device, dtype=torch.float32)
+        if n_rows > 0 and width > 0:
+            if width <= _RMS_SINGLE_PASS_MAX:
+                block_h = _next_pow2(width)
+                _add_rms_norm_fwd_single_kernel[(n_rows,)](
+                    res_2d,
+                    hid_2d,
+                    w,
+                    normed,
+                    updated_res,
+                    rstd,
+                    n_rows,
+                    width,
+                    eps,
+                    BLOCK_H=block_h,
+                    num_warps=_rms_num_warps(block_h),
+                )
+            else:
+                _add_rms_norm_fwd_loop_kernel[(n_rows,)](
+                    res_2d, hid_2d, w, normed, updated_res, rstd, n_rows, width, eps, BLOCK_H=_RMS_LOOP_BLOCK
+                )
+        ctx.save_for_backward(updated_res, w, rstd)
+        ctx.orig_shape = orig_shape
+        ctx.res_dtype = residual.dtype
+        ctx.hid_dtype = hidden.dtype
+        return normed.view(orig_shape), updated_res.view(orig_shape)
+
+    @staticmethod
+    @once_differentiable
+    def backward(ctx, grad_normed: torch.Tensor | None, grad_updated_res: torch.Tensor | None):
+        updated_res, w, rstd = ctx.saved_tensors
+        need_res, need_hid, need_dw, _ = ctx.needs_input_grad
+        need_dx = need_res or need_hid
+        n_rows, width = updated_res.shape
+        if n_rows == 0 or width == 0:
+            d_res = torch.empty(ctx.orig_shape, device=updated_res.device, dtype=ctx.res_dtype) if need_res else None
+            d_hid = torch.empty(ctx.orig_shape, device=updated_res.device, dtype=ctx.hid_dtype) if need_hid else None
+            dw = torch.zeros_like(w) if need_dw else None
+            return d_res, d_hid, dw, None
+        if grad_normed is None:
+            d_sum = grad_updated_res
+            dw = torch.zeros_like(w) if need_dw else None
+        else:
+            dy_2d = _as_contiguous_2d(grad_normed)
+            dres_2d = _as_contiguous_2d(grad_updated_res) if grad_updated_res is not None else None
+            dx, dw = _rms_norm_bwd_cuda(dy_2d, dres_2d, updated_res, w, rstd, need_dx=need_dx, need_dw=need_dw)
+            d_sum = dx.view(ctx.orig_shape) if dx is not None else None
+        if d_sum is None:
+            return None, None, dw, None
+        d_res = (d_sum if d_sum.dtype == ctx.res_dtype else d_sum.to(ctx.res_dtype)) if need_res else None
+        d_hid = (d_sum if d_sum.dtype == ctx.hid_dtype else d_sum.to(ctx.hid_dtype)) if need_hid else None
+        return d_res, d_hid, dw, None
+
+
+def fused_rms_norm(x: torch.Tensor, weight: torch.Tensor, eps: float) -> torch.Tensor:
+    """Single-kernel llama-mode RMSNorm: fp32 variance and rsqrt, cast to ``x.dtype`` before multiplying ``weight``."""
+    if _use_triton(x):
+        return _FusedRMSNormFunction.apply(x, weight, eps)
+    return _rms_norm_llama_eager(x, weight, eps)
+
+
+def fused_add_rms_norm(
+    residual: torch.Tensor, hidden: torch.Tensor, weight: torch.Tensor, eps: float
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Fused ``updated = residual + hidden`` and llama-mode RMSNorm of ``updated``, returning ``(normed, updated)``."""
+    if _use_triton(residual):
+        return _FusedAddRMSNormFunction.apply(residual, hidden, weight, eps)
+    updated = residual + hidden
+    return _rms_norm_llama_eager(updated, weight, eps), updated
+
+
+def _launch_qk_norm_rope_fwd(
+    q: torch.Tensor,
+    k: torch.Tensor,
+    v: torch.Tensor | None,
+    q_weight: torch.Tensor,
+    k_weight: torch.Tensor,
+    cos: torch.Tensor,
+    sin: torch.Tensor,
+    eps: float,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor | None, torch.Tensor, torch.Tensor]:
+    batch, seq_len, num_q_heads, head_dim = q.shape
+    num_kv_heads = k.shape[2]
+    half_d = head_dim // 2
+    n_tokens = batch * seq_len
+    q_out_dtype = torch.promote_types(torch.promote_types(q.dtype, q_weight.dtype), cos.dtype)
+    k_out_dtype = torch.promote_types(torch.promote_types(k.dtype, k_weight.dtype), cos.dtype)
+    q_out = torch.empty((batch, num_q_heads, seq_len, head_dim), device=q.device, dtype=q_out_dtype)
+    k_out = torch.empty((batch, num_kv_heads, seq_len, head_dim), device=k.device, dtype=k_out_dtype)
+    v_out = (
+        torch.empty((batch, num_kv_heads, seq_len, head_dim), device=v.device, dtype=v.dtype)
+        if v is not None
+        else None
+    )
+    q_rstd = torch.empty((n_tokens, num_q_heads), device=q.device, dtype=torch.float32)
+    k_rstd = torch.empty((n_tokens, num_kv_heads), device=k.device, dtype=torch.float32)
+    if n_tokens > 0:
+        num_q_tiles = math.ceil(num_q_heads / _ROPE_HEAD_TILE)
+        num_k_tiles = math.ceil(num_kv_heads / _ROPE_HEAD_TILE)
+        has_v = v is not None
+        total_tiles = num_q_tiles + num_k_tiles + (num_k_tiles if has_v else 0)
+        v_arg = v if has_v else k
+        v_out_arg = v_out if has_v else k_out
+        _qk_norm_rope_fwd_kernel[(n_tokens, total_tiles)](
+            q,
+            k,
+            v_arg,
+            q_weight,
+            k_weight,
+            cos,
+            sin,
+            q_out,
+            k_out,
+            v_out_arg,
+            q_rstd,
+            k_rstd,
+            n_tokens,
+            seq_len,
+            num_q_heads,
+            num_kv_heads,
+            head_dim,
+            half_d,
+            q.stride(0),
+            q.stride(1),
+            q.stride(2),
+            k.stride(0),
+            k.stride(1),
+            k.stride(2),
+            v_arg.stride(0),
+            v_arg.stride(1),
+            v_arg.stride(2),
+            cos.stride(0),
+            cos.stride(1),
+            sin.stride(0),
+            sin.stride(1),
+            eps,
+            num_q_tiles,
+            num_k_tiles,
+            COS_BROADCAST=cos.shape[0] == 1,
+            HAS_V=has_v,
+            HEAD_TILE=_ROPE_HEAD_TILE,
+            HALF_D_PAD=_next_pow2(half_d),
+            num_warps=_rope_num_warps(_next_pow2(half_d)),
+        )
+    return q_out, k_out, v_out, q_rstd, k_rstd
+
+
+def _launch_qk_norm_rope_bwd(
+    grad_q_out: torch.Tensor,
+    grad_k_out: torch.Tensor,
+    grad_v_out: torch.Tensor | None,
+    q: torch.Tensor,
+    k: torch.Tensor,
+    q_weight: torch.Tensor,
+    k_weight: torch.Tensor,
+    cos: torch.Tensor,
+    sin: torch.Tensor,
+    q_rstd: torch.Tensor,
+    k_rstd: torch.Tensor,
+    dq: torch.Tensor,
+    dk: torch.Tensor,
+    dv: torch.Tensor | None,
+    *,
+    need_dw_q: bool,
+    need_dw_k: bool,
+) -> tuple[torch.Tensor | None, torch.Tensor | None]:
+    batch, seq_len, num_q_heads, head_dim = q.shape
+    num_kv_heads = k.shape[2]
+    half_d = head_dim // 2
+    n_tokens = batch * seq_len
+    if n_tokens == 0:
+        dw_q = torch.zeros_like(q_weight) if need_dw_q else None
+        dw_k = torch.zeros_like(k_weight) if need_dw_k else None
+        return dw_q, dw_k
+    if grad_q_out.stride(-1) != 1:
+        grad_q_out = grad_q_out.contiguous()
+    if grad_k_out.stride(-1) != 1:
+        grad_k_out = grad_k_out.contiguous()
+    has_v = dv is not None and grad_v_out is not None
+    if has_v and grad_v_out.stride(-1) != 1:
+        grad_v_out = grad_v_out.contiguous()
+    num_q_tiles = math.ceil(num_q_heads / _ROPE_HEAD_TILE)
+    num_k_tiles = math.ceil(num_kv_heads / _ROPE_HEAD_TILE)
+    total_tiles = num_q_tiles + num_k_tiles + (num_k_tiles if has_v else 0)
+    num_groups = min(n_tokens, _BWD_DW_GROUPS) if (need_dw_q or need_dw_k) else n_tokens
+    partial_dw_q = (
+        torch.empty((num_groups * num_q_tiles, head_dim), device=q.device, dtype=torch.float32)
+        if need_dw_q
+        else q_rstd
+    )
+    partial_dw_k = (
+        torch.empty((num_groups * num_k_tiles, head_dim), device=k.device, dtype=torch.float32)
+        if need_dw_k
+        else k_rstd
+    )
+    gv_arg = grad_v_out if has_v else grad_k_out
+    dv_arg = dv if has_v else dk
+    _qk_norm_rope_bwd_kernel[(num_groups, total_tiles)](
+        grad_q_out,
+        grad_k_out,
+        gv_arg,
+        q,
+        k,
+        q_weight,
+        k_weight,
+        cos,
+        sin,
+        q_rstd,
+        k_rstd,
+        dq,
+        dk,
+        dv_arg,
+        partial_dw_q,
+        partial_dw_k,
+        n_tokens,
+        num_groups,
+        seq_len,
+        num_q_heads,
+        num_kv_heads,
+        head_dim,
+        half_d,
+        q.stride(0),
+        q.stride(1),
+        q.stride(2),
+        k.stride(0),
+        k.stride(1),
+        k.stride(2),
+        grad_q_out.stride(0),
+        grad_q_out.stride(1),
+        grad_q_out.stride(2),
+        grad_k_out.stride(0),
+        grad_k_out.stride(1),
+        grad_k_out.stride(2),
+        gv_arg.stride(0),
+        gv_arg.stride(1),
+        gv_arg.stride(2),
+        dq.stride(0),
+        dq.stride(1),
+        dq.stride(2),
+        dk.stride(0),
+        dk.stride(1),
+        dk.stride(2),
+        dv_arg.stride(0),
+        dv_arg.stride(1),
+        dv_arg.stride(2),
+        cos.stride(0),
+        cos.stride(1),
+        sin.stride(0),
+        sin.stride(1),
+        num_q_tiles,
+        num_k_tiles,
+        COS_BROADCAST=cos.shape[0] == 1,
+        HAS_V=has_v,
+        COMPUTE_DW_Q=need_dw_q,
+        COMPUTE_DW_K=need_dw_k,
+        HEAD_TILE=_ROPE_HEAD_TILE,
+        HALF_D_PAD=_next_pow2(half_d),
+        num_warps=_rope_num_warps(_next_pow2(half_d)),
+    )
+    dw_q = partial_dw_q.sum(dim=0).to(q_weight.dtype) if need_dw_q else None
+    dw_k = partial_dw_k.sum(dim=0).to(k_weight.dtype) if need_dw_k else None
+    return dw_q, dw_k
+
+
+class _FusedQKNormRopeFunction(torch.autograd.Function):
+    @staticmethod
+    def forward(
+        ctx,
+        q: torch.Tensor,
+        k: torch.Tensor,
+        q_weight: torch.Tensor,
+        k_weight: torch.Tensor,
+        cos: torch.Tensor,
+        sin: torch.Tensor,
+        eps: float,
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        if q.stride(-1) != 1:
+            q = q.contiguous()
+        if k.stride(-1) != 1:
+            k = k.contiguous()
+        q_weight = q_weight.contiguous()
+        k_weight = k_weight.contiguous()
+        cos, sin = _normalize_cos_sin(cos, sin, q.shape[0], q.shape[1], q.shape[3])
+        q_out, k_out, _, q_rstd, k_rstd = _launch_qk_norm_rope_fwd(q, k, None, q_weight, k_weight, cos, sin, eps)
+        ctx.save_for_backward(q, k, q_weight, k_weight, cos, sin, q_rstd, k_rstd)
+        return q_out, k_out
+
+    @staticmethod
+    @once_differentiable
+    def backward(ctx, grad_q_out: torch.Tensor | None, grad_k_out: torch.Tensor | None):
+        q, k, q_weight, k_weight, cos, sin, q_rstd, k_rstd = ctx.saved_tensors
+        need_q, need_k, need_dw_q, need_dw_k, _, _, _ = ctx.needs_input_grad
+        batch, seq_len, num_q_heads, head_dim = q.shape
+        num_kv_heads = k.shape[2]
+        if grad_q_out is None:
+            grad_q_out = torch.zeros((batch, num_q_heads, seq_len, head_dim), device=q.device, dtype=q.dtype)
+        if grad_k_out is None:
+            grad_k_out = torch.zeros((batch, num_kv_heads, seq_len, head_dim), device=k.device, dtype=k.dtype)
+        dq = torch.empty(q.shape, device=q.device, dtype=q.dtype)
+        dk = torch.empty(k.shape, device=k.device, dtype=k.dtype)
+        dw_q, dw_k = _launch_qk_norm_rope_bwd(
+            grad_q_out,
+            grad_k_out,
+            None,
+            q,
+            k,
+            q_weight,
+            k_weight,
+            cos,
+            sin,
+            q_rstd,
+            k_rstd,
+            dq,
+            dk,
+            None,
+            need_dw_q=need_dw_q,
+            need_dw_k=need_dw_k,
+        )
+        return (dq if need_q else None), (dk if need_k else None), dw_q, dw_k, None, None, None
+
+
+class _FusedQKVNormRopeFunction(torch.autograd.Function):
+    @staticmethod
+    def forward(
+        ctx,
+        qkv: torch.Tensor,
+        q_weight: torch.Tensor,
+        k_weight: torch.Tensor,
+        cos: torch.Tensor,
+        sin: torch.Tensor,
+        eps: float,
+        num_q_heads: int,
+        num_kv_heads: int,
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+        if qkv.stride(-1) != 1:
+            qkv = qkv.contiguous()
+        batch, seq_len, total_dim = qkv.shape
+        total_heads = num_q_heads + 2 * num_kv_heads
+        head_dim = total_dim // total_heads
+        qkv_4d = qkv.view(batch, seq_len, total_heads, head_dim)
+        q = qkv_4d[:, :, :num_q_heads, :]
+        k = qkv_4d[:, :, num_q_heads : num_q_heads + num_kv_heads, :]
+        v = qkv_4d[:, :, num_q_heads + num_kv_heads :, :]
+        q_weight = q_weight.contiguous()
+        k_weight = k_weight.contiguous()
+        cos, sin = _normalize_cos_sin(cos, sin, batch, seq_len, head_dim)
+        q_out, k_out, v_out, q_rstd, k_rstd = _launch_qk_norm_rope_fwd(q, k, v, q_weight, k_weight, cos, sin, eps)
+        ctx.save_for_backward(qkv_4d, q_weight, k_weight, cos, sin, q_rstd, k_rstd)
+        ctx.num_q_heads = num_q_heads
+        ctx.num_kv_heads = num_kv_heads
+        ctx.qkv_shape = qkv.shape
+        return q_out, k_out, v_out
+
+    @staticmethod
+    @once_differentiable
+    def backward(
+        ctx,
+        grad_q_out: torch.Tensor | None,
+        grad_k_out: torch.Tensor | None,
+        grad_v_out: torch.Tensor | None,
+    ):
+        qkv_4d, q_weight, k_weight, cos, sin, q_rstd, k_rstd = ctx.saved_tensors
+        need_qkv, need_dw_q, need_dw_k, _, _, _, _, _ = ctx.needs_input_grad
+        num_q_heads = ctx.num_q_heads
+        num_kv_heads = ctx.num_kv_heads
+        batch, seq_len, _, head_dim = qkv_4d.shape
+        if grad_q_out is None:
+            grad_q_out = torch.zeros((batch, num_q_heads, seq_len, head_dim), device=qkv_4d.device, dtype=qkv_4d.dtype)
+        if grad_k_out is None:
+            grad_k_out = torch.zeros(
+                (batch, num_kv_heads, seq_len, head_dim), device=qkv_4d.device, dtype=qkv_4d.dtype
+            )
+        if grad_v_out is None:
+            grad_v_out = torch.zeros(
+                (batch, num_kv_heads, seq_len, head_dim), device=qkv_4d.device, dtype=qkv_4d.dtype
+            )
+        q = qkv_4d[:, :, :num_q_heads, :]
+        k = qkv_4d[:, :, num_q_heads : num_q_heads + num_kv_heads, :]
+        d_qkv_4d = torch.empty_like(qkv_4d)
+        dq = d_qkv_4d[:, :, :num_q_heads, :]
+        dk = d_qkv_4d[:, :, num_q_heads : num_q_heads + num_kv_heads, :]
+        dv = d_qkv_4d[:, :, num_q_heads + num_kv_heads :, :]
+        dw_q, dw_k = _launch_qk_norm_rope_bwd(
+            grad_q_out,
+            grad_k_out,
+            grad_v_out,
+            q,
+            k,
+            q_weight,
+            k_weight,
+            cos,
+            sin,
+            q_rstd,
+            k_rstd,
+            dq,
+            dk,
+            dv,
+            need_dw_q=need_dw_q,
+            need_dw_k=need_dw_k,
+        )
+        return (d_qkv_4d.view(ctx.qkv_shape) if need_qkv else None), dw_q, dw_k, None, None, None, None, None
+
+
+def fused_qk_norm_rope(
+    q: torch.Tensor,
+    k: torch.Tensor,
+    q_weight: torch.Tensor,
+    k_weight: torch.Tensor,
+    cos: torch.Tensor,
+    sin: torch.Tensor,
+    eps: float,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Fused per-head llama-mode RMSNorm + RoPE + ``[B, L, H, D] -> [B, H, L, D]`` transpose for Q and K."""
+    if q.shape[-1] % 2 != 0:
+        raise ValueError(f"fused_qk_norm_rope requires even head_dim, got {q.shape[-1]}")
+    if _use_triton(q):
+        return _FusedQKNormRopeFunction.apply(q, k, q_weight, k_weight, cos, sin, eps)
+    cos, sin = _normalize_cos_sin(cos, sin, q.shape[0], q.shape[1], q.shape[3])
+    q_norm = _rms_norm_llama_eager(q, q_weight, eps).transpose(1, 2)
+    k_norm = _rms_norm_llama_eager(k, k_weight, eps).transpose(1, 2)
+    return _apply_rope_eager(q_norm, cos, sin), _apply_rope_eager(k_norm, cos, sin)
+
+
+def fused_qkv_norm_rope(
+    qkv: torch.Tensor,
+    q_weight: torch.Tensor,
+    k_weight: torch.Tensor,
+    cos: torch.Tensor,
+    sin: torch.Tensor,
+    eps: float,
+    num_q_heads: int,
+    num_kv_heads: int,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    """Fused Q/K RMSNorm + RoPE + Q/K/V transpose directly from packed ``qkv [B, L, (H_q + 2*H_kv)*D]``."""
+    total_heads = num_q_heads + 2 * num_kv_heads
+    head_dim = qkv.shape[-1] // total_heads
+    if qkv.shape[-1] != total_heads * head_dim or head_dim % 2 != 0:
+        raise ValueError(
+            f"fused_qkv_norm_rope requires packed width divisible by 2 * ({num_q_heads} + 2*{num_kv_heads}), "
+            f"got {qkv.shape[-1]}"
+        )
+    if _use_triton(qkv):
+        return _FusedQKVNormRopeFunction.apply(qkv, q_weight, k_weight, cos, sin, eps, num_q_heads, num_kv_heads)
+    batch, seq_len, _ = qkv.shape
+    qkv_4d = qkv.view(batch, seq_len, total_heads, head_dim)
+    q = qkv_4d[:, :, :num_q_heads, :]
+    k = qkv_4d[:, :, num_q_heads : num_q_heads + num_kv_heads, :]
+    v = qkv_4d[:, :, num_q_heads + num_kv_heads :, :]
+    q_rot, k_rot = fused_qk_norm_rope(q, k, q_weight, k_weight, cos, sin, eps)
+    return q_rot, k_rot, v.transpose(1, 2).contiguous()
+
+
+def _swiglu_forward_2d(gate: torch.Tensor, up: torch.Tensor) -> torch.Tensor:
+    n_rows, width = gate.shape
+    out = torch.empty((n_rows, width), device=gate.device, dtype=gate.dtype)
+    if n_rows > 0 and width > 0:
+        if _use_triton(gate):
+            grid, block_m, rows = _swiglu_launch(n_rows, width)
+            _swiglu_fwd_kernel[grid](
+                gate, up, out, n_rows, width, gate.stride(0), up.stride(0), BLOCK_M=block_m, ROWS=rows
+            )
+        else:
+            out = (F.silu(gate.float()) * up.float()).to(gate.dtype)
+    return out
+
+
+def _swiglu_backward_recompute_2d(
+    gate: torch.Tensor,
+    up: torch.Tensor,
+    d_act: torch.Tensor,
+    dgate: torch.Tensor,
+    dup: torch.Tensor,
+    *,
+    need_act: bool,
+) -> torch.Tensor | None:
+    n_rows, width = gate.shape
+    act = torch.empty((n_rows, width), device=gate.device, dtype=gate.dtype) if need_act else None
+    if n_rows == 0 or width == 0:
+        return act
+    d_act_2d = d_act.contiguous().view(n_rows, width)
+    if _use_triton(gate):
+        grid, block_m, rows = _swiglu_launch(n_rows, width)
+        act_arg = act if need_act else gate
+        _swiglu_bwd_recompute_kernel[grid](
+            gate,
+            up,
+            d_act_2d,
+            dgate,
+            dup,
+            act_arg,
+            n_rows,
+            width,
+            gate.stride(0),
+            up.stride(0),
+            dgate.stride(0),
+            dup.stride(0),
+            WRITE_ACT=need_act,
+            BLOCK_M=block_m,
+            ROWS=rows,
+        )
+    else:
+        g_f32 = gate.float()
+        u_f32 = up.float()
+        d_f32 = d_act_2d.float()
+        sig = torch.sigmoid(g_f32)
+        activated = g_f32 * sig
+        dgate.copy_((d_f32 * u_f32 * (sig * (1.0 + g_f32 * (1.0 - sig)))).to(dgate.dtype))
+        dup.copy_((d_f32 * activated).to(dup.dtype))
+        if need_act:
+            act.copy_((activated * u_f32).to(act.dtype))
+    return act
+
+
+def _down_proj_forward_and_meta(
+    act: torch.Tensor,
+    down_weight: torch.Tensor,
+    down_bias: torch.Tensor | None,
+    lora_a_weight: torch.Tensor | None,
+    lora_b_weight: torch.Tensor | None,
+    lora_b_bias: torch.Tensor | None,
+    scaling: float,
+) -> tuple[torch.Tensor, torch.Tensor | None, torch.dtype, torch.dtype]:
+    autocast_enabled = torch.is_autocast_enabled(act.device.type)
+    autocast_dtype = torch.get_autocast_dtype(act.device.type) if autocast_enabled else None
+    base_dtype = autocast_dtype if autocast_enabled else down_weight.dtype
+    act_base = act if act.dtype == base_dtype else act.to(base_dtype)
+    w_base = down_weight if down_weight.dtype == base_dtype else down_weight.to(base_dtype)
+    b_base = None if down_bias is None else (down_bias if down_bias.dtype == base_dtype else down_bias.to(base_dtype))
+    out = F.linear(act_base, w_base, b_base)
+    if lora_a_weight is None or lora_b_weight is None:
+        return out, None, base_dtype, base_dtype
+
+    lora_dtype = autocast_dtype if autocast_enabled else lora_a_weight.dtype
+    act_lora = act_base if base_dtype == lora_dtype else (act if act.dtype == lora_dtype else act.to(lora_dtype))
+    w_a = lora_a_weight if lora_a_weight.dtype == lora_dtype else lora_a_weight.to(lora_dtype)
+    w_b = lora_b_weight if lora_b_weight.dtype == lora_dtype else lora_b_weight.to(lora_dtype)
+    b_b = (
+        None
+        if lora_b_bias is None
+        else (lora_b_bias if lora_b_bias.dtype == lora_dtype else lora_b_bias.to(lora_dtype))
+    )
+    h = torch.mm(act_lora, w_a.t())
+    if base_dtype == lora_dtype:
+        out.addmm_(h, w_b.t(), beta=1.0, alpha=scaling)
+        if b_b is not None:
+            out.add_(b_b, alpha=scaling)
+    else:
+        out_lora = out.to(lora_dtype)
+        out_lora.addmm_(h, w_b.t(), beta=1.0, alpha=scaling)
+        if b_b is not None:
+            out_lora.add_(b_b, alpha=scaling)
+        out = out_lora.to(base_dtype)
+    return out, h, base_dtype, lora_dtype
+
+
+def _down_proj_backward_dact(
+    grad_out_2d: torch.Tensor,
+    h: torch.Tensor | None,
+    down_weight: torch.Tensor,
+    lora_a_weight: torch.Tensor | None,
+    lora_b_weight: torch.Tensor | None,
+    *,
+    base_dtype: torch.dtype,
+    lora_dtype: torch.dtype,
+    down_bias_dtype: torch.dtype | None,
+    lora_b_dtype: torch.dtype | None,
+    lora_b_bias_dtype: torch.dtype | None,
+    scaling: float,
+    need_dact: bool,
+    need_b_base: bool,
+    need_w_a: bool,
+    need_w_b: bool,
+    need_b_b: bool,
+) -> tuple[
+    torch.Tensor | None,
+    torch.Tensor,
+    torch.Tensor | None,
+    torch.Tensor | None,
+    torch.Tensor | None,
+    torch.Tensor | None,
+]:
+    g_base = grad_out_2d if grad_out_2d.dtype == base_dtype else grad_out_2d.to(base_dtype)
+    has_lora = lora_a_weight is not None and lora_b_weight is not None
+    grad_h = None
+    grad_w_b = None
+    grad_b_b = None
+    if has_lora:
+        g_lora = (
+            g_base
+            if base_dtype == lora_dtype
+            else (grad_out_2d if grad_out_2d.dtype == lora_dtype else grad_out_2d.to(lora_dtype))
+        )
+        w_b = lora_b_weight if lora_b_weight.dtype == lora_dtype else lora_b_weight.to(lora_dtype)
+        if need_dact or need_w_a:
+            grad_h = torch.mm(g_lora, w_b)
+            if scaling != 1.0:
+                grad_h.mul_(scaling)
+        if need_w_b:
+            h_scaled = h if scaling == 1.0 else h * scaling
+            grad_w_b = torch.mm(g_lora.t(), h_scaled)
+            if grad_w_b.dtype != lora_b_dtype:
+                grad_w_b = grad_w_b.to(lora_b_dtype)
+        if lora_b_bias_dtype is not None and need_b_b:
+            grad_b_b = g_lora.sum(dim=0)
+            if scaling != 1.0:
+                grad_b_b = grad_b_b * scaling
+            if grad_b_b.dtype != lora_b_bias_dtype:
+                grad_b_b = grad_b_b.to(lora_b_bias_dtype)
+
+    d_act = None
+    if need_dact:
+        w_base = down_weight if down_weight.dtype == base_dtype else down_weight.to(base_dtype)
+        d_act = torch.mm(g_base, w_base)
+        if has_lora and grad_h is not None:
+            w_a = lora_a_weight if lora_a_weight.dtype == lora_dtype else lora_a_weight.to(lora_dtype)
+            if base_dtype == lora_dtype:
+                d_act.addmm_(grad_h, w_a, beta=1.0, alpha=1.0)
+            else:
+                d_act = d_act + torch.mm(grad_h, w_a).to(base_dtype)
+
+    grad_b_base = None
+    if down_bias_dtype is not None and need_b_base:
+        grad_b_base = g_base.sum(dim=0)
+        if grad_b_base.dtype != down_bias_dtype:
+            grad_b_base = grad_b_base.to(down_bias_dtype)
+
+    return d_act, g_base, grad_h, grad_b_base, grad_w_b, grad_b_b
+
+
+def _down_proj_backward_weight_grads(
+    act: torch.Tensor | None,
+    g_base: torch.Tensor,
+    grad_h: torch.Tensor | None,
+    *,
+    base_dtype: torch.dtype,
+    lora_dtype: torch.dtype,
+    down_weight_dtype: torch.dtype,
+    lora_a_dtype: torch.dtype | None,
+    need_w_base: bool,
+    need_w_a: bool,
+) -> tuple[torch.Tensor | None, torch.Tensor | None]:
+    grad_w_base = None
+    if need_w_base and act is not None:
+        act_base = act if act.dtype == base_dtype else act.to(base_dtype)
+        grad_w_base = torch.mm(g_base.t(), act_base)
+        if grad_w_base.dtype != down_weight_dtype:
+            grad_w_base = grad_w_base.to(down_weight_dtype)
+
+    grad_w_a = None
+    if need_w_a and act is not None and grad_h is not None:
+        act_lora = act if act.dtype == lora_dtype else act.to(lora_dtype)
+        grad_w_a = torch.mm(grad_h.t(), act_lora)
+        if grad_w_a.dtype != lora_a_dtype:
+            grad_w_a = grad_w_a.to(lora_a_dtype)
+
+    return grad_w_base, grad_w_a
+
+
+class _FusedSwiGLUDownProjFunction(torch.autograd.Function):
+    """Computes ``down_proj(silu(gate) * up)`` without retaining the ``[N, M]`` activated tensor across backward;
+    the SwiGLU backward kernel recomputes ``act`` in registers only when ``down_proj`` or its LoRA-A needs gradients."""
+
+    @staticmethod
+    def forward(
+        ctx,
+        gate: torch.Tensor,
+        up: torch.Tensor,
+        down_weight: torch.Tensor,
+        down_bias: torch.Tensor | None,
+        lora_a_weight: torch.Tensor | None,
+        lora_b_weight: torch.Tensor | None,
+        lora_b_bias: torch.Tensor | None,
+        scaling: float,
+    ) -> torch.Tensor:
+        leading_shape = gate.shape[:-1]
+        gate_2d = _as_last_dim_contiguous_2d(gate)
+        up_2d = _as_last_dim_contiguous_2d(up)
+        act = _swiglu_forward_2d(gate_2d, up_2d)
+        out, h, base_dtype, lora_dtype = _down_proj_forward_and_meta(
+            act, down_weight, down_bias, lora_a_weight, lora_b_weight, lora_b_bias, scaling
+        )
+        # Drop `act` immediately; backward recomputes it alongside dgate/dup when needed.
+        if lora_a_weight is not None and lora_b_weight is not None:
+            ctx.save_for_backward(gate_2d, up_2d, down_weight, h, lora_a_weight, lora_b_weight)
+            ctx.has_lora = True
+        else:
+            ctx.save_for_backward(gate_2d, up_2d, down_weight)
+            ctx.has_lora = False
+        ctx.leading_shape = leading_shape
+        ctx.base_dtype = base_dtype
+        ctx.lora_dtype = lora_dtype
+        ctx.scaling = scaling
+        ctx.down_weight_dtype = down_weight.dtype
+        ctx.down_bias_dtype = down_bias.dtype if down_bias is not None else None
+        ctx.lora_a_dtype = lora_a_weight.dtype if lora_a_weight is not None else None
+        ctx.lora_b_dtype = lora_b_weight.dtype if lora_b_weight is not None else None
+        ctx.lora_b_bias_dtype = lora_b_bias.dtype if lora_b_bias is not None else None
+        return out.view(*leading_shape, down_weight.shape[0])
+
+    @staticmethod
+    @once_differentiable
+    def backward(ctx, grad_out: torch.Tensor):
+        if ctx.has_lora:
+            gate_2d, up_2d, down_weight, h, lora_a_weight, lora_b_weight = ctx.saved_tensors
+        else:
+            gate_2d, up_2d, down_weight = ctx.saved_tensors
+            h = lora_a_weight = lora_b_weight = None
+        need_gate, need_up, need_w_base, need_b_base, need_w_a, need_w_b, need_b_b, _ = ctx.needs_input_grad
+        grad_out_2d = grad_out.reshape(-1, grad_out.shape[-1])
+        need_dact = need_gate or need_up
+        d_act, g_base, grad_h, grad_b_base, grad_w_b, grad_b_b = _down_proj_backward_dact(
+            grad_out_2d,
+            h,
+            down_weight,
+            lora_a_weight,
+            lora_b_weight,
+            base_dtype=ctx.base_dtype,
+            lora_dtype=ctx.lora_dtype,
+            down_bias_dtype=ctx.down_bias_dtype,
+            lora_b_dtype=ctx.lora_b_dtype,
+            lora_b_bias_dtype=ctx.lora_b_bias_dtype,
+            scaling=ctx.scaling,
+            need_dact=need_dact,
+            need_b_base=need_b_base,
+            need_w_a=need_w_a,
+            need_w_b=need_w_b,
+            need_b_b=need_b_b,
+        )
+        need_act = need_w_base or need_w_a
+        if need_dact:
+            dgate_2d = torch.empty(gate_2d.shape, device=gate_2d.device, dtype=gate_2d.dtype)
+            dup_2d = torch.empty(up_2d.shape, device=up_2d.device, dtype=up_2d.dtype)
+            act = _swiglu_backward_recompute_2d(gate_2d, up_2d, d_act, dgate_2d, dup_2d, need_act=need_act)
+            grad_gate = dgate_2d.view(*ctx.leading_shape, -1) if need_gate else None
+            grad_up = dup_2d.view(*ctx.leading_shape, -1) if need_up else None
+        else:
+            grad_gate = grad_up = None
+            act = _swiglu_forward_2d(gate_2d, up_2d) if need_act else None
+        grad_w_base, grad_w_a = _down_proj_backward_weight_grads(
+            act,
+            g_base,
+            grad_h,
+            base_dtype=ctx.base_dtype,
+            lora_dtype=ctx.lora_dtype,
+            down_weight_dtype=ctx.down_weight_dtype,
+            lora_a_dtype=ctx.lora_a_dtype,
+            need_w_base=need_w_base,
+            need_w_a=need_w_a,
+        )
+        return grad_gate, grad_up, grad_w_base, grad_b_base, grad_w_a, grad_w_b, grad_b_b, None
+
+
+class _FusedPackedSwiGLUDownProjFunction(torch.autograd.Function):
+    """Packed ``gate_up [..., 2M]`` variant: reads halves in place, writes one contiguous ``d_gate_up [..., 2M]``,
+    and recomputes ``act`` in backward instead of retaining it across the layer."""
+
+    @staticmethod
+    def forward(
+        ctx,
+        gate_up: torch.Tensor,
+        down_weight: torch.Tensor,
+        down_bias: torch.Tensor | None,
+        lora_a_weight: torch.Tensor | None,
+        lora_b_weight: torch.Tensor | None,
+        lora_b_bias: torch.Tensor | None,
+        scaling: float,
+    ) -> torch.Tensor:
+        leading_shape = gate_up.shape[:-1]
+        rows_2d = _as_last_dim_contiguous_2d(gate_up)
+        width = rows_2d.shape[-1] // 2
+        act = _swiglu_forward_2d(rows_2d[:, :width], rows_2d[:, width:])
+        out, h, base_dtype, lora_dtype = _down_proj_forward_and_meta(
+            act, down_weight, down_bias, lora_a_weight, lora_b_weight, lora_b_bias, scaling
+        )
+        if lora_a_weight is not None and lora_b_weight is not None:
+            ctx.save_for_backward(rows_2d, down_weight, h, lora_a_weight, lora_b_weight)
+            ctx.has_lora = True
+        else:
+            ctx.save_for_backward(rows_2d, down_weight)
+            ctx.has_lora = False
+        ctx.leading_shape = leading_shape
+        ctx.gate_up_shape = gate_up.shape
+        ctx.base_dtype = base_dtype
+        ctx.lora_dtype = lora_dtype
+        ctx.scaling = scaling
+        ctx.down_weight_dtype = down_weight.dtype
+        ctx.down_bias_dtype = down_bias.dtype if down_bias is not None else None
+        ctx.lora_a_dtype = lora_a_weight.dtype if lora_a_weight is not None else None
+        ctx.lora_b_dtype = lora_b_weight.dtype if lora_b_weight is not None else None
+        ctx.lora_b_bias_dtype = lora_b_bias.dtype if lora_b_bias is not None else None
+        return out.view(*leading_shape, down_weight.shape[0])
+
+    @staticmethod
+    @once_differentiable
+    def backward(ctx, grad_out: torch.Tensor):
+        if ctx.has_lora:
+            rows_2d, down_weight, h, lora_a_weight, lora_b_weight = ctx.saved_tensors
+        else:
+            rows_2d, down_weight = ctx.saved_tensors
+            h = lora_a_weight = lora_b_weight = None
+        need_gate_up, need_w_base, need_b_base, need_w_a, need_w_b, need_b_b, _ = ctx.needs_input_grad
+        grad_out_2d = grad_out.reshape(-1, grad_out.shape[-1])
+        width = rows_2d.shape[-1] // 2
+        d_act, g_base, grad_h, grad_b_base, grad_w_b, grad_b_b = _down_proj_backward_dact(
+            grad_out_2d,
+            h,
+            down_weight,
+            lora_a_weight,
+            lora_b_weight,
+            base_dtype=ctx.base_dtype,
+            lora_dtype=ctx.lora_dtype,
+            down_bias_dtype=ctx.down_bias_dtype,
+            lora_b_dtype=ctx.lora_b_dtype,
+            lora_b_bias_dtype=ctx.lora_b_bias_dtype,
+            scaling=ctx.scaling,
+            need_dact=need_gate_up,
+            need_b_base=need_b_base,
+            need_w_a=need_w_a,
+            need_w_b=need_w_b,
+            need_b_b=need_b_b,
+        )
+        need_act = need_w_base or need_w_a
+        if need_gate_up:
+            d_gate_up_2d = torch.empty(rows_2d.shape, device=rows_2d.device, dtype=rows_2d.dtype)
+            act = _swiglu_backward_recompute_2d(
+                rows_2d[:, :width],
+                rows_2d[:, width:],
+                d_act,
+                d_gate_up_2d[:, :width],
+                d_gate_up_2d[:, width:],
+                need_act=need_act,
+            )
+            grad_gate_up = d_gate_up_2d.view(ctx.gate_up_shape)
+        else:
+            grad_gate_up = None
+            act = _swiglu_forward_2d(rows_2d[:, :width], rows_2d[:, width:]) if need_act else None
+        grad_w_base, grad_w_a = _down_proj_backward_weight_grads(
+            act,
+            g_base,
+            grad_h,
+            base_dtype=ctx.base_dtype,
+            lora_dtype=ctx.lora_dtype,
+            down_weight_dtype=ctx.down_weight_dtype,
+            lora_a_dtype=ctx.lora_a_dtype,
+            need_w_base=need_w_base,
+            need_w_a=need_w_a,
+        )
+        return grad_gate_up, grad_w_base, grad_b_base, grad_w_a, grad_w_b, grad_b_b, None
+
+
+def fused_swiglu_down_proj(
+    gate: torch.Tensor,
+    up: torch.Tensor,
+    down_weight: torch.Tensor,
+    down_bias: torch.Tensor | None = None,
+    lora_a_weight: torch.Tensor | None = None,
+    lora_b_weight: torch.Tensor | None = None,
+    lora_b_bias: torch.Tensor | None = None,
+    scaling: float = 1.0,
+) -> torch.Tensor:
+    """Fused ``down_proj(silu(gate) * up)`` (plain linear or vanilla LoRA) that recomputes ``act`` in backward."""
+    return _FusedSwiGLUDownProjFunction.apply(
+        gate, up, down_weight, down_bias, lora_a_weight, lora_b_weight, lora_b_bias, scaling
+    )
+
+
+def fused_packed_swiglu_down_proj(
+    gate_up: torch.Tensor,
+    down_weight: torch.Tensor,
+    down_bias: torch.Tensor | None = None,
+    lora_a_weight: torch.Tensor | None = None,
+    lora_b_weight: torch.Tensor | None = None,
+    lora_b_bias: torch.Tensor | None = None,
+    scaling: float = 1.0,
+) -> torch.Tensor:
+    """Fused ``down_proj(silu(gate) * up)`` directly from packed ``[gate | up]``, recomputing ``act`` in backward."""
+    return _FusedPackedSwiGLUDownProjFunction.apply(
+        gate_up, down_weight, down_bias, lora_a_weight, lora_b_weight, lora_b_bias, scaling
+    )
+
+
+def warm_fused_transformer_kernels(
+    *,
+    device: torch.device,
+    dtype: torch.dtype,
+    hidden_size: int,
+    intermediate_size: int,
+    num_q_heads: int,
+    num_kv_heads: int,
+    head_dim: int,
+    eps: float = 1e-6,
+) -> None:
+    """Precompile forward and backward Triton variants for one transformer geometry so no kernel compiles mid-run or
+    inside CUDA Graph capture. Rank-local and allocation-tiny (4 tokens)."""
+    if device.type != "cuda" or not _HAS_TRITON:
+        return
+    seq_len = 4
+    x = torch.randn((1, seq_len, hidden_size), device=device, dtype=dtype, requires_grad=True)
+    res = torch.randn((1, seq_len, hidden_size), device=device, dtype=dtype, requires_grad=True)
+    w_norm = torch.ones((hidden_size,), device=device, dtype=dtype, requires_grad=True)
+    # Compile both frozen-weight (LoRA) and trainable-weight (Full-FT) backward kernels.
+    for w_grad in (False, True):
+        w_norm.requires_grad_(w_grad)
+        y = fused_rms_norm(x, w_norm, eps)
+        y.sum().backward()
+        y_add, u_res = fused_add_rms_norm(res, x, w_norm, eps)
+        (y_add.sum() + u_res.sum()).backward()
+
+    cos_b1 = torch.ones((1, seq_len, head_dim), device=device, dtype=dtype)
+    sin_b1 = torch.zeros((1, seq_len, head_dim), device=device, dtype=dtype)
+    cos_b2 = torch.ones((2, seq_len, head_dim), device=device, dtype=dtype)
+    sin_b2 = torch.zeros((2, seq_len, head_dim), device=device, dtype=dtype)
+    qw = torch.ones((head_dim,), device=device, dtype=dtype)
+    kw = torch.ones((head_dim,), device=device, dtype=dtype)
+    for batch_sz, cos, sin in ((1, cos_b1, sin_b1), (2, cos_b2, sin_b2)):
+        q = torch.randn((batch_sz, seq_len, num_q_heads, head_dim), device=device, dtype=dtype, requires_grad=True)
+        k = torch.randn((batch_sz, seq_len, num_kv_heads, head_dim), device=device, dtype=dtype, requires_grad=True)
+        qkv = torch.randn(
+            (batch_sz, seq_len, (num_q_heads + 2 * num_kv_heads) * head_dim),
+            device=device,
+            dtype=dtype,
+            requires_grad=True,
+        )
+        for w_grad in (False, True):
+            qw.requires_grad_(w_grad)
+            kw.requires_grad_(w_grad)
+            qo, ko = fused_qk_norm_rope(q, k, qw, kw, cos, sin, eps)
+            (qo.sum() + ko.sum()).backward()
+            qo2, ko2, vo2 = fused_qkv_norm_rope(qkv, qw, kw, cos, sin, eps, num_q_heads, num_kv_heads)
+            (qo2.sum() + ko2.sum() + vo2.sum()).backward()
+
+    gate = torch.randn((1, seq_len, intermediate_size), device=device, dtype=dtype, requires_grad=True)
+    up = torch.randn((1, seq_len, intermediate_size), device=device, dtype=dtype, requires_grad=True)
+    gate_up = torch.randn((1, seq_len, 2 * intermediate_size), device=device, dtype=dtype, requires_grad=True)
+    w_down = torch.randn((hidden_size, intermediate_size), device=device, dtype=dtype)
+    for w_grad in (False, True):
+        w_down.requires_grad_(w_grad)
+        fused_swiglu_down_proj(gate, up, w_down).sum().backward()
+        fused_packed_swiglu_down_proj(gate_up, w_down).sum().backward()

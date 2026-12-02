@@ -1,10 +1,11 @@
-"""Fused cuBLAS fast path for vanilla PEFT LoRA ``Linear`` layers when dropout is inactive.
-Eliminates full-width ``[N, out]`` adapter intermediates, redundant ``* scaling`` and ``+`` kernels,
-and wasted fp32 activation casts under bf16 autocast via in-place ``addmm_`` in forward and backward."""
+"""Fused cuBLAS fast paths for vanilla PEFT LoRA ``Linear`` layers when dropout is inactive: single-projection
+in-place ``addmm_`` and grouped frozen-base projections (QKV, Gate+Up) with stacked LoRA-A GEMMs."""
 
 from __future__ import annotations
 
 import functools
+import weakref
+from collections.abc import Sequence
 from typing import Any
 
 import torch
@@ -13,6 +14,10 @@ import torch.nn.functional as F
 from peft.tuners.lora.layer import Linear as PeftLoraLinear
 
 _PATCHED_ATTR = "_halo_fused_lora_forward"
+# Cached concatenated frozen base weights keyed by parent module -> group name; never touches nn.Module state_dict.
+_packed_weight_cache: weakref.WeakKeyDictionary[
+    nn.Module, dict[str, tuple[tuple, torch.Tensor, torch.Tensor | None]]
+] = weakref.WeakKeyDictionary()
 
 
 def _has_module_hooks(module: nn.Module) -> bool:
@@ -253,3 +258,349 @@ def patch_peft_lora_linear() -> None:
 
     setattr(fast_forward, _PATCHED_ATTR, True)
     PeftLoraLinear.forward = fast_forward
+
+
+def extract_vanilla_lora_parts(
+    layer: nn.Module, x: torch.Tensor
+) -> tuple[torch.Tensor, torch.Tensor | None, torch.Tensor, torch.Tensor, torch.Tensor | None, float] | None:
+    """Return ``(base_w, base_b, lora_a_w, lora_b_w, lora_b_b, scaling)`` when ``layer`` is an eligible vanilla
+    ``PeftLoraLinear`` for ``x``, else ``None``."""
+    if not isinstance(layer, PeftLoraLinear) or _has_module_hooks(layer) or not _can_use_fused_lora(layer, x, (), {}):
+        return None
+    adapter = layer.active_adapters[0]
+    base = layer.base_layer
+    lora_a = layer.lora_A[adapter]
+    lora_b = layer.lora_B[adapter]
+    return (
+        base.weight,
+        base.bias,
+        lora_a.weight,
+        lora_b.weight,
+        lora_b.bias,
+        float(layer.scaling[adapter]),
+    )
+
+
+def _tensor_fingerprint(t: torch.Tensor | None) -> tuple | None:
+    if t is None:
+        return None
+    return (t.data_ptr(), t._version, t.dtype, t.device, tuple(t.shape))
+
+
+def _cached_packed_weights(
+    owner: nn.Module,
+    group_key: str,
+    weights: Sequence[torch.Tensor],
+    biases: Sequence[torch.Tensor | None],
+) -> tuple[torch.Tensor, torch.Tensor | None]:
+    """Cached ``cat(weights, dim=0)`` and optional ``cat(biases, dim=0)`` for frozen base projections.
+    Invalidates automatically via CPU-only pointer/version checks on device moves, casts, or weight merges.
+    When safe, each original weight is rebound as a zero-copy row-slice view of the packed matrix so the
+    original per-projection storages are freed: grouped frozen weights allocate exactly 1x, zero duplication."""
+    key = tuple((_tensor_fingerprint(w), _tensor_fingerprint(b)) for w, b in zip(weights, biases, strict=True))
+    per_owner = _packed_weight_cache.get(owner)
+    if per_owner is not None:
+        cached = per_owner.get(group_key)
+        if cached is not None and cached[0] == key:
+            return cached[1], cached[2]
+    else:
+        per_owner = {}
+        _packed_weight_cache[owner] = per_owner
+    with torch.no_grad():
+        packed_w = torch.cat([w.detach() for w in weights], dim=0).contiguous()
+        packed_b = torch.cat([b.detach() for b in biases], dim=0).contiguous() if biases[0] is not None else None
+        # Rebind frozen originals into packed row-slices so the duplicate un-grouped storages are freed.
+        if _can_rebind_into_packed(weights):
+            _rebind_into_packed(packed_w, weights)
+        if packed_b is not None and _can_rebind_into_packed(biases):
+            _rebind_into_packed(packed_b, biases)
+        # Fingerprint AFTER rebinding: the slice views are stable, so later forwards hit this cache entry.
+        key = tuple((_tensor_fingerprint(w), _tensor_fingerprint(b)) for w, b in zip(weights, biases, strict=True))
+    per_owner[group_key] = (key, packed_w, packed_b)
+    return packed_w, packed_b
+
+
+def _can_rebind_into_packed(tensors: Sequence[torch.Tensor | None]) -> bool:
+    """True when every tensor is a plain dense contiguous frozen CPU/GPU tensor whose ``.data`` can be safely
+    rebound to a row-slice view of the packed concatenation (no DTensor/quantized/meta/autograd edge cases)."""
+    if any(t is not None and t.requires_grad for t in tensors):
+        return False
+    plain = [t for t in tensors if t is not None]
+    if not plain:
+        return False
+    for t in plain:
+        if (
+            type(t.data) is not torch.Tensor
+            or t.layout != torch.strided
+            or getattr(t, "is_quantized", False)
+            or t.device.type == "meta"
+            or not t.is_contiguous()
+        ):
+            return False
+    return len({t.dtype for t in plain}) == 1 and len({t.device for t in plain}) == 1
+
+
+def _rebind_into_packed(packed: torch.Tensor, tensors: Sequence[torch.Tensor | None]) -> None:
+    """Rebind each tensor's ``.data`` to its exact zero-copy row-slice view of ``packed`` so the original
+    storages are garbage-collected. Shapes, dtypes, values and ``state_dict`` keys are unchanged."""
+    offset = 0
+    for t in tensors:
+        if t is None:
+            continue
+        rows = t.shape[0]
+        t.data = packed.narrow(0, offset, rows)
+        offset += rows
+
+
+def clear_packed_weight_cache(owner: nn.Module | None = None) -> None:
+    """Drop cached packed frozen base weights for ``owner`` (or all modules when ``owner`` is ``None``)."""
+    if owner is None:
+        _packed_weight_cache.clear()
+    else:
+        _packed_weight_cache.pop(owner, None)
+
+
+class _FusedGroupedLoraLinearFunction(torch.autograd.Function):
+    """Grouped frozen-base projection with one base GEMM, one stacked LoRA-A GEMM, and strided in-place LoRA-B
+    ``addmm_`` directly into output slices. Exact gradient parity with independent ``PeftLoraLinear`` calls."""
+
+    @staticmethod
+    def forward(
+        ctx,
+        x: torch.Tensor,
+        packed_base_weight: torch.Tensor,
+        packed_base_bias: torch.Tensor | None,
+        out_splits: tuple[int, ...],
+        rank_splits: tuple[int, ...],
+        scalings: tuple[float, ...],
+        has_b_biases: tuple[bool, ...],
+        *flat_lora: torch.Tensor | None,
+    ) -> torch.Tensor:
+        count = len(out_splits)
+        lora_a_weights = flat_lora[:count]
+        lora_b_weights = flat_lora[count : 2 * count]
+        lora_b_biases = flat_lora[2 * count : 3 * count]
+
+        leading_shape = x.shape[:-1]
+        in_features = x.shape[-1]
+        total_out = packed_base_weight.shape[0]
+        x_2d = x.reshape(-1, in_features)
+
+        autocast_enabled = torch.is_autocast_enabled(x.device.type)
+        autocast_dtype = torch.get_autocast_dtype(x.device.type) if autocast_enabled else None
+        base_dtype = autocast_dtype if autocast_enabled else packed_base_weight.dtype
+        lora_dtype = autocast_dtype if autocast_enabled else lora_a_weights[0].dtype
+
+        x_base = x_2d if x_2d.dtype == base_dtype else x_2d.to(base_dtype)
+        w_base = packed_base_weight if packed_base_weight.dtype == base_dtype else packed_base_weight.to(base_dtype)
+        b_base = (
+            None
+            if packed_base_bias is None
+            else (packed_base_bias if packed_base_bias.dtype == base_dtype else packed_base_bias.to(base_dtype))
+        )
+
+        x_lora = x_base if base_dtype == lora_dtype else (x_2d if x_2d.dtype == lora_dtype else x_2d.to(lora_dtype))
+        w_a_cast = [w if w.dtype == lora_dtype else w.to(lora_dtype) for w in lora_a_weights]
+        w_a_cat = torch.cat(w_a_cast, dim=0)
+        h_all = torch.mm(x_lora, w_a_cat.t())
+
+        out = F.linear(x_base, w_base, b_base)
+        target = out if base_dtype == lora_dtype else out.to(lora_dtype)
+        out_offset = 0
+        r_offset = 0
+        for idx in range(count):
+            width = out_splits[idx]
+            rank = rank_splits[idx]
+            w_b = lora_b_weights[idx]
+            w_b_cast = w_b if w_b.dtype == lora_dtype else w_b.to(lora_dtype)
+            h_slice = h_all[:, r_offset : r_offset + rank]
+            out_slice = target[:, out_offset : out_offset + width]
+            out_slice.addmm_(h_slice, w_b_cast.t(), beta=1.0, alpha=scalings[idx])
+            b_b = lora_b_biases[idx]
+            if b_b is not None:
+                b_b_cast = b_b if b_b.dtype == lora_dtype else b_b.to(lora_dtype)
+                out_slice.add_(b_b_cast, alpha=scalings[idx])
+            out_offset += width
+            r_offset += rank
+        if base_dtype != lora_dtype:
+            out = target.to(base_dtype)
+
+        ctx.save_for_backward(x_2d, h_all, packed_base_weight, *lora_a_weights, *lora_b_weights)
+        ctx.leading_shape = leading_shape
+        ctx.out_splits = out_splits
+        ctx.rank_splits = rank_splits
+        ctx.scalings = scalings
+        ctx.has_b_biases = has_b_biases
+        ctx.base_dtype = base_dtype
+        ctx.lora_dtype = lora_dtype
+        ctx.x_dtype = x.dtype
+        ctx.lora_a_dtypes = tuple(w.dtype for w in lora_a_weights)
+        ctx.lora_b_dtypes = tuple(w.dtype for w in lora_b_weights)
+        ctx.lora_b_bias_dtypes = tuple(b.dtype if b is not None else None for b in lora_b_biases)
+        return out.view(*leading_shape, total_out)
+
+    @staticmethod
+    def backward(ctx, grad_out: torch.Tensor):
+        saved = ctx.saved_tensors
+        x_2d, h_all, packed_base_weight = saved[0], saved[1], saved[2]
+        out_splits = ctx.out_splits
+        rank_splits = ctx.rank_splits
+        scalings = ctx.scalings
+        count = len(out_splits)
+        lora_a_weights = saved[3 : 3 + count]
+        lora_b_weights = saved[3 + count : 3 + 2 * count]
+
+        needs = ctx.needs_input_grad
+        need_x = needs[0]
+        need_w_a = needs[7 : 7 + count]
+        need_w_b = needs[7 + count : 7 + 2 * count]
+        need_b_b = needs[7 + 2 * count : 7 + 3 * count]
+        any_need_w_a = any(need_w_a)
+
+        base_dtype = ctx.base_dtype
+        lora_dtype = ctx.lora_dtype
+        grad_out_2d = grad_out.reshape(-1, grad_out.shape[-1])
+        g_base = grad_out_2d if grad_out_2d.dtype == base_dtype else grad_out_2d.to(base_dtype)
+        g_lora = (
+            g_base
+            if base_dtype == lora_dtype
+            else (grad_out_2d if grad_out_2d.dtype == lora_dtype else grad_out_2d.to(lora_dtype))
+        )
+
+        grad_h_parts: list[torch.Tensor] = []
+        grad_w_b_list: list[torch.Tensor | None] = [None] * count
+        grad_b_b_list: list[torch.Tensor | None] = [None] * count
+        out_offset = 0
+        r_offset = 0
+        for idx in range(count):
+            width = out_splits[idx]
+            rank = rank_splits[idx]
+            scaling = scalings[idx]
+            g_slice = g_lora[:, out_offset : out_offset + width]
+            if need_x or any_need_w_a:
+                w_b = lora_b_weights[idx]
+                w_b_cast = w_b if w_b.dtype == lora_dtype else w_b.to(lora_dtype)
+                grad_h_i = torch.mm(g_slice, w_b_cast)
+                if scaling != 1.0:
+                    grad_h_i.mul_(scaling)
+                grad_h_parts.append(grad_h_i)
+            if need_w_b[idx]:
+                h_slice = h_all[:, r_offset : r_offset + rank]
+                h_scaled = h_slice if scaling == 1.0 else h_slice * scaling
+                grad_w_b_i = torch.mm(g_slice.t(), h_scaled)
+                if grad_w_b_i.dtype != ctx.lora_b_dtypes[idx]:
+                    grad_w_b_i = grad_w_b_i.to(ctx.lora_b_dtypes[idx])
+                grad_w_b_list[idx] = grad_w_b_i
+            if ctx.has_b_biases[idx] and need_b_b[idx]:
+                grad_b_b_i = g_slice.sum(dim=0)
+                if scaling != 1.0:
+                    grad_b_b_i = grad_b_b_i * scaling
+                if grad_b_b_i.dtype != ctx.lora_b_bias_dtypes[idx]:
+                    grad_b_b_i = grad_b_b_i.to(ctx.lora_b_bias_dtypes[idx])
+                grad_b_b_list[idx] = grad_b_b_i
+            out_offset += width
+            r_offset += rank
+
+        grad_h_all = torch.cat(grad_h_parts, dim=1) if grad_h_parts else None
+
+        grad_w_a_list: list[torch.Tensor | None] = [None] * count
+        if any_need_w_a and grad_h_all is not None:
+            x_lora = x_2d if x_2d.dtype == lora_dtype else x_2d.to(lora_dtype)
+            grad_w_a_all = torch.mm(grad_h_all.t(), x_lora)
+            r_offset = 0
+            for idx in range(count):
+                rank = rank_splits[idx]
+                if need_w_a[idx]:
+                    g_a = grad_w_a_all[r_offset : r_offset + rank]
+                    if g_a.dtype != ctx.lora_a_dtypes[idx]:
+                        g_a = g_a.to(ctx.lora_a_dtypes[idx])
+                    grad_w_a_list[idx] = g_a.contiguous()
+                r_offset += rank
+
+        grad_x: torch.Tensor | None = None
+        if need_x:
+            w_base = (
+                packed_base_weight if packed_base_weight.dtype == base_dtype else packed_base_weight.to(base_dtype)
+            )
+            grad_x_2d = torch.mm(g_base, w_base)
+            if grad_h_all is not None:
+                w_a_cat = torch.cat([w if w.dtype == lora_dtype else w.to(lora_dtype) for w in lora_a_weights], dim=0)
+                if base_dtype == lora_dtype:
+                    grad_x_2d.addmm_(grad_h_all, w_a_cat, beta=1.0, alpha=1.0)
+                else:
+                    grad_x_2d = grad_x_2d + torch.mm(grad_h_all, w_a_cat).to(base_dtype)
+            if grad_x_2d.dtype != ctx.x_dtype:
+                grad_x_2d = grad_x_2d.to(ctx.x_dtype)
+            grad_x = grad_x_2d.view(*ctx.leading_shape, -1)
+
+        return (grad_x, None, None, None, None, None, None, *grad_w_a_list, *grad_w_b_list, *grad_b_b_list)
+
+
+def fused_grouped_projection(
+    owner: nn.Module,
+    group_key: str,
+    layers: Sequence[nn.Module],
+    x: torch.Tensor,
+) -> torch.Tensor | None:
+    """Fused grouped projection for sibling frozen-base ``PeftLoraLinear`` or frozen ``nn.Linear`` layers sharing
+    input ``x``. Returns ``[... , sum(out_features)]`` when eligible, else ``None`` for unfused fallback."""
+    if x.ndim < 2 or x.numel() == 0 or len(layers) < 2:
+        return None
+    # Path 1: All sibling projections are eligible vanilla LoRA layers with frozen base weights.
+    lora_parts = [extract_vanilla_lora_parts(layer, x) for layer in layers]
+    if all(part is not None for part in lora_parts):
+        base_weights = [part[0] for part in lora_parts]
+        base_biases = [part[1] for part in lora_parts]
+        lora_a_weights = [part[2] for part in lora_parts]
+        lora_b_weights = [part[3] for part in lora_parts]
+        lora_b_biases = [part[4] for part in lora_parts]
+        scalings = tuple(part[5] for part in lora_parts)
+        if (
+            any(w.requires_grad for w in base_weights)
+            or any(b is not None and b.requires_grad for b in base_biases)
+            or len({w.dtype for w in base_weights}) != 1
+            or len({w.device for w in base_weights}) != 1
+            or len({b is None for b in base_biases}) != 1
+            or len({w.dtype for w in lora_a_weights}) != 1
+            or len({w.dtype for w in lora_b_weights}) != 1
+        ):
+            return None
+        packed_w, packed_b = _cached_packed_weights(owner, group_key, base_weights, base_biases)
+        out_splits = tuple(w.shape[0] for w in base_weights)
+        rank_splits = tuple(w.shape[0] for w in lora_a_weights)
+        has_b_biases = tuple(b is not None for b in lora_b_biases)
+        return _FusedGroupedLoraLinearFunction.apply(
+            x,
+            packed_w,
+            packed_b,
+            out_splits,
+            rank_splits,
+            scalings,
+            has_b_biases,
+            *lora_a_weights,
+            *lora_b_weights,
+            *lora_b_biases,
+        )
+
+    # Path 2: All sibling projections are frozen plain nn.Linear (e.g. eval or frozen trunk).
+    if all(
+        type(layer) is nn.Linear
+        and not _has_module_hooks(layer)
+        and _is_plain_tensor_param(layer.weight)
+        and _is_plain_tensor_param(layer.bias)
+        and not layer.weight.requires_grad
+        and (layer.bias is None or not layer.bias.requires_grad)
+        for layer in layers
+    ):
+        weights = [layer.weight for layer in layers]
+        biases = [layer.bias for layer in layers]
+        if (
+            len({w.dtype for w in weights}) != 1
+            or len({w.device for w in weights}) != 1
+            or len({b is None for b in biases}) != 1
+        ):
+            return None
+        packed_w, packed_b = _cached_packed_weights(owner, group_key, weights, biases)
+        return F.linear(x, packed_w, packed_b)
+
+    return None

@@ -129,6 +129,16 @@ def gradient_checkpointing_plan_auto() -> bool:
     return env_flag("HALO_GRADIENT_CHECKPOINTING_PLAN", default=True)
 
 
+def qwen3_fused_ops_enabled() -> bool:
+    """Fused Triton RMSNorm, Residual-Add+RMSNorm, QK/QKV-Norm+RoPE, and SwiGLU+down_proj on dense Qwen3 layers."""
+    return env_flag("HALO_QWEN3_FUSED_OPS", default=True)
+
+
+def qwen3_fused_weights_enabled() -> bool:
+    """Cached packed frozen base weights (QKV, Gate+Up) with stacked LoRA-A GEMMs on dense Qwen3 layers."""
+    return env_flag("HALO_QWEN3_FUSED_WEIGHTS", default=True)
+
+
 def watchdog_bounded_seconds() -> float:
     """Longest a rank may block in one rollout call, since every peer waits at the next collective."""
     return nccl_timeout().total_seconds() * WATCHDOG_WARN_FRACTION
