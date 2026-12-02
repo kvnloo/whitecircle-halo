@@ -1,5 +1,6 @@
-"""Static-shape CUDA Graph capture & replay + Regional ``torch.compile`` + Fused ``addmm`` LoRA
-for Inkling-2-Mini's 48-effective-layer text decoder stack (``Inkling2LoopTextModel``).
+"""Static-shape CUDA Graph capture & replay (uncheckpointed, partial, and full checkpointing)
++ Regional ``torch.compile`` + Fused ``addmm`` LoRA for Inkling-2-Mini's 48-effective-layer text
+decoder stack (``Inkling2LoopTextModel``).
 
 Two orthogonal optimizations that compose cleanly:
   1. **Regional stateless ``torch.compile`` + Fused ``addmm`` LoRA** (``HALO_REGIONAL_COMPILE=1``,
@@ -7,35 +8,46 @@ Two orthogonal optimizations that compose cleanly:
      nodes inside the 48L decoder down to ~1,000 fused Inductor Triton + cuBLAS epilogue nodes.
      Every compiled helper is stateless and compiled ONCE per unique shape (never 24x per layer),
      with ``options={"triton.cudagraphs": False}`` so it captures seamlessly inside the outer
-     static CUDA Graph with zero ``cudagraph_trees`` conflict.
-  2. **Full 48L Decoder Static CUDA Graph** (``HALO_DECODER_CUDA_GRAPHS=1``): captures the entire
-     24-physical / 48-effective-layer forward + backward pass into TWO ``cudaGraphLaunch`` calls,
-     keeping ``embed_tokens``, compacted FP32 ``lm_head`` CE, and ``causal_mask_mapping`` cleanly
-     OUTSIDE the graph.
+     static CUDA Graph with zero ``cudagraph_trees`` conflict. Supports ALL ``B >= 1`` (including
+     padded ``1024x8``, ``2048x5``, ``4096x2``) with zero D2H syncs.
+  2. **Full 48L Decoder Static CUDA Graph (0..48 Checkpointed Layers Ready)**
+     (``HALO_DECODER_CUDA_GRAPHS=1``, ``HALO_DECODER_CUDA_GRAPHS_CKPT=1``): captures the entire
+     24-physical / 48-effective-layer forward + backward pass (including checkpoint recomputation
+     when ``1..48`` layers are checkpointed via graph-safe non-reentrant ``preserve_rng_state=False``
+     checkpointing sharing ONE graph memory pool!) into TWO ``cudaGraphLaunch`` calls, keeping
+     ``embed_tokens``, compacted FP32 ``lm_head`` CE, and ``causal_mask_mapping`` cleanly OUTSIDE
+     the graph.
 
 Safety guarantees:
   - Single-GPU SM120 training only (skips FSDP/EP/TP/CP/PP and eval/no_grad/cache/router_logits).
   - Reads exact per-layer ``layer.gradient_checkpointing`` flags (compatible with Tier 3's
-    ``DynamicCheckpointingControllerCallback``); skips capture when ANY layer is checkpointed,
-    and immediately frees any cached graph pool if dynamic tightening re-enables checkpointing.
+    ``DynamicCheckpointingControllerCallback`` and ``StepMemoryProbe``); skips capture/replay while
+    ``StepMemoryProbe`` is measuring Step 2, keys the graph cache on ``ckpt_mask``, and immediately
+    releases any cached graph pool whenever ``ckpt_mask`` changes.
+  - Only enables checkpointed graph capture when zero active dropout exists (so ``preserve_rng_state=False``
+    is bit-exact) and verifies post-capture reserved VRAM headroom (``<= 94%`` of device memory) so
+    long-context ``16k``/``32k`` points never OOM.
   - Calls ``torch.cuda.synchronize() + torch.cuda.empty_cache()`` BOTH before and after side-stream
     warmup so neither side-stream warmup nor the private graph pool double-reserves activation VRAM.
-  - Detaches frozen leaf ``inputs_embeds`` (``is_leaf and grad_fn is None``) when uncheckpointed
+  - Detaches frozen leaf ``inputs_embeds`` (``is_leaf and grad_fn is None``) on graph capture/replay
     so Layer 0 skips wasted input-grad backprop (mathematically identical for LoRA; full fine-tune
-    has ``grad_fn is not None`` and is untouched).
-  - Precomputes ``causal_mask_mapping`` OUTSIDE the graph (zero ``attention_mask.all()`` D2H syncs).
-  - Zero-sync ``B == 1`` path: skips ``positions_restart`` host sync completely (one captured graph
-    serves both single-doc and packed multi-doc batches).
+    has ``grad_fn is not None`` and is untouched; eager fallback preserves original ``inputs_embeds``).
+  - Zero-sync ``B > 1`` path: passes 2D ``attention_mask`` directly without ``attention_mask.all()``
+    D2H syncs and computes batched ``seq_idx`` / dynamic-conv masks purely on GPU (zero
+    ``positions_restart`` host syncs, single captured graph for padded & unpadded batches).
   - Graceful try/except fallback (with ``gc.collect() + empty_cache()``) on any OOM/capture error.
 """
 
 from __future__ import annotations
 
+import contextlib
+import functools
 import gc
 import logging
 import math
 import os
 import types
+import weakref
 from typing import Any
 
 import torch
@@ -48,10 +60,66 @@ from halo.models.attention.inkling2_relative_triton import clear_capture_bounds_
 logger = logging.getLogger(__name__)
 
 _MIN_FREE_VRAM_BYTES = 4 * (1024**3)
+_MAX_POST_CAPTURE_RESERVED_FRACTION = 0.94
 _MAX_CACHED_SHAPES = 2
 _FAILED = object()
 _TOPK_WEIGHT_NORM_EPS = 1e-20
 _L2_CLIP_EPS = 1e-6
+
+# Zero-sync batched (B >= 1) document seq_idx and dynamic-conv window-mask caches.
+_BATCH_CACHE_MAX = 8
+_BATCH_SEQ_IDX_CACHE: dict[tuple, tuple[weakref.ref, torch.Tensor]] = {}
+_CAPTURE_BATCH_SEQ_IDX_CACHE: dict[tuple, tuple[weakref.ref, torch.Tensor]] = {}
+_BATCH_CONV_WMASK_CACHE: dict[tuple, tuple[weakref.ref, torch.Tensor]] = {}
+_CAPTURE_BATCH_CONV_WMASK_CACHE: dict[tuple, tuple[weakref.ref, torch.Tensor]] = {}
+
+
+def _batched_document_seq_idx(position_ids: torch.Tensor, batch: int) -> torch.Tensor:
+    """Compute ``[B, S]`` contiguous int32 document indices for any ``B >= 1`` with ZERO D2H syncs."""
+    capturing = position_ids.is_cuda and torch.cuda.is_current_stream_capturing()
+    cache = _CAPTURE_BATCH_SEQ_IDX_CACHE if capturing else _BATCH_SEQ_IDX_CACHE
+    key = (id(position_ids), position_ids.data_ptr(), position_ids._version, batch, position_ids.shape[-1])
+    entry = cache.get(key)
+    if entry is not None and entry[0]() is position_ids:
+        return entry[1]
+
+    pos = position_ids.expand(batch, -1)
+    seq_len = pos.shape[1]
+    if seq_len <= 1:
+        seq_idx = torch.zeros((batch, seq_len), dtype=torch.int32, device=pos.device)
+    else:
+        restarts = F.pad((pos[:, 1:] <= pos[:, :-1]).to(torch.int32), (1, 0))
+        seq_idx = restarts.cumsum(dim=1, dtype=torch.int32).contiguous()
+
+    if len(cache) >= _BATCH_CACHE_MAX:
+        cache.clear()
+    cache[key] = (weakref.ref(position_ids), seq_idx)
+    return seq_idx
+
+
+def _batched_conv_window_mask(position_ids: torch.Tensor, batch: int, kernel_size: int) -> torch.Tensor:
+    """Compute ``[B, S, 1, 1, K]`` bool dynamic-conv window mask for any ``B >= 1`` with ZERO D2H syncs."""
+    capturing = position_ids.is_cuda and torch.cuda.is_current_stream_capturing()
+    cache = _CAPTURE_BATCH_CONV_WMASK_CACHE if capturing else _BATCH_CONV_WMASK_CACHE
+    key = (id(position_ids), position_ids.data_ptr(), position_ids._version, batch, position_ids.shape[-1], kernel_size)
+    entry = cache.get(key)
+    if entry is not None and entry[0]() is position_ids:
+        return entry[1]
+
+    seq_idx = _batched_document_seq_idx(position_ids, batch)
+    context_seq_idx = torch.cat([seq_idx[:, :1].expand(-1, kernel_size - 1), seq_idx], dim=1)
+    window_seq_idx = context_seq_idx.unfold(-1, kernel_size, 1).flip(-1)
+    wmask = (window_seq_idx == seq_idx[..., None])[:, :, None, None, :]
+
+    if len(cache) >= _BATCH_CACHE_MAX:
+        cache.clear()
+    cache[key] = (weakref.ref(position_ids), wmask)
+    return wmask
+
+
+def _clear_capture_batch_caches() -> None:
+    _CAPTURE_BATCH_SEQ_IDX_CACHE.clear()
+    _CAPTURE_BATCH_CONV_WMASK_CACHE.clear()
 
 
 # ---------------------------------------------------------------------------
@@ -192,6 +260,11 @@ def _get_compiled_ops() -> dict[str, Any]:
     def _sigmoid_gate_mul(attn_output: torch.Tensor, gate_logits: torch.Tensor) -> torch.Tensor:
         return (attn_output.float() * torch.sigmoid(gate_logits.float())).to(attn_output.dtype)
 
+    def _sconv_mask_bsd(hidden_states: torch.Tensor, conv_mask: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+        residual = hidden_states.float()
+        masked = residual * conv_mask[:, :, None].to(residual.dtype)
+        return residual, masked
+
     def _sconv_post(out_bds: torch.Tensor, residual: torch.Tensor, denom: float, out_dtype: torch.dtype) -> torch.Tensor:
         return ((out_bds.transpose(1, 2) + residual) / denom).to(out_dtype)
 
@@ -284,6 +357,31 @@ def _get_compiled_ops() -> dict[str, Any]:
         out = (windows * weights).sum(-1).reshape(batch_size, seq_len, hidden_size)
         return ((out + residual) / denom).to(hidden_states.dtype)
 
+    def _dyn_sconv_body_masked(
+        hidden_states: torch.Tensor,
+        dynamic_input: torch.Tensor,
+        w_proj: torch.Tensor,
+        b_proj: torch.Tensor | None,
+        static_weight: torch.Tensor,
+        window_mask: torch.Tensor,
+        conv_mask: torch.Tensor,
+        num_heads: int,
+        kernel_size: int,
+        denom: float,
+    ) -> torch.Tensor:
+        batch_size, seq_len, hidden_size = hidden_states.shape
+        dynamic_weights = F.linear(dynamic_input, w_proj, b_proj).float()
+        dynamic_weights = dynamic_weights.view(batch_size, seq_len, num_heads, 1, kernel_size)
+        weights = static_weight.float().T.view(num_heads, -1, kernel_size) + dynamic_weights
+        weights = weights * window_mask
+        residual = hidden_states.float()
+        masked = residual * conv_mask[:, :, None].to(residual.dtype)
+        context = F.pad(masked.transpose(1, 2), (kernel_size - 1, 0))
+        windows = context.unfold(-1, kernel_size, 1).flip(-1).transpose(1, 2)
+        windows = windows.reshape(batch_size, seq_len, num_heads, -1, kernel_size)
+        out = (windows * weights).sum(-1).reshape(batch_size, seq_len, hidden_size)
+        return ((out + residual) / denom).to(hidden_states.dtype)
+
     def _topk_router(
         hidden_states: torch.Tensor,
         weight: torch.Tensor,
@@ -318,11 +416,13 @@ def _get_compiled_ops() -> dict[str, Any]:
         "l2_clip": _l2_clip,
         "softcap": _softcap,
         "sigmoid_gate_mul": _sigmoid_gate_mul,
+        "sconv_mask_bsd": _sconv_mask_bsd,
         "sconv_post": _sconv_post,
         "mlp_message_gate": _mlp_message_gate,
         "qkv_message_gates_shared": _qkv_message_gates_shared,
         "qkv_message_gates_distinct": _qkv_message_gates_distinct,
         "dyn_sconv_body": _dyn_sconv_body,
+        "dyn_sconv_body_masked": _dyn_sconv_body_masked,
         "topk_router": _topk_router,
         "message_attn_res_tensor": _message_attn_res_tensor,
     }
@@ -482,7 +582,7 @@ def install_inkling2_regional_optimizations(text_model: nn.Module) -> dict[str, 
             mod._halo_compiled_wrapped = True
             counts["regional_compile"] += 1
 
-        # 7. ShortConvolution post-op (`Inkling2LoopShortConvolution`)
+        # 7. ShortConvolution (`Inkling2LoopShortConvolution`, zero-sync for ALL B >= 1 & padded conv_mask)
         elif (
             cls_name == "Inkling2LoopShortConvolution"
             and ink2 is not None
@@ -490,6 +590,7 @@ def install_inkling2_regional_optimizations(text_model: nn.Module) -> dict[str, 
             and not getattr(mod, "_halo_compiled_wrapped", False)
         ):
             orig_fwd = mod.forward
+            c_sconv_mask = ops["sconv_mask_bsd"]
             c_sconv_post = ops["sconv_post"]
             denom = math.sqrt(mod.conv_kernel_size + 1)
 
@@ -501,26 +602,37 @@ def install_inkling2_regional_optimizations(text_model: nn.Module) -> dict[str, 
                 conv_mask=None,
                 cache_offset=0,
                 _orig=orig_fwd,
+                _c_mask=c_sconv_mask,
                 _c=c_sconv_post,
                 _denom=denom,
-                _ink2=ink2,
                 _m=inkling2_modeling,
                 **kwargs,
             ):
                 if (
                     cache is None
-                    and conv_mask is None
                     and hidden_states.is_cuda
-                    and hidden_states.shape[0] == 1
                     and not torch.compiler.is_compiling()
                     and not hasattr(self_m.conv1d, "_hf_hook")
                 ):
                     positions = getattr(self_m, "document_positions", None)
-                    if positions is not None and positions.dim() == 2 and positions.shape[0] == 1:
-                        seq_idx = _ink2._document_seq_idx(positions)
-                        residual = hidden_states.float()
+                    b_size, s_len = hidden_states.shape[0], hidden_states.shape[1]
+                    if (
+                        positions is not None
+                        and positions.dim() == 2
+                        and positions.shape[0] in (1, b_size)
+                        and positions.shape[1] == s_len
+                    ):
+                        seq_idx = _batched_document_seq_idx(positions, b_size)
+                        if conv_mask is None:
+                            residual = hidden_states.float().contiguous()
+                            x_bds = residual.transpose(1, 2)
+                        else:
+                            residual, masked_bsd = _c_mask(hidden_states, conv_mask)
+                            if masked_bsd.stride(-1) != 1:
+                                masked_bsd = masked_bsd.contiguous()
+                            x_bds = masked_bsd.transpose(1, 2)
                         out = _m.causal_conv1d_fn(
-                            residual.transpose(1, 2),
+                            x_bds,
                             self_m.conv1d.weight.squeeze(1),
                             self_m.conv1d.bias,
                             seq_idx=seq_idx,
@@ -539,7 +651,7 @@ def install_inkling2_regional_optimizations(text_model: nn.Module) -> dict[str, 
             mod._halo_compiled_wrapped = True
             counts["regional_compile"] += 1
 
-        # 8. DynamicShortConvolution (`Inkling2LoopDynamicShortConvolution`)
+        # 8. DynamicShortConvolution (`Inkling2LoopDynamicShortConvolution`, zero-sync for ALL B >= 1 & padded conv_mask)
         elif (
             cls_name == "Inkling2LoopDynamicShortConvolution"
             and ink2 is not None
@@ -547,6 +659,7 @@ def install_inkling2_regional_optimizations(text_model: nn.Module) -> dict[str, 
         ):
             orig_fwd = mod.forward
             c_dyn = ops["dyn_sconv_body"]
+            c_dyn_masked = ops["dyn_sconv_body_masked"]
             ks = int(mod.conv_kernel_size)
             nh = int(mod.num_heads)
             denom = math.sqrt(2 * ks + 1)
@@ -560,32 +673,49 @@ def install_inkling2_regional_optimizations(text_model: nn.Module) -> dict[str, 
                 cache_offset=0,
                 _orig=orig_fwd,
                 _c=c_dyn,
+                _c_masked=c_dyn_masked,
                 _ks=ks,
                 _nh=nh,
                 _denom=denom,
-                _ink2=ink2,
                 **kwargs,
             ):
                 if (
                     cache is None
-                    and conv_mask is None
                     and hidden_states.is_cuda
-                    and hidden_states.shape[0] == 1
                     and not torch.compiler.is_compiling()
                     and type(self_m.weight_proj) is nn.Linear
                     and not hasattr(self_m.weight_proj.weight, "_local_tensor")
                     and not hasattr(self_m.static_weight, "_local_tensor")
                 ):
                     positions = getattr(self_m, "document_positions", None)
-                    if positions is not None and positions.dim() == 2 and positions.shape[0] == 1:
-                        wmask = _ink2._document_conv_window_mask(positions, _ks)
-                        return _c(
+                    b_size, s_len = hidden_states.shape[0], hidden_states.shape[1]
+                    if (
+                        positions is not None
+                        and positions.dim() == 2
+                        and positions.shape[0] in (1, b_size)
+                        and positions.shape[1] == s_len
+                    ):
+                        wmask = _batched_conv_window_mask(positions, b_size, _ks)
+                        if conv_mask is None:
+                            return _c(
+                                hidden_states,
+                                dynamic_input,
+                                self_m.weight_proj.weight,
+                                self_m.weight_proj.bias,
+                                self_m.static_weight,
+                                wmask,
+                                _nh,
+                                _ks,
+                                _denom,
+                            )
+                        return _c_masked(
                             hidden_states,
                             dynamic_input,
                             self_m.weight_proj.weight,
                             self_m.weight_proj.bias,
                             self_m.static_weight,
                             wmask,
+                            conv_mask,
                             _nh,
                             _ks,
                             _denom,
@@ -625,6 +755,8 @@ def install_inkling2_regional_optimizations(text_model: nn.Module) -> dict[str, 
                 counts["regional_compile"] += 1
 
     text_model._halo_regional_opts_installed = True
+    if ops is not None and ink2 is not None and inkling2_modeling is not None:
+        text_model._halo_batched_conv_zero_sync = True
     logger.info(
         f"✓ Installed Inkling2Loop regional optimizations: "
         f"{counts['lora_addmm']} fused addmm LoRAs, {counts['regional_compile']} stateless compiled regions"
@@ -721,11 +853,84 @@ def _find_inkling2_text_model(model: nn.Module) -> nn.Module | None:
     return None
 
 
-def _any_layer_checkpointed(text_model: nn.Module) -> bool:
+def _layer_checkpoint_mask(text_model: nn.Module) -> tuple[bool, ...]:
     layers = getattr(text_model, "layers", None)
     if not layers:
-        return bool(getattr(text_model, "gradient_checkpointing", False))
-    return any(bool(getattr(layer, "gradient_checkpointing", False)) for layer in layers)
+        return (bool(getattr(text_model, "gradient_checkpointing", False)),)
+    return tuple(bool(getattr(layer, "gradient_checkpointing", False)) for layer in layers)
+
+
+def _any_layer_checkpointed(text_model: nn.Module) -> bool:
+    return any(_layer_checkpoint_mask(text_model))
+
+
+def _is_memory_probe_active(text_model: nn.Module) -> bool:
+    """True while ``StepMemoryProbe`` wraps any layer's ``_gradient_checkpointing_func`` (Step 2)."""
+    for layer in getattr(text_model, "layers", ()):
+        fn = getattr(layer, "_gradient_checkpointing_func", None)
+        if fn is None:
+            continue
+        code = getattr(fn, "__code__", None)
+        if code is not None and code.co_name == "measuring":
+            return True
+    return False
+
+
+def _has_active_dropout(text_model: nn.Module) -> bool:
+    """Check once whether any submodule has non-zero dropout (required to be False for ``preserve_rng_state=False``)."""
+    cached = getattr(text_model, "_halo_has_active_dropout", None)
+    if cached is not None:
+        return bool(cached)
+    has_drop = False
+    for mod in text_model.modules():
+        if isinstance(mod, nn.Dropout) and getattr(mod, "p", 0.0) > 0.0:
+            has_drop = True
+            break
+        if float(getattr(mod, "attention_dropout", 0.0) or 0.0) > 0.0:
+            has_drop = True
+            break
+    text_model._halo_has_active_dropout = has_drop
+    return has_drop
+
+
+@contextlib.contextmanager
+def _graph_safe_checkpoint_context(text_model: nn.Module):
+    """Temporarily swap checkpointed layers' ``_gradient_checkpointing_func`` to non-reentrant
+    ``preserve_rng_state=False, determinism_check='none'`` (preserving any existing ``context_fn``
+    such as Op-SAC and ``RecomputeScope``) so both ``fwd_graph`` and ``bwd_graph`` capture cleanly
+    into ONE shared CUDA Graph pool via ``torch.autograd.grad``."""
+    saved: list[tuple[nn.Module, Any]] = []
+    try:
+        try:
+            from halo.models.gradient_checkpointing import scoped_checkpoint_func
+        except Exception:
+            scoped_checkpoint_func = None
+        for layer in getattr(text_model, "layers", ()):
+            if not bool(getattr(layer, "gradient_checkpointing", False)):
+                continue
+            orig_fn = getattr(layer, "_gradient_checkpointing_func", None)
+            if orig_fn is None:
+                continue
+            saved.append((layer, orig_fn))
+            inner = orig_fn
+            while (wrapped := getattr(inner, "__wrapped__", None)) is not None:
+                inner = wrapped
+            kw = dict(getattr(inner, "keywords", {}) or {})
+            ckpt_kwargs: dict[str, Any] = {
+                "use_reentrant": False,
+                "preserve_rng_state": False,
+                "determinism_check": "none",
+            }
+            if kw.get("context_fn") is not None:
+                ckpt_kwargs["context_fn"] = kw["context_fn"]
+            new_fn: Any = functools.partial(torch.utils.checkpoint.checkpoint, **ckpt_kwargs)
+            if scoped_checkpoint_func is not None:
+                new_fn = scoped_checkpoint_func(new_fn)
+            layer._gradient_checkpointing_func = new_fn
+        yield
+    finally:
+        for layer, orig_fn in saved:
+            layer._gradient_checkpointing_func = orig_fn
 
 
 def _build_causal_mask_mapping(
@@ -734,10 +939,35 @@ def _build_causal_mask_mapping(
     attention_mask: torch.Tensor | dict | None,
     position_ids: torch.Tensor,
 ) -> dict[str, torch.Tensor | None]:
-    """Precompute ``causal_mask_mapping`` OUTSIDE the CUDA graph so ``attention_mask.all()``
-    never triggers a D2H sync inside graph capture/replay."""
+    """Precompute ``causal_mask_mapping`` OUTSIDE the CUDA graph.
+
+    For ``inkling2_relative_flex`` with 2D masks:
+      - ``attention_mask is None``: zero syncs, all ``None``.
+      - ``B > 1``: passes the 2D ``[B, S]`` mask directly with **ZERO** ``attention_mask.all()``
+        D2H syncs, so padded and unpadded batches share ONE static CUDA Graph key!
+      - ``B == 1``: performs at most ONE ``attention_mask.all()`` check (instead of 3) so
+        unpadded ``1024x1``/``2048x1`` keeps the zero-mask fast path.
+    """
     if isinstance(attention_mask, dict):
         return attention_mask
+    if attention_mask is None:
+        return {"full_attention": None, "sliding_attention": None, "linear_attention": None}
+
+    cfg = getattr(text_model, "config", None)
+    attn_impl = getattr(cfg, "_attn_implementation", None)
+    b_size, seq_len = inputs_embeds.shape[0], inputs_embeds.shape[1]
+    if (
+        attn_impl == "inkling2_relative_flex"
+        and attention_mask.ndim == 2
+        and attention_mask.shape[0] == b_size
+        and attention_mask.shape[1] >= seq_len
+    ):
+        mask_2d = attention_mask[:, -seq_len:]
+        if b_size == 1 and bool(torch.all(mask_2d == 1)):
+            return {"full_attention": None, "sliding_attention": None, "linear_attention": None}
+        mask_2d = mask_2d.contiguous()
+        return {"full_attention": mask_2d, "sliding_attention": mask_2d, "linear_attention": mask_2d}
+
     import transformers.models.inkling2_loop.modeling_inkling2_loop as m
 
     mask_kwargs = {
@@ -755,8 +985,8 @@ def _build_causal_mask_mapping(
 
 
 def _seed_bgt1_nonpacked_cache(pos: torch.Tensor) -> None:
-    """For ``B > 1`` non-packed batches, pre-populate ``_RESTARTS_CACHE[pos] = False`` so
-    ``_layer_crossing_taps`` never runs ``positions_restart`` (D2H sync) inside graph capture."""
+    """For ``B > 1`` non-packed batches when regional convs are off, pre-populate ``_RESTARTS_CACHE[pos] = False``
+    so ``_layer_crossing_taps`` never runs ``positions_restart`` (D2H sync) inside graph capture."""
     try:
         from halo.models.families import inkling2 as ink2
     except Exception:
@@ -768,6 +998,7 @@ def _seed_bgt1_nonpacked_cache(pos: torch.Tensor) -> None:
 def _clear_pos_caches(pos: torch.Tensor) -> None:
     """Drop capture-scoped Python dict references to graph-private-pool tensors derived from ``pos``."""
     clear_capture_bounds_cache()
+    _clear_capture_batch_caches()
     try:
         from halo.models.families import inkling2 as ink2
     except Exception:
@@ -803,15 +1034,17 @@ def install_inkling2_decoder_cuda_graphs(
     orig_forward = text_model.forward
     # key -> int (eager warmup count) | _CapturedEntry | _FAILED
     _graph_cache: dict[tuple, Any] = {}
+    _last_ckpt_mask: list[tuple[bool, ...] | None] = [None]
 
     def _release_captured_graphs() -> None:
         had_captured = any(isinstance(v, _CapturedEntry) for v in _graph_cache.values())
-        if had_captured:
-            _graph_cache.clear()
-            clear_capture_bounds_cache()
-            if torch.cuda.is_available():
-                torch.cuda.synchronize()
-                torch.cuda.empty_cache()
+        _graph_cache.clear()
+        clear_capture_bounds_cache()
+        _clear_capture_batch_caches()
+        if had_captured and torch.cuda.is_available():
+            gc.collect()
+            torch.cuda.synchronize()
+            torch.cuda.empty_cache()
 
     def _capture_entry(
         inputs_embeds: torch.Tensor,
@@ -820,19 +1053,20 @@ def install_inkling2_decoder_cuda_graphs(
         sliding_mask: torch.Tensor | None,
         linear_mask: torch.Tensor | None,
         seed_bgt1_nonpacked: bool,
+        use_ckpt_graph: bool,
     ) -> _CapturedEntry:
         device = inputs_embeds.device
         trainable_params = tuple(p for p in text_model.parameters() if p.requires_grad)
         if not trainable_params:
             raise RuntimeError("No trainable parameters inside Inkling2LoopTextModel")
 
-        # Release Step 3's default-stream cached activation blocks BEFORE side-stream warmup so
-        # side-stream allocations reuse device memory cleanly instead of double-reserving ~17 GiB!
+        # Release prior step's default-stream cached activation blocks BEFORE side-stream warmup so
+        # side-stream allocations reuse device memory cleanly instead of double-reserving activation VRAM.
         torch.cuda.synchronize(device)
         torch.cuda.empty_cache()
 
         # Separate warmup tensors so `s_pos` enters `torch.cuda.graph` completely fresh for
-        # `_document_seq_idx`, `_document_conv_window_mask`, and `_capture_bounds_cache`.
+        # `_batched_document_seq_idx`, `_batched_conv_window_mask`, and `_capture_bounds_cache`.
         w_embeds = inputs_embeds.detach().clone().requires_grad_(inputs_embeds.requires_grad)
         w_pos = position_ids.detach().clone()
         if seed_bgt1_nonpacked:
@@ -857,12 +1091,14 @@ def install_inkling2_decoder_cuda_graphs(
 
         autocast_enabled = torch.is_autocast_enabled("cuda")
         autocast_dtype = torch.get_autocast_dtype("cuda") if autocast_enabled else torch.bfloat16
+        ckpt_ctx = _graph_safe_checkpoint_context(text_model) if use_ckpt_graph else contextlib.nullcontext()
 
         # 1 side-stream warmup iteration to initialize side-stream cuBLAS/Triton handles without mutating p.grad.
         side_stream = torch.cuda.Stream(device=device)
         side_stream.wait_stream(torch.cuda.current_stream(device))
         try:
             with (
+                ckpt_ctx,
                 torch.cuda.stream(side_stream),
                 torch.amp.autocast("cuda", enabled=autocast_enabled, dtype=autocast_dtype, cache_enabled=False),
             ):
@@ -952,19 +1188,37 @@ def install_inkling2_decoder_cuda_graphs(
         pool = torch.cuda.graph_pool_handle()
         fwd_graph = torch.cuda.CUDAGraph()
         bwd_graph = torch.cuda.CUDAGraph()
+        capture_ckpt_ctx = _graph_safe_checkpoint_context(text_model) if use_ckpt_graph else contextlib.nullcontext()
         try:
-            with torch.amp.autocast("cuda", enabled=autocast_enabled, dtype=autocast_dtype, cache_enabled=False):
+            with (
+                capture_ckpt_ctx,
+                torch.amp.autocast("cuda", enabled=autocast_enabled, dtype=autocast_dtype, cache_enabled=False),
+            ):
                 with torch.cuda.graph(fwd_graph, pool=pool):
                     static_out = _run_fwd()
 
-                static_grad_out = torch.zeros_like(static_out)
+                static_out_detached = static_out.detach()
+                static_grad_out = torch.zeros_like(static_out_detached)
                 with torch.cuda.graph(bwd_graph, pool=pool):
                     raw_grads = torch.autograd.grad(
                         static_out, grad_targets, grad_outputs=static_grad_out, allow_unused=True
                     )
+                # Drop autograd graph handle immediately so CheckpointFrames are released before headroom check.
+                del static_out
         finally:
             # Drop all capture-scoped Python cache references so nothing holds graph-pool tensors outside the entry.
             _clear_pos_caches(s_pos)
+
+        if use_ckpt_graph:
+            total_bytes = torch.cuda.get_device_properties(device).total_memory
+            reserved_bytes = torch.cuda.memory_reserved(device)
+            if reserved_bytes > int(total_bytes * _MAX_POST_CAPTURE_RESERVED_FRACTION):
+                del fwd_graph, bwd_graph, raw_grads, static_out_detached, static_grad_out, static_user
+                raise RuntimeError(
+                    f"Checkpointed CUDA Graph reserved VRAM {reserved_bytes / 2**30:.2f} GiB exceeds "
+                    f"{_MAX_POST_CAPTURE_RESERVED_FRACTION * 100:.0f}% safety ceiling "
+                    f"({total_bytes / 2**30:.2f} GiB total)"
+                )
 
         full_grads: list[torch.Tensor | None] = [None] * total_slots
         for slot, g in zip(target_slots, raw_grads, strict=True):
@@ -974,7 +1228,7 @@ def install_inkling2_decoder_cuda_graphs(
             fwd_graph=fwd_graph,
             bwd_graph=bwd_graph,
             static_user_inputs=tuple(static_user),
-            static_out=static_out.detach(),
+            static_out=static_out_detached,
             static_grad_out=static_grad_out,
             static_grads=tuple(full_grads),
             trainable_params=trainable_params,
@@ -991,10 +1245,17 @@ def install_inkling2_decoder_cuda_graphs(
         use_cache: bool | None = None,
         **kwargs,
     ):
-        any_ckpt = _any_layer_checkpointed(self)
-        if any_ckpt:
-            # If dynamic checkpointing re-tightened, immediately release any graph memory pool.
+        ckpt_mask = _layer_checkpoint_mask(self)
+        any_ckpt = any(ckpt_mask)
+        if _last_ckpt_mask[0] is not None and ckpt_mask != _last_ckpt_mask[0]:
+            # Dynamic checkpointing plan changed (relaxed or re-tightened): release old graph pool immediately.
             _release_captured_graphs()
+        _last_ckpt_mask[0] = ckpt_mask
+
+        allow_ckpt_graph = (
+            os.environ.get("HALO_DECODER_CUDA_GRAPHS_CKPT", "1") != "0" and not _has_active_dropout(self)
+        )
+        probe_active = _is_memory_probe_active(self)
 
         cfg = getattr(self, "config", None)
         eff_use_cache = bool(use_cache if use_cache is not None else getattr(cfg, "use_cache", False))
@@ -1015,7 +1276,8 @@ def install_inkling2_decoder_cuda_graphs(
         )
 
         if (
-            any_ckpt
+            probe_active
+            or (any_ckpt and not allow_ckpt_graph)
             or not self.training
             or not torch.is_grad_enabled()
             or cache is not None
@@ -1041,37 +1303,44 @@ def install_inkling2_decoder_cuda_graphs(
 
         if inputs_embeds is None:
             inputs_embeds = self.embed_tokens(input_ids)
-        # Layer-0 frozen-input backward cut: enable_input_require_grads sets requires_grad=True on a frozen
-        # embedding leaf solely for reentrant checkpointing; when uncheckpointed, detaching skips Layer-0 dX_in.
+
+        # Preserve original `inputs_embeds` for eager fallback (reentrant checkpointing requires `requires_grad=True`
+        # on a positional input), while detaching frozen leaf `inputs_embeds` for graph capture/replay (non-reentrant
+        # or uncheckpointed) so Layer 0 skips wasted input-grad backprop.
+        raw_inputs_embeds = inputs_embeds
         if inputs_embeds.is_leaf and inputs_embeds.grad_fn is None and inputs_embeds.requires_grad:
-            inputs_embeds = inputs_embeds.detach()
+            graph_inputs_embeds = inputs_embeds.detach()
+            if not any_ckpt:
+                raw_inputs_embeds = graph_inputs_embeds
+        else:
+            graph_inputs_embeds = inputs_embeds
 
         pos_was_none = position_ids is None
         if pos_was_none:
-            position_ids = torch.arange(inputs_embeds.shape[1], device=inputs_embeds.device).unsqueeze(0)
+            position_ids = torch.arange(graph_inputs_embeds.shape[1], device=graph_inputs_embeds.device).unsqueeze(0)
 
-        # For B == 1 ([1, S]), Inkling-2's convs & Triton attention compute all document masks on GPU with ZERO
-        # D2H syncs regardless of whether position_ids restarts. Only check restarts on B > 1 with explicit pos_ids.
-        b_is_one = inputs_embeds.shape[0] == 1 and position_ids.shape[0] == 1
+        # When batched zero-sync convs are installed, BOTH B == 1 and B > 1 compute document boundaries purely on GPU
+        # with ZERO `positions_restart` D2H syncs. Only fall back to the host restart check if regional convs are off.
+        batched_conv_zero_sync = bool(getattr(self, "_halo_batched_conv_zero_sync", False))
+        b_is_one = graph_inputs_embeds.shape[0] == 1 and position_ids.shape[0] == 1
         seed_bgt1_nonpacked = False
-        if not b_is_one:
+        if not b_is_one and not batched_conv_zero_sync:
             if not pos_was_none:
                 from halo.models.segment_markers import positions_restart
 
                 if bool(positions_restart(position_ids)):
-                    # Multi-row packed batches are rejected by Inkling-2's conv path; let eager raise cleanly.
                     return orig_forward(
                         input_ids=None,
                         attention_mask=attention_mask,
                         position_ids=position_ids,
                         cache=None,
-                        inputs_embeds=inputs_embeds,
+                        inputs_embeds=raw_inputs_embeds,
                         use_cache=False,
                         **kwargs,
                     )
             seed_bgt1_nonpacked = True
 
-        mask_map = _build_causal_mask_mapping(self, inputs_embeds, attention_mask, position_ids)
+        mask_map = _build_causal_mask_mapping(self, graph_inputs_embeds, attention_mask, position_ids)
         full_mask = mask_map.get("full_attention")
         sliding_mask = mask_map.get("sliding_attention")
         linear_mask = mask_map.get("linear_attention")
@@ -1082,18 +1351,19 @@ def install_inkling2_decoder_cuda_graphs(
                 attention_mask=mask_map,
                 position_ids=position_ids,
                 cache=None,
-                inputs_embeds=inputs_embeds,
+                inputs_embeds=raw_inputs_embeds,
                 use_cache=False,
                 **kwargs,
             )
 
         key = (
-            tuple(inputs_embeds.shape),
-            inputs_embeds.dtype,
-            bool(inputs_embeds.requires_grad),
+            tuple(graph_inputs_embeds.shape),
+            graph_inputs_embeds.dtype,
+            bool(graph_inputs_embeds.requires_grad),
             tuple(position_ids.shape),
             position_ids.dtype,
             seed_bgt1_nonpacked,
+            ckpt_mask,
             tuple(full_mask.shape) if full_mask is not None else None,
             sliding_mask is full_mask,
             tuple(sliding_mask.shape) if sliding_mask is not None else None,
@@ -1109,12 +1379,12 @@ def install_inkling2_decoder_cuda_graphs(
                 attention_mask=mask_map,
                 position_ids=position_ids,
                 cache=None,
-                inputs_embeds=inputs_embeds,
+                inputs_embeds=raw_inputs_embeds,
                 use_cache=False,
                 **kwargs,
             )
 
-        # First uncheckpointed step (e.g. Step 3 right after Tier 3 relaxes GC): run eager to warm no-ckpt path.
+        # First step for a given (shape, ckpt_mask): run 1 eager warmup step to compile kernels & caches.
         if entry is None:
             if len(_graph_cache) >= _MAX_CACHED_SHAPES:
                 return orig_forward(
@@ -1122,7 +1392,7 @@ def install_inkling2_decoder_cuda_graphs(
                     attention_mask=mask_map,
                     position_ids=position_ids,
                     cache=None,
-                    inputs_embeds=inputs_embeds,
+                    inputs_embeds=raw_inputs_embeds,
                     use_cache=False,
                     **kwargs,
                 )
@@ -1132,29 +1402,39 @@ def install_inkling2_decoder_cuda_graphs(
                 attention_mask=mask_map,
                 position_ids=position_ids,
                 cache=None,
-                inputs_embeds=inputs_embeds,
+                inputs_embeds=raw_inputs_embeds,
                 use_cache=False,
                 **kwargs,
             )
 
-        # Second uncheckpointed step (Step 4): capture fwd + bwd CUDA Graphs!
+        # Second step for this (shape, ckpt_mask): capture fwd + bwd CUDA Graphs!
         if isinstance(entry, int):
             try:
                 entry = _capture_entry(
-                    inputs_embeds, position_ids, full_mask, sliding_mask, linear_mask, seed_bgt1_nonpacked
+                    graph_inputs_embeds,
+                    position_ids,
+                    full_mask,
+                    sliding_mask,
+                    linear_mask,
+                    seed_bgt1_nonpacked,
+                    use_ckpt_graph=any_ckpt,
                 )
                 _graph_cache[key] = entry
+                ckpt_phys = sum(ckpt_mask)
                 logger.info(
-                    f"✓ Captured 48L Inkling2LoopTextModel CUDA Graph for shape={tuple(inputs_embeds.shape)} "
-                    f"({len(entry.trainable_params)} trainable params, clone_grads={clone_grads})"
+                    f"✓ Captured 48L Inkling2LoopTextModel CUDA Graph for shape={tuple(graph_inputs_embeds.shape)} "
+                    f"(ckpt_phys={ckpt_phys}/{len(ckpt_mask)}, {len(entry.trainable_params)} trainable params, "
+                    f"clone_grads={clone_grads})"
                 )
             except Exception as exc:
                 logger.warning(
-                    f"Inkling2LoopTextModel CUDA Graph capture skipped for shape={tuple(inputs_embeds.shape)} "
-                    f"(falling back to eager): {type(exc).__name__}: {exc}"
+                    f"Inkling2LoopTextModel CUDA Graph capture skipped for shape={tuple(graph_inputs_embeds.shape)} "
+                    f"(ckpt_phys={sum(ckpt_mask)}/{len(ckpt_mask)}, falling back to eager): "
+                    f"{type(exc).__name__}: {exc}"
                 )
                 _graph_cache[key] = _FAILED
                 clear_capture_bounds_cache()
+                _clear_capture_batch_caches()
                 gc.collect()
                 if torch.cuda.is_available():
                     torch.cuda.synchronize()
@@ -1164,12 +1444,12 @@ def install_inkling2_decoder_cuda_graphs(
                     attention_mask=mask_map,
                     position_ids=position_ids,
                     cache=None,
-                    inputs_embeds=inputs_embeds,
+                    inputs_embeds=raw_inputs_embeds,
                     use_cache=False,
                     **kwargs,
                 )
 
-        live_user: list[torch.Tensor] = [inputs_embeds, position_ids]
+        live_user: list[torch.Tensor] = [graph_inputs_embeds, position_ids]
         if full_mask is not None:
             live_user.append(full_mask)
         if sliding_mask is not None and sliding_mask is not full_mask:
