@@ -171,6 +171,7 @@ def _glu_bwd_kernel(
     gate_ptr,
     up_ptr,
     dout_ptr,
+    row_weights_ptr,
     dgate_ptr,
     dup_ptr,
     n_rows,
@@ -186,16 +187,20 @@ def _glu_bwd_kernel(
     UP_PLUS_ONE: tl.constexpr,
     BLOCK_M: tl.constexpr,
     ROWS: tl.constexpr,
+    HAS_ROW_WEIGHT: tl.constexpr = False,
 ):
     row0 = tl.program_id(0).to(tl.int64) * ROWS
     cols = tl.program_id(1) * BLOCK_M + tl.arange(0, BLOCK_M)
     col_mask = cols < width
     for r in tl.static_range(ROWS):
         row = row0 + r
-        mask = col_mask & (row < n_rows)
+        row_mask = row < n_rows
+        mask = col_mask & row_mask
         gate = tl.load(gate_ptr + row * stride_gate + cols, mask=mask).to(tl.float32)
         up = tl.load(up_ptr + row * stride_up + cols, mask=mask).to(tl.float32)
         dout = tl.load(dout_ptr + row * width + cols, mask=mask).to(tl.float32)
+        if HAS_ROW_WEIGHT:
+            dout = dout * tl.load(row_weights_ptr + row, mask=row_mask, other=0.0).to(tl.float32)
         if ACTIVATION == 0:
             sigmoid = tl.sigmoid(gate)
             activated = gate * sigmoid
@@ -234,12 +239,14 @@ def _softcapped_glu_bwd_fp8_kernel(
     gu_f8_ptr,
     gu_sc_ptr,
     dout_ptr,
+    row_weights_ptr,
     dgu_ptr,
     n_rows,
     gate_cap,
     up_cap,
     K: tl.constexpr,
     ROWS: tl.constexpr,
+    HAS_ROW_WEIGHT: tl.constexpr = False,
 ):
     """Fused FP8 block-64 unpack + SoftcappedSwiGLU backward (reads half HBM bytes of BF16, zero unpack buffer)."""
     row0 = tl.program_id(0).to(tl.int64) * ROWS
@@ -260,6 +267,8 @@ def _softcapped_glu_bwd_fp8_kernel(
         gate = tl.load(gu_f8_ptr + row_2k + cols, mask=mask, other=0.0).to(tl.float32) * g_sc
         up = tl.load(gu_f8_ptr + row_2k + K + cols, mask=mask, other=0.0).to(tl.float32) * u_sc
         dout = tl.load(dout_ptr + row * K + cols, mask=mask, other=0.0).to(tl.float32)
+        if HAS_ROW_WEIGHT:
+            dout = dout * tl.load(row_weights_ptr + row, mask=mask, other=0.0).to(tl.float32)
 
         tg = tanh(gate * inv_gate_cap)
         tu = tanh(up * inv_up_cap)
@@ -276,7 +285,12 @@ def _softcapped_glu_bwd_fp8_kernel(
 
 
 def softcapped_glu_bwd_packed(
-    gate_up: torch.Tensor, grad_out: torch.Tensor, gate_cap: float, up_cap: float
+    gate_up: torch.Tensor,
+    grad_out: torch.Tensor,
+    gate_cap: float,
+    up_cap: float,
+    *,
+    row_weights: torch.Tensor | None = None,
 ) -> torch.Tensor:
     """Packed SoftcappedSwiGLU backward from BF16 ``gate_up`` ``[M, 2*K]`` + ``grad_out`` ``[M, K]``."""
     rows2d = _as_rows(gate_up)
@@ -284,13 +298,41 @@ def softcapped_glu_bwd_packed(
     width = two_k // 2
     grad = torch.empty((n_rows, two_k), device=rows2d.device, dtype=rows2d.dtype)
     if n_rows > 0:
+        if not rows2d.is_cuda:
+            g = rows2d[:, :width].float()
+            u = rows2d[:, width:].float()
+            dout = grad_out.reshape(n_rows, width).float()
+            if row_weights is not None:
+                dout = dout * row_weights.reshape(n_rows, 1).float()
+            tg = torch.tanh(g / gate_cap)
+            tu = torch.tanh(u / up_cap)
+            s = torch.sigmoid(g)
+            act = (gate_cap * tg) * s
+            dact_dg = (1.0 - tg * tg) * s + act * (1.0 - s)
+            grad[:, :width] = (dout * (up_cap * tu) * dact_dg).to(rows2d.dtype)
+            grad[:, width:] = (dout * act * (1.0 - tu * tu)).to(rows2d.dtype)
+            return grad
         combine = GluCombine.softcapped_silu(gate_cap, up_cap)
-        _glu_backward(rows2d[:, :width], rows2d[:, width:], grad_out, grad[:, :width], grad[:, width:], combine)
+        _glu_backward(
+            rows2d[:, :width],
+            rows2d[:, width:],
+            grad_out,
+            grad[:, :width],
+            grad[:, width:],
+            combine,
+            row_weights=row_weights,
+        )
     return grad
 
 
 def softcapped_glu_bwd_fp8(
-    gu_f8: torch.Tensor, gu_sc: torch.Tensor, grad_out: torch.Tensor, gate_cap: float, up_cap: float
+    gu_f8: torch.Tensor,
+    gu_sc: torch.Tensor,
+    grad_out: torch.Tensor,
+    gate_cap: float,
+    up_cap: float,
+    *,
+    row_weights: torch.Tensor | None = None,
 ) -> torch.Tensor:
     """Fused FP8 block-64 unpack + SoftcappedSwiGLU backward from ``(gu_f8, gu_sc)`` + ``grad_out`` ``[M, K]``."""
     n_rows, two_k = gu_f8.shape
@@ -299,16 +341,20 @@ def softcapped_glu_bwd_fp8(
     if n_rows > 0:
         rows_per_cta = 8
         grid = (triton.cdiv(n_rows, rows_per_cta), width // 64)
+        has_rw = row_weights is not None
+        rw_arg = row_weights.contiguous() if has_rw else grad_out
         _softcapped_glu_bwd_fp8_kernel[grid](
             gu_f8.contiguous(),
             gu_sc.contiguous(),
             grad_out.contiguous(),
+            rw_arg,
             grad,
             n_rows,
             float(gate_cap),
             float(up_cap),
             K=width,
             ROWS=rows_per_cta,
+            HAS_ROW_WEIGHT=has_rw,
             num_warps=4,
             num_stages=2,
         )
@@ -346,13 +392,19 @@ def _glu_backward(
     dgate: torch.Tensor,
     dup: torch.Tensor,
     combine: GluCombine,
+    *,
+    row_weights: torch.Tensor | None = None,
 ) -> None:
     n_rows, width = gate.shape
     grid, tile = _glu_launch(n_rows, width)
+    grad_c = grad_out.contiguous().view(n_rows, width)
+    has_rw = row_weights is not None
+    rw_arg = row_weights.contiguous() if has_rw else grad_c
     _glu_bwd_kernel[grid](
         gate,
         up,
-        grad_out.contiguous().view(n_rows, width),
+        grad_c,
+        rw_arg,
         dgate,
         dup,
         n_rows,
@@ -363,6 +415,7 @@ def _glu_backward(
         dup.stride(0),
         **_kernel_args(combine),
         **tile,
+        HAS_ROW_WEIGHT=has_rw,
     )
 
 

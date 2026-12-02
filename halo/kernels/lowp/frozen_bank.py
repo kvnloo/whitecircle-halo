@@ -25,7 +25,9 @@ from halo.kernels.sm120_nvfp4_grouped_mm import (
     register_frozen_banks_order,
     sm120_frozen_grouped_mm_bwd,
     sm120_frozen_grouped_mm_fwd,
+    sm120_sonicmoe_bwd_down_gather,
     sm120_sonicmoe_glu_down_fwd,
+    sm120_weighted_unpermute_dw,
     sonicmoe_fp8_gu_min_m,
     supports_sm120_frozen_grouped_mm,
     supports_sm120_sonicmoe_glu_down_fwd,
@@ -299,6 +301,187 @@ class _FrozenBankSoftcappedGluDownMM(Function):
         return d_gate_up, None, None, None, None
 
 
+class _FrozenBankSonicMoEFFN(Function):
+    """Fused SonicMoE forward + Reverse SonicMoE backward over ``(gate_up_proj, SoftcappedSwiGLU, down_proj,
+    WeightedUnpermute)``: eliminates ``[M, H]`` ``d_expert`` HBM traffic via Serialize-Once ``dY`` + linearity."""
+
+    @staticmethod
+    def forward(
+        ctx,
+        tokens: torch.Tensor,
+        sorted_weights: torch.Tensor,
+        sorted_token_idx: torch.Tensor,
+        inv_map: torch.Tensor,
+        offs: torch.Tensor,
+        gate_up_bank: FrozenExpertBank,
+        down_bank: FrozenExpertBank,
+        gate_cap: float,
+        up_cap: float,
+    ) -> torch.Tensor:
+        offs_i32 = offs.to(torch.int32)
+        sorted_token_idx_c = sorted_token_idx.contiguous()
+        sorted_weights_c = sorted_weights.contiguous()
+        inv_map_c = inv_map.contiguous()
+
+        ctx.gate_up_bank = gate_up_bank
+        ctx.down_bank = down_bank
+        ctx.gate_cap = float(gate_cap)
+        ctx.up_cap = float(up_cap)
+        ctx.weight_grad = ctx.needs_input_grad[1]
+
+        with torch.no_grad():
+            if supports_sm120_frozen_grouped_mm(
+                tokens, offs_i32, gate_up_bank.quant_format, gate_up_bank.out_features, gate_up_bank.in_features
+            ):
+                gate_up = sm120_frozen_grouped_mm_fwd(
+                    tokens,
+                    gate_up_bank.data,
+                    gate_up_bank.scales,
+                    gate_up_bank.global_scale,
+                    offs_i32,
+                    gate_up_bank.quant_format,
+                    a_idx=sorted_token_idx_c,
+                    bank=gate_up_bank,
+                )
+            else:
+                sorted_tokens = tokens.index_select(0, sorted_token_idx_c)
+                gate_up = grouped_mm_forward(
+                    sorted_tokens, gate_up_bank.dequantize_linear().to(tokens.dtype).transpose(1, 2), offs=offs_i32
+                )
+
+            gu_f8: torch.Tensor | None = None
+            gu_sc: torch.Tensor | None = None
+            saved_fp8 = False
+            expert_out: torch.Tensor | None = None
+            if down_bank.global_scale is not None and supports_sm120_sonicmoe_glu_down_fwd(
+                gate_up, offs_i32, down_bank.quant_format, down_bank.data, down_bank.global_scale
+            ):
+                min_m = sonicmoe_fp8_gu_min_m()
+                want_fp8 = min_m > 0 and gate_up.shape[0] >= min_m
+                res = sm120_sonicmoe_glu_down_fwd(
+                    gate_up,
+                    down_bank.data,
+                    down_bank.scales,
+                    down_bank.global_scale,
+                    offs_i32,
+                    gate_cap,
+                    up_cap,
+                    bank=down_bank,
+                    save_fp8_gu=want_fp8,
+                )
+                if res is not None:
+                    expert_out, gu_f8, gu_sc = res
+                    saved_fp8 = want_fp8 and gu_f8 is not None and gu_sc is not None
+
+            if expert_out is None:
+                combine = GluCombine.softcapped_silu(gate_cap, up_cap)
+                mid = combine.packed(gate_up)
+                if supports_sm120_frozen_grouped_mm(
+                    mid, offs_i32, down_bank.quant_format, down_bank.out_features, down_bank.in_features
+                ):
+                    expert_out = sm120_frozen_grouped_mm_fwd(
+                        mid,
+                        down_bank.data,
+                        down_bank.scales,
+                        down_bank.global_scale,
+                        offs_i32,
+                        down_bank.quant_format,
+                        bank=down_bank,
+                    )
+                else:
+                    expert_out = grouped_mm_forward(
+                        mid, down_bank.dequantize_linear().to(mid.dtype).transpose(1, 2), offs=offs_i32
+                    )
+
+            expert_out_c = expert_out.to(tokens.dtype).contiguous()
+            out = gather_reduce_rows(expert_out_c, inv_map_c, sorted_weights_c)
+
+        ctx.saved_fp8 = saved_fp8
+        saved_expert_out = expert_out_c if ctx.weight_grad else None
+        if saved_fp8:
+            assert gu_f8 is not None and gu_sc is not None
+            ctx.save_for_backward(gu_f8, gu_sc, offs_i32, sorted_token_idx_c, inv_map_c, sorted_weights_c, saved_expert_out)
+        else:
+            ctx.save_for_backward(gate_up, offs_i32, sorted_token_idx_c, inv_map_c, sorted_weights_c, saved_expert_out)
+        return out
+
+    @staticmethod
+    def backward(ctx, grad_out: torch.Tensor):
+        needs_tokens = ctx.needs_input_grad[0]
+        needs_weights = ctx.needs_input_grad[1]
+        if ctx.saved_fp8:
+            gu_f8, gu_sc, offs, sorted_token_idx, inv_map, sorted_weights, expert_out = ctx.saved_tensors
+            gate_up = None
+        else:
+            gate_up, offs, sorted_token_idx, inv_map, sorted_weights, expert_out = ctx.saved_tensors
+            gu_f8 = gu_sc = None
+
+        grad_weights = None
+        if needs_weights:
+            assert expert_out is not None
+            grad_weights = sm120_weighted_unpermute_dw(grad_out, expert_out, sorted_token_idx).to(sorted_weights.dtype)
+
+        if not needs_tokens:
+            return None, grad_weights, None, None, None, None, None, None, None
+
+        down_bank = ctx.down_bank
+        gate_up_bank = ctx.gate_up_bank
+        d_mid_unscaled = sm120_sonicmoe_bwd_down_gather(
+            grad_out, down_bank.data, offs, sorted_token_idx, down_bank.quant_format, bank=down_bank
+        )
+        if d_mid_unscaled is not None:
+            d_mid = d_mid_unscaled
+            row_weights: torch.Tensor | None = sorted_weights
+        else:
+            d_expert = grad_out.index_select(0, sorted_token_idx) * sorted_weights.unsqueeze(-1).to(grad_out.dtype)
+            if supports_sm120_frozen_grouped_mm(
+                d_expert, offs, down_bank.quant_format, down_bank.out_features, down_bank.in_features
+            ):
+                d_mid = sm120_frozen_grouped_mm_bwd(
+                    d_expert,
+                    down_bank.data,
+                    down_bank.scales,
+                    down_bank.global_scale,
+                    offs,
+                    down_bank.quant_format,
+                    bank=down_bank,
+                )
+            else:
+                weight = down_bank.dequantize_linear().to(d_expert.dtype).transpose(1, 2)
+                d_mid, _ = grouped_mm_grads(None, weight, d_expert, offs, needs_a=True, needs_b=False)
+            row_weights = None
+
+        if ctx.saved_fp8:
+            assert gu_f8 is not None and gu_sc is not None
+            d_gate_up = softcapped_glu_bwd_fp8(
+                gu_f8, gu_sc, d_mid, ctx.gate_cap, ctx.up_cap, row_weights=row_weights
+            )
+        else:
+            assert gate_up is not None
+            d_gate_up = softcapped_glu_bwd_packed(
+                gate_up, d_mid, ctx.gate_cap, ctx.up_cap, row_weights=row_weights
+            )
+
+        if supports_sm120_frozen_grouped_mm(
+            d_gate_up, offs, gate_up_bank.quant_format, gate_up_bank.out_features, gate_up_bank.in_features
+        ):
+            d_tokens_sorted = sm120_frozen_grouped_mm_bwd(
+                d_gate_up,
+                gate_up_bank.data,
+                gate_up_bank.scales,
+                gate_up_bank.global_scale,
+                offs,
+                gate_up_bank.quant_format,
+                bank=gate_up_bank,
+            )
+        else:
+            weight = gate_up_bank.dequantize_linear().to(d_gate_up.dtype).transpose(1, 2)
+            d_tokens_sorted, _ = grouped_mm_grads(None, weight, d_gate_up, offs, needs_a=True, needs_b=False)
+
+        grad_tokens = gather_reduce_rows(d_tokens_sorted, inv_map)
+        return grad_tokens, grad_weights, None, None, None, None, None, None, None
+
+
 def frozen_bank_grouped_mm(mat_a: torch.Tensor, bank: FrozenExpertBank, *, offs: torch.Tensor | None) -> torch.Tensor:
     """``[total_tokens, K]`` activations stacked by expert times the bank's ``[E, K, N]`` weights."""
     return _FrozenBankGroupedMM.apply(mat_a, offs, bank)
@@ -326,3 +509,21 @@ def frozen_bank_softcapped_glu_down_mm(
 ) -> torch.Tensor:
     """SonicMoE fused SoftcappedSwiGLU -> 4/6 NVFP4 ``down_proj`` grouped GEMM."""
     return _FrozenBankSoftcappedGluDownMM.apply(gate_up, offs, bank, gate_cap, up_cap)
+
+
+def frozen_bank_sonicmoe_ffn(
+    tokens: torch.Tensor,
+    sorted_weights: torch.Tensor,
+    sorted_token_idx: torch.Tensor,
+    inv_map: torch.Tensor,
+    offs: torch.Tensor,
+    gate_up_bank: FrozenExpertBank,
+    down_bank: FrozenExpertBank,
+    *,
+    gate_cap: float,
+    up_cap: float,
+) -> torch.Tensor:
+    """Fused SonicMoE forward + Reverse SonicMoE backward over ``gate_up_proj``, SoftcappedSwiGLU, and ``down_proj``."""
+    return _FrozenBankSonicMoEFFN.apply(
+        tokens, sorted_weights, sorted_token_idx, inv_map, offs, gate_up_bank, down_bank, gate_cap, up_cap
+    )

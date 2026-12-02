@@ -512,13 +512,33 @@ def _e4m3_sr_positive(sc_raw, rand_u):
     sc_fp8 = sc_clamped.to(tl.float8e4nv)
     sc_u8 = sc_fp8.to(tl.uint8, bitcast=True)
     sc_f = sc_fp8.to(tl.float32)
-    lo_u8 = tl.where((sc_f > sc_clamped) & (sc_u8 > 1), sc_u8 - 1, sc_u8)
-    hi_u8 = tl.where((sc_f < sc_clamped) & (sc_u8 < 0x7E), sc_u8 + 1, sc_u8)
+    lo_u8 = tl.where((sc_f > sc_clamped) & (sc_u8 > 1), sc_u8 - 1, sc_u8).to(tl.uint8)
+    hi_u8 = tl.where((sc_f < sc_clamped) & (sc_u8 < 0x7E), sc_u8 + 1, sc_u8).to(tl.uint8)
     lo_f = lo_u8.to(tl.float8e4nv, bitcast=True).to(tl.float32)
     hi_f = hi_u8.to(tl.float8e4nv, bitcast=True).to(tl.float32)
     denom = hi_f - lo_f
     prob = tl.where(denom > 0.0, (sc_clamped - lo_f) / denom, 0.0)
-    return tl.where(rand_u < prob, hi_u8, lo_u8).to(tl.float8e4nv, bitcast=True)
+    return tl.where(rand_u < prob, hi_u8, lo_u8).to(tl.uint8).to(tl.float8e4nv, bitcast=True)
+
+
+@triton.jit
+def _e4m3_sr_nonneg(sc_raw, rand_u):
+    """Exact unbiased stochastic rounding onto non-negative E4M3FN ``[0, 448.0]`` (including ``[0, 2^-9)``)."""
+    sc = tl.minimum(tl.maximum(sc_raw, 0.0), 448.0)
+    is_sub = sc < 0.001953125
+    sub_u8 = tl.where(rand_u < sc * 512.0, 1, 0).to(tl.uint8)
+    sc_pos = tl.maximum(sc, 0.001953125)
+    sc_fp8 = sc_pos.to(tl.float8e4nv)
+    sc_u8 = sc_fp8.to(tl.uint8, bitcast=True)
+    sc_f = sc_fp8.to(tl.float32)
+    lo_u8 = tl.where((sc_f > sc_pos) & (sc_u8 > 1), sc_u8 - 1, sc_u8).to(tl.uint8)
+    hi_u8 = tl.where((sc_f < sc_pos) & (sc_u8 < 0x7E), sc_u8 + 1, sc_u8).to(tl.uint8)
+    lo_f = lo_u8.to(tl.float8e4nv, bitcast=True).to(tl.float32)
+    hi_f = hi_u8.to(tl.float8e4nv, bitcast=True).to(tl.float32)
+    denom = hi_f - lo_f
+    prob = tl.where(denom > 0.0, (sc_pos - lo_f) / denom, 0.0)
+    pos_u8 = tl.where(rand_u < prob, hi_u8, lo_u8).to(tl.uint8)
+    return tl.where(is_sub, sub_u8, pos_u8).to(tl.uint8).to(tl.float8e4nv, bitcast=True)
 
 
 @triton.jit
@@ -581,8 +601,13 @@ def _e8m0_rceil_scale_and_inv(amax_f32):
 
 
 @triton.jit
-def _quantize_nvfp4_46_tile(y_blk, amax_y, SCALE_MODE: tl.constexpr, USE_PTX: tl.constexpr):
-    """Four-over-Six (``4/6``) adaptive MSE block quantization (``SCALE_MODE``: 0=pure, 1=L2-norm, 2=EDEN)."""
+def _quantize_nvfp4_46_tile_f32(
+    y_blk,
+    amax_y,
+    SCALE_MODE: tl.constexpr,
+    USE_PTX: tl.constexpr,
+):
+    """Four-over-Six (``4/6``) adaptive MSE block quantization returning ``(q_u8, sc_f32)``."""
     # Candidate 6: max E2M1 = 6.0
     sc6_fp8 = tl.minimum(tl.maximum(amax_y * (1.0 / 6.0), 0.001953125), 448.0).to(tl.float8e4nv)
     sc6_f32 = sc6_fp8.to(tl.float32)
@@ -615,19 +640,261 @@ def _quantize_nvfp4_46_tile(y_blk, amax_y, SCALE_MODE: tl.constexpr, USE_PTX: tl
         sc_init = tl.where(use4, sc4_f32, sc6_f32)
         yy = tl.sum(y_blk * y_blk, axis=2)
         qq = tl.sum(q_best * q_best, axis=2)
-        sc_corr = tl.where(qq > 1e-12, tl.sqrt(yy / qq), sc_init)
-        sc_fp8 = tl.minimum(tl.maximum(sc_corr, 0.001953125), 448.0).to(tl.float8e4nv)
+        sc_f32 = tl.minimum(tl.maximum(tl.where(qq > 1e-12, tl.sqrt(yy / qq), sc_init), 0.001953125), 448.0)
     elif SCALE_MODE == 2:
         # EDEN dot-product scale correction: sc = (y . y) / (y . q).
         q_best = tl.where(use4[:, :, None], q4_f32, q6_f32)
         sc_init = tl.where(use4, sc4_f32, sc6_f32)
         yy = tl.sum(y_blk * y_blk, axis=2)
         yq = tl.sum(y_blk * q_best, axis=2)
-        sc_corr = tl.where(yq > 1e-12, yy / yq, sc_init)
-        sc_fp8 = tl.minimum(tl.maximum(sc_corr, 0.001953125), 448.0).to(tl.float8e4nv)
+        sc_f32 = tl.minimum(tl.maximum(tl.where(yq > 1e-12, yy / yq, sc_init), 0.001953125), 448.0)
     else:
-        sc_fp8 = tl.where(use4, sc4_fp8, sc6_fp8)
-    return q_u8, sc_fp8
+        sc_f32 = tl.where(use4, sc4_f32, sc6_f32)
+    return q_u8, sc_f32
+
+
+@triton.jit
+def _quantize_nvfp4_46_tile(
+    y_blk,
+    amax_y,
+    SCALE_MODE: tl.constexpr,
+    USE_PTX: tl.constexpr,
+):
+    """Four-over-Six (``4/6``) adaptive MSE block quantization returning ``(q_u8, sc_fp8)``."""
+    q_u8, sc_f32 = _quantize_nvfp4_46_tile_f32(y_blk, amax_y, SCALE_MODE, USE_PTX)
+    return q_u8, sc_f32.to(tl.float8e4nv)
+
+
+@triton.jit(do_not_specialize=["n_tokens"])
+def _quantize_tokens_nvfp4_fwd_kernel(
+    a_ptr,
+    amax_i32_ptr,
+    pts_a_out_ptr,
+    q_tok_ptr,
+    sc_tok_ptr,
+    n_tokens,
+    K: tl.constexpr,
+    USE_46: tl.constexpr,
+    USE_RHT: tl.constexpr,
+    SCALE_MODE: tl.constexpr = 1,
+    USE_PTX: tl.constexpr = True,
+):
+    """Serialize-Once forward NVFP4 token quantizer: quantizes ``[N, K]`` once before varlen gather."""
+    pid_m = tl.program_id(0)
+    rk_idx = tl.program_id(1).to(tl.int64)
+    K_HALF: tl.constexpr = K // 2
+    S_K: tl.constexpr = K // 16
+
+    PTS_DIV: tl.constexpr = 1.0 if USE_RHT else 6.0
+    amax_global = tl.load(amax_i32_ptr).to(tl.float32, bitcast=True)
+    pts_a = tl.maximum(amax_global * (1.0 / (448.0 * PTS_DIV)), 1e-12)
+    if pid_m == 0 and rk_idx == 0:
+        tl.store(pts_a_out_ptr, pts_a)
+    inv_pts_a = 1.0 / pts_a
+
+    offs_r32 = tl.arange(0, 32)
+    offs_k64 = tl.arange(0, 64)
+    offs_k32 = tl.arange(0, 32)
+    offs_k4 = tl.arange(0, 4)
+
+    rows = (pid_m * 32 + offs_r32).to(tl.int64)
+    m_mask = rows < n_tokens.to(tl.int64)
+    a_ptrs = a_ptr + rows[:, None] * K + (rk_idx * 64 + offs_k64)[None, :].to(tl.int64)
+    x = tl.load(a_ptrs, mask=m_mask[:, None], other=0.0).to(tl.float32)
+
+    x_blk = tl.reshape(x, [32, 4, 16])
+    if USE_RHT:
+        x_blk = _fwht16_rht_f32(x_blk)
+    y_blk = x_blk * inv_pts_a
+    amax_y = tl.max(tl.abs(y_blk), axis=2)
+
+    if USE_46:
+        q_u8, sc_f32 = _quantize_nvfp4_46_tile_f32(y_blk, amax_y, SCALE_MODE, USE_PTX)
+    else:
+        sc_fp8 = tl.minimum(tl.maximum(amax_y * (1.0 / 6.0), 0.001953125), 448.0).to(tl.float8e4nv)
+        sc_f32 = sc_fp8.to(tl.float32)
+        x_scaled = y_blk * (1.0 / sc_f32)[:, :, None]
+        lo, hi = tl.split(tl.reshape(x_scaled, [32, 32, 2]))
+        q_u8 = _pack_e2m1x2(lo, hi, USE_PTX)
+
+    q_ptrs = q_tok_ptr + rows[:, None] * K_HALF + (rk_idx * 32 + offs_k32)[None, :].to(tl.int64)
+    tl.store(q_ptrs, q_u8, mask=m_mask[:, None])
+    sc_ptrs = sc_tok_ptr + rows[:, None] * S_K + (rk_idx * 4 + offs_k4)[None, :].to(tl.int64)
+    tl.store(sc_ptrs, sc_f32, mask=m_mask[:, None])
+
+
+@triton.jit(do_not_specialize=["n_tokens"])
+def _quantize_tokens_nvfp4_bwd_sr_kernel(
+    dy_ptr,
+    amax_i32_ptr,
+    pts_dy_out_ptr,
+    q_tok_ptr,
+    sc_tok_ptr,
+    sr_seed_ptr,
+    n_tokens,
+    K: tl.constexpr,
+    USE_MS_EDEN: tl.constexpr,
+    USE_PTX: tl.constexpr = True,
+):
+    """Serialize-Once backward Philox-SR NVFP4 token quantizer: quantizes ``[N, K]`` ``dY`` once."""
+    pid_m = tl.program_id(0)
+    rk_idx = tl.program_id(1).to(tl.int64)
+    K_HALF: tl.constexpr = K // 2
+    S_K: tl.constexpr = K // 16
+
+    PTS_DIV: tl.constexpr = 4.0 if USE_MS_EDEN else 6.0
+    amax_global = tl.load(amax_i32_ptr).to(tl.float32, bitcast=True)
+    pts_dy = tl.maximum(amax_global * (1.00001 / (448.0 * PTS_DIV)), 1e-12)
+    if pid_m == 0 and rk_idx == 0:
+        tl.store(pts_dy_out_ptr, pts_dy)
+    inv_pts_dy = 1.0 / pts_dy
+    sr_seed = tl.load(sr_seed_ptr)
+
+    offs_r32 = tl.arange(0, 32)
+    offs_k64 = tl.arange(0, 64)
+    offs_k32 = tl.arange(0, 32)
+    offs_k4 = tl.arange(0, 4)
+
+    rows = (pid_m * 32 + offs_r32).to(tl.int64)
+    m_mask = rows < n_tokens.to(tl.int64)
+    dy_ptrs = dy_ptr + rows[:, None] * K + (rk_idx * 64 + offs_k64)[None, :].to(tl.int64)
+    x = tl.load(dy_ptrs, mask=m_mask[:, None], other=0.0).to(tl.float32)
+
+    y_blk = tl.reshape(x, [32, 4, 16]) * inv_pts_dy
+    amax_y = tl.max(tl.abs(y_blk), axis=2)
+
+    if USE_MS_EDEN:
+        sc0_f32 = tl.minimum(tl.maximum(amax_y * (1.0 / 6.0), 0.001953125), 448.0)
+        x_scaled = y_blk * (1.0 / sc0_f32)[:, :, None]
+        lo, hi = tl.split(tl.reshape(x_scaled, [32, 32, 2]))
+        q_u8 = _pack_e2m1x2(lo, hi, USE_PTX)
+        dq_lo, dq_hi = _decode_e2m1_pair_f32(q_u8, USE_PTX)
+        q_f32 = tl.reshape(tl.join(dq_lo, dq_hi), [32, 4, 16])
+        yy = tl.sum(y_blk * y_blk, axis=2)
+        yq = tl.sum(y_blk * q_f32, axis=2)
+        sc_f32 = tl.minimum(tl.maximum(tl.where(yq > 1e-12, yy / yq, sc0_f32), 0.001953125), 448.0)
+    else:
+        # Exact unclipped Philox SR: sc_f32 = amax_y / 6.0 guarantees |y_blk / sc_f32| <= 6.0 (zero clipping!).
+        sc_f32 = tl.minimum(amax_y * (1.0 / 6.0), 448.0)
+        inv_sc = tl.where(sc_f32 > 1e-30, 1.0 / sc_f32, 0.0)
+        x_scaled = tl.reshape(y_blk * inv_sc[:, :, None], [32, 64])
+        elem_id = (rows[:, None] * K + (rk_idx * 64 + offs_k64)[None, :]).to(tl.int32)
+        u = tl.rand(sr_seed, elem_id)
+        x_sr = _sr_e2m1_f32(x_scaled, u)
+        lo, hi = tl.split(tl.reshape(x_sr, [32, 32, 2]))
+        q_u8 = _pack_e2m1x2(lo, hi, USE_PTX)
+
+    q_ptrs = q_tok_ptr + rows[:, None] * K_HALF + (rk_idx * 32 + offs_k32)[None, :].to(tl.int64)
+    tl.store(q_ptrs, q_u8, mask=m_mask[:, None])
+    sc_ptrs = sc_tok_ptr + rows[:, None] * S_K + (rk_idx * 4 + offs_k4)[None, :].to(tl.int64)
+    tl.store(sc_ptrs, sc_f32, mask=m_mask[:, None])
+
+
+@triton.jit
+def _gather_nvfp4_varlen_blocked_kernel(
+    q_tok_ptr,
+    sc_tok_ptr,
+    a_idx_ptr,
+    g_ratio_ptr,
+    qa_ptr,
+    sfa_ptr,
+    offs_ptr,
+    sr_seed_ptr,
+    K: tl.constexpr,
+    NUM_EXPERTS: tl.constexpr,
+    NUM_PROGS: tl.constexpr,
+    RK_PER_TILE: tl.constexpr,
+    USE_G_RATIO: tl.constexpr,
+    USE_SF_SR: tl.constexpr,
+):
+    """Gather compact ``[N, K//2]`` NVFP4 + ``[N, K//16]`` fp32 scales into varlen ``qa`` + ``sm_120`` blocked SF."""
+    pid = tl.program_id(0)
+    RK: tl.constexpr = K // 64
+    NUM_RK_TILES: tl.constexpr = RK // RK_PER_TILE
+    K_HALF: tl.constexpr = K // 2
+    S_K: tl.constexpr = K // 16
+    Q_TILE_COLS: tl.constexpr = 32 * RK_PER_TILE
+    tile_cursor = 0
+    next_tile = pid
+
+    sr_seed_sf = (tl.load(sr_seed_ptr) + 1000003) if USE_SF_SR else 0
+
+    offs_r32 = tl.arange(0, 32)
+    offs_q = tl.arange(0, Q_TILE_COLS)
+    offs_k4 = tl.arange(0, 4)
+
+    m_start = 0
+    for e in range(NUM_EXPERTS):
+        m_end = tl.load(offs_ptr + e)
+        m_len = m_end - m_start
+        if m_len > 0:
+            num_m_tiles = tl.cdiv(m_len, 32)
+            expert_end_tile = tile_cursor + num_m_tiles * NUM_RK_TILES
+            if next_tile < expert_end_tile:
+                g_ratio = tl.load(g_ratio_ptr + e).to(tl.float32) if USE_G_RATIO else 1.0
+                base_rm = (m_start // 128) + e
+
+                while next_tile < expert_end_tile:
+                    local_tile = next_tile - tile_cursor
+                    pid_m = local_tile // NUM_RK_TILES
+                    rk_group = local_tile % NUM_RK_TILES
+
+                    r_local = pid_m * 32 + offs_r32
+                    m_mask = r_local < m_len
+                    out_row = (m_start + r_local).to(tl.int64)
+                    src_row = tl.load(a_idx_ptr + out_row, mask=m_mask, other=0).to(tl.int64)
+
+                    q_col_base = (rk_group * Q_TILE_COLS + offs_q)[None, :].to(tl.int64)
+                    q_u8 = tl.load(q_tok_ptr + src_row[:, None] * K_HALF + q_col_base, mask=m_mask[:, None], other=0)
+                    tl.store(qa_ptr + out_row[:, None] * K_HALF + q_col_base, q_u8, mask=m_mask[:, None])
+
+                    rm_idx = (base_rm + (pid_m // 4)).to(tl.int64)
+                    r4 = (pid_m % 4).to(tl.int64)
+                    rk_group_i64 = rk_group.to(tl.int64)
+                    for rk_off in tl.static_range(RK_PER_TILE):
+                        rk_idx = rk_group_i64 * RK_PER_TILE + rk_off
+                        sc_ptrs = sc_tok_ptr + src_row[:, None] * S_K + (rk_idx * 4 + offs_k4)[None, :].to(tl.int64)
+                        sc_raw = tl.load(sc_ptrs, mask=m_mask[:, None], other=0.0)
+                        sc_scaled = sc_raw * g_ratio if USE_G_RATIO else sc_raw
+                        if USE_SF_SR:
+                            blk_id = ((m_start + r_local)[:, None] * S_K + (rk_idx * 4 + offs_k4)[None, :]).to(tl.int32)
+                            u_blk = tl.rand(sr_seed_sf, blk_id)
+                            sc_fp8 = _e4m3_sr_nonneg(sc_scaled, u_blk)
+                        else:
+                            sc_fp8 = tl.minimum(tl.maximum(sc_scaled, 0.001953125), 448.0).to(tl.float8e4nv)
+                        sf_base = (rm_idx * RK + rk_idx) * 512 + r4 * 4
+                        sf_ptrs = (
+                            sfa_ptr + sf_base + offs_r32[:, None].to(tl.int64) * 16 + offs_k4[None, :].to(tl.int64)
+                        )
+                        sc_out = tl.where(m_mask[:, None], sc_fp8, tl.zeros((32, 4), dtype=tl.float8e4nv))
+                        tl.store(sf_ptrs, sc_out)
+
+                    next_tile += NUM_PROGS
+            tile_cursor = expert_end_tile
+        m_start = m_end
+
+
+@triton.jit(do_not_specialize=["grad_out_stride"])
+def _weighted_unpermute_dw_kernel(
+    grad_out_ptr,
+    expert_out_ptr,
+    token_idx_ptr,
+    grad_weight_ptr,
+    hidden,
+    grad_out_stride,
+    BLOCK_H: tl.constexpr,
+):
+    """Dot-only routing-weight gradient ``dw[j] = <grad_out[tok[j]], expert_out[j]>`` (zero ``[M, H]`` write)."""
+    row = tl.program_id(0).to(tl.int64)
+    token = tl.load(token_idx_ptr + row).to(tl.int64)
+    dot = tl.zeros((BLOCK_H,), dtype=tl.float32)
+    for start in range(0, hidden, BLOCK_H):
+        cols = start + tl.arange(0, BLOCK_H)
+        mask = cols < hidden
+        grad = tl.load(grad_out_ptr + token * grad_out_stride + cols, mask=mask, other=0.0).to(tl.float32)
+        y = tl.load(expert_out_ptr + row * hidden + cols, mask=mask, other=0.0).to(tl.float32)
+        dot += grad * y
+    tl.store(grad_weight_ptr + row, tl.sum(dot, axis=0))
 
 
 @triton.jit
@@ -1722,6 +1989,69 @@ def _launch_absmax_i32(x: torch.Tensor, num_sms: int) -> torch.Tensor:
     return amax_i32
 
 
+def _pick_rk_per_tile(k: int) -> int:
+    """Use ``RK_PER_TILE=2`` (128-bit ``LDG.128``/``STG.128``, 64-72 regs, high SM occupancy) when ``k // 64`` is even."""
+    return 2 if (k // 64) % 2 == 0 else 1
+
+
+def sm120_weighted_unpermute_dw(
+    grad_out: torch.Tensor,
+    expert_out: torch.Tensor,
+    token_idx: torch.Tensor,
+) -> torch.Tensor:
+    """Compute ``dw[j] = <grad_out[token_idx[j]], expert_out[j]>`` in fp32 without materializing ``[M, H]``."""
+    n_sorted = token_idx.shape[0]
+    hidden = grad_out.shape[-1]
+    if n_sorted == 0:
+        return torch.empty((0,), dtype=torch.float32, device=grad_out.device)
+    if not grad_out.is_cuda:
+        gathered = grad_out.index_select(0, token_idx)
+        acc_dtype = torch.promote_types(expert_out.dtype, torch.float32)
+        return (gathered.to(acc_dtype) * expert_out.to(acc_dtype)).sum(dim=-1).to(torch.float32)
+    if grad_out.stride(-1) != 1:
+        grad_out = grad_out.contiguous()
+    expert_out_c = expert_out.contiguous()
+    token_idx_c = token_idx.contiguous()
+    grad_weights = torch.empty((n_sorted,), dtype=torch.float32, device=grad_out.device)
+    _weighted_unpermute_dw_kernel[(n_sorted,)](
+        grad_out,
+        expert_out_c,
+        token_idx_c,
+        grad_weights,
+        hidden,
+        grad_out.stride(0),
+        BLOCK_H=1024,
+        num_warps=4,
+    )
+    return grad_weights
+
+
+def supports_sm120_sonicmoe_ffn(
+    tokens: torch.Tensor,
+    offs: torch.Tensor | None,
+    gate_up_bank,
+    down_bank,
+) -> bool:
+    """Whether the fused SonicMoE FFN (fwd + Reverse SonicMoE bwd) handles ``(gate_up_bank, down_bank)``."""
+    if not _sonicmoe_epilogue_enabled() or offs is None:
+        return False
+    if gate_up_bank.quant_format != "nvfp4" or down_bank.quant_format != "nvfp4":
+        return False
+    if gate_up_bank.global_scale is None or down_bank.global_scale is None:
+        return False
+    if gate_up_bank.out_features != 2 * down_bank.in_features:
+        return False
+    if _is_boundary_exact_bank(down_bank.data):
+        return False
+    if not supports_sm120_frozen_grouped_mm(
+        tokens, offs, gate_up_bank.quant_format, gate_up_bank.out_features, gate_up_bank.in_features
+    ):
+        return False
+    return supports_sm120_w4a4_fwd(
+        tokens, offs, down_bank.quant_format, down_bank.out_features, down_bank.in_features, has_a_idx=False
+    )
+
+
 @torch.library.custom_op("halo::sm120_w4a4_grouped_mm_fwd", mutates_args=())
 def _sm120_w4a4_grouped_mm_fwd_op(
     mat_a: torch.Tensor,
@@ -1766,29 +2096,66 @@ def _sm120_w4a4_grouped_mm_fwd_op(
         dtype=torch.float8_e4m3fn,
         device=mat_a.device,
     )
-    _quantize_varlen_nvfp4_kernel[(num_progs,)](
-        mat_a_c,
-        a_idx_c,
-        g_ratio,
-        amax_i32,
-        pts_a,
-        qa_u8,
-        sfa_blocked,
-        offs_c,
-        offs_c,
-        K=in_features,
-        NUM_EXPERTS=num_experts,
-        NUM_PROGS=num_progs,
-        USE_A_IDX=use_a_idx,
-        USE_G_RATIO=True,
-        USE_SR=False,
-        USE_46=use_46,
-        USE_RHT=use_rht,
-        USE_MS_EDEN=False,
-        SCALE_MODE=scale_mode,
-        num_warps=8,
-        num_stages=2,
-    )
+    if use_a_idx and _sonicmoe_epilogue_enabled():
+        n_tokens = mat_a_c.shape[0]
+        q_tok = torch.empty((n_tokens, half_k), dtype=torch.uint8, device=mat_a.device)
+        sc_tok = torch.empty((n_tokens, in_features // 16), dtype=torch.float32, device=mat_a.device)
+        _quantize_tokens_nvfp4_fwd_kernel[(triton.cdiv(n_tokens, 32), in_features // 64)](
+            mat_a_c,
+            amax_i32,
+            pts_a,
+            q_tok,
+            sc_tok,
+            n_tokens,
+            K=in_features,
+            USE_46=use_46,
+            USE_RHT=use_rht,
+            SCALE_MODE=scale_mode,
+            num_warps=4,
+            num_stages=2,
+        )
+        _gather_nvfp4_varlen_blocked_kernel[(num_progs,)](
+            q_tok,
+            sc_tok,
+            a_idx_c,
+            g_ratio,
+            qa_u8,
+            sfa_blocked,
+            offs_c,
+            offs_c,
+            K=in_features,
+            NUM_EXPERTS=num_experts,
+            NUM_PROGS=num_progs,
+            RK_PER_TILE=_pick_rk_per_tile(in_features),
+            USE_G_RATIO=True,
+            USE_SF_SR=False,
+            num_warps=4,
+            num_stages=2,
+        )
+    else:
+        _quantize_varlen_nvfp4_kernel[(num_progs,)](
+            mat_a_c,
+            a_idx_c,
+            g_ratio,
+            amax_i32,
+            pts_a,
+            qa_u8,
+            sfa_blocked,
+            offs_c,
+            offs_c,
+            K=in_features,
+            NUM_EXPERTS=num_experts,
+            NUM_PROGS=num_progs,
+            USE_A_IDX=use_a_idx,
+            USE_G_RATIO=True,
+            USE_SR=False,
+            USE_46=use_46,
+            USE_RHT=use_rht,
+            USE_MS_EDEN=False,
+            SCALE_MODE=scale_mode,
+            num_warps=8,
+            num_stages=2,
+        )
 
     op_a = BlockScaledOperand(
         qdata=qa_u8.view(NVFP4.qdata_dtype),
@@ -2148,6 +2515,148 @@ def _sm120_w4a4_grouped_mm_bwd_fake(
     offs: torch.Tensor,
 ) -> torch.Tensor:
     return torch.empty((grad_output.shape[0], wt_data.shape[1]), dtype=grad_output.dtype, device=grad_output.device)
+
+
+@torch.library.custom_op("halo::sm120_w4a4_grouped_mm_bwd_gather", mutates_args=())
+def _sm120_w4a4_grouped_mm_bwd_gather_op(
+    grad_tokens: torch.Tensor,
+    wt_data: torch.Tensor,
+    sfb_t_blocked: torch.Tensor,
+    wt_g_max: torch.Tensor,
+    wt_g_ratio: torch.Tensor,
+    offs: torch.Tensor,
+    a_idx: torch.Tensor,
+) -> torch.Tensor:
+    """Serialize-Once backward W4A4 dgrad: quantize ``[N, H]`` ``dY`` once, gather NVFP4 bytes, run ``quack`` GEMM."""
+    assert _quack_gi is not None and _QuackBlockScaledOperand is not None and _QUACK_NVFP4 is not None
+    gi = _quack_gi
+    BlockScaledOperand = _QuackBlockScaledOperand
+    NVFP4 = _QUACK_NVFP4
+
+    num_experts, in_features, half_n = wt_data.shape
+    out_features = half_n * 2
+    total_m = a_idx.shape[0]
+    if total_m == 0:
+        return torch.empty((0, in_features), dtype=grad_tokens.dtype, device=grad_tokens.device)
+
+    dy_c = grad_tokens.contiguous()
+    wt_data_c = wt_data.contiguous()
+    offs_c = offs.to(torch.int32).contiguous()
+    a_idx_c = a_idx.contiguous()
+    cu_seqlens_m = F.pad(offs_c, (1, 0))
+
+    dev_idx = grad_tokens.device.index if grad_tokens.device.index is not None else torch.cuda.current_device()
+    _, _, num_sms = _device_sm_info(dev_idx)
+    num_progs = num_sms * 4
+    use_ms_eden = _bwd_use_ms_eden()
+
+    seed_counter = _get_sr_seed_counter(grad_tokens.device)
+    seed_counter.add_(1)
+
+    n_tokens = dy_c.shape[0]
+    amax_i32 = _launch_absmax_i32(dy_c, num_sms)
+    pts_dy = torch.empty((1,), dtype=torch.float32, device=grad_tokens.device)
+    q_tok = torch.empty((n_tokens, half_n), dtype=torch.uint8, device=grad_tokens.device)
+    sc_tok = torch.empty((n_tokens, out_features // 16), dtype=torch.float32, device=grad_tokens.device)
+    _quantize_tokens_nvfp4_bwd_sr_kernel[(triton.cdiv(n_tokens, 32), out_features // 64)](
+        dy_c,
+        amax_i32,
+        pts_dy,
+        q_tok,
+        sc_tok,
+        seed_counter,
+        n_tokens,
+        K=out_features,
+        USE_MS_EDEN=use_ms_eden,
+        num_warps=4,
+        num_stages=2,
+    )
+
+    qdy_u8 = torch.empty((total_m, half_n), dtype=torch.uint8, device=grad_tokens.device)
+    total_padded_rm = (total_m + num_experts * 128) // 128
+    sfa_blocked = torch.zeros(
+        (1, total_padded_rm, out_features // 64, 32, 4, 4),
+        dtype=torch.float8_e4m3fn,
+        device=grad_tokens.device,
+    )
+    _gather_nvfp4_varlen_blocked_kernel[(num_progs,)](
+        q_tok,
+        sc_tok,
+        a_idx_c,
+        wt_g_ratio,
+        qdy_u8,
+        sfa_blocked,
+        offs_c,
+        seed_counter,
+        K=out_features,
+        NUM_EXPERTS=num_experts,
+        NUM_PROGS=num_progs,
+        RK_PER_TILE=_pick_rk_per_tile(out_features),
+        USE_G_RATIO=True,
+        USE_SF_SR=True,
+        num_warps=4,
+        num_stages=2,
+    )
+
+    op_a = BlockScaledOperand(
+        qdata=qdy_u8.view(NVFP4.qdata_dtype),
+        scale=sfa_blocked,
+        format=NVFP4,
+        per_tensor_scale=pts_dy,
+        orig_dtype=dy_c.dtype,
+        quant_dim=-1,
+    )
+    op_b = BlockScaledOperand(
+        qdata=wt_data_c.view(NVFP4.qdata_dtype),
+        scale=sfb_t_blocked,
+        format=NVFP4,
+        per_tensor_scale=wt_g_max,
+        orig_dtype=dy_c.dtype,
+        quant_dim=-1,
+    ).mT
+    return gi.gemm(
+        op_a,
+        op_b,
+        cu_seqlens_m=cu_seqlens_m,
+        out_dtype=dy_c.dtype,
+        tuned=True,
+    )
+
+
+@_sm120_w4a4_grouped_mm_bwd_gather_op.register_fake
+def _sm120_w4a4_grouped_mm_bwd_gather_fake(
+    grad_tokens: torch.Tensor,
+    wt_data: torch.Tensor,
+    sfb_t_blocked: torch.Tensor,
+    wt_g_max: torch.Tensor,
+    wt_g_ratio: torch.Tensor,
+    offs: torch.Tensor,
+    a_idx: torch.Tensor,
+) -> torch.Tensor:
+    return torch.empty((a_idx.shape[0], wt_data.shape[1]), dtype=grad_tokens.dtype, device=grad_tokens.device)
+
+
+def sm120_sonicmoe_bwd_down_gather(
+    grad_tokens: torch.Tensor,
+    w_data: torch.Tensor,
+    offs: torch.Tensor,
+    a_idx: torch.Tensor,
+    quant_format: str,
+    *,
+    bank=None,
+) -> torch.Tensor | None:
+    """Serialize-Once W4A4 ``down_proj`` dgrad directly from token-level ``dY [N, H]``; None if cache unavailable."""
+    if bank is None or not supports_sm120_w4a4_bwd(
+        grad_tokens, offs, quant_format, w_data.shape[1], w_data.shape[2] * 2
+    ):
+        return None
+    cached = get_or_build_w4a4_bwd_cache(bank)
+    if cached is None:
+        return None
+    wt_data, sfb_t_blocked, wt_g_max, wt_g_ratio = cached
+    return torch.ops.halo.sm120_w4a4_grouped_mm_bwd_gather(
+        grad_tokens, wt_data, sfb_t_blocked, wt_g_max, wt_g_ratio, offs, a_idx
+    )
 
 
 @torch.library.custom_op("halo::sm120_w8a8_mxfp8_grouped_mm", mutates_args=())
