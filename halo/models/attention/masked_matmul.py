@@ -11,7 +11,7 @@ from transformers.modeling_utils import ALL_ATTENTION_FUNCTIONS, AttentionInterf
 from transformers.models.glm5_next import modeling_glm5_next
 
 from halo.env import env_flag
-from halo.hardware import is_blackwell_gpu
+from halo.hardware import is_blackwell_gpu, is_workstation_blackwell_gpu
 from halo.kernels.fp32_matmul import GEMM_ALIGNMENT, bmm_fp32, to_autocast_dtype, wide_dtype
 from halo.kernels.masked_softmax import masked_softmax_backward
 from halo.models.attention.selection import effective_attn_implementation
@@ -215,7 +215,7 @@ def dsa_matmul_enabled() -> bool:
     Hopper, where stock SDPA takes it to cuDNN; under a cuDNN before 9.26 the cuDNN SDPA guard
     (``ensure_cudnn_sdpa_off_on_affected_hopper``) leaves it on mem-efficient there too, and ``HALO_DSA_MATMUL=1``
     runs this kernel instead."""
-    return env_flag("HALO_DSA_MATMUL", is_blackwell_gpu())
+    return env_flag("HALO_DSA_MATMUL", is_blackwell_gpu() or is_workstation_blackwell_gpu())
 
 
 def install_glm5_next_masked_matmul() -> None:
