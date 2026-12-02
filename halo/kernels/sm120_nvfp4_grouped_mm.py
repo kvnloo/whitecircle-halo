@@ -45,7 +45,7 @@ _BLOCK_ALIGN = 64
 _W4A4_OUT_ALIGN = 128
 _W4A4_IN_ALIGN = 64
 _W8A8_ALIGN = 128
-_FWD_SERIALIZE_ONCE_MIN_M = 32768
+_SONICMOE_SERIALIZE_ONCE_MIN_M = 32768
 
 # Weakref-finalized per-bank caches keyed by id(bank.data) so frozen dataclasses stay immutable.
 _w4a4_fwd_cache: dict[int, tuple[torch.Tensor, torch.Tensor, torch.Tensor]] = {}
@@ -2258,9 +2258,13 @@ def supports_sm120_sonicmoe_ffn(
     offs: torch.Tensor | None,
     gate_up_bank,
     down_bank,
+    *,
+    total_m: int | None = None,
 ) -> bool:
     """Whether the fused SonicMoE FFN (fwd + Reverse SonicMoE bwd) handles ``(gate_up_bank, down_bank)``."""
     if not _sonicmoe_epilogue_enabled() or offs is None:
+        return False
+    if total_m is not None and total_m < _SONICMOE_SERIALIZE_ONCE_MIN_M:
         return False
     if gate_up_bank.quant_format != "nvfp4" or down_bank.quant_format != "nvfp4":
         return False
@@ -2323,7 +2327,12 @@ def _sm120_w4a4_grouped_mm_fwd_op(
         dtype=torch.float8_e4m3fn,
         device=mat_a.device,
     )
-    if use_a_idx and _sonicmoe_epilogue_enabled() and total_m >= _FWD_SERIALIZE_ONCE_MIN_M and total_m > mat_a_c.shape[0]:
+    if (
+        use_a_idx
+        and _sonicmoe_epilogue_enabled()
+        and total_m >= _SONICMOE_SERIALIZE_ONCE_MIN_M
+        and total_m > mat_a_c.shape[0]
+    ):
         n_tokens = mat_a_c.shape[0]
         q_tok = torch.empty((n_tokens, half_k), dtype=torch.uint8, device=mat_a.device)
         sc_tok = torch.empty((n_tokens, in_features // 16), dtype=torch.float32, device=mat_a.device)

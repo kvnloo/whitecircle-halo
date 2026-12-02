@@ -216,6 +216,8 @@ class EPExpertComputeMixin:
         offs: torch.Tensor,
         gate_up_bank: FrozenExpertBank,
         down_bank: FrozenExpertBank,
+        *,
+        total_m: int | None = None,
     ) -> bool:
         """Whether the full SonicMoE FFN (fwd + Reverse SonicMoE bwd) handles ``(gate_up_bank, down_bank)``."""
         combine = self._fused_glu_mul
@@ -229,7 +231,7 @@ class EPExpertComputeMixin:
             )
         ):
             return False
-        return supports_sm120_sonicmoe_ffn(tokens, offs, gate_up_bank, down_bank)
+        return supports_sm120_sonicmoe_ffn(tokens, offs, gate_up_bank, down_bank, total_m=total_m)
 
     def _can_fuse_sonicmoe_glu_down(
         self, gate_up: torch.Tensor, offs: torch.Tensor, down_bank: FrozenExpertBank
@@ -397,9 +399,9 @@ class EPExpertComputeMixin:
             gate_up_bank = self.build_frozen_bank("gate_up_proj")
             down_bank = self.build_frozen_bank("down_proj")
             tokens_cast = tokens.to(output_dtype)
-            if self._can_fuse_sonicmoe_ffn(tokens_cast, offs, gate_up_bank, down_bank) and isinstance(
-                self._fused_glu_mul, GluCombine
-            ):
+            if self._can_fuse_sonicmoe_ffn(
+                tokens_cast, offs, gate_up_bank, down_bank, total_m=sorted_token_idx.shape[0]
+            ) and isinstance(self._fused_glu_mul, GluCombine):
                 with torch.amp.autocast("cuda", dtype=output_dtype):
                     return frozen_bank_sonicmoe_ffn(
                         tokens_cast,
