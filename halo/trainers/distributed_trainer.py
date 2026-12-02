@@ -21,6 +21,7 @@ from halo.distributed.parallelism_rules import (
     reject_custom_parallelism_under_accelerate,
 )
 from halo.distributed.rank_uniform_env import agree_rank_uniform_env
+from halo.kernels.fused_lora import patch_peft_lora_linear
 from halo.model_loading.liger.dispatch import (
     sanitize_liger_config,
     trl_reapplication_config,
@@ -389,6 +390,7 @@ class DistributedTrainerMixin(
         if config.is_tp_mode:
             reject_lora_under_tp(self._top_level_model())
         if (peft_model := find_peft_model(self.model)) is not None:
+            patch_peft_lora_linear()
             apply_expert_lora_trainability(peft_model)
             if self._find_cp_wrapper() is not None:
                 apply_cp_adapter_trainability(peft_model)

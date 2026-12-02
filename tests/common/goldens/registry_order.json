@@ -596,6 +596,33 @@
   },
   {
    "model_types": [
+    "qwen3"
+   ],
+   "modeling_module": "transformers.models.qwen3.modeling_qwen3",
+   "rms_norm": [
+    "Qwen3RMSNorm"
+   ],
+   "rms_norm_casting_mode": "llama",
+   "rms_norm_offset": 0.0,
+   "rms_norm_kernel": "native",
+   "gated_rms_norm": [],
+   "glu_mlp": [],
+   "causal_lm": [
+    "Qwen3ForCausalLM"
+   ],
+   "fp32_logits": false,
+   "router_aux_loss_in_head": false,
+   "rope": false,
+   "flce_default": true,
+   "remote_classes": [],
+   "delegates_to_upstream": true,
+   "upstream_off": [
+    "rms_norm",
+    "fused_linear_cross_entropy"
+   ]
+  },
+  {
+   "model_types": [
     "qwen3_moe"
    ],
    "modeling_module": "transformers.models.qwen3_moe.modeling_qwen3_moe",

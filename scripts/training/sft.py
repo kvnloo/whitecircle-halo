@@ -328,6 +328,7 @@ def main():
         "padding_free": sft_config.padding_free,
         "checkpoint_config": checkpoint_config,
         "init_from_scratch": dist_args.init_from_scratch,
+        "context_parallel": dist_args.context_parallel_size > 1,
     }
     attn_default = plan_row_attention(model_config, sft_config, packing=sft_config.packing, **rows_plan).attn_default
     mode = resolve_multi_document_mode(packing=sft_config.packing, padding_free=sft_config.padding_free)

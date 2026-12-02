@@ -16,6 +16,7 @@ from liger_kernel.transformers.model.output_classes import LigerMoeCausalLMOutpu
 from transformers.loss import loss_utils
 
 from halo.kernels.logprobs import LABEL_IGNORE_INDEX, chunked_token_sum, cross_entropy_sum, logit_chunk_rows
+from halo.model_loading.liger.compacted_loss import compacted_fused_causal_lm_loss
 from halo.models.head_transform import HeadTransform, resolve_head_transform, resolve_head_transform_spec
 from halo.models.introspection.config_access import get_config_field
 from halo.models.introspection.unwrapping import base_transformers_model
@@ -23,6 +24,8 @@ from halo.models.upstream.upstream_guard import resolve_cache_name, takes_legacy
 
 # Captured before any patch so the CPU / unsupported-kwarg fallback below cannot recurse.
 _TORCH_CROSS_ENTROPY = F.cross_entropy
+# Captured at import so tests monkeypatching ``LigerForCausalLMLoss`` still hit the fallback branch.
+_LIGER_CAUSAL_LM_LOSS = LigerForCausalLMLoss
 
 
 @functools.lru_cache(maxsize=1)
@@ -130,7 +133,9 @@ def _resolve_router_logits_flag(model: nn.Module, explicit: bool | None, router_
 def _fused_causal_lm_loss(
     model: nn.Module, transform, hidden_states: torch.Tensor, labels, shift_labels, kwargs: dict
 ) -> tuple[torch.Tensor, torch.Tensor | None]:
-    """The fused loss and token accuracy over the kept hidden states, the logit scale folded onto them."""
+    """The fused loss and token accuracy over the kept hidden states, compacting active tokens first."""
+    if LigerForCausalLMLoss is _LIGER_CAUSAL_LM_LOSS:
+        return compacted_fused_causal_lm_loss(model, transform, hidden_states, labels, shift_labels, kwargs)
     if getattr(model.lm_head, "bias", None) is not None:
         raise ValueError(
             f"Liger fused_linear_cross_entropy computes logits from lm_head.weight alone, but "

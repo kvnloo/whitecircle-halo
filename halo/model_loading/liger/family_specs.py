@@ -8,7 +8,12 @@ from dataclasses import dataclass
 from typing import Literal, get_args
 
 # Upstream flags a delegating spec may withhold, each mapped to the spec field that must then be non-empty.
-_WITHHOLDABLE_UPSTREAM_ROLES = {"rms_norm": "rms_norm", "swiglu": "glu_mlp", "geglu": "glu_mlp"}
+_WITHHOLDABLE_UPSTREAM_ROLES = {
+    "rms_norm": "rms_norm",
+    "swiglu": "glu_mlp",
+    "geglu": "glu_mlp",
+    "fused_linear_cross_entropy": "causal_lm",
+}
 
 _RMS_NORM_CASTING_MODES = ("llama", "gemma")
 
@@ -233,6 +238,19 @@ LIGER_FAMILY_SPECS: tuple[LigerFamilySpec, ...] = (
         modeling_module="transformers.models.qwen4_exp.modeling_qwen4_exp",
         causal_lm=("Qwen4ExpForCausalLM",),
         router_aux_loss_in_head=True,
+    ),
+    # Qwen3 dense: upstream owns RoPE and SwiGLU; the norms take torch's fused kernel in llama mode (cheaper
+    # to launch and run, especially on per-head q_norm/k_norm) and the head takes Halo's compacted fused loss
+    # by default, as Qwen3's 151,936-token vocabulary plane binds both memory and head bandwidth.
+    LigerFamilySpec(
+        model_types=("qwen3",),
+        modeling_module="transformers.models.qwen3.modeling_qwen3",
+        rms_norm=("Qwen3RMSNorm",),
+        rms_norm_kernel="native",
+        causal_lm=("Qwen3ForCausalLM",),
+        flce_default=True,
+        delegates_to_upstream=True,
+        upstream_off=("rms_norm", "fused_linear_cross_entropy"),
     ),
     # Qwen3 MoE: upstream owns every role but the norms, which take torch's fused kernel in the llama mode
     # (a launch-bound kernel at these shapes, cheaper per call than LigerRMSNorm).
