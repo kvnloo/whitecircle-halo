@@ -22,6 +22,11 @@ from transformers.modeling_outputs import MoeModelOutputWithPast
 
 from halo.env import env_flag, env_int
 from halo.hardware import is_sm120_gpu
+from halo.kernels.lorafusion_attn import (
+    fused_lora_bwd_da_dx,
+    fused_lora_bwd_dy_dh_db_packed,
+    fused_mxfp8_quant_and_lora_a,
+)
 from halo.models.attention.inkling2_relative_triton import clear_capture_bounds_cache
 from halo.models.families import inkling2 as ink2
 from halo.models.gradient_checkpointing import scoped_checkpoint_func
@@ -190,13 +195,20 @@ def _get_dense_mxfp8_weight_ops(w: torch.Tensor):
     return op_w_fwd, op_wt_bwd
 
 
-def _dense_mxfp8_mm(x_2d: torch.Tensor, op_w_t) -> torch.Tensor:
-    """Compute ``x_2d @ w^T`` via native ``sm_120`` ``quack`` ``MmaMXF8Op`` with 1-kernel activation quant."""
+_FUSED_MXFP8_LORA_A_MIN_TOKENS = 6144
+
+
+def _dense_mxfp8_mm_from_operand(op_x, op_w_t) -> torch.Tensor:
+    """Compute ``op_x @ w^T`` via native ``sm_120`` ``quack`` ``MmaMXF8Op`` from a pre-quantized operand."""
     import quack.gemm_interface as gi  # noqa: PLC0415
 
-    op_x = _quantize_2d_mxfp8_blocked(x_2d)
     # Use SM120's default 128x128 pingpong CLC config (tuned=False) to avoid +47s Step-1 online autotune TTFS.
     return gi.gemm(op_x, op_w_t, out_dtype=torch.bfloat16, tuned=False)
+
+
+def _dense_mxfp8_mm(x_2d: torch.Tensor, op_w_t) -> torch.Tensor:
+    """Compute ``x_2d @ w^T`` via native ``sm_120`` ``quack`` ``MmaMXF8Op`` with 1-kernel activation quant."""
+    return _dense_mxfp8_mm_from_operand(_quantize_2d_mxfp8_blocked(x_2d), op_w_t)
 
 
 # --- Small-M Batched Weighted Mix (eliminates MessageAttentionResidual n=2..6 gridZ=B*S SIMT SGEMM!) ---
@@ -642,8 +654,16 @@ class _FusedLoraLinearFn(torch.autograd.Function):
         x_shape = x.shape
         x_2d = x.reshape(-1, x_shape[-1])
         mx_ops = _get_dense_mxfp8_weight_ops(base_w) if x_2d.shape[0] >= _dense_mxfp8_min_tokens() else None
-        base_out = _dense_mxfp8_mm(x_2d, mx_ops[0]) if mx_ops is not None else torch.mm(x_2d, base_w.t())
-        h = torch.mm(x_2d, lora_a_w.t())
+        if mx_ops is not None:
+            if x_2d.shape[0] >= _FUSED_MXFP8_LORA_A_MIN_TOKENS and lora_a_w.dtype == x_2d.dtype:
+                op_x, h = fused_mxfp8_quant_and_lora_a(x_2d, lora_a_w, return_operand=True)
+                base_out = _dense_mxfp8_mm_from_operand(op_x, mx_ops[0])
+            else:
+                base_out = _dense_mxfp8_mm(x_2d, mx_ops[0])
+                h = torch.mm(x_2d, lora_a_w.t())
+        else:
+            base_out = torch.mm(x_2d, base_w.t())
+            h = torch.mm(x_2d, lora_a_w.t())
         out = torch.addmm(base_out, h, lora_b_w.t(), beta=1.0, alpha=scaling)
         ctx.save_for_backward(x_2d, h, base_w, lora_a_w, lora_b_w)
         ctx.x_shape = x_shape
@@ -670,18 +690,26 @@ class _FusedLoraLinearFn(torch.autograd.Function):
         dx = None
         if need_da or need_dx:
             d_h = torch.mm(dy, lora_b_w)
-            if need_da:
-                d_lora_a = torch.addmm(z1.expand(lora_a_w.shape), d_h.t(), x_2d, beta=0.0, alpha=scaling)
-            if need_dx:
+            if need_da and need_dx and x_2d.is_cuda and x_2d.dtype == d_h.dtype == lora_a_w.dtype:
                 dx_base = _dense_mxfp8_mm(dy, op_wt_bwd) if op_wt_bwd is not None else torch.mm(dy, base_w)
-                dx = torch.addmm(dx_base, d_h, lora_a_w, beta=1.0, alpha=scaling).reshape(ctx.x_shape)
+                d_lora_a, dx_2d = fused_lora_bwd_da_dx(
+                    x_2d, dx_base, d_h, lora_a_w, scaling, inplace=True, compute_da=True, compute_dx=True
+                )
+                assert dx_2d is not None
+                dx = dx_2d.reshape(ctx.x_shape)
+            else:
+                if need_da:
+                    d_lora_a = torch.addmm(z1.expand(lora_a_w.shape), d_h.t(), x_2d, beta=0.0, alpha=scaling)
+                if need_dx:
+                    dx_base = _dense_mxfp8_mm(dy, op_wt_bwd) if op_wt_bwd is not None else torch.mm(dy, base_w)
+                    dx = torch.addmm(dx_base, d_h, lora_a_w, beta=1.0, alpha=scaling).reshape(ctx.x_shape)
         return dx, None, d_lora_a, d_lora_b, None
 
 
 class _FusedPackedBaseAndLoraMXFP8Fn(torch.autograd.Function):
     """Drop-in replacement for ``inkling2._FusedPackedBaseAndLoraFn`` that upgrades the fat 4/6-way frozen base
     GEMM to native ``sm_120`` ``quack`` MXFP8 when ``M >= HALO_DENSE_MXFP8_MIN_TOKENS`` (4096 default), keeping
-    BF16 at 1k/2k and BF16 ``addmm`` for all LoRA ``A``/``B`` adapters."""
+    BF16 at 1k/2k and using LoRAFusion single-read Triton kernels for packed LoRA backward + MXFP8 forward."""
 
     @staticmethod
     def forward(
@@ -696,8 +724,6 @@ class _FusedPackedBaseAndLoraMXFP8Fn(torch.autograd.Function):
         x_shape = x.shape
         x_2d = x.reshape(-1, x_shape[-1])
         mx_ops = _get_dense_mxfp8_weight_ops(w_cat) if x_2d.shape[0] >= _dense_mxfp8_min_tokens() else None
-        base_all = _dense_mxfp8_mm(x_2d, mx_ops[0]) if mx_ops is not None else torch.mm(x_2d, w_cat.t())
-        outs = list(base_all.split(splits, dim=-1))
 
         n_lora = len(lora_indices)
         a_ws = ab_weights[0::2]
@@ -706,11 +732,23 @@ class _FusedPackedBaseAndLoraMXFP8Fn(torch.autograd.Function):
 
         if n_lora > 0:
             a_cat = torch.cat(a_ws, dim=0) if n_lora > 1 else a_ws[0]
-            h_all = torch.mm(x_2d, a_cat.t())
+            if mx_ops is not None:
+                if x_2d.shape[0] >= _FUSED_MXFP8_LORA_A_MIN_TOKENS and a_cat.dtype == x_2d.dtype:
+                    op_x, h_all = fused_mxfp8_quant_and_lora_a(x_2d, a_cat, return_operand=True)
+                    base_all = _dense_mxfp8_mm_from_operand(op_x, mx_ops[0])
+                else:
+                    base_all = _dense_mxfp8_mm(x_2d, mx_ops[0])
+                    h_all = torch.mm(x_2d, a_cat.t())
+            else:
+                base_all = torch.mm(x_2d, w_cat.t())
+                h_all = torch.mm(x_2d, a_cat.t())
+            outs = list(base_all.split(splits, dim=-1))
             h_list = h_all.split(ranks, dim=-1) if n_lora > 1 else (h_all,)
             for idx, h_i, b_i in zip(lora_indices, h_list, b_ws, strict=True):
                 outs[idx] = torch.addmm(outs[idx], h_i, b_i.t(), beta=1.0, alpha=scaling)
         else:
+            base_all = _dense_mxfp8_mm(x_2d, mx_ops[0]) if mx_ops is not None else torch.mm(x_2d, w_cat.t())
+            outs = list(base_all.split(splits, dim=-1))
             h_all = torch.empty(0, device=x.device, dtype=x.dtype)
 
         ctx.save_for_backward(x_2d, w_cat, h_all, *ab_weights)
@@ -719,7 +757,7 @@ class _FusedPackedBaseAndLoraMXFP8Fn(torch.autograd.Function):
         return tuple(o.reshape(*x_shape[:-1], s) for o, s in zip(outs, splits, strict=True))
 
     @staticmethod
-    def backward(ctx, *grad_outs: torch.Tensor):
+    def backward(ctx, *grad_outs: torch.Tensor | None):
         saved = ctx.saved_tensors
         x_2d, w_cat, h_all = saved[0], saved[1], saved[2]
         ab_weights = saved[3:]
@@ -729,7 +767,11 @@ class _FusedPackedBaseAndLoraMXFP8Fn(torch.autograd.Function):
         a_ws = ab_weights[0::2]
         b_ws = ab_weights[1::2]
 
-        dys = [g.reshape(-1, s) for g, s in zip(grad_outs, splits, strict=True)]
+        n_rows = x_2d.shape[0]
+        dys = [
+            g.reshape(-1, s) if g is not None else x_2d.new_zeros((n_rows, s))
+            for g, s in zip(grad_outs, splits, strict=True)
+        ]
         dy_all = torch.cat(dys, dim=-1)
         need_dx = ctx.needs_input_grad[0]
         if need_dx:
@@ -739,28 +781,69 @@ class _FusedPackedBaseAndLoraMXFP8Fn(torch.autograd.Function):
 
         ab_grads: list[torch.Tensor | None] = [None] * (2 * n_lora)
         if n_lora > 0:
-            h_list = h_all.split(ranks, dim=-1) if n_lora > 1 else (h_all,)
-            z1 = dys[0][:1, :1]
-            dh_list: list[torch.Tensor] = []
-            for k, idx in enumerate(lora_indices):
-                dy_i = dys[idx]
-                h_i = h_list[k]
-                a_i = a_ws[k]
-                b_i = b_ws[k]
-                need_da = ctx.needs_input_grad[5 + 2 * k]
-                need_db = ctx.needs_input_grad[5 + 2 * k + 1]
-                if need_db:
-                    ab_grads[2 * k + 1] = torch.addmm(z1.expand(b_i.shape), dy_i.t(), h_i, beta=0.0, alpha=scaling)
-                if need_da or need_dx:
-                    dh_i = torch.mm(dy_i, b_i)
-                    if need_da:
-                        ab_grads[2 * k] = torch.addmm(z1.expand(a_i.shape), dh_i.t(), x_2d, beta=0.0, alpha=scaling)
-                    if need_dx:
-                        dh_list.append(dh_i)
-            if need_dx:
-                a_cat = torch.cat(a_ws, dim=0) if n_lora > 1 else a_ws[0]
-                dh_all = torch.cat(dh_list, dim=-1) if n_lora > 1 else dh_list[0]
-                dx = torch.addmm(dx, dh_all, a_cat, beta=1.0, alpha=scaling)
+            need_das = tuple(ctx.needs_input_grad[5 + 2 * k] for k in range(n_lora))
+            need_dbs = tuple(ctx.needs_input_grad[5 + 2 * k + 1] for k in range(n_lora))
+            any_da = any(need_das)
+            any_db = any(need_dbs)
+            need_dh = any_da or need_dx
+
+            if (
+                n_lora >= 2
+                and dy_all.is_cuda
+                and dy_all.dtype == x_2d.dtype == h_all.dtype
+                and all(a.dtype == x_2d.dtype for a in a_ws)
+                and all(b.dtype == dy_all.dtype for b in b_ws)
+            ):
+                dh_all, db_list = fused_lora_bwd_dy_dh_db_packed(
+                    dy_all,
+                    h_all,
+                    b_ws,
+                    splits,
+                    lora_indices,
+                    scaling,
+                    compute_dh=need_dh,
+                    compute_db=any_db,
+                )
+                for k in range(n_lora):
+                    if need_dbs[k]:
+                        ab_grads[2 * k + 1] = db_list[k]
+                if need_dh and dh_all is not None:
+                    a_cat = torch.cat(a_ws, dim=0)
+                    da_all, dx = fused_lora_bwd_da_dx(
+                        x_2d,
+                        dx,
+                        dh_all,
+                        a_cat,
+                        scaling,
+                        inplace=True,
+                        compute_da=any_da,
+                        compute_dx=need_dx,
+                    )
+                    if any_da and da_all is not None:
+                        for k, da_k in enumerate(da_all.split(ranks, dim=0)):
+                            if need_das[k]:
+                                ab_grads[2 * k] = da_k
+            else:
+                h_list = h_all.split(ranks, dim=-1) if n_lora > 1 else (h_all,)
+                z1 = dys[0][:1, :1]
+                dh_list: list[torch.Tensor] = []
+                for k, idx in enumerate(lora_indices):
+                    dy_i = dys[idx]
+                    h_i = h_list[k]
+                    a_i = a_ws[k]
+                    b_i = b_ws[k]
+                    if need_dbs[k]:
+                        ab_grads[2 * k + 1] = torch.addmm(z1.expand(b_i.shape), dy_i.t(), h_i, beta=0.0, alpha=scaling)
+                    if need_das[k] or need_dx:
+                        dh_i = torch.mm(dy_i, b_i)
+                        if need_das[k]:
+                            ab_grads[2 * k] = torch.addmm(z1.expand(a_i.shape), dh_i.t(), x_2d, beta=0.0, alpha=scaling)
+                        if need_dx:
+                            dh_list.append(dh_i)
+                if need_dx:
+                    a_cat = torch.cat(a_ws, dim=0) if n_lora > 1 else a_ws[0]
+                    dh_all = torch.cat(dh_list, dim=-1) if n_lora > 1 else dh_list[0]
+                    dx = torch.addmm(dx, dh_all, a_cat, beta=1.0, alpha=scaling)
 
         dx_out = dx.reshape(x_shape) if dx is not None else None
         return (dx_out, None, None, None, None, *ab_grads)

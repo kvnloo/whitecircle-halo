@@ -1245,6 +1245,9 @@ def _mxfp8_quant_only(x_2d: torch.Tensor):
     return BlockScaledOperand(q, sf, MXFP8_E4M3)
 
 
+_FUSED_MXFP8_LORA_A_MIN_TOKENS = 6144
+
+
 class LoRAFusionLinearFn(torch.autograd.Function):
     """Drop-in single-LoRA autograd function using LoRAFusion single-read kernels (BF16 or MXFP8 base)."""
 
@@ -1262,7 +1265,11 @@ class LoRAFusionLinearFn(torch.autograd.Function):
         x_shape = x.shape
         x_2d = x.reshape(-1, x_shape[-1])
         if op_w_fwd is not None:
-            op_x, h = fused_mxfp8_quant_and_lora_a(x_2d, lora_a_w, return_operand=True)
+            if x_2d.shape[0] >= _FUSED_MXFP8_LORA_A_MIN_TOKENS and lora_a_w.dtype == x_2d.dtype:
+                op_x, h = fused_mxfp8_quant_and_lora_a(x_2d, lora_a_w, return_operand=True)
+            else:
+                op_x = _mxfp8_quant_only(x_2d)
+                h = torch.mm(x_2d, lora_a_w.t())
             base_out = _mxfp8_gemm_from_operand(op_x, op_w_fwd)
         else:
             base_out = torch.mm(x_2d, base_w.t())
@@ -1280,27 +1287,32 @@ class LoRAFusionLinearFn(torch.autograd.Function):
         scaling = ctx.scaling
         op_wt_bwd = ctx.op_wt_bwd
         dy = grad_out.reshape(-1, grad_out.shape[-1])
+        z1 = dy[:1, :1]
 
         need_dx = ctx.needs_input_grad[0]
         need_da = ctx.needs_input_grad[2]
         need_db = ctx.needs_input_grad[3]
         need_dh = need_da or need_dx
 
-        dh, d_lora_b = fused_lora_bwd_dy_dh_db(
-            dy, h, lora_b_w, scaling, compute_dh=need_dh, compute_db=need_db
-        )
+        # Single-LoRA dB / dH stay on cuBLAS (beats split-N reduction for n_lora == 1).
+        d_lora_b = torch.addmm(z1.expand(lora_b_w.shape), dy.t(), h, beta=0.0, alpha=scaling) if need_db else None
 
         d_lora_a = None
         dx = None
-        if need_dh and dh is not None:
+        if need_dh:
+            dh = torch.mm(dy, lora_b_w)
             dx_base = None
             if need_dx:
-                dx_base = _mxfp8_gemm_from_operand(_mxfp8_quant_only(dy), op_wt_bwd) if op_wt_bwd is not None else torch.mm(dy, base_w)
+                dx_base = (
+                    _mxfp8_gemm_from_operand(_mxfp8_quant_only(dy), op_wt_bwd)
+                    if op_wt_bwd is not None
+                    else torch.mm(dy, base_w)
+                )
             d_lora_a, dx_2d = fused_lora_bwd_da_dx(
                 x_2d,
                 dx_base,
                 dh,
-                lora_a_w if need_dx else None,
+                lora_a_w,
                 scaling,
                 inplace=True,
                 compute_da=need_da,
@@ -1337,7 +1349,11 @@ class LoRAFusionPackedLinearFn(torch.autograd.Function):
         if n_lora > 0:
             a_cat = torch.cat(a_ws, dim=0) if n_lora > 1 else a_ws[0]
             if op_w_fwd is not None:
-                op_x, h_all = fused_mxfp8_quant_and_lora_a(x_2d, a_cat, return_operand=True)
+                if x_2d.shape[0] >= _FUSED_MXFP8_LORA_A_MIN_TOKENS and a_cat.dtype == x_2d.dtype:
+                    op_x, h_all = fused_mxfp8_quant_and_lora_a(x_2d, a_cat, return_operand=True)
+                else:
+                    op_x = _mxfp8_quant_only(x_2d)
+                    h_all = torch.mm(x_2d, a_cat.t())
                 base_all = _mxfp8_gemm_from_operand(op_x, op_w_fwd)
             else:
                 base_all = torch.mm(x_2d, w_cat.t())
@@ -1360,7 +1376,7 @@ class LoRAFusionPackedLinearFn(torch.autograd.Function):
         return tuple(o.reshape(*x_shape[:-1], s) for o, s in zip(outs, splits, strict=True))
 
     @staticmethod
-    def backward(ctx, *grad_outs: torch.Tensor):
+    def backward(ctx, *grad_outs: torch.Tensor | None):
         saved = ctx.saved_tensors
         x_2d, w_cat, h_all = saved[0], saved[1], saved[2]
         ab_weights = saved[3:]
@@ -1370,7 +1386,11 @@ class LoRAFusionPackedLinearFn(torch.autograd.Function):
         a_ws = ab_weights[0::2]
         b_ws = ab_weights[1::2]
 
-        dys = [g.reshape(-1, s) for g, s in zip(grad_outs, splits, strict=True)]
+        n_rows = x_2d.shape[0]
+        dys = [
+            g.reshape(-1, s) if g is not None else x_2d.new_zeros((n_rows, s))
+            for g, s in zip(grad_outs, splits, strict=True)
+        ]
         dy_all = torch.cat(dys, dim=-1)
 
         need_dx = ctx.needs_input_grad[0]
@@ -1391,22 +1411,29 @@ class LoRAFusionPackedLinearFn(torch.autograd.Function):
             any_db = any(need_dbs)
             need_dh = any_da or need_dx
 
-            dh_all, db_list = fused_lora_bwd_dy_dh_db_packed(
-                dy_all,
-                h_all,
-                b_ws,
-                splits,
-                lora_indices,
-                scaling,
-                compute_dh=need_dh,
-                compute_db=any_db,
-            )
-            for k in range(n_lora):
-                if need_dbs[k]:
-                    ab_grads[2 * k + 1] = db_list[k]
+            if n_lora >= 2:
+                dh_all, db_list = fused_lora_bwd_dy_dh_db_packed(
+                    dy_all,
+                    h_all,
+                    b_ws,
+                    splits,
+                    lora_indices,
+                    scaling,
+                    compute_dh=need_dh,
+                    compute_db=any_db,
+                )
+                for k in range(n_lora):
+                    if need_dbs[k]:
+                        ab_grads[2 * k + 1] = db_list[k]
+            else:
+                dy_0 = dys[lora_indices[0]]
+                if need_dbs[0]:
+                    z1 = dy_0[:1, :1]
+                    ab_grads[1] = torch.addmm(z1.expand(b_ws[0].shape), dy_0.t(), h_all, beta=0.0, alpha=scaling)
+                dh_all = torch.mm(dy_0, b_ws[0]) if need_dh else None
 
             if need_dh and dh_all is not None:
-                a_cat = (torch.cat(a_ws, dim=0) if n_lora > 1 else a_ws[0]) if need_dx else None
+                a_cat = torch.cat(a_ws, dim=0) if n_lora > 1 else a_ws[0]
                 da_all, dx = fused_lora_bwd_da_dx(
                     x_2d,
                     dx_base,

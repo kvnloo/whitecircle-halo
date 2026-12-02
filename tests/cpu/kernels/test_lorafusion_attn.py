@@ -320,6 +320,59 @@ def _body_autograd_parity() -> None:
             assert g_l.grad is not None and g_r.grad is not None
             assert _cosine_sim(g_l.grad, g_r.grad) >= min_cos
 
+    # 3. Hardening: frozen x (need_dx=False) and None grad_out on an unused split (e.g. sink).
+    x_frozen = _realistic_bf16((1, 64, 256), seed=700)
+    w_cat_h = _realistic_bf16((sum((128, 64, 24, 128)), 256), seed=701, std=0.1)
+    ab_h_init = [
+        _realistic_bf16((16, 256), seed=710, std=0.15),
+        _realistic_bf16((128, 16), seed=711, std=0.15),
+        _realistic_bf16((16, 256), seed=712, std=0.15),
+        _realistic_bf16((64, 16), seed=713, std=0.15),
+    ]
+    splits_h = (128, 64, 24, 128)
+    lora_h = (0, 1)
+    ab_hr = [t.clone().requires_grad_(True) for t in ab_h_init]
+    outs_hr = list(F.linear(x_frozen, w_cat_h).split(splits_h, dim=-1))
+    for k, idx in enumerate(lora_h):
+        outs_hr[idx] = outs_hr[idx] + F.linear(F.linear(x_frozen, ab_hr[2 * k]), ab_hr[2 * k + 1]) * scaling
+    # Differentiate only w.r.t. q and r (leaving sink/ogate grad_outs as None in autograd!).
+    loss_hr = (outs_hr[0] * _realistic_bf16((1, 64, 128), seed=720)).sum() + (
+        outs_hr[1] * _realistic_bf16((1, 64, 64), seed=721)
+    ).sum()
+    loss_hr.backward()
+
+    ab_hl = [t.clone().requires_grad_(True) for t in ab_h_init]
+    outs_hl = LoRAFusionPackedLinearFn.apply(x_frozen, w_cat_h, splits_h, lora_h, scaling, None, None, *ab_hl)
+    loss_hl = (outs_hl[0] * _realistic_bf16((1, 64, 128), seed=720)).sum() + (
+        outs_hl[1] * _realistic_bf16((1, 64, 64), seed=721)
+    ).sum()
+    loss_hl.backward()
+    for g_l, g_r in zip(ab_hl, ab_hr, strict=True):
+        assert g_l.grad is not None and g_r.grad is not None
+        assert g_l.grad.dtype == g_l.dtype
+        assert _cosine_sim(g_l.grad, g_r.grad) >= 0.99998
+
+    # 4. Wired cuda_graph_decoder._FusedLoraLinearFn & _FusedPackedBaseAndLoraMXFP8Fn sanity check.
+    from halo.trainers.cuda_graph_decoder import _FusedLoraLinearFn, _FusedPackedBaseAndLoraMXFP8Fn  # noqa: PLC0415
+
+    ab_cg = [t.clone().requires_grad_(True) for t in ab_h_init]
+    outs_cg = _FusedPackedBaseAndLoraMXFP8Fn.apply(x_frozen, w_cat_h, splits_h, lora_h, scaling, *ab_cg)
+    loss_cg = (outs_cg[0] * _realistic_bf16((1, 64, 128), seed=720)).sum() + (
+        outs_cg[1] * _realistic_bf16((1, 64, 64), seed=721)
+    ).sum()
+    loss_cg.backward()
+    for g_c, g_r in zip(ab_cg, ab_hr, strict=True):
+        assert g_c.grad is not None and g_r.grad is not None
+        assert _cosine_sim(g_c.grad, g_r.grad) >= 0.99998
+
+    x_s = _realistic_bf16((1, 64, 256), seed=730).requires_grad_(True)
+    w_s = _realistic_bf16((128, 256), seed=731, std=0.1)
+    a_s = _realistic_bf16((16, 256), seed=732, std=0.15).requires_grad_(True)
+    b_s = _realistic_bf16((128, 16), seed=733, std=0.15).requires_grad_(True)
+    out_s = _FusedLoraLinearFn.apply(x_s, w_s, a_s, b_s, scaling)
+    out_s.backward(_realistic_bf16((1, 64, 128), seed=734))
+    assert x_s.grad is not None and a_s.grad is not None and b_s.grad is not None
+
 
 # ---------------------------------------------------------------------------
 # Pytest test entrypoints
