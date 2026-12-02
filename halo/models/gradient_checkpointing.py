@@ -16,6 +16,11 @@ import torch.nn as nn
 from torch.utils._pytree import tree_leaves
 from transformers.modeling_layers import GradientCheckpointingLayer
 
+from halo.models.activation_compression import (
+    activation_compression_context_from_config,
+    current_activation_compression_config,
+)
+
 logger = logging.getLogger(__name__)
 
 _local = threading.local()
@@ -23,6 +28,7 @@ _local = threading.local()
 _OP_SAC_BASE_SAVE_OPS = frozenset(
     {
         torch.ops.aten.mm.default,
+        torch.ops.aten.addmm.default,
         torch.ops.aten.bmm.default,
         torch.ops.aten._scaled_dot_product_flash_attention.default,
         torch.ops.aten._scaled_dot_product_efficient_attention.default,
@@ -43,15 +49,21 @@ class RecomputeScope:
     slots, the recompute re-reads them positionally. Keyed by checkpoint frame, as a 1F1B pipeline schedule keeps
     several microbatches in flight and the non-reentrant checkpoint runs both passes with grad enabled."""
 
-    __slots__ = ("_slots", "_cursors", "_pass", "grad_enabled")
+    __slots__ = ("_slots", "_cursors", "_pass", "grad_enabled", "_reentrant", "_act_compress_cfg", "_act_compress_ctx")
 
-    def __init__(self):
+    def __init__(self, *, reentrant: bool = True):
         self._slots: dict[tuple[int, str], list[dict]] = {}
         self._cursors: dict[tuple[int, str], int] = {}
         self._pass = 0
         # Read before the checkpoint's internal no_grad, so this tells a training microbatch from a no_grad reference
         # or eval forward through the same checkpointed block.
         self.grad_enabled = torch.is_grad_enabled()
+        self._reentrant = reentrant
+        # Capture any active COAT activation compression policy from the forward pass so reentrant backward recompute
+        # (including Step 2's StepMemoryProbe) runs under the exact same saved-tensor compression hooks. Non-reentrant
+        # checkpointing installs its own internal saved_tensors_hooks (_recomputation_hook), which must not be shadowed.
+        self._act_compress_cfg = current_activation_compression_config() if reentrant else None
+        self._act_compress_ctx = None
 
     @property
     def is_recompute(self) -> bool:
@@ -76,9 +88,17 @@ class RecomputeScope:
         self._pass += 1
         self._cursors.clear()
         _stack().append(self)
+        if self._reentrant and self.is_recompute and self._act_compress_cfg is not None:
+            ctx = activation_compression_context_from_config(self._act_compress_cfg)
+            ctx.__enter__()
+            self._act_compress_ctx = ctx
         return self
 
     def __exit__(self, *exc_info) -> bool:
+        ctx = self._act_compress_ctx
+        if ctx is not None:
+            self._act_compress_ctx = None
+            ctx.__exit__(*exc_info)
         _stack().pop()
         # The last pass that reads the slots; the reentrant checkpoint keeps this scope until the loss is dropped, and
         # with it every layer's replay cache, DeepEP receive buffers included.
@@ -117,9 +137,11 @@ def scoped_checkpoint_func(inner: Callable) -> Callable:
     if getattr(inner, "_ep_scoped", False):
         return inner
 
+    reentrant = not _declares_non_reentrant(inner)
+
     @functools.wraps(inner)
     def scoped(function: Callable, *args, **kwargs):
-        scope = RecomputeScope()
+        scope = RecomputeScope(reentrant=reentrant)
 
         def in_scope(*call_args, **call_kwargs):
             with scope:

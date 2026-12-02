@@ -18,6 +18,11 @@ import transformers.models.inkling2.modeling_inkling2 as inkling2_modeling
 import transformers.models.inkling2_loop.modeling_inkling2_loop as inkling2_loop_modeling
 
 from halo.env import env_flag
+from halo.models.activation_compression import (
+    activation_compression_context,
+    register_static_tensor,
+    resolve_compression_mode,
+)
 from halo.models.attention.inkling2_relative_flex import INKLING2_RELATIVE_FLEX
 from halo.models.attention.inkling2_relative_triton import FactoredPositionBias, can_use_factored_position_bias
 from halo.models.gradient_checkpointing import patch_layer_forward
@@ -1053,6 +1058,7 @@ def _get_single_gate_packed_fg(gate: nn.Module) -> torch.Tensor | None:
     key = (wf.data_ptr(), wm.data_ptr(), wf.dtype, wf.device)
     if cached is None or cached[0] != key:
         packed = torch.cat([wf.detach(), wm.detach()], dim=0).contiguous()
+        register_static_tensor(packed)
         cached = (key, packed)
         gate._packed_fg_cache = cached
     return cached[1]
@@ -1123,6 +1129,8 @@ def _get_qkv_packed_gate_weights(layer: nn.Module) -> tuple[torch.Tensor, torch.
         w_fg_cat = torch.stack(
             [torch.cat([wf.detach().T, wm.detach().T], dim=-1) for wf, wm in zip(fg_ws, mg_ws, strict=True)], dim=0
         ).contiguous()  # [3, R, 2H]
+        register_static_tensor(w_down_cat)
+        register_static_tensor(w_fg_cat)
         cached = (key, (w_down_cat, w_fg_cat, eps))
         layer._qkv_packed_gates_cache = cached
     return cached[1]
@@ -1974,6 +1982,7 @@ def _get_packed_attn_projs(attn: nn.Module, include_kv: bool):
     key = (include_kv, tuple(w.data_ptr() for w in ws), dtype, device)
     if cached is None or cached[0] != key:
         w_cat = torch.cat([w.detach() for w in ws], dim=0).contiguous()
+        register_static_tensor(w_cat)
         splits = tuple(w.shape[0] for w in ws)
         cached = (key, (w_cat, splits))
         attn._packed_attn_projs_cache = cached
@@ -2350,6 +2359,32 @@ def _patch_module(modeling, prefix: str, decoder_layers: tuple[str, ...]) -> Non
         patch_layer_forward(layer, _decoder_layer_forward(layer.forward, loop_kind=_LOOP_LAYER_KIND.get(name)))
 
 
+def _activation_compressed_text_model_forward(upstream):
+    """Wrap ``Inkling2LoopTextModel.forward`` with COAT FP8/NVFP4 ``saved_tensors_hooks`` when ``B*S`` exceeds the
+    threshold (zero overhead on short contexts that already fit at ``0/48`` ckpt; 100% CUDA-Graph safe)."""
+
+    @functools.wraps(upstream)
+    def forward(self, *args, **kwargs):
+        if self.training and torch.is_grad_enabled() and not torch.compiler.is_compiling():
+            cache = args[3] if len(args) > 3 else kwargs.get("cache")
+            if cache is None and kwargs.get("past_key_values") is None:
+                input_ids = args[0] if len(args) > 0 else kwargs.get("input_ids")
+                inputs_embeds = args[4] if len(args) > 4 else kwargs.get("inputs_embeds")
+                if isinstance(input_ids, torch.Tensor) and input_ids.ndim >= 2:
+                    num_tokens = input_ids.shape[0] * input_ids.shape[1]
+                elif isinstance(inputs_embeds, torch.Tensor) and inputs_embeds.ndim >= 2:
+                    num_tokens = inputs_embeds.shape[0] * inputs_embeds.shape[1]
+                else:
+                    num_tokens = 0
+                if num_tokens > 0 and resolve_compression_mode(num_tokens) is not None:
+                    with activation_compression_context(self, num_tokens):
+                        return upstream(self, *args, **kwargs)
+        return upstream(self, *args, **kwargs)
+
+    forward._halo_act_compress_wrapped = True
+    return forward
+
+
 def apply_inkling2_patches() -> None:
     """Inkling 2's and Inkling-2-Mini's modules, each patched once."""
     _patch_module(inkling2_modeling, "Inkling2", ("SlidingDecoderLayer", "FullDecoderLayer"))
@@ -2385,5 +2420,8 @@ def apply_inkling2_patches() -> None:
             wrapped = _compacted_causal_lm_forward(lm_cls.forward, has_mm_outputs=has_mm)
             wrapped._halo_compacted_fp32_ce = True
             lm_cls.forward = wrapped
+    text_model_cls = getattr(inkling2_loop_modeling, "Inkling2LoopTextModel", None)
+    if text_model_cls is not None and not getattr(text_model_cls.forward, "_halo_act_compress_wrapped", False):
+        text_model_cls.forward = _activation_compressed_text_model_forward(text_model_cls.forward)
     for name in ("SlidingLoopDecoderLayer", "FullLoopDecoderLayer"):
         setattr(getattr(inkling2_loop_modeling, f"Inkling2Loop{name}"), FP32_INTERLAYER_RESIDUAL_ATTR, True)
