@@ -388,8 +388,13 @@ def _block_attn_res_bwd_kernel(
             tl.store(da_row + m_offs * stride_w_m + 2, da2_vec, mask=m_mask)
     beta_vec = (c_vec / H) * inv_r_vec * inv_r_vec
 
-    # Pass 2a: single-pass RMSNorm backward into dbs[row, m, h] (skips frozen dead slot m=0 when SKIP_SLOT0).
+    # Pass 2a: single-pass RMSNorm backward into dbs[row, m, h] (zero-fills dead slot m=0 when SKIP_SLOT0).
     if COMPUTE_DBS:
+        if SKIP_SLOT0:
+            zero_tile = tl.zeros((BLOCK_H,), dtype=tl.float32)
+            for h0 in range(0, H, BLOCK_H):
+                offs = h0 + tl.arange(0, BLOCK_H)
+                tl.store(dbs_row + offs, zero_tile, mask=offs < H)
         m_start = 1 if SKIP_SLOT0 else 0
         for m in range(m_start, K):
             src_ptr = bs_row + m * stride_bs_k
@@ -1624,7 +1629,7 @@ def _decoder_layer_forward(upstream, *, loop_kind: str | None = None):
         )
         for convolution in convolutions:
             convolution.document_positions = positions
-        if getattr(_model_local, "in_text_model", False):
+        if getattr(_model_local, "in_text_model", False) and getattr(self, "is_block_boundary", False):
             bs_arg = args[1] if len(args) >= 2 else kwargs.get("block_states")
             hs_arg = args[0] if len(args) >= 1 else kwargs.get("hidden_states")
             if (
@@ -2706,6 +2711,7 @@ def _patch_module(modeling, prefix: str, decoder_layers: tuple[str, ...]) -> Non
     if l2_clip is not None:
         verify_upstream_parameters(l2_clip.forward, ("self", "hidden_states"), "_l2_clip_forward")
         patch_layer_forward(l2_clip, _l2_clip_forward)
+        l2_clip._halo_compiled_wrapped = True
     scaled_l2 = getattr(modeling, f"{prefix}ScaledL2Clip", None)
     if scaled_l2 is not None:
         verify_upstream_parameters(
@@ -2755,7 +2761,13 @@ def _activation_compressed_text_model_forward(upstream):
         _model_local.dead_slot0 = False
         _model_local.simplex_ctx = None
         cache = args[3] if len(args) > 3 else kwargs.get("cache")
-        no_cache = cache is None and kwargs.get("past_key_values") is None
+        use_cache_arg = args[5] if len(args) > 5 else kwargs.get("use_cache")
+        eff_use_cache = bool(
+            getattr(getattr(self, "config", None), "use_cache", False) if use_cache_arg is None else use_cache_arg
+        )
+        if getattr(self, "gradient_checkpointing", False) and self.training:
+            eff_use_cache = False
+        no_cache = cache is None and kwargs.get("past_key_values") is None and not eff_use_cache
         try:
             if (
                 _FUSED_MSG_GATE_ENABLED

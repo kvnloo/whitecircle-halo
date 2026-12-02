@@ -103,11 +103,12 @@ def get_simplex_pass_weights(
         return None if cached is None else cached[1]
     key = (
         query.data_ptr(),
+        query._version,
         query.dtype,
         query.device,
         down_dtype,
         fg_dtype,
-        tuple(w.data_ptr() for w in (*down_ws, *fg_ws, *mg_ws)),
+        tuple((w.data_ptr(), w._version) for w in (*down_ws, *fg_ws, *mg_ws)),
     )
     if cached is not None and cached[0] == key:
         return cached[1]

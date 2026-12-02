@@ -280,13 +280,16 @@ def test_theorem_3_single_pass_block_attn_res_bwd():
                     ps_f = ps.detach().clone().requires_grad_(True)
                     q_f = q.detach().clone().requires_grad_(train_q)
                     bs_f = torch.cat([bs0_f, bsr_f], dim=-2)
+                    bs_f.retain_grad()
                     out_f = _FusedBlockAttnRes.apply(bs_f, ps_f, q_f, eps, skip_slot0)
                     (out_f * dout).sum().backward()
 
                     torch.testing.assert_close(out_f, out_ref, rtol=1e-5, atol=1e-5)
                     torch.testing.assert_close(bsr_f.grad, g_bsr_ref, rtol=1e-5, atol=1e-5)
                     torch.testing.assert_close(ps_f.grad, g_ps_ref, rtol=1e-5, atol=1e-5)
-                    if not skip_slot0:
+                    if skip_slot0:
+                        assert torch.all(bs_f.grad[:, :, 0, :] == 0.0), "dead slot 0 grad must be cleanly zeroed"
+                    else:
                         torch.testing.assert_close(bs0_f.grad, g_bs0_ref, rtol=1e-5, atol=1e-5)
                     if train_q:
                         torch.testing.assert_close(q_f.grad, g_q_ref, rtol=1e-5, atol=1e-5)
@@ -445,20 +448,8 @@ def test_theorem_1_end_to_end_tiny_inkling2_loop_lora_and_checkpointing():
 
         ink2.apply_inkling2_patches()
         torch.manual_seed(7)
-        # Ensure M_msg == 2: num_hidden_layers=8, loop_start=2, loop_end=6, n_layers_per_attn_res_block=2 -> K_prev=1!
-        overrides = {
-            "num_hidden_layers": 8,
-            "loop_layer_index_start": 2,
-            "loop_layer_index_end": 6,
-            "n_layers_per_attn_res_block": 2,
-            "loop_num_passes": 3,
-            "layer_types": [
-                "sliding_attention", "full_attention",
-                "sliding_attention", "full_attention", "sliding_attention", "full_attention",
-                "sliding_attention", "full_attention",
-            ],
-        }
-        base = tiny_family_model(TINY_MOE_FAMILIES["inkling2_loop_text"], overrides=overrides)
+        # TINY_INKLING2_LOOP_TEXT has 8 layers, block=2, loop=[2..6), passes=3 -> M_msg == 2!
+        base = tiny_family_model(TINY_MOE_FAMILIES["inkling2_loop_text"])
         excite_messages(base)
         lora_cfg = LoraConfig(
             r=4,
@@ -499,6 +490,29 @@ def test_theorem_1_end_to_end_tiny_inkling2_loop_lora_and_checkpointing():
                 if p.requires_grad:
                     assert p.grad is not None, f"{mode}: missing grad for {n}"
                     torch.testing.assert_close(p.grad, ref_grads[n], rtol=1e-4, atol=1e-4)
+
+        # Verify use_cache=True with cache=None (e.g., generate() prefill) cleanly bypasses simplex without crashing.
+        m_eval = copy.deepcopy(model_ref).eval()
+        with torch.no_grad():
+            out_cached = m_eval(input_ids=input_ids, use_cache=True)
+            assert out_cached.logits is not None and torch.isfinite(out_cached.logits).all()
+
+        # Verify in-place weight reload invalidates _simplex_weights_cache.
+        from halo.models.families.inkling2_simplex_msg import get_simplex_pass_weights
+        text_m = model_ref.base_model.model.model
+        loop_layers = text_m.layers[2:6]
+        pack1 = get_simplex_pass_weights(text_m.message_input, loop_layers)
+        assert pack1 is not None
+        q1_snap = pack1.q_msg.clone()
+        w1_snap = pack1.w_dm_flat.clone()
+        with torch.no_grad():
+            text_m.message_input.query.add_(0.25)
+            loop_layers[0].q_message_gate.down_proj.weight.add_(0.1)
+        pack2 = get_simplex_pass_weights(text_m.message_input, loop_layers)
+        assert pack2 is not None and pack2 is not pack1
+        assert not torch.equal(q1_snap, pack2.q_msg)
+        assert not torch.equal(w1_snap, pack2.w_dm_flat)
+
         ink2._simplex_allow_cpu = False
     """)
 
