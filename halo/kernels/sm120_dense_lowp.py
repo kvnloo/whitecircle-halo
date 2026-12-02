@@ -21,6 +21,7 @@ from halo.env import (
     sm120_dense_lowp_min_rows,
     sm120_dense_lowp_mode,
     sm120_dense_lowp_offload_bf16_enabled,
+    sm120_fused_nvfp4_amax_enabled,
     zero_sync_ce_mxfp8_lm_head_enabled,
 )
 
@@ -48,6 +49,8 @@ _FP4_E2M1_MAX = 6.0
 _FP4_E2M1_ALT_MAX = 4.0
 _NVFP4_MIN_SCALE = 0.001953125
 _NVFP4_PTS_MIN = 1e-12
+_NVFP4_AMAX_BLOCK_SIZE = 4096
+_NVFP4_AMAX_MAX_CTAS = 256
 _DECIMAL_GB = 1_000_000_000
 _NVFP4_MAG_LEVELS = (0.0, 0.5, 1.0, 1.5, 2.0, 3.0, 4.0, 6.0)
 _NVFP4_RN_THRESHOLDS = (0.25, 0.75, 1.25, 1.75, 2.5, 3.5, 5.0)
@@ -65,7 +68,9 @@ _offloaded_bf16_backups: dict[int, tuple[weakref.ReferenceType[torch.Tensor], to
 # Packed member slice mapping: id(member_weight) -> (weakref(packed_owner_weight), row_start, row_end).
 _packed_member_offloads: dict[int, tuple[weakref.ReferenceType[torch.Tensor], int, int]] = {}
 _sr_seed_counters: dict[int, torch.Tensor] = {}
-_warmed_gemm_variants: set[tuple[int, str, str, bool, bool, bool]] = set()
+# Per-device static L2-coherent reduction scratch: device_idx -> (partial_amax[256] fp32, done_counter[1] int32).
+_nvfp4_amax_scratch: dict[int, tuple[torch.Tensor, torch.Tensor]] = {}
+_warmed_gemm_variants: set[tuple[int, str, str, bool, bool, bool, bool]] = set()
 
 
 @dataclass(frozen=True)
@@ -632,6 +637,60 @@ if _HAS_TRITON:
         sc_out = tl.where(m_mask[:, None], sc_fp8, tl.zeros((32, 4), dtype=tl.float8e4nv))
         tl.store(sf_ptrs, sc_out)
 
+    @triton.jit(do_not_specialize=["numel", "num_ctas"])
+    def _fused_nvfp4_amax_pts_kernel(
+        x_ptr,
+        partial_amax_ptr,
+        done_counter_ptr,
+        pts_out_ptr,
+        seed_counter_ptr,
+        numel,
+        num_ctas,
+        inv_denom,
+        min_pts,
+        INC_SEED: tl.constexpr,
+        BLOCK_SIZE: tl.constexpr,
+        MAX_CTAS: tl.constexpr,
+    ):
+        """Single-kernel ``abs().max() -> per_tensor_scale`` reduction (plus optional SR seed advance) using L2-coherent
+        last-CTA finalization so ``done_counter`` self-resets to 0 for static CUDA Graph replay with zero memset."""
+        pid = tl.program_id(0).to(tl.int64)
+        numel_i64 = tl.zeros((), dtype=tl.int64) + numel
+        num_ctas_i64 = tl.zeros((), dtype=tl.int64) + num_ctas
+        stride_i64 = num_ctas_i64 * BLOCK_SIZE
+
+        local_max = tl.zeros((), dtype=tl.float32)
+        local_nan = tl.zeros((), dtype=tl.int32)
+        offs_blk = tl.arange(0, BLOCK_SIZE).to(tl.int64)
+        base_idx = pid * BLOCK_SIZE
+        while base_idx < numel_i64:
+            idx = base_idx + offs_blk
+            mask = idx < numel_i64
+            vals = tl.load(x_ptr + idx, mask=mask, other=0.0).to(tl.float32)
+            local_nan = local_nan | (tl.sum((vals != vals).to(tl.int32), axis=0) > 0).to(tl.int32)
+            chunk_max = tl.max(tl.abs(vals), axis=0)
+            local_max = tl.maximum(local_max, chunk_max)
+            base_idx += stride_i64
+
+        if local_nan != 0:
+            # Propagate NaN deterministically without relying on literal float('nan') lowering.
+            zero = tl.zeros((), dtype=tl.float32)
+            local_max = zero / zero
+
+        tl.store(partial_amax_ptr + pid, local_max, cache_modifier=".cg")
+        prev = tl.atomic_add(done_counter_ptr, 1, sem="acq_rel", scope="gpu")
+        if prev == num_ctas - 1:
+            offs_c = tl.arange(0, MAX_CTAS)
+            c_mask = offs_c < num_ctas
+            partials = tl.load(partial_amax_ptr + offs_c, mask=c_mask, other=0.0, cache_modifier=".cg")
+            any_nan = tl.sum((partials != partials).to(tl.int32), axis=0) > 0
+            global_amax = tl.max(partials, axis=0)
+            pts_val = tl.where(any_nan, tl.sum(partials, axis=0), tl.maximum(global_amax * inv_denom, min_pts))
+            tl.store(pts_out_ptr, pts_val)
+            tl.atomic_xchg(done_counter_ptr, 0, sem="release", scope="gpu")
+            if INC_SEED:
+                tl.store(seed_counter_ptr, tl.load(seed_counter_ptr) + 1)
+
 
 # ---------------------------------------------------------------------------
 # CUDA Quantization Helpers, Weakref Weight Cache, and QuACK SM120 Dispatch
@@ -645,6 +704,61 @@ def _get_sr_seed_counter(device: torch.device) -> torch.Tensor:
         counter = torch.tensor([1], dtype=torch.int32, device=device)
         _sr_seed_counters[idx] = counter
     return counter
+
+
+def _get_nvfp4_amax_scratch(device: torch.device) -> tuple[torch.Tensor, torch.Tensor]:
+    idx = device.index if device.index is not None else torch.cuda.current_device()
+    scratch = _nvfp4_amax_scratch.get(idx)
+    if scratch is None:
+        partial_amax = torch.empty((_NVFP4_AMAX_MAX_CTAS,), dtype=torch.float32, device=device)
+        done_counter = torch.zeros((1,), dtype=torch.int32, device=device)
+        scratch = (partial_amax, done_counter)
+        _nvfp4_amax_scratch[idx] = scratch
+    return scratch
+
+
+def compute_nvfp4_per_tensor_scale(
+    x_c: torch.Tensor,
+    *,
+    e4m3_cap: float,
+    use_sr: bool = False,
+    seed_counter: torch.Tensor | None = None,
+) -> torch.Tensor:
+    """Compute NVFP4 global ``per_tensor_scale`` ``max(abs(x).amax() / (e4m3_cap * 6.0), 1e-12)`` (and advance
+    ``seed_counter`` when ``use_sr`` is True) in one fused Triton reduction on CUDA, or stock PyTorch otherwise."""
+    inv_denom = 1.0 / (e4m3_cap * _FP4_E2M1_MAX)
+    if x_c.is_cuda and _HAS_TRITON and sm120_fused_nvfp4_amax_enabled():
+        numel = x_c.numel()
+        pts = torch.empty((1,), dtype=torch.float32, device=x_c.device)
+        seed_arg = seed_counter if seed_counter is not None else _get_sr_seed_counter(x_c.device)
+        if numel == 0:
+            pts.fill_(_NVFP4_PTS_MIN)
+            if use_sr:
+                seed_arg.add_(1)
+            return pts
+        partial_amax, done_counter = _get_nvfp4_amax_scratch(x_c.device)
+        num_ctas = min(_NVFP4_AMAX_MAX_CTAS, max(1, (numel + _NVFP4_AMAX_BLOCK_SIZE - 1) // _NVFP4_AMAX_BLOCK_SIZE))
+        _fused_nvfp4_amax_pts_kernel[(num_ctas,)](
+            x_c,
+            partial_amax,
+            done_counter,
+            pts,
+            seed_arg,
+            numel,
+            num_ctas,
+            inv_denom,
+            _NVFP4_PTS_MIN,
+            INC_SEED=use_sr,
+            BLOCK_SIZE=_NVFP4_AMAX_BLOCK_SIZE,
+            MAX_CTAS=_NVFP4_AMAX_MAX_CTAS,
+            num_warps=8,
+            num_stages=2,
+        )
+        return pts
+    pts = (x_c.abs().amax().float() * inv_denom).clamp(min=_NVFP4_PTS_MIN).reshape(1)
+    if use_sr and seed_counter is not None:
+        seed_counter.add_(1)
+    return pts
 
 
 def _quantize_2d_cuda(
@@ -677,12 +791,10 @@ def _quantize_2d_cuda(
     four_six = (sm120_dense_lowp_four_six() if use_four_six is None else bool(use_four_six)) and not use_sr
     e4m3_cap = _NVFP4_FOUR_SIX_E4M3_MAX if four_six else _FP8_E4M3_MAX
     rk = cols // _NVFP4_K_ALIGN
-    pts = (x_c.abs().amax().float() / (e4m3_cap * _FP4_E2M1_MAX)).clamp(min=_NVFP4_PTS_MIN).reshape(1)
+    seed_counter = _get_sr_seed_counter(x_c.device)
+    pts = compute_nvfp4_per_tensor_scale(x_c, e4m3_cap=e4m3_cap, use_sr=use_sr, seed_counter=seed_counter)
     q_u8 = torch.empty((rows, cols // 2), dtype=torch.uint8, device=x_c.device)
     sf_fp8 = torch.empty((rm, rk, 32, 4, 4), dtype=torch.float8_e4m3fn, device=x_c.device)
-    seed_counter = _get_sr_seed_counter(x_c.device)
-    if use_sr:
-        seed_counter.add_(1)
     _quantize_2d_nvfp4_blocked_kernel[(rm * 4, rk)](
         x_c,
         pts,
@@ -1088,7 +1200,8 @@ def _warm_sm120_dense_kernels(device: torch.device, fwd_fmt: str, bwd_fmt: str, 
     dev_idx = device.index if device.index is not None else torch.cuda.current_device()
     use_sr = bwd_fmt == "nvfp4" and sm120_dense_lowp_bwd_sr()
     four_six = sm120_dense_lowp_four_six()
-    sig = (dev_idx, fwd_fmt, bwd_fmt, has_bias, use_sr, four_six)
+    fused_amax = sm120_fused_nvfp4_amax_enabled()
+    sig = (dev_idx, fwd_fmt, bwd_fmt, has_bias, use_sr, four_six, fused_amax)
     if sig in _warmed_gemm_variants or torch.cuda.is_current_stream_capturing():
         return
     with torch.no_grad():

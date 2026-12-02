@@ -15,10 +15,22 @@ import torch.nn.functional as F
 from peft.tuners.lora.layer import Linear as PeftLoraLinear
 
 from halo.env import (
+    qwen3_fused_lora_dropout_enabled,
     qwen3_fused_ops_enabled,
     qwen3_fused_weights_enabled,
     sm120_dense_lowp_mode,
     zero_sync_ce_mxfp8_lm_head_enabled,
+)
+from halo.kernels.lora_triton import (
+    fused_dropout_lora_a_fwd,
+    fused_grouped_lora_b_add,
+    fused_grouped_lora_bwd_da,
+    fused_grouped_lora_bwd_db,
+    fused_grouped_lora_bwd_dh,
+    fused_grouped_lora_bwd_dx_add,
+    resolve_lora_dropout_seed,
+    supports_fused_lora_triton,
+    warm_fused_lora_triton_kernels,
 )
 from halo.kernels.sm120_dense_lowp import (
     RESTORE_HOOK_ATTR,
@@ -50,12 +62,21 @@ def _dropout_is_inactive(dropout: nn.Module, *, training: bool) -> bool:
     return getattr(dropout, "p", None) == 0.0
 
 
+def _active_dropout_p(dropout: nn.Module, *, training: bool) -> float | None:
+    """Return ``0.0`` when dropout is inactive, ``float(p)`` for a hook-free plain ``nn.Dropout``, else ``None``."""
+    if _dropout_is_inactive(dropout, training=training):
+        return 0.0
+    if type(dropout) is nn.Dropout and not _has_module_hooks(dropout):
+        return float(dropout.p)
+    return None
+
+
 def _is_plain_tensor_param(param: torch.Tensor | None) -> bool:
     return param is None or type(param.data) is torch.Tensor
 
 
 class _FusedLoraLinearFunction(torch.autograd.Function):
-    """``F.linear(x, W, b) + ((x @ Aᵀ) @ Bᵀ + b_B) * scaling`` with fused ``addmm_`` epilogues."""
+    """``F.linear(x, W, b) + ((dropout(x) @ Aᵀ) @ Bᵀ + b_B) * scaling`` with fused Triton or ``addmm_`` epilogues."""
 
     @staticmethod
     def forward(
@@ -67,6 +88,7 @@ class _FusedLoraLinearFunction(torch.autograd.Function):
         lora_b_weight: torch.Tensor,
         lora_b_bias: torch.Tensor | None,
         scaling: float,
+        dropout_p: float = 0.0,
     ) -> torch.Tensor:
         leading_shape = x.shape[:-1]
         in_features = x.shape[-1]
@@ -84,32 +106,63 @@ class _FusedLoraLinearFunction(torch.autograd.Function):
             None if base_bias is None else (base_bias if base_bias.dtype == base_dtype else base_bias.to(base_dtype))
         )
 
-        x_lora = x_base if base_dtype == lora_dtype else (x_2d if x_2d.dtype == lora_dtype else x_2d.to(lora_dtype))
-        w_a = lora_a_weight if lora_a_weight.dtype == lora_dtype else lora_a_weight.to(lora_dtype)
-        w_b = lora_b_weight if lora_b_weight.dtype == lora_dtype else lora_b_weight.to(lora_dtype)
-        b_b = (
-            None
-            if lora_b_bias is None
-            else (lora_b_bias if lora_b_bias.dtype == lora_dtype else lora_b_bias.to(lora_dtype))
+        base_is_frozen = not base_weight.requires_grad and (base_bias is None or not base_bias.requires_grad)
+        use_fused_triton = dropout_p > 0.0 or supports_fused_lora_triton(
+            x_base, (lora_a_weight,), (lora_b_weight,), lora_dtype=lora_dtype, base_dtype=base_dtype
         )
 
-        base_is_frozen = not base_weight.requires_grad and (base_bias is None or not base_bias.requires_grad)
-        h = torch.mm(x_lora, w_a.t())
-        out = sm120_dense_linear_fwd(x_base, w_base, b_base) if base_is_frozen else F.linear(x_base, w_base, b_base)
-        if base_dtype == lora_dtype:
-            out.addmm_(h, w_b.t(), beta=1.0, alpha=scaling)
-            if b_b is not None:
-                out.add_(b_b, alpha=scaling)
+        seed_snap: torch.Tensor | None = None
+        if use_fused_triton:
+            seed_src, advance_counter = resolve_lora_dropout_seed(x_2d.device, use_dropout=dropout_p > 0.0)
+            h, seed_snap = fused_dropout_lora_a_fwd(
+                x_base,
+                (lora_a_weight,),
+                (dropout_p,),
+                lora_dtype=lora_dtype,
+                seed_source=seed_src,
+                save_seed_snap=advance_counter,
+            )
+            out = sm120_dense_linear_fwd(x_base, w_base, b_base) if base_is_frozen else F.linear(x_base, w_base, b_base)
+            out = fused_grouped_lora_b_add(
+                out,
+                h,
+                (lora_b_weight,),
+                (lora_b_bias,),
+                (out_features,),
+                (scaling,),
+                seed_counter=seed_src,
+                advance_seed_counter=advance_counter,
+            )
         else:
-            out_lora = out.to(lora_dtype)
-            out_lora.addmm_(h, w_b.t(), beta=1.0, alpha=scaling)
-            if b_b is not None:
-                out_lora.add_(b_b, alpha=scaling)
-            out = out_lora.to(base_dtype)
+            x_lora = (
+                x_base if base_dtype == lora_dtype else (x_2d if x_2d.dtype == lora_dtype else x_2d.to(lora_dtype))
+            )
+            w_a = lora_a_weight if lora_a_weight.dtype == lora_dtype else lora_a_weight.to(lora_dtype)
+            w_b = lora_b_weight if lora_b_weight.dtype == lora_dtype else lora_b_weight.to(lora_dtype)
+            b_b = (
+                None
+                if lora_b_bias is None
+                else (lora_b_bias if lora_b_bias.dtype == lora_dtype else lora_b_bias.to(lora_dtype))
+            )
 
-        ctx.save_for_backward(x_2d, h, base_weight, lora_a_weight, lora_b_weight)
+            h = torch.mm(x_lora, w_a.t())
+            out = sm120_dense_linear_fwd(x_base, w_base, b_base) if base_is_frozen else F.linear(x_base, w_base, b_base)
+            if base_dtype == lora_dtype:
+                out.addmm_(h, w_b.t(), beta=1.0, alpha=scaling)
+                if b_b is not None:
+                    out.add_(b_b, alpha=scaling)
+            else:
+                out_lora = out.to(lora_dtype)
+                out_lora.addmm_(h, w_b.t(), beta=1.0, alpha=scaling)
+                if b_b is not None:
+                    out_lora.add_(b_b, alpha=scaling)
+                out = out_lora.to(base_dtype)
+
+        ctx.save_for_backward(x_2d, h, base_weight, lora_a_weight, lora_b_weight, seed_snap)
         ctx.leading_shape = leading_shape
         ctx.scaling = scaling
+        ctx.dropout_p = dropout_p
+        ctx.use_fused_triton = use_fused_triton
         ctx.base_dtype = base_dtype
         ctx.lora_dtype = lora_dtype
         ctx.base_is_frozen = base_is_frozen
@@ -125,62 +178,107 @@ class _FusedLoraLinearFunction(torch.autograd.Function):
 
     @staticmethod
     def backward(ctx, grad_out: torch.Tensor):
-        x_2d, h, base_weight, lora_a_weight, lora_b_weight = ctx.saved_tensors
-        need_x, need_w_base, need_b_base, need_w_a, need_w_b, need_b_b, _ = ctx.needs_input_grad
+        x_2d, h, base_weight, lora_a_weight, lora_b_weight, seed_snap = ctx.saved_tensors
+        need_x, need_w_base, need_b_base, need_w_a, need_w_b, need_b_b, _, _ = ctx.needs_input_grad
         scaling = ctx.scaling
+        dropout_p = ctx.dropout_p
         base_dtype = ctx.base_dtype
         lora_dtype = ctx.lora_dtype
+        out_features = base_weight.shape[0]
 
         grad_out_2d = grad_out.reshape(-1, grad_out.shape[-1])
         g_base = grad_out_2d if grad_out_2d.dtype == base_dtype else grad_out_2d.to(base_dtype)
-        g_lora = (
-            g_base
-            if base_dtype == lora_dtype
-            else (grad_out_2d if grad_out_2d.dtype == lora_dtype else grad_out_2d.to(lora_dtype))
-        )
 
-        w_a = lora_a_weight if lora_a_weight.dtype == lora_dtype else lora_a_weight.to(lora_dtype)
-        w_b = lora_b_weight if lora_b_weight.dtype == lora_dtype else lora_b_weight.to(lora_dtype)
+        if ctx.use_fused_triton:
+            grad_h: torch.Tensor | None = None
+            if need_x or need_w_a:
+                grad_h = fused_grouped_lora_bwd_dh(
+                    g_base, (lora_b_weight,), (out_features,), (scaling,), lora_dtype=lora_dtype
+                )
 
-        grad_h: torch.Tensor | None = None
-        if need_x or need_w_a:
-            grad_h = torch.mm(g_lora, w_b)
-            if scaling != 1.0:
-                grad_h.mul_(scaling)
+            grad_w_b = fused_grouped_lora_bwd_db(
+                g_base, h, (out_features,), (scaling,), (ctx.lora_b_dtype,), (need_w_b,)
+            )[0]
 
-        grad_w_b: torch.Tensor | None = None
-        if need_w_b:
-            h_scaled = h if scaling == 1.0 else h * scaling
-            grad_w_b = torch.mm(g_lora.t(), h_scaled)
-            if grad_w_b.dtype != ctx.lora_b_dtype:
-                grad_w_b = grad_w_b.to(ctx.lora_b_dtype)
+            grad_b_b: torch.Tensor | None = None
+            if ctx.has_lora_b_bias and need_b_b:
+                g_lora = g_base if base_dtype == lora_dtype else grad_out_2d.to(lora_dtype)
+                grad_b_b = g_lora.sum(dim=0)
+                if scaling != 1.0:
+                    grad_b_b = grad_b_b * scaling
+                if grad_b_b.dtype != ctx.lora_b_bias_dtype:
+                    grad_b_b = grad_b_b.to(ctx.lora_b_bias_dtype)
 
-        grad_b_b: torch.Tensor | None = None
-        if ctx.has_lora_b_bias and need_b_b:
-            grad_b_b = g_lora.sum(dim=0)
-            if scaling != 1.0:
-                grad_b_b = grad_b_b * scaling
-            if grad_b_b.dtype != ctx.lora_b_bias_dtype:
-                grad_b_b = grad_b_b.to(ctx.lora_b_bias_dtype)
+            grad_w_a: torch.Tensor | None = None
+            if need_w_a and grad_h is not None:
+                grad_w_a = fused_grouped_lora_bwd_da(
+                    grad_h, x_2d, (dropout_p,), (ctx.lora_a_dtype,), (True,), seed_snap=seed_snap
+                )[0]
 
-        grad_w_a: torch.Tensor | None = None
-        if need_w_a:
-            x_lora = x_2d if x_2d.dtype == lora_dtype else x_2d.to(lora_dtype)
-            grad_w_a = torch.mm(grad_h.t(), x_lora)
-            if grad_w_a.dtype != ctx.lora_a_dtype:
-                grad_w_a = grad_w_a.to(ctx.lora_a_dtype)
+            grad_x: torch.Tensor | None = None
+            if need_x:
+                w_base = base_weight if base_weight.dtype == base_dtype else base_weight.to(base_dtype)
+                grad_x_2d = (
+                    sm120_dense_linear_bwd_dx(g_base, w_base) if ctx.base_is_frozen else torch.mm(g_base, w_base)
+                )
+                if grad_h is not None:
+                    grad_x_2d = fused_grouped_lora_bwd_dx_add(
+                        grad_x_2d, grad_h, (lora_a_weight,), (dropout_p,), seed_snap=seed_snap
+                    )
+                if grad_x_2d.dtype != ctx.x_dtype:
+                    grad_x_2d = grad_x_2d.to(ctx.x_dtype)
+                grad_x = grad_x_2d.view(*ctx.leading_shape, -1)
+        else:
+            g_lora = (
+                g_base
+                if base_dtype == lora_dtype
+                else (grad_out_2d if grad_out_2d.dtype == lora_dtype else grad_out_2d.to(lora_dtype))
+            )
 
-        grad_x: torch.Tensor | None = None
-        if need_x:
-            w_base = base_weight if base_weight.dtype == base_dtype else base_weight.to(base_dtype)
-            grad_x_2d = sm120_dense_linear_bwd_dx(g_base, w_base) if ctx.base_is_frozen else torch.mm(g_base, w_base)
-            if base_dtype == lora_dtype:
-                grad_x_2d.addmm_(grad_h, w_a, beta=1.0, alpha=1.0)
-            else:
-                grad_x_2d = grad_x_2d + torch.mm(grad_h, w_a).to(base_dtype)
-            if grad_x_2d.dtype != ctx.x_dtype:
-                grad_x_2d = grad_x_2d.to(ctx.x_dtype)
-            grad_x = grad_x_2d.view(*ctx.leading_shape, -1)
+            w_a = lora_a_weight if lora_a_weight.dtype == lora_dtype else lora_a_weight.to(lora_dtype)
+            w_b = lora_b_weight if lora_b_weight.dtype == lora_dtype else lora_b_weight.to(lora_dtype)
+
+            grad_h = None
+            if need_x or need_w_a:
+                grad_h = torch.mm(g_lora, w_b)
+                if scaling != 1.0:
+                    grad_h.mul_(scaling)
+
+            grad_w_b = None
+            if need_w_b:
+                h_scaled = h if scaling == 1.0 else h * scaling
+                grad_w_b = torch.mm(g_lora.t(), h_scaled)
+                if grad_w_b.dtype != ctx.lora_b_dtype:
+                    grad_w_b = grad_w_b.to(ctx.lora_b_dtype)
+
+            grad_b_b = None
+            if ctx.has_lora_b_bias and need_b_b:
+                grad_b_b = g_lora.sum(dim=0)
+                if scaling != 1.0:
+                    grad_b_b = grad_b_b * scaling
+                if grad_b_b.dtype != ctx.lora_b_bias_dtype:
+                    grad_b_b = grad_b_b.to(ctx.lora_b_bias_dtype)
+
+            grad_w_a = None
+            if need_w_a:
+                x_lora = x_2d if x_2d.dtype == lora_dtype else x_2d.to(lora_dtype)
+                grad_w_a = torch.mm(grad_h.t(), x_lora)
+                if grad_w_a.dtype != ctx.lora_a_dtype:
+                    grad_w_a = grad_w_a.to(ctx.lora_a_dtype)
+
+            grad_x = None
+            if need_x:
+                w_base = base_weight if base_weight.dtype == base_dtype else base_weight.to(base_dtype)
+                grad_x_2d = (
+                    sm120_dense_linear_bwd_dx(g_base, w_base) if ctx.base_is_frozen else torch.mm(g_base, w_base)
+                )
+                if base_dtype == lora_dtype:
+                    grad_x_2d.addmm_(grad_h, w_a, beta=1.0, alpha=1.0)
+                else:
+                    grad_x_2d = grad_x_2d + torch.mm(grad_h, w_a).to(base_dtype)
+                if grad_x_2d.dtype != ctx.x_dtype:
+                    grad_x_2d = grad_x_2d.to(ctx.x_dtype)
+                grad_x = grad_x_2d.view(*ctx.leading_shape, -1)
 
         grad_w_base: torch.Tensor | None = None
         if need_w_base:
@@ -195,7 +293,7 @@ class _FusedLoraLinearFunction(torch.autograd.Function):
             if grad_b_base.dtype != ctx.base_bias_dtype:
                 grad_b_base = grad_b_base.to(ctx.base_bias_dtype)
 
-        return grad_x, grad_w_base, grad_b_base, grad_w_a, grad_w_b, grad_b_b, None
+        return grad_x, grad_w_base, grad_b_base, grad_w_a, grad_w_b, grad_b_b, None, None
 
 
 def fused_lora_linear(
@@ -206,10 +304,11 @@ def fused_lora_linear(
     lora_b_weight: torch.Tensor,
     lora_b_bias: torch.Tensor | None,
     scaling: float,
+    dropout_p: float = 0.0,
 ) -> torch.Tensor:
-    """Fused vanilla LoRA linear projection matching ``F.linear(x, W, b) + ((x @ Aᵀ) @ Bᵀ + b_B) * scaling``."""
+    """Fused vanilla LoRA linear projection matching ``F.linear(x, W, b) + ((dropout(x) @ Aᵀ) @ Bᵀ + b_B) * scaling``."""
     return _FusedLoraLinearFunction.apply(
-        x, base_weight, base_bias, lora_a_weight, lora_b_weight, lora_b_bias, scaling
+        x, base_weight, base_bias, lora_a_weight, lora_b_weight, lora_b_bias, scaling, dropout_p
     )
 
 
@@ -299,9 +398,19 @@ def _fused_single_lora_dropout_projection(layer: PeftLoraLinear, x: torch.Tensor
     return out.view(*leading_shape, base.weight.shape[0])
 
 
+def _resolved_layer_dtypes(
+    x: torch.Tensor, base_weight: torch.Tensor, lora_a_weight: torch.Tensor
+) -> tuple[torch.dtype, torch.dtype]:
+    autocast_enabled = torch.is_autocast_enabled(x.device.type)
+    autocast_dtype = torch.get_autocast_dtype(x.device.type) if autocast_enabled else None
+    base_dtype = autocast_dtype if autocast_enabled else base_weight.dtype
+    lora_dtype = autocast_dtype if autocast_enabled else lora_a_weight.dtype
+    return base_dtype, lora_dtype
+
+
 def patch_peft_lora_linear() -> None:
-    """Install the fused cuBLAS / SM120 block-scaled fast path on ``peft.tuners.lora.layer.Linear.forward``.
-    Idempotent; non-vanilla layers (DoRA, QLoRA/quantized base, DTensor, multiple adapters, hooks) run stock PEFT."""
+    """Install the fused cuBLAS / Triton Philox-dropout / SM120 block-scaled fast path on
+    ``peft.tuners.lora.layer.Linear.forward``. Idempotent; non-vanilla layers run stock PEFT."""
     if getattr(PeftLoraLinear.forward, _PATCHED_ATTR, False):
         return
     original_forward = PeftLoraLinear.forward
@@ -310,6 +419,27 @@ def patch_peft_lora_linear() -> None:
     def fast_forward(self: PeftLoraLinear, x: torch.Tensor, *args: Any, **kwargs: Any) -> torch.Tensor:
         if not _can_use_fused_lora(self, x, args, kwargs):
             if _validate_vanilla_lora(self, x, args, kwargs, allow_active_dropout=True):
+                adapter = self.active_adapters[0]
+                dropout_p = _active_dropout_p(self.lora_dropout[adapter], training=self.training)
+                base = self.base_layer
+                lora_a = self.lora_A[adapter]
+                lora_b = self.lora_B[adapter]
+                if dropout_p is not None and dropout_p > 0.0 and qwen3_fused_lora_dropout_enabled():
+                    base_dtype, lora_dtype = _resolved_layer_dtypes(x, base.weight, lora_a.weight)
+                    x_2d = x.reshape(-1, x.shape[-1])
+                    if supports_fused_lora_triton(
+                        x_2d, (lora_a.weight,), (lora_b.weight,), lora_dtype=lora_dtype, base_dtype=base_dtype
+                    ):
+                        return _FusedLoraLinearFunction.apply(
+                            x,
+                            base.weight,
+                            base.bias,
+                            lora_a.weight,
+                            lora_b.weight,
+                            lora_b.bias,
+                            float(self.scaling[adapter]),
+                            dropout_p,
+                        )
                 sm120_out = _fused_single_lora_dropout_projection(self, x)
                 if sm120_out is not None:
                     return sm120_out
@@ -326,6 +456,7 @@ def patch_peft_lora_linear() -> None:
             lora_b.weight,
             lora_b.bias,
             float(self.scaling[adapter]),
+            0.0,
         )
 
     setattr(fast_forward, _PATCHED_ATTR, True)
@@ -350,6 +481,45 @@ def extract_vanilla_lora_parts(
         lora_b.weight,
         lora_b.bias,
         float(layer.scaling[adapter]),
+    )
+
+
+def extract_vanilla_lora_parts_with_dropout(
+    layer: nn.Module, x: torch.Tensor
+) -> tuple[torch.Tensor, torch.Tensor | None, torch.Tensor, torch.Tensor, torch.Tensor | None, float, float] | None:
+    """Like :func:`extract_vanilla_lora_parts`, also returning ``dropout_p`` when active ``nn.Dropout`` qualifies for
+    fused Triton Philox dropout so activation-recomputing ``SwiGLU + down_proj`` stays active under ``lora_dropout > 0``."""
+    parts = extract_vanilla_lora_parts(layer, x)
+    if parts is not None:
+        return (*parts, 0.0)
+    if (
+        not qwen3_fused_lora_dropout_enabled()
+        or not isinstance(layer, PeftLoraLinear)
+        or _has_module_hooks(layer)
+        or not _validate_vanilla_lora(layer, x, (), {}, allow_active_dropout=True)
+    ):
+        return None
+    adapter = layer.active_adapters[0]
+    dropout_p = _active_dropout_p(layer.lora_dropout[adapter], training=layer.training)
+    if dropout_p is None:
+        return None
+    base = layer.base_layer
+    lora_a = layer.lora_A[adapter]
+    lora_b = layer.lora_B[adapter]
+    base_dtype, lora_dtype = _resolved_layer_dtypes(x, base.weight, lora_a.weight)
+    x_2d = x.reshape(-1, x.shape[-1])
+    if dropout_p > 0.0 and not supports_fused_lora_triton(
+        x_2d, (lora_a.weight,), (lora_b.weight,), lora_dtype=lora_dtype, base_dtype=base_dtype
+    ):
+        return None
+    return (
+        base.weight,
+        base.bias,
+        lora_a.weight,
+        lora_b.weight,
+        lora_b.bias,
+        float(layer.scaling[adapter]),
+        dropout_p,
     )
 
 
@@ -492,8 +662,8 @@ def packed_weight_storage_ptrs() -> frozenset[int]:
 
 
 class _FusedGroupedLoraLinearFunction(torch.autograd.Function):
-    """Grouped frozen-base projection with one base GEMM, one stacked LoRA-A GEMM, and strided in-place LoRA-B
-    ``addmm_`` directly into output slices. Exact gradient parity with independent ``PeftLoraLinear`` calls."""
+    """Grouped frozen-base projection with one base GEMM and fused Triton (or stacked cuBLAS) LoRA-A/LoRA-B
+    forward/backward kernels supporting active Philox dropout without intermediate copies, adds, or split-K."""
 
     @staticmethod
     def forward(
@@ -505,6 +675,7 @@ class _FusedGroupedLoraLinearFunction(torch.autograd.Function):
         rank_splits: tuple[int, ...],
         scalings: tuple[float, ...],
         has_b_biases: tuple[bool, ...],
+        dropout_ps: tuple[float, ...],
         *flat_lora: torch.Tensor | None,
     ) -> torch.Tensor:
         count = len(out_splits)
@@ -530,38 +701,70 @@ class _FusedGroupedLoraLinearFunction(torch.autograd.Function):
             else (packed_base_bias if packed_base_bias.dtype == base_dtype else packed_base_bias.to(base_dtype))
         )
 
-        x_lora = x_base if base_dtype == lora_dtype else (x_2d if x_2d.dtype == lora_dtype else x_2d.to(lora_dtype))
-        w_a_cast = [w if w.dtype == lora_dtype else w.to(lora_dtype) for w in lora_a_weights]
-        w_a_cat = torch.cat(w_a_cast, dim=0)
-        h_all = torch.mm(x_lora, w_a_cat.t())
+        any_dropout = any(p > 0.0 for p in dropout_ps)
+        use_fused_triton = any_dropout or supports_fused_lora_triton(
+            x_base, lora_a_weights, lora_b_weights, lora_dtype=lora_dtype, base_dtype=base_dtype
+        )
 
-        out = sm120_dense_linear_fwd(x_base, w_base, b_base)
-        target = out if base_dtype == lora_dtype else out.to(lora_dtype)
-        out_offset = 0
-        r_offset = 0
-        for idx in range(count):
-            width = out_splits[idx]
-            rank = rank_splits[idx]
-            w_b = lora_b_weights[idx]
-            w_b_cast = w_b if w_b.dtype == lora_dtype else w_b.to(lora_dtype)
-            h_slice = h_all[:, r_offset : r_offset + rank]
-            out_slice = target[:, out_offset : out_offset + width]
-            out_slice.addmm_(h_slice, w_b_cast.t(), beta=1.0, alpha=scalings[idx])
-            b_b = lora_b_biases[idx]
-            if b_b is not None:
-                b_b_cast = b_b if b_b.dtype == lora_dtype else b_b.to(lora_dtype)
-                out_slice.add_(b_b_cast, alpha=scalings[idx])
-            out_offset += width
-            r_offset += rank
-        if base_dtype != lora_dtype:
-            out = target.to(base_dtype)
+        seed_snap: torch.Tensor | None = None
+        if use_fused_triton:
+            seed_src, advance_counter = resolve_lora_dropout_seed(x_2d.device, use_dropout=any_dropout)
+            h_all, seed_snap = fused_dropout_lora_a_fwd(
+                x_base,
+                lora_a_weights,
+                dropout_ps,
+                lora_dtype=lora_dtype,
+                seed_source=seed_src,
+                save_seed_snap=advance_counter,
+            )
+            out = sm120_dense_linear_fwd(x_base, w_base, b_base)
+            out = fused_grouped_lora_b_add(
+                out,
+                h_all,
+                lora_b_weights,
+                lora_b_biases,
+                out_splits,
+                scalings,
+                seed_counter=seed_src,
+                advance_seed_counter=advance_counter,
+            )
+        else:
+            x_lora = (
+                x_base if base_dtype == lora_dtype else (x_2d if x_2d.dtype == lora_dtype else x_2d.to(lora_dtype))
+            )
+            w_a_cast = [w if w.dtype == lora_dtype else w.to(lora_dtype) for w in lora_a_weights]
+            w_a_cat = torch.cat(w_a_cast, dim=0)
+            h_all = torch.mm(x_lora, w_a_cat.t())
 
-        ctx.save_for_backward(x_2d, h_all, packed_base_weight, *lora_a_weights, *lora_b_weights)
+            out = sm120_dense_linear_fwd(x_base, w_base, b_base)
+            target = out if base_dtype == lora_dtype else out.to(lora_dtype)
+            out_offset = 0
+            r_offset = 0
+            for idx in range(count):
+                width = out_splits[idx]
+                rank = rank_splits[idx]
+                w_b = lora_b_weights[idx]
+                w_b_cast = w_b if w_b.dtype == lora_dtype else w_b.to(lora_dtype)
+                h_slice = h_all[:, r_offset : r_offset + rank]
+                out_slice = target[:, out_offset : out_offset + width]
+                out_slice.addmm_(h_slice, w_b_cast.t(), beta=1.0, alpha=scalings[idx])
+                b_b = lora_b_biases[idx]
+                if b_b is not None:
+                    b_b_cast = b_b if b_b.dtype == lora_dtype else b_b.to(lora_dtype)
+                    out_slice.add_(b_b_cast, alpha=scalings[idx])
+                out_offset += width
+                r_offset += rank
+            if base_dtype != lora_dtype:
+                out = target.to(base_dtype)
+
+        ctx.save_for_backward(x_2d, h_all, packed_base_weight, seed_snap, *lora_a_weights, *lora_b_weights)
         ctx.leading_shape = leading_shape
         ctx.out_splits = out_splits
         ctx.rank_splits = rank_splits
         ctx.scalings = scalings
         ctx.has_b_biases = has_b_biases
+        ctx.dropout_ps = dropout_ps
+        ctx.use_fused_triton = use_fused_triton
         ctx.base_dtype = base_dtype
         ctx.lora_dtype = lora_dtype
         ctx.x_dtype = x.dtype
@@ -573,98 +776,154 @@ class _FusedGroupedLoraLinearFunction(torch.autograd.Function):
     @staticmethod
     def backward(ctx, grad_out: torch.Tensor):
         saved = ctx.saved_tensors
-        x_2d, h_all, packed_base_weight = saved[0], saved[1], saved[2]
+        x_2d, h_all, packed_base_weight, seed_snap = saved[0], saved[1], saved[2], saved[3]
         out_splits = ctx.out_splits
         rank_splits = ctx.rank_splits
         scalings = ctx.scalings
+        dropout_ps = ctx.dropout_ps
         count = len(out_splits)
-        lora_a_weights = saved[3 : 3 + count]
-        lora_b_weights = saved[3 + count : 3 + 2 * count]
+        lora_a_weights = saved[4 : 4 + count]
+        lora_b_weights = saved[4 + count : 4 + 2 * count]
 
         needs = ctx.needs_input_grad
         need_x = needs[0]
-        need_w_a = needs[7 : 7 + count]
-        need_w_b = needs[7 + count : 7 + 2 * count]
-        need_b_b = needs[7 + 2 * count : 7 + 3 * count]
+        need_w_a = needs[8 : 8 + count]
+        need_w_b = needs[8 + count : 8 + 2 * count]
+        need_b_b = needs[8 + 2 * count : 8 + 3 * count]
         any_need_w_a = any(need_w_a)
 
         base_dtype = ctx.base_dtype
         lora_dtype = ctx.lora_dtype
         grad_out_2d = grad_out.reshape(-1, grad_out.shape[-1])
         g_base = grad_out_2d if grad_out_2d.dtype == base_dtype else grad_out_2d.to(base_dtype)
-        g_lora = (
-            g_base
-            if base_dtype == lora_dtype
-            else (grad_out_2d if grad_out_2d.dtype == lora_dtype else grad_out_2d.to(lora_dtype))
-        )
 
-        grad_h_parts: list[torch.Tensor] = []
-        grad_w_b_list: list[torch.Tensor | None] = [None] * count
-        grad_b_b_list: list[torch.Tensor | None] = [None] * count
-        out_offset = 0
-        r_offset = 0
-        for idx in range(count):
-            width = out_splits[idx]
-            rank = rank_splits[idx]
-            scaling = scalings[idx]
-            g_slice = g_lora[:, out_offset : out_offset + width]
+        if ctx.use_fused_triton:
+            grad_h_all: torch.Tensor | None = None
             if need_x or any_need_w_a:
-                w_b = lora_b_weights[idx]
-                w_b_cast = w_b if w_b.dtype == lora_dtype else w_b.to(lora_dtype)
-                grad_h_i = torch.mm(g_slice, w_b_cast)
-                if scaling != 1.0:
-                    grad_h_i.mul_(scaling)
-                grad_h_parts.append(grad_h_i)
-            if need_w_b[idx]:
-                h_slice = h_all[:, r_offset : r_offset + rank]
-                h_scaled = h_slice if scaling == 1.0 else h_slice * scaling
-                grad_w_b_i = torch.mm(g_slice.t(), h_scaled)
-                if grad_w_b_i.dtype != ctx.lora_b_dtypes[idx]:
-                    grad_w_b_i = grad_w_b_i.to(ctx.lora_b_dtypes[idx])
-                grad_w_b_list[idx] = grad_w_b_i
-            if ctx.has_b_biases[idx] and need_b_b[idx]:
-                grad_b_b_i = g_slice.sum(dim=0)
-                if scaling != 1.0:
-                    grad_b_b_i = grad_b_b_i * scaling
-                if grad_b_b_i.dtype != ctx.lora_b_bias_dtypes[idx]:
-                    grad_b_b_i = grad_b_b_i.to(ctx.lora_b_bias_dtypes[idx])
-                grad_b_b_list[idx] = grad_b_b_i
-            out_offset += width
-            r_offset += rank
+                grad_h_all = fused_grouped_lora_bwd_dh(
+                    g_base, lora_b_weights, out_splits, scalings, lora_dtype=lora_dtype
+                )
 
-        grad_h_all = torch.cat(grad_h_parts, dim=1) if grad_h_parts else None
+            grad_w_b_list = fused_grouped_lora_bwd_db(
+                g_base, h_all, out_splits, scalings, ctx.lora_b_dtypes, need_w_b
+            )
 
-        grad_w_a_list: list[torch.Tensor | None] = [None] * count
-        if any_need_w_a and grad_h_all is not None:
-            x_lora = x_2d if x_2d.dtype == lora_dtype else x_2d.to(lora_dtype)
-            grad_w_a_all = torch.mm(grad_h_all.t(), x_lora)
+            grad_b_b_list: list[torch.Tensor | None] = [None] * count
+            if any(ctx.has_b_biases[i] and need_b_b[i] for i in range(count)):
+                g_lora = g_base if base_dtype == lora_dtype else grad_out_2d.to(lora_dtype)
+                out_offset = 0
+                for idx in range(count):
+                    width = out_splits[idx]
+                    if ctx.has_b_biases[idx] and need_b_b[idx]:
+                        grad_b_b_i = g_lora[:, out_offset : out_offset + width].sum(dim=0)
+                        if scalings[idx] != 1.0:
+                            grad_b_b_i = grad_b_b_i * scalings[idx]
+                        if grad_b_b_i.dtype != ctx.lora_b_bias_dtypes[idx]:
+                            grad_b_b_i = grad_b_b_i.to(ctx.lora_b_bias_dtypes[idx])
+                        grad_b_b_list[idx] = grad_b_b_i
+                    out_offset += width
+
+            grad_w_a_list: list[torch.Tensor | None]
+            if any_need_w_a and grad_h_all is not None:
+                grad_w_a_list = fused_grouped_lora_bwd_da(
+                    grad_h_all, x_2d, dropout_ps, ctx.lora_a_dtypes, need_w_a, seed_snap=seed_snap
+                )
+            else:
+                grad_w_a_list = [None] * count
+
+            grad_x: torch.Tensor | None = None
+            if need_x:
+                w_base = (
+                    packed_base_weight
+                    if packed_base_weight.dtype == base_dtype
+                    else packed_base_weight.to(base_dtype)
+                )
+                grad_x_2d = sm120_dense_linear_bwd_dx(g_base, w_base)
+                if grad_h_all is not None:
+                    grad_x_2d = fused_grouped_lora_bwd_dx_add(
+                        grad_x_2d, grad_h_all, lora_a_weights, dropout_ps, seed_snap=seed_snap
+                    )
+                if grad_x_2d.dtype != ctx.x_dtype:
+                    grad_x_2d = grad_x_2d.to(ctx.x_dtype)
+                grad_x = grad_x_2d.view(*ctx.leading_shape, -1)
+        else:
+            g_lora = (
+                g_base
+                if base_dtype == lora_dtype
+                else (grad_out_2d if grad_out_2d.dtype == lora_dtype else grad_out_2d.to(lora_dtype))
+            )
+
+            grad_h_parts: list[torch.Tensor] = []
+            grad_w_b_list = [None] * count
+            grad_b_b_list = [None] * count
+            out_offset = 0
             r_offset = 0
             for idx in range(count):
+                width = out_splits[idx]
                 rank = rank_splits[idx]
-                if need_w_a[idx]:
-                    g_a = grad_w_a_all[r_offset : r_offset + rank]
-                    if g_a.dtype != ctx.lora_a_dtypes[idx]:
-                        g_a = g_a.to(ctx.lora_a_dtypes[idx])
-                    grad_w_a_list[idx] = g_a.contiguous()
+                scaling = scalings[idx]
+                g_slice = g_lora[:, out_offset : out_offset + width]
+                if need_x or any_need_w_a:
+                    w_b = lora_b_weights[idx]
+                    w_b_cast = w_b if w_b.dtype == lora_dtype else w_b.to(lora_dtype)
+                    grad_h_i = torch.mm(g_slice, w_b_cast)
+                    if scaling != 1.0:
+                        grad_h_i.mul_(scaling)
+                    grad_h_parts.append(grad_h_i)
+                if need_w_b[idx]:
+                    h_slice = h_all[:, r_offset : r_offset + rank]
+                    h_scaled = h_slice if scaling == 1.0 else h_slice * scaling
+                    grad_w_b_i = torch.mm(g_slice.t(), h_scaled)
+                    if grad_w_b_i.dtype != ctx.lora_b_dtypes[idx]:
+                        grad_w_b_i = grad_w_b_i.to(ctx.lora_b_dtypes[idx])
+                    grad_w_b_list[idx] = grad_w_b_i
+                if ctx.has_b_biases[idx] and need_b_b[idx]:
+                    grad_b_b_i = g_slice.sum(dim=0)
+                    if scaling != 1.0:
+                        grad_b_b_i = grad_b_b_i * scaling
+                    if grad_b_b_i.dtype != ctx.lora_b_bias_dtypes[idx]:
+                        grad_b_b_i = grad_b_b_i.to(ctx.lora_b_bias_dtypes[idx])
+                    grad_b_b_list[idx] = grad_b_b_i
+                out_offset += width
                 r_offset += rank
 
-        grad_x: torch.Tensor | None = None
-        if need_x:
-            w_base = (
-                packed_base_weight if packed_base_weight.dtype == base_dtype else packed_base_weight.to(base_dtype)
-            )
-            grad_x_2d = sm120_dense_linear_bwd_dx(g_base, w_base)
-            if grad_h_all is not None:
-                w_a_cat = torch.cat([w if w.dtype == lora_dtype else w.to(lora_dtype) for w in lora_a_weights], dim=0)
-                if base_dtype == lora_dtype:
-                    grad_x_2d.addmm_(grad_h_all, w_a_cat, beta=1.0, alpha=1.0)
-                else:
-                    grad_x_2d = grad_x_2d + torch.mm(grad_h_all, w_a_cat).to(base_dtype)
-            if grad_x_2d.dtype != ctx.x_dtype:
-                grad_x_2d = grad_x_2d.to(ctx.x_dtype)
-            grad_x = grad_x_2d.view(*ctx.leading_shape, -1)
+            grad_h_all = torch.cat(grad_h_parts, dim=1) if grad_h_parts else None
 
-        return (grad_x, None, None, None, None, None, None, *grad_w_a_list, *grad_w_b_list, *grad_b_b_list)
+            grad_w_a_list = [None] * count
+            if any_need_w_a and grad_h_all is not None:
+                x_lora = x_2d if x_2d.dtype == lora_dtype else x_2d.to(lora_dtype)
+                grad_w_a_all = torch.mm(grad_h_all.t(), x_lora)
+                r_offset = 0
+                for idx in range(count):
+                    rank = rank_splits[idx]
+                    if need_w_a[idx]:
+                        g_a = grad_w_a_all[r_offset : r_offset + rank]
+                        if g_a.dtype != ctx.lora_a_dtypes[idx]:
+                            g_a = g_a.to(ctx.lora_a_dtypes[idx])
+                        grad_w_a_list[idx] = g_a.contiguous()
+                    r_offset += rank
+
+            grad_x = None
+            if need_x:
+                w_base = (
+                    packed_base_weight
+                    if packed_base_weight.dtype == base_dtype
+                    else packed_base_weight.to(base_dtype)
+                )
+                grad_x_2d = sm120_dense_linear_bwd_dx(g_base, w_base)
+                if grad_h_all is not None:
+                    w_a_cat = torch.cat(
+                        [w if w.dtype == lora_dtype else w.to(lora_dtype) for w in lora_a_weights], dim=0
+                    )
+                    if base_dtype == lora_dtype:
+                        grad_x_2d.addmm_(grad_h_all, w_a_cat, beta=1.0, alpha=1.0)
+                    else:
+                        grad_x_2d = grad_x_2d + torch.mm(grad_h_all, w_a_cat).to(base_dtype)
+                if grad_x_2d.dtype != ctx.x_dtype:
+                    grad_x_2d = grad_x_2d.to(ctx.x_dtype)
+                grad_x = grad_x_2d.view(*ctx.leading_shape, -1)
+
+        return (grad_x, None, None, None, None, None, None, None, *grad_w_a_list, *grad_w_b_list, *grad_b_b_list)
 
 
 def _fused_grouped_lora_dropout_projection(
@@ -755,11 +1014,36 @@ def fused_grouped_projection(
             return None
         packed_w, packed_b = _cached_packed_weights(owner, group_key, base_weights, base_biases)
         out_splits = tuple(w.shape[0] for w in base_weights)
-        active_dropout = any(not _dropout_is_inactive(part[6], training=part[7].training) for part in lora_parts)
-        if active_dropout:
-            return _fused_grouped_lora_dropout_projection(x, packed_w, packed_b, out_splits, lora_parts)
         rank_splits = tuple(w.shape[0] for w in lora_a_weights)
         has_b_biases = tuple(b is not None for b in lora_b_biases)
+        active_dropout = any(not _dropout_is_inactive(part[6], training=part[7].training) for part in lora_parts)
+        if active_dropout:
+            raw_ps = [_active_dropout_p(part[6], training=part[7].training) for part in lora_parts]
+            base_dtype, lora_dtype = _resolved_layer_dtypes(x, packed_w, lora_a_weights[0])
+            x_2d = x.reshape(-1, x.shape[-1])
+            if (
+                all(p is not None for p in raw_ps)
+                and qwen3_fused_lora_dropout_enabled()
+                and supports_fused_lora_triton(
+                    x_2d, lora_a_weights, lora_b_weights, lora_dtype=lora_dtype, base_dtype=base_dtype
+                )
+            ):
+                dropout_ps = tuple(float(p) for p in raw_ps if p is not None)
+                return _FusedGroupedLoraLinearFunction.apply(
+                    x,
+                    packed_w,
+                    packed_b,
+                    out_splits,
+                    rank_splits,
+                    scalings,
+                    has_b_biases,
+                    dropout_ps,
+                    *lora_a_weights,
+                    *lora_b_weights,
+                    *lora_b_biases,
+                )
+            return _fused_grouped_lora_dropout_projection(x, packed_w, packed_b, out_splits, lora_parts)
+        dropout_ps = tuple(0.0 for _ in lora_parts)
         return _FusedGroupedLoraLinearFunction.apply(
             x,
             packed_w,
@@ -768,6 +1052,7 @@ def fused_grouped_projection(
             rank_splits,
             scalings,
             has_b_biases,
+            dropout_ps,
             *lora_a_weights,
             *lora_b_weights,
             *lora_b_biases,
@@ -867,6 +1152,46 @@ def warm_sm120_dense_lora_model(model: nn.Module) -> tuple[int, int]:
     offload_members: dict[int, list[tuple[nn.Linear, int, int]]] = {}
     on_offloaded: dict[int, Callable[[], None]] = {}
     grouped_weight_ids: set[int] = set()
+    lora_triton_geoms: list[
+        tuple[torch.device, torch.dtype, torch.dtype, int, int, int, tuple[int, ...], tuple[bool, ...], bool]
+    ] = []
+
+    def _record_lora_geom(children: Sequence[PeftLoraLinear]) -> None:
+        if not children or len(children) > 3:
+            return
+        if any(len(c.active_adapters) != 1 for c in children):
+            return
+        adapters = [c.active_adapters[0] for c in children]
+        if any(a not in c.lora_A or a not in c.lora_B for c, a in zip(children, adapters, strict=True)):
+            return
+        bases = [c.base_layer for c in children]
+        wa = [c.lora_A[a] for c, a in zip(children, adapters, strict=True)]
+        wb = [c.lora_B[a] for c, a in zip(children, adapters, strict=True)]
+        if not all(type(m) is nn.Linear for m in (*bases, *wa, *wb)):
+            return
+        ranks = {int(m.weight.shape[0]) for m in wa}
+        if len(ranks) != 1 or len({m.weight.dtype for m in wa}) != 1 or len({m.weight.dtype for m in bases}) != 1:
+            return
+        dev = bases[0].weight.device
+        if dev.type != "cuda":
+            return
+        has_drop = any(
+            not _dropout_is_inactive(c.lora_dropout[a], training=True)
+            for c, a in zip(children, adapters, strict=True)
+        )
+        lora_triton_geoms.append(
+            (
+                dev,
+                bases[0].weight.dtype,
+                wa[0].weight.dtype,
+                next(iter(ranks)),
+                len(children),
+                int(bases[0].weight.shape[1]),
+                tuple(int(b.weight.shape[0]) for b in bases),
+                tuple(m.bias is not None for m in wb),
+                has_drop,
+            )
+        )
 
     if qwen3_fused_ops_enabled() and qwen3_fused_weights_enabled():
         for module in model.modules():
@@ -895,6 +1220,7 @@ def warm_sm120_dense_lora_model(model: nn.Module) -> tuple[int, int]:
                     or len({b is None for b in biases}) != 1
                 ):
                     continue
+                _record_lora_geom(children)
                 packed_w, packed_b = _cached_packed_weights(owner, group_key, weights, biases)
                 to_warm.append((packed_w, packed_b is not None))
                 slices: list[tuple[nn.Linear, int, int]] = []
@@ -913,8 +1239,37 @@ def warm_sm120_dense_lora_model(model: nn.Module) -> tuple[int, int]:
         base = _frozen_base_layer(module)
         if base is None or id(base.weight) in grouped_weight_ids:
             continue
+        if isinstance(module, PeftLoraLinear):
+            _record_lora_geom((module,))
         to_warm.append((base.weight, base.bias is not None))
         offload_members[id(base.weight)] = [(base, 0, int(base.weight.shape[0]))]
+
+    for (
+        dev,
+        base_dtype,
+        weight_dtype,
+        rank,
+        n_branches,
+        in_features,
+        out_splits,
+        has_b_biases,
+        has_drop,
+    ) in lora_triton_geoms:
+        lora_dtypes = [d for d in dict.fromkeys((base_dtype, weight_dtype)) if d in (torch.bfloat16, torch.float16)]
+        for lora_dtype in lora_dtypes:
+            for use_drop in ((False, True) if has_drop else (False,)):
+                warm_fused_lora_triton_kernels(
+                    device=dev,
+                    base_dtype=base_dtype,
+                    lora_dtype=lora_dtype,
+                    weight_dtype=weight_dtype,
+                    rank=rank,
+                    n_branches=n_branches,
+                    in_features=in_features,
+                    out_splits=out_splits,
+                    has_b_biases=has_b_biases,
+                    use_dropout=use_drop,
+                )
 
     storage_refcounts = compute_storage_refcounts(model)
     cached_count, cached_bytes = warm_sm120_dense_lowp_weights(

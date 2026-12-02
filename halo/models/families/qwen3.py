@@ -4,6 +4,7 @@ SwiGLU+``down_proj`` with load-time kernel warmup."""
 
 from __future__ import annotations
 
+import contextlib
 import functools
 import logging
 import weakref
@@ -13,11 +14,18 @@ import torch
 import torch.nn as nn
 import torch.nn.functional as F
 import transformers.models.qwen3.modeling_qwen3 as qwen3_modeling
+from torch.nn.attention import SDPBackend, sdpa_kernel
 from transformers.modeling_utils import ALL_ATTENTION_FUNCTIONS
 
-from halo.env import qwen3_fused_ops_enabled, qwen3_fused_weights_enabled, zero_sync_ce_mxfp8_lm_head_enabled
+from halo.env import (
+    qwen3_fused_ops_enabled,
+    qwen3_fused_weights_enabled,
+    sm120_cudnn_sdpa_enabled,
+    zero_sync_ce_mxfp8_lm_head_enabled,
+)
+from halo.hardware import is_workstation_blackwell_gpu
 from halo.kernels.fused_lora import (
-    extract_vanilla_lora_parts,
+    extract_vanilla_lora_parts_with_dropout,
     fused_grouped_projection,
     warm_sm120_dense_lora_model,
 )
@@ -30,9 +38,15 @@ from halo.kernels.fused_transformer import (
     fused_swiglu_down_proj,
     warm_fused_transformer_kernels,
 )
+from halo.kernels.lora_triton import lora_dropout_checkpoint_rng_context
 from halo.kernels.sm120_dense_lowp import RESTORE_HOOK_ATTR
 from halo.kernels.zero_sync_ce import warm_zero_sync_ce_kernels
-from halo.models.gradient_checkpointing import patch_layer_forward
+from halo.models.attention.selection import (
+    CUDNN_SDPA_MAX_HEAD_DIM,
+    effective_attn_implementation,
+    flash_attention_deterministic,
+)
+from halo.models.gradient_checkpointing import active_recompute_scope, patch_layer_forward
 from halo.models.kernel_warmups import register_kernel_warmup
 from halo.models.upstream.upstream_guard import takes_legacy_cache_names, verify_upstream_parameters
 from halo.runtime.ranks import is_global_main_process
@@ -41,9 +55,16 @@ logger = logging.getLogger(__name__)
 
 _PATCHED_ATTR = "_halo_qwen3_fused_ops"
 _SILU_PROBE_VALUES = (-8.0, -1.0, -0.5, 0.0, 0.5, 1.0, 8.0)
+_SM120_CUDNN_SDPA_PRIORITY = (
+    SDPBackend.CUDNN_ATTENTION,
+    SDPBackend.FLASH_ATTENTION,
+    SDPBackend.EFFICIENT_ATTENTION,
+    SDPBackend.MATH,
+)
 
 # Latched per-MLP activation verdict so hot forwards and CUDA Graph captures never allocate a CPU probe tensor.
 _silu_mlp_cache: weakref.WeakKeyDictionary[nn.Module, bool] = weakref.WeakKeyDictionary()
+_logged_sm120_cudnn_sdpa = False
 
 
 def _has_hooks(module: nn.Module) -> bool:
@@ -102,11 +123,19 @@ def _is_silu_mlp(mlp: nn.Module) -> bool:
 def _extract_down_proj_parts(
     down_proj: nn.Module, probe_x: torch.Tensor
 ) -> (
-    tuple[torch.Tensor, torch.Tensor | None, torch.Tensor | None, torch.Tensor | None, torch.Tensor | None, float]
+    tuple[
+        torch.Tensor,
+        torch.Tensor | None,
+        torch.Tensor | None,
+        torch.Tensor | None,
+        torch.Tensor | None,
+        float,
+        float,
+    ]
     | None
 ):
-    """Return ``(w, b, lora_a, lora_b, lora_b_bias, scaling)`` for plain ``nn.Linear`` or vanilla ``PeftLoraLinear``."""
-    lora = extract_vanilla_lora_parts(down_proj, probe_x)
+    """Return ``(w, b, lora_a, lora_b, lora_b_bias, scaling, dropout_p)`` for plain ``nn.Linear`` or vanilla LoRA."""
+    lora = extract_vanilla_lora_parts_with_dropout(down_proj, probe_x)
     if lora is not None:
         return lora
     if (
@@ -115,8 +144,57 @@ def _extract_down_proj_parts(
         and _is_plain_tensor(down_proj.weight)
         and _is_plain_tensor(down_proj.bias)
     ):
-        return (down_proj.weight, down_proj.bias, None, None, None, 1.0)
+        return (down_proj.weight, down_proj.bias, None, None, None, 1.0, 0.0)
     return None
+
+
+def _should_prioritize_sm120_cudnn_sdpa(
+    attn: nn.Module,
+    query_states: torch.Tensor,
+    attention_mask: torch.Tensor | None,
+    kwargs: dict,
+) -> bool:
+    """Whether a Qwen3 SDPA call on workstation Blackwell (``sm_120``) should prioritize ``CUDNN_ATTENTION`` over
+    PyTorch's default ``FLASH_ATTENTION``-first order without risking packed-document mask or determinism violations."""
+    if not sm120_cudnn_sdpa_enabled():
+        return False
+    if getattr(attn.config, "_attn_implementation", None) != "sdpa":
+        return False
+    if not query_states.is_cuda or query_states.dtype not in (torch.bfloat16, torch.float16):
+        return False
+    if not is_workstation_blackwell_gpu() or not torch.backends.cuda.cudnn_sdp_enabled():
+        return False
+    if torch.are_deterministic_algorithms_enabled() or flash_attention_deterministic():
+        return False
+    if attention_mask is not None or kwargs.get("cu_seq_lens_q") is not None or kwargs.get("cu_seq_lens_k") is not None:
+        return False
+    if getattr(attn, "sliding_window", None) is not None or int(attn.head_dim) > CUDNN_SDPA_MAX_HEAD_DIM:
+        return False
+    return query_states.shape[-2] > 1
+
+
+def _warm_sm120_cudnn_sdpa(
+    *, device: torch.device, dtype: torch.dtype, num_q_heads: int, num_kv_heads: int, head_dim: int
+) -> None:
+    """Initialize cuDNN SDPA handles on ``sm_120`` at load time before training or static CUDA Graph capture."""
+    if (
+        not sm120_cudnn_sdpa_enabled()
+        or device.type != "cuda"
+        or dtype not in (torch.bfloat16, torch.float16)
+        or not is_workstation_blackwell_gpu()
+        or not torch.backends.cuda.cudnn_sdp_enabled()
+        or torch.are_deterministic_algorithms_enabled()
+        or flash_attention_deterministic()
+        or head_dim > CUDNN_SDPA_MAX_HEAD_DIM
+        or torch.cuda.is_current_stream_capturing()
+    ):
+        return
+    q = torch.randn((1, num_q_heads, 64, head_dim), device=device, dtype=dtype, requires_grad=True)
+    k = torch.randn((1, num_kv_heads, 64, head_dim), device=device, dtype=dtype, requires_grad=True)
+    v = torch.randn((1, num_kv_heads, 64, head_dim), device=device, dtype=dtype, requires_grad=True)
+    with sdpa_kernel(list(_SM120_CUDNN_SDPA_PRIORITY), set_priority=True):
+        out = F.scaled_dot_product_attention(q, k, v, is_causal=True, enable_gqa=num_q_heads != num_kv_heads)
+    out.sum().backward()
 
 
 def _can_use_fused_attention(
@@ -199,6 +277,14 @@ def warm_qwen3_kernels(model: nn.Module) -> None:
             head_dim=head_dim,
             eps=float(module.input_layernorm.variance_epsilon),
         )
+        if effective_attn_implementation(config) == "sdpa" and getattr(attn, "sliding_window", None) is None:
+            _warm_sm120_cudnn_sdpa(
+                device=weight.device,
+                dtype=weight.dtype,
+                num_q_heads=num_q_heads,
+                num_kv_heads=num_kv_heads,
+                head_dim=head_dim,
+            )
     warm_sm120_dense_lora_model(model)
     lm_head = getattr(model, "lm_head", None)
     if not isinstance(lm_head, nn.Linear) and hasattr(model, "get_output_embeddings"):
@@ -296,17 +382,29 @@ def patch_qwen3_fused_forwards() -> None:
         attention_interface: Callable = ALL_ATTENTION_FUNCTIONS.get_interface(
             self.config._attn_implementation, qwen3_modeling.eager_attention_forward
         )
-        attn_output, attn_weights = attention_interface(
-            self,
-            query_states,
-            key_states,
-            value_states,
-            attention_mask,
-            dropout=0.0 if not self.training else self.attention_dropout,
-            scaling=self.scaling,
-            sliding_window=self.sliding_window,
-            **kwargs,
-        )
+        if _should_prioritize_sm120_cudnn_sdpa(self, query_states, attention_mask, kwargs):
+            global _logged_sm120_cudnn_sdpa
+            if not _logged_sm120_cudnn_sdpa and is_global_main_process():
+                _logged_sm120_cudnn_sdpa = True
+                logger.info(
+                    "Prioritizing SDPBackend.CUDNN_ATTENTION on sm_120 for Qwen3 single-document causal SDPA "
+                    "(HALO_SM120_CUDNN_SDPA=0 restores PyTorch default priority)"
+                )
+            sdpa_ctx = sdpa_kernel(list(_SM120_CUDNN_SDPA_PRIORITY), set_priority=True)
+        else:
+            sdpa_ctx = contextlib.nullcontext()
+        with sdpa_ctx:
+            attn_output, attn_weights = attention_interface(
+                self,
+                query_states,
+                key_states,
+                value_states,
+                attention_mask,
+                dropout=0.0 if not self.training else self.attention_dropout,
+                scaling=self.scaling,
+                sliding_window=self.sliding_window,
+                **kwargs,
+            )
         attn_output = attn_output.reshape(*input_shape, -1).contiguous()
         attn_output = self.o_proj(attn_output)
         return attn_output, attn_weights
@@ -334,38 +432,42 @@ def patch_qwen3_fused_forwards() -> None:
                 position_embeddings=position_embeddings,
                 **kwargs,
             )
-        residual = hidden_states
-        if _is_fusable_rms_norm(self.input_layernorm):
-            hidden_states = fused_rms_norm(
-                hidden_states, self.input_layernorm.weight, float(self.input_layernorm.variance_epsilon)
-            )
-        else:
-            hidden_states = self.input_layernorm(hidden_states)
-
-        hidden_states, _ = self.self_attn(
-            hidden_states=hidden_states,
-            attention_mask=attention_mask,
-            position_ids=position_ids,
-            cache=cache,
-            use_cache=use_cache,
-            position_embeddings=position_embeddings,
-            **kwargs,
+        rng_ctx = (
+            lora_dropout_checkpoint_rng_context() if active_recompute_scope() is not None else contextlib.nullcontext()
         )
-
-        if _is_fusable_rms_norm(self.post_attention_layernorm):
-            hidden_states, residual = fused_add_rms_norm(
-                residual,
-                hidden_states,
-                self.post_attention_layernorm.weight,
-                float(self.post_attention_layernorm.variance_epsilon),
-            )
-        else:
-            hidden_states = residual + hidden_states
+        with rng_ctx:
             residual = hidden_states
-            hidden_states = self.post_attention_layernorm(hidden_states)
+            if _is_fusable_rms_norm(self.input_layernorm):
+                hidden_states = fused_rms_norm(
+                    hidden_states, self.input_layernorm.weight, float(self.input_layernorm.variance_epsilon)
+                )
+            else:
+                hidden_states = self.input_layernorm(hidden_states)
 
-        hidden_states = _fused_qwen3_mlp_forward(self.mlp, hidden_states)
-        return residual + hidden_states
+            hidden_states, _ = self.self_attn(
+                hidden_states=hidden_states,
+                attention_mask=attention_mask,
+                position_ids=position_ids,
+                cache=cache,
+                use_cache=use_cache,
+                position_embeddings=position_embeddings,
+                **kwargs,
+            )
+
+            if _is_fusable_rms_norm(self.post_attention_layernorm):
+                hidden_states, residual = fused_add_rms_norm(
+                    residual,
+                    hidden_states,
+                    self.post_attention_layernorm.weight,
+                    float(self.post_attention_layernorm.variance_epsilon),
+                )
+            else:
+                hidden_states = residual + hidden_states
+                residual = hidden_states
+                hidden_states = self.post_attention_layernorm(hidden_states)
+
+            hidden_states = _fused_qwen3_mlp_forward(self.mlp, hidden_states)
+            return residual + hidden_states
 
     setattr(attention_forward, _PATCHED_ATTR, True)
     setattr(layer_forward, _PATCHED_ATTR, True)
