@@ -7,21 +7,21 @@ Execution engines for :class:`~halo.kernels.lowp.frozen_bank.FrozenExpertBank`:
    ``cvt.rn.bf16x2.e2m1x2`` in-register decode, bit-exact BF16 weight parity (0 diffs vs HF
    ``Inkling2LoopDequantizeExperts`` and Halo ``dequantize_bank_triton``), zero extra VRAM, zero D2H syncs.
 
-2. **Stage 2b (Native Blackwell ``sm_120`` Blockscaled Tensor Cores via ``quack`` + Fused Triton Quantizers):**
-   - **NVFP4 W4A4 (``MmaMXF4NVF4Op``):** Single-launch zero-sync ``_quantize_varlen_nvfp4_kernel`` fuses optional
-     ``A_idx`` gather, per-expert ``global_scale`` normalization, Blackwell PTX 9.2 ``cvt.rn.satfinite.e2m1x2.f32``
-     (RN in fwd, exact unbiased Philox SR in bwd), and direct ``(1, rm, rk, 32, 4, 4)`` blocked-SF packing.
-   - **NVFP4->MXFP8 W8A8 (``MmaMXF8Op``):** Single-launch zero-sync ``_quantize_varlen_mxfp8_kernel`` (OCP MX RCEIL
-     E8M0 blocked SF, ``cos_Y = 0.99944``, ``8x`` lower error variance than W4A4) accelerates ``gate_up_proj`` fwd on
-     NVFP4 banks while preserving tight ``step1_loss`` parity (auto-gated on ``total_m <= 32768`` and free VRAM
-     ``HALO_NVFP4_W4A4_MIN_FREE_GIB`` so ``8k/16k/32k`` never OOM).
+2. **Stage 2b (Native Blackwell ``sm_120`` Blockscaled Tensor Cores via ``quack`` + Quartet II Fused Triton Quantizers):**
+   - **Quartet II NVFP4 W4A4 (``MmaMXF4NVF4Op``):** Single-pass zero-write ``_absmax_i32_kernel`` + zero-sync
+     ``_quantize_varlen_nvfp4_kernel`` fuses optional ``A_idx`` gather, per-expert ``global_scale`` normalization,
+     **Four-over-Six (``4/6``)** adaptive MSE block scaling (``HALO_NVFP4_FOUR_OVER_SIX=1``), optional in-register
+     ``16x16`` Bent-Sign Randomized Hadamard Transform (``HALO_NVFP4_RHT=off|down|both``), Blackwell PTX 9.2
+     ``cvt.rn.satfinite.e2m1x2.f32`` (RN in fwd; exact unclipped E4M3-ceil Philox SR or MS-EDEN E4M3-SR in bwd via
+     ``HALO_NVFP4_BWD_MODE=philox_sr|ms_eden``), and direct ``(1, rm, rk, 32, 4, 4)`` blocked-SF packing across ALL
+     batch sizes (``1k..32k``), eliminating the ``~13 GiB`` NVFP4->W8A8 weight cache.
+   - **Native MXFP8 W8A8 (``MmaMXF8Op``):** Single-launch zero-sync ``_quantize_varlen_mxfp8_kernel`` (OCP MX RCEIL
+     E8M0 blocked SF) accelerates native MXFP8 layers (e.g. L20..23) in fwd+bwd (``HALO_MXFP8_W8A8=1``, VRAM-guarded).
    - Controlled by ``HALO_NVFP4_W4A4`` (alias ``HALO_SM120_W4A4``):
-     * ``w8a8_gate_up`` (default): ``MmaMXF8Op`` W8A8 fwd on ``gate_up_proj`` (when ``total_m <= 32768``),
-       bit-exact W4A16 fwd on ``down_proj``, and unbiased Philox SR ``MmaMXF4NVF4Op`` W4A4 bwd on both.
-     * ``down_bwd``: bit-exact W4A16 fwd on ``gate_up_proj``, W4A4 fwd on ``down_proj``, SR W4A4 bwd on both.
-     * ``bwd_only``: bit-exact W4A16 fwd on both, SR W4A4 bwd on both.
-     * ``full``: W4A4 fwd + SR W4A4 bwd on both.
-     * ``off`` / ``0``: pure bit-exact W4A16/W8A16 Triton.
+     * ``full`` (default): Quartet II ``4/6`` W4A4 fwd + exact unclipped SR W4A4 bwd on both projections at ALL shapes.
+     * ``w8a8_gate_up``: ``MmaMXF8Op`` W8A8 fwd on ``gate_up_proj`` (when ``total_m <= 32768``), W4A16 on ``down_proj``,
+       SR W4A4 bwd on both.
+     * ``gate_up_bwd`` / ``down_bwd`` / ``bwd_only`` / ``fwd`` / ``off``: selective / diagnostic modes.
 """
 
 from __future__ import annotations
@@ -42,6 +42,7 @@ _W8A8_ALIGN = 128
 
 # Weakref-finalized per-bank caches keyed by id(bank.data) so frozen dataclasses stay immutable.
 _W4A4_FWD_CACHE: dict[int, tuple[torch.Tensor, torch.Tensor, torch.Tensor]] = {}
+_W4A4_RHT_FWD_CACHE: dict[int, tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor] | None] = {}
 _W4A4_BWD_CACHE: dict[int, tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor] | None] = {}
 _NVFP4_TO_W8A8_FWD_CACHE: dict[int, tuple[torch.Tensor, torch.Tensor] | None] = {}
 _W8A8_FWD_CACHE: dict[int, torch.Tensor] = {}
@@ -85,10 +86,10 @@ def is_blackwell_cuda_device(device: torch.device | int | None = None) -> bool:
 
 
 def _w4a4_mode() -> str:
-    raw = os.environ.get("HALO_NVFP4_W4A4", os.environ.get("HALO_SM120_W4A4", "w8a8_gate_up")).strip().lower()
+    raw = os.environ.get("HALO_NVFP4_W4A4", os.environ.get("HALO_SM120_W4A4", "full")).strip().lower()
     if raw in ("0", "false", "off", "no", "none"):
         return "off"
-    if raw in ("1", "true", "full", "both"):
+    if raw in ("1", "true", "full", "both", "quartet", "quartet2"):
         return "full"
     if raw in ("fwd", "fwd_only", "forward"):
         return "fwd"
@@ -103,8 +104,38 @@ def _w4a4_mode() -> str:
     return "off"
 
 
+def _four_over_six_enabled() -> bool:
+    """Whether Quartet II Four-over-Six (``4/6``) adaptive MSE block scaling is enabled."""
+    return os.environ.get("HALO_NVFP4_FOUR_OVER_SIX", "1").strip().lower() not in ("0", "false", "off", "no")
+
+
+def _rht_mode() -> str:
+    """In-register 16x16 Bent-Sign RHT mode for W4A4 forward: ``off`` (default), ``down``, or ``both``."""
+    raw = os.environ.get("HALO_NVFP4_RHT", "off").strip().lower()
+    if raw in ("down", "down_proj"):
+        return "down"
+    if raw in ("both", "all", "1", "true"):
+        return "both"
+    return "off"
+
+
+def _use_rht_for_proj(out_features: int, in_features: int, has_a_idx: bool) -> bool:
+    mode = _rht_mode()
+    if mode == "off":
+        return False
+    if mode == "both":
+        return True
+    return not _is_gate_up_proj(out_features, in_features, has_a_idx)
+
+
+def _bwd_use_ms_eden() -> bool:
+    """Whether W4A4 backward uses MS-EDEN E4M3-SR (``ms_eden``) instead of exact unclipped Philox SR (``philox_sr``)."""
+    raw = os.environ.get("HALO_NVFP4_BWD_MODE", "philox_sr").strip().lower()
+    return raw in ("ms_eden", "mseden", "eden")
+
+
 def _mxfp8_w8a8_enabled() -> bool:
-    return os.environ.get("HALO_MXFP8_W8A8", "0").strip().lower() not in ("0", "false", "off", "no")
+    return os.environ.get("HALO_MXFP8_W8A8", "1").strip().lower() not in ("0", "false", "off", "no")
 
 
 def _w8a8_max_tokens() -> int:
@@ -259,6 +290,111 @@ def _pack_e2m1x2_rn(lo_f32, hi_f32):
 
 
 @triton.jit
+def _pack_e2m1x2_rn_pure(lo_f32, hi_f32):
+    """Pure-Triton bit-exact RN-even E2M1x2 packer (used only for CPU TRITON_INTERPRET verification)."""
+    lo_ax = tl.abs(lo_f32)
+    lo_m = tl.where(
+        lo_ax <= 0.25,
+        0,
+        tl.where(
+            lo_ax < 0.75,
+            1,
+            tl.where(
+                lo_ax <= 1.25,
+                2,
+                tl.where(
+                    lo_ax < 1.75,
+                    3,
+                    tl.where(lo_ax <= 2.5, 4, tl.where(lo_ax < 3.5, 5, tl.where(lo_ax <= 5.0, 6, 7))),
+                ),
+            ),
+        ),
+    ).to(tl.uint8)
+    lo_s = tl.where(lo_f32 < 0.0, 8, 0).to(tl.uint8)
+    hi_ax = tl.abs(hi_f32)
+    hi_m = tl.where(
+        hi_ax <= 0.25,
+        0,
+        tl.where(
+            hi_ax < 0.75,
+            1,
+            tl.where(
+                hi_ax <= 1.25,
+                2,
+                tl.where(
+                    hi_ax < 1.75,
+                    3,
+                    tl.where(hi_ax <= 2.5, 4, tl.where(hi_ax < 3.5, 5, tl.where(hi_ax <= 5.0, 6, 7))),
+                ),
+            ),
+        ),
+    ).to(tl.uint8)
+    hi_s = tl.where(hi_f32 < 0.0, 8, 0).to(tl.uint8)
+    return ((hi_s | hi_m) << 4) | (lo_s | lo_m)
+
+
+@triton.jit
+def _decode_e2m1_pair_f32_pure(packed_u8):
+    """Pure-Triton bit-exact E2M1x2 decoder (used only for CPU TRITON_INTERPRET verification)."""
+    lo_n = packed_u8 & 0x0F
+    hi_n = (packed_u8 >> 4) & 0x0F
+    lo_m = lo_n & 7
+    hi_m = hi_n & 7
+    lo_v = tl.where(
+        lo_m == 0,
+        0.0,
+        tl.where(
+            lo_m == 1,
+            0.5,
+            tl.where(
+                lo_m == 2,
+                1.0,
+                tl.where(
+                    lo_m == 3,
+                    1.5,
+                    tl.where(lo_m == 4, 2.0, tl.where(lo_m == 5, 3.0, tl.where(lo_m == 6, 4.0, 6.0))),
+                ),
+            ),
+        ),
+    )
+    hi_v = tl.where(
+        hi_m == 0,
+        0.0,
+        tl.where(
+            hi_m == 1,
+            0.5,
+            tl.where(
+                hi_m == 2,
+                1.0,
+                tl.where(
+                    hi_m == 3,
+                    1.5,
+                    tl.where(hi_m == 4, 2.0, tl.where(hi_m == 5, 3.0, tl.where(hi_m == 6, 4.0, 6.0))),
+                ),
+            ),
+        ),
+    )
+    lo_out = tl.where((lo_n & 8) != 0, -lo_v, lo_v).to(tl.float32)
+    hi_out = tl.where((hi_n & 8) != 0, -hi_v, hi_v).to(tl.float32)
+    return lo_out, hi_out
+
+
+@triton.jit
+def _pack_e2m1x2(lo_f32, hi_f32, USE_PTX: tl.constexpr):
+    if USE_PTX:
+        return _pack_e2m1x2_rn(lo_f32, hi_f32)
+    return _pack_e2m1x2_rn_pure(lo_f32, hi_f32)
+
+
+@triton.jit
+def _decode_e2m1_pair_f32(packed_u8, USE_PTX: tl.constexpr):
+    if USE_PTX:
+        lo, hi = _decode_e2m1_pair_bf16(packed_u8)
+        return lo.to(tl.float32), hi.to(tl.float32)
+    return _decode_e2m1_pair_f32_pure(packed_u8)
+
+
+@triton.jit
 def _sr_e2m1_f32(x, rand_u):
     """Exact unbiased stochastic rounding onto E2M1 grid ``{0, +-0.5, +-1, +-1.5, +-2, +-3, +-4, +-6}``."""
     ax = tl.abs(x)
@@ -267,6 +403,67 @@ def _sr_e2m1_f32(x, rand_u):
     prob = (ax - lo) / step
     q_mag = tl.where(ax >= 6.0, 6.0, tl.where(rand_u < prob, lo + step, lo))
     return tl.where(x < 0.0, -q_mag, q_mag)
+
+
+@triton.jit
+def _e4m3_ceil_positive(sc_raw):
+    """Exact E4M3FN ceiling on ``[2^-9, 448.0]``: guarantees ``sc_fp8 >= sc_raw`` with zero clipping bias."""
+    sc_clamped = tl.minimum(tl.maximum(sc_raw, 0.001953125), 448.0)
+    sc_fp8 = sc_clamped.to(tl.float8e4nv)
+    sc_u8 = sc_fp8.to(tl.uint8, bitcast=True)
+    need_up = (sc_fp8.to(tl.float32) < sc_clamped) & (sc_u8 < 0x7E)
+    return tl.where(need_up, sc_u8 + 1, sc_u8).to(tl.float8e4nv, bitcast=True)
+
+
+@triton.jit
+def _e4m3_sr_positive(sc_raw, rand_u):
+    """Exact unbiased stochastic rounding onto positive E4M3FN ``[2^-9, 448.0]`` (Quartet II MS-EDEN)."""
+    sc_clamped = tl.minimum(tl.maximum(sc_raw, 0.001953125), 448.0)
+    sc_fp8 = sc_clamped.to(tl.float8e4nv)
+    sc_u8 = sc_fp8.to(tl.uint8, bitcast=True)
+    sc_f = sc_fp8.to(tl.float32)
+    lo_u8 = tl.where((sc_f > sc_clamped) & (sc_u8 > 1), sc_u8 - 1, sc_u8)
+    hi_u8 = tl.where((sc_f < sc_clamped) & (sc_u8 < 0x7E), sc_u8 + 1, sc_u8)
+    lo_f = lo_u8.to(tl.float8e4nv, bitcast=True).to(tl.float32)
+    hi_f = hi_u8.to(tl.float8e4nv, bitcast=True).to(tl.float32)
+    denom = hi_f - lo_f
+    prob = tl.where(denom > 0.0, (sc_clamped - lo_f) / denom, 0.0)
+    return tl.where(rand_u < prob, hi_u8, lo_u8).to(tl.float8e4nv, bitcast=True)
+
+
+@triton.jit
+def _fwht16_rht_f32(x_blk):
+    """In-register 16x16 Bent-Sign Randomized Hadamard Transform: ``(x * s_bent) @ H_16`` on ``[32, 4, 16]``."""
+    idx16 = tl.arange(0, 16)
+    bent = ((idx16 & 1) & ((idx16 >> 1) & 1)) ^ (((idx16 >> 2) & 1) & ((idx16 >> 3) & 1))
+    sign16 = tl.where(bent != 0, -1.0, 1.0).to(tl.float32)
+    v = tl.reshape(x_blk * sign16[None, None, :], [128, 16])
+    for _ in tl.static_range(4):
+        a, b = tl.split(tl.reshape(v, [128, 8, 2]))
+        v = tl.reshape(tl.trans(tl.join(a + b, a - b), 0, 2, 1), [128, 16])
+    return tl.reshape(v * 0.25, [32, 4, 16])
+
+
+@triton.jit(do_not_specialize=["n_elements"])
+def _absmax_i32_kernel(
+    x_ptr,
+    out_i32_ptr,
+    n_elements,
+    BLOCK_SIZE: tl.constexpr,
+):
+    """Single-pass zero-write ``abs().amax()`` into an int32 bitcast slot (IEEE-754 non-negative float order)."""
+    pid = tl.program_id(0).to(tl.int64)
+    stride = tl.num_programs(0).to(tl.int64) * BLOCK_SIZE
+    n_el = n_elements.to(tl.int64)
+    local_max = tl.zeros((), dtype=tl.float32)
+    base = pid * BLOCK_SIZE
+    offs_blk = tl.arange(0, BLOCK_SIZE).to(tl.int64)
+    while base < n_el:
+        offs = base + offs_blk
+        vals = tl.load(x_ptr + offs, mask=offs < n_el, other=0.0).to(tl.float32)
+        local_max = tl.maximum(local_max, tl.max(tl.abs(vals), axis=0))
+        base += stride
+    tl.atomic_max(out_i32_ptr, local_max.to(tl.int32, bitcast=True))
 
 
 @triton.jit
@@ -294,11 +491,44 @@ def _e8m0_rceil_scale_and_inv(amax_f32):
 
 
 @triton.jit
+def _quantize_nvfp4_46_tile(y_blk, amax_y, USE_PTX: tl.constexpr):
+    """Four-over-Six (``4/6``) adaptive MSE block quantization on ``[32, 4, 16]`` already normalized by ``pts``."""
+    # Candidate 6: max E2M1 = 6.0
+    sc6_fp8 = tl.minimum(tl.maximum(amax_y * (1.0 / 6.0), 0.001953125), 448.0).to(tl.float8e4nv)
+    sc6_f32 = sc6_fp8.to(tl.float32)
+    x6_scaled = y_blk * (1.0 / sc6_f32)[:, :, None]
+    lo6, hi6 = tl.split(tl.reshape(x6_scaled, [32, 32, 2]))
+    q6_u8 = _pack_e2m1x2(lo6, hi6, USE_PTX)
+    dq6_lo, dq6_hi = _decode_e2m1_pair_f32(q6_u8, USE_PTX)
+    dq6_f32 = tl.reshape(tl.join(dq6_lo, dq6_hi), [32, 4, 16]) * sc6_f32[:, :, None]
+    d6 = y_blk - dq6_f32
+    err6 = tl.sum(d6 * d6, axis=2)
+
+    # Candidate 4: max E2M1 = 4.0 (avoids coarse [4, 6] interval when block values are near-uniform)
+    sc4_fp8 = tl.minimum(tl.maximum(amax_y * 0.25, 0.001953125), 448.0).to(tl.float8e4nv)
+    sc4_f32 = sc4_fp8.to(tl.float32)
+    x4_scaled = y_blk * (1.0 / sc4_f32)[:, :, None]
+    lo4, hi4 = tl.split(tl.reshape(x4_scaled, [32, 32, 2]))
+    q4_u8 = _pack_e2m1x2(lo4, hi4, USE_PTX)
+    dq4_lo, dq4_hi = _decode_e2m1_pair_f32(q4_u8, USE_PTX)
+    dq4_f32 = tl.reshape(tl.join(dq4_lo, dq4_hi), [32, 4, 16]) * sc4_f32[:, :, None]
+    d4 = y_blk - dq4_f32
+    err4 = tl.sum(d4 * d4, axis=2)
+
+    use4 = err4 < err6
+    sc_fp8 = tl.where(use4, sc4_fp8, sc6_fp8)
+    use4_u8 = tl.reshape(tl.broadcast_to(use4[:, :, None], [32, 4, 8]), [32, 32])
+    q_u8 = tl.where(use4_u8, q4_u8, q6_u8)
+    return q_u8, sc_fp8
+
+
+@triton.jit
 def _quantize_varlen_nvfp4_kernel(
     a_ptr,
     a_idx_ptr,
     g_ratio_ptr,
-    pts_a_ptr,
+    amax_i32_ptr,
+    pts_a_out_ptr,
     qa_ptr,
     sfa_ptr,
     offs_ptr,
@@ -309,15 +539,25 @@ def _quantize_varlen_nvfp4_kernel(
     USE_A_IDX: tl.constexpr,
     USE_G_RATIO: tl.constexpr,
     USE_SR: tl.constexpr,
+    USE_46: tl.constexpr,
+    USE_RHT: tl.constexpr,
+    USE_MS_EDEN: tl.constexpr,
+    USE_PTX: tl.constexpr = True,
 ):
-    """Single-launch zero-sync varlen_m NVFP4 quantizer + direct ``sm_120`` ``(1, rm, rk, 32, 4, 4)`` blocked-SF writer."""
+    """Single-launch zero-sync varlen_m Quartet II NVFP4 quantizer + direct ``sm_120`` blocked-SF writer."""
     pid = tl.program_id(0)
     RK: tl.constexpr = K // 64
     K_HALF: tl.constexpr = K // 2
     tile_cursor = 0
     next_tile = pid
 
-    inv_pts_a = 1.0 / tl.load(pts_a_ptr).to(tl.float32)
+    # Convert single-pass _absmax_i32_kernel output into per-tensor scale with headroom for 4/6, RHT, and MS-EDEN.
+    PTS_DIV: tl.constexpr = 1.0 if USE_RHT else (4.0 if (USE_46 or USE_MS_EDEN) else 6.0)
+    amax_global = tl.load(amax_i32_ptr).to(tl.float32, bitcast=True)
+    pts_a = tl.maximum(amax_global * (1.0 / (448.0 * PTS_DIV)), 1e-12)
+    if pid == 0:
+        tl.store(pts_a_out_ptr, pts_a)
+    inv_pts_a = 1.0 / pts_a
     sr_seed = tl.load(sr_seed_ptr) if USE_SR else 0
 
     offs_r32 = tl.arange(0, 32)
@@ -355,23 +595,46 @@ def _quantize_varlen_nvfp4_kernel(
                         x = x * g_ratio
 
                     x_blk = tl.reshape(x, [32, 4, 16])
-                    amax = tl.max(tl.abs(x_blk), axis=2)
-                    sc_raw = amax * (inv_pts_a / 6.0)
-                    sc_clamped = tl.minimum(tl.maximum(sc_raw, 0.001953125), 448.0)
-                    sc_fp8 = sc_clamped.to(tl.float8e4nv)
-                    inv_sc = inv_pts_a / sc_fp8.to(tl.float32)
-                    x_scaled = x_blk * inv_sc[:, :, None]
+                    if USE_RHT:
+                        x_blk = _fwht16_rht_f32(x_blk)
 
-                    if USE_SR:
+                    y_blk = x_blk * inv_pts_a
+                    amax_y = tl.max(tl.abs(y_blk), axis=2)
+
+                    if USE_SR and USE_MS_EDEN:
+                        # Quartet II MS-EDEN: RTN E2M1 + EDEN scale correction (yy/yq) + unbiased E4M3 micro-scale SR.
+                        sc0_f32 = tl.minimum(tl.maximum(amax_y * (1.0 / 6.0), 0.001953125), 448.0)
+                        x_scaled = y_blk * (1.0 / sc0_f32)[:, :, None]
+                        lo, hi = tl.split(tl.reshape(x_scaled, [32, 32, 2]))
+                        q_u8 = _pack_e2m1x2(lo, hi, USE_PTX)
+                        dq_lo, dq_hi = _decode_e2m1_pair_f32(q_u8, USE_PTX)
+                        q_f32 = tl.reshape(tl.join(dq_lo, dq_hi), [32, 4, 16])
+                        yy = tl.sum(y_blk * y_blk, axis=2)
+                        yq = tl.sum(y_blk * q_f32, axis=2)
+                        sc_corr = tl.where(yq > 1e-12, yy / yq, sc0_f32)
+                        blk_id = ((m_start + r_local)[:, None] * (K // 16) + (rk_idx * 4 + offs_k4)[None, :]).to(
+                            tl.int32
+                        )
+                        u_blk = tl.rand(sr_seed, blk_id)
+                        sc_fp8 = _e4m3_sr_positive(sc_corr, u_blk)
+                    elif USE_SR:
+                        # Strictly unbiased Philox SR: exact E4M3-ceil guarantees amax_y / sc <= 6.0 (zero clipping!).
+                        sc_fp8 = _e4m3_ceil_positive(amax_y * (1.0 / 6.0))
+                        inv_sc = 1.0 / sc_fp8.to(tl.float32)
+                        x_scaled = tl.reshape(y_blk * inv_sc[:, :, None], [32, 64])
                         elem_id = ((m_start + r_local)[:, None] * K + (rk_idx * 64 + offs_k64)[None, :]).to(tl.int32)
                         u = tl.rand(sr_seed, elem_id)
-                        x_scaled = _sr_e2m1_f32(tl.reshape(x_scaled, [32, 64]), u)
+                        x_sr = _sr_e2m1_f32(x_scaled, u)
+                        lo, hi = tl.split(tl.reshape(x_sr, [32, 32, 2]))
+                        q_u8 = _pack_e2m1x2(lo, hi, USE_PTX)
+                    elif USE_46:
+                        q_u8, sc_fp8 = _quantize_nvfp4_46_tile(y_blk, amax_y, USE_PTX)
                     else:
-                        x_scaled = tl.reshape(x_scaled, [32, 64])
-
-                    x_pairs = tl.reshape(x_scaled, [32, 32, 2])
-                    lo, hi = tl.split(x_pairs)
-                    q_u8 = _pack_e2m1x2_rn(lo, hi)
+                        sc_fp8 = tl.minimum(tl.maximum(amax_y * (1.0 / 6.0), 0.001953125), 448.0).to(tl.float8e4nv)
+                        inv_sc = 1.0 / sc_fp8.to(tl.float32)
+                        x_scaled = y_blk * inv_sc[:, :, None]
+                        lo, hi = tl.split(tl.reshape(x_scaled, [32, 32, 2]))
+                        q_u8 = _pack_e2m1x2(lo, hi, USE_PTX)
 
                     qa_ptrs = qa_ptr + out_row[:, None] * K_HALF + (rk_idx * 32 + offs_k32)[None, :].to(tl.int64)
                     tl.store(qa_ptrs, q_u8, mask=m_mask[:, None])
@@ -396,6 +659,9 @@ def _quantize_3d_nvfp4_blocked_kernel(
     sf_ptr,
     M: tl.constexpr,
     K: tl.constexpr,
+    USE_46: tl.constexpr = True,
+    USE_RHT: tl.constexpr = False,
+    USE_PTX: tl.constexpr = True,
 ):
     """Quantize ``[C, M, K]`` bf16 directly into NVFP4 packed bytes + ``sm_120`` ``(C, M//128, K//64, 32, 4, 4)`` SF."""
     e = tl.program_id(0).to(tl.int64)
@@ -418,14 +684,19 @@ def _quantize_3d_nvfp4_blocked_kernel(
     x = tl.load(x_ptrs).to(tl.float32)
 
     x_blk = tl.reshape(x, [32, 4, 16])
-    amax = tl.max(tl.abs(x_blk), axis=2)
-    sc_raw = amax * (inv_g / 6.0)
-    sc_clamped = tl.minimum(tl.maximum(sc_raw, 0.001953125), 448.0)
-    sc_fp8 = sc_clamped.to(tl.float8e4nv)
-    inv_sc = inv_g / sc_fp8.to(tl.float32)
-    x_scaled = tl.reshape(x_blk * inv_sc[:, :, None], [32, 32, 2])
-    lo, hi = tl.split(x_scaled)
-    q_u8 = _pack_e2m1x2_rn(lo, hi)
+    if USE_RHT:
+        x_blk = _fwht16_rht_f32(x_blk)
+    y_blk = x_blk * inv_g
+    amax_y = tl.max(tl.abs(y_blk), axis=2)
+
+    if USE_46:
+        q_u8, sc_fp8 = _quantize_nvfp4_46_tile(y_blk, amax_y, USE_PTX)
+    else:
+        sc_fp8 = tl.minimum(tl.maximum(amax_y * (1.0 / 6.0), 0.001953125), 448.0).to(tl.float8e4nv)
+        inv_sc = 1.0 / sc_fp8.to(tl.float32)
+        x_scaled = tl.reshape(y_blk * inv_sc[:, :, None], [32, 32, 2])
+        lo, hi = tl.split(x_scaled)
+        q_u8 = _pack_e2m1x2(lo, hi, USE_PTX)
 
     q_ptrs = q_ptr + (e * M + rows[:, None]) * K_HALF + (rk_idx * 32 + offs_k32)[None, :].to(tl.int64)
     tl.store(q_ptrs, q_u8)
@@ -1004,6 +1275,65 @@ def get_or_build_w4a4_fwd_cache(
     return entry
 
 
+def get_or_build_w4a4_rht_fwd_cache(
+    bank,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor] | None:
+    """Return ``(w_rot_data, sfb_rot_blocked, g_max, g_ratio)`` for 16x16 Bent-Sign RHT W4A4 forward (VRAM-guarded)."""
+    key = id(bank.data)
+    if key in _W4A4_RHT_FWD_CACHE:
+        return _W4A4_RHT_FWD_CACHE[key]
+    if torch.cuda.is_current_stream_capturing():
+        return None
+
+    device = bank.data.device
+    num_experts = bank.num_experts
+    out_features = bank.out_features
+    in_features = bank.in_features
+    needed_bytes = num_experts * out_features * (in_features // 2 + in_features // 16)
+    free_bytes, _ = torch.cuda.mem_get_info(device)
+    if free_bytes - needed_bytes < _min_free_bytes_for_cache():
+        _W4A4_RHT_FWD_CACHE[key] = None
+        weakref.finalize(bank.data, _W4A4_RHT_FWD_CACHE.pop, key, None)
+        return None
+
+    use_46 = _four_over_six_enabled()
+    with torch.no_grad():
+        w_rot = torch.empty((num_experts, out_features, in_features // 2), dtype=torch.uint8, device=device)
+        sfb_rot = torch.empty(
+            (num_experts, out_features // 128, in_features // 64, 32, 4, 4),
+            dtype=torch.float8_e4m3fn,
+            device=device,
+        )
+        g_all = torch.empty((num_experts,), dtype=torch.float32, device=device)
+        chunk = 16
+        for lo in range(0, num_experts, chunk):
+            hi = min(lo + chunk, num_experts)
+            c = hi - lo
+            w_bf16 = bank.dequantize_linear(lo, hi)
+            # 16x16 Hadamard can amplify a block max up to 4x; 448.0 * 1.0 guarantees sc4 <= 448.0 without clipping.
+            g_c = (w_bf16.abs().amax(dim=(1, 2)).float() / 448.0).clamp(min=1e-12)
+            g_all[lo:hi] = g_c
+            _quantize_3d_nvfp4_blocked_kernel[(c, out_features // 32, in_features // 64)](
+                w_bf16,
+                g_c,
+                w_rot[lo:hi],
+                sfb_rot[lo:hi],
+                M=out_features,
+                K=in_features,
+                USE_46=use_46,
+                USE_RHT=True,
+                num_warps=4,
+                num_stages=2,
+            )
+            del w_bf16
+        g_max = g_all.max().clamp(min=1e-12).reshape(1).contiguous()
+        g_ratio = (g_all / g_max).contiguous()
+    entry = (w_rot, sfb_rot, g_max, g_ratio)
+    _W4A4_RHT_FWD_CACHE[key] = entry
+    weakref.finalize(bank.data, _W4A4_RHT_FWD_CACHE.pop, key, None)
+    return entry
+
+
 def get_or_build_w4a4_bwd_cache(
     bank,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor] | None:
@@ -1025,6 +1355,8 @@ def get_or_build_w4a4_bwd_cache(
         weakref.finalize(bank.data, _W4A4_BWD_CACHE.pop, key, None)
         return None
 
+    use_46 = _four_over_six_enabled()
+    g_div = 448.0 * (4.0 if use_46 else 6.0)
     with torch.no_grad():
         wt_data = torch.empty((num_experts, in_features, out_features // 2), dtype=torch.uint8, device=device)
         sfb_t = torch.empty(
@@ -1040,7 +1372,7 @@ def get_or_build_w4a4_bwd_cache(
             w_bf16 = bank.dequantize_linear(lo, hi)
             wt_bf16 = w_bf16.transpose(1, 2).contiguous()
             del w_bf16
-            g_c = (wt_bf16.abs().amax(dim=(1, 2)).float() / (448.0 * 6.0)).clamp(min=1e-12)
+            g_c = (wt_bf16.abs().amax(dim=(1, 2)).float() / g_div).clamp(min=1e-12)
             wt_g_all[lo:hi] = g_c
             _quantize_3d_nvfp4_blocked_kernel[(c, in_features // 32, out_features // 64)](
                 wt_bf16,
@@ -1049,6 +1381,8 @@ def get_or_build_w4a4_bwd_cache(
                 sfb_t[lo:hi],
                 M=in_features,
                 K=out_features,
+                USE_46=use_46,
+                USE_RHT=False,
                 num_warps=4,
                 num_stages=2,
             )
@@ -1154,6 +1488,17 @@ def _pick_bwd_block_k_and_warps(in_features: int) -> tuple[int, int]:
     return 64, 8
 
 
+def _launch_absmax_i32(x: torch.Tensor, num_sms: int) -> torch.Tensor:
+    """Single-pass zero-write absmax into a 1-element int32 slot (IEEE-754 bitcast order)."""
+    amax_i32 = torch.zeros((1,), dtype=torch.int32, device=x.device)
+    n_elements = x.numel()
+    if n_elements > 0:
+        block_size = 4096
+        num_progs = min(num_sms * 2, triton.cdiv(n_elements, block_size))
+        _absmax_i32_kernel[(num_progs,)](x, amax_i32, n_elements, BLOCK_SIZE=block_size, num_warps=8)
+    return amax_i32
+
+
 @torch.library.custom_op("halo::sm120_w4a4_grouped_mm_fwd", mutates_args=())
 def _sm120_w4a4_grouped_mm_fwd_op(
     mat_a: torch.Tensor,
@@ -1163,6 +1508,7 @@ def _sm120_w4a4_grouped_mm_fwd_op(
     g_ratio: torch.Tensor,
     offs: torch.Tensor,
     a_idx: torch.Tensor | None,
+    use_rht: bool = False,
 ) -> torch.Tensor:
     import quack.gemm_interface as gi
     from quack.blockscaled.operand import BlockScaledOperand, NVFP4
@@ -1183,8 +1529,10 @@ def _sm120_w4a4_grouped_mm_fwd_op(
     dev_idx = mat_a.device.index if mat_a.device.index is not None else torch.cuda.current_device()
     _, _, num_sms = _device_sm_info(dev_idx)
     num_progs = num_sms * 4
+    use_46 = _four_over_six_enabled()
 
-    pts_a = (mat_a_c.abs().amax().float() / (448.0 * 6.0)).clamp(min=1e-12).reshape(1)
+    amax_i32 = _launch_absmax_i32(mat_a_c, num_sms)
+    pts_a = torch.empty((1,), dtype=torch.float32, device=mat_a.device)
     qa_u8 = torch.empty((total_m, half_k), dtype=torch.uint8, device=mat_a.device)
     total_padded_rm = (total_m + 127) // 128 + (num_experts - 1)
     sfa_blocked = torch.zeros(
@@ -1196,6 +1544,7 @@ def _sm120_w4a4_grouped_mm_fwd_op(
         mat_a_c,
         a_idx_c,
         g_ratio,
+        amax_i32,
         pts_a,
         qa_u8,
         sfa_blocked,
@@ -1207,6 +1556,9 @@ def _sm120_w4a4_grouped_mm_fwd_op(
         USE_A_IDX=use_a_idx,
         USE_G_RATIO=True,
         USE_SR=False,
+        USE_46=use_46,
+        USE_RHT=use_rht,
+        USE_MS_EDEN=False,
         num_warps=4,
         num_stages=2,
     )
@@ -1245,6 +1597,7 @@ def _sm120_w4a4_grouped_mm_fwd_fake(
     g_ratio: torch.Tensor,
     offs: torch.Tensor,
     a_idx: torch.Tensor | None,
+    use_rht: bool = False,
 ) -> torch.Tensor:
     total_m = a_idx.shape[0] if a_idx is not None else mat_a.shape[0]
     return torch.empty((total_m, w_data.shape[1]), dtype=mat_a.dtype, device=mat_a.device)
@@ -1276,11 +1629,13 @@ def _sm120_w4a4_grouped_mm_bwd_op(
     dev_idx = grad_output.device.index if grad_output.device.index is not None else torch.cuda.current_device()
     _, _, num_sms = _device_sm_info(dev_idx)
     num_progs = num_sms * 4
+    use_ms_eden = _bwd_use_ms_eden()
 
     seed_counter = _get_sr_seed_counter(grad_output.device)
     seed_counter.add_(1)
 
-    pts_dy = (dy_c.abs().amax().float() / (448.0 * 6.0)).clamp(min=1e-12).reshape(1)
+    amax_i32 = _launch_absmax_i32(dy_c, num_sms)
+    pts_dy = torch.empty((1,), dtype=torch.float32, device=grad_output.device)
     qdy_u8 = torch.empty((total_m, half_n), dtype=torch.uint8, device=grad_output.device)
     total_padded_rm = (total_m + 127) // 128 + (num_experts - 1)
     sfa_blocked = torch.zeros(
@@ -1292,6 +1647,7 @@ def _sm120_w4a4_grouped_mm_bwd_op(
         dy_c,
         offs_c,
         wt_g_ratio,
+        amax_i32,
         pts_dy,
         qdy_u8,
         sfa_blocked,
@@ -1303,6 +1659,9 @@ def _sm120_w4a4_grouped_mm_bwd_op(
         USE_A_IDX=False,
         USE_G_RATIO=True,
         USE_SR=True,
+        USE_46=False,
+        USE_RHT=False,
+        USE_MS_EDEN=use_ms_eden,
         num_warps=4,
         num_stages=2,
     )
@@ -1638,11 +1997,18 @@ def sm120_frozen_grouped_mm_fwd(
             mat_a, offs, quant_format, w_data.shape[1], w_data.shape[2] * 2, has_a_idx=has_a_idx
         )
     ):
+        if bank is not None and _use_rht_for_proj(w_data.shape[1], w_data.shape[2] * 2, has_a_idx):
+            cached_rht = get_or_build_w4a4_rht_fwd_cache(bank)
+            if cached_rht is not None:
+                w_rot, sfb_rot, g_max, g_ratio = cached_rht
+                return torch.ops.halo.sm120_w4a4_grouped_mm_fwd(
+                    mat_a, w_rot, sfb_rot, g_max, g_ratio, offs, a_idx, True
+                )
         cached = get_or_build_w4a4_fwd_cache(w_data, w_scales, w_global)
         if cached is not None:
             sfb_blocked, g_max, g_ratio = cached
             return torch.ops.halo.sm120_w4a4_grouped_mm_fwd(
-                mat_a, w_data, sfb_blocked, g_max, g_ratio, offs, a_idx
+                mat_a, w_data, sfb_blocked, g_max, g_ratio, offs, a_idx, False
             )
     elif supports_sm120_mxfp8_w8a8(mat_a, offs, quant_format, w_data.shape[1], w_data.shape[2]):
         sfb_blocked = get_or_build_w8a8_fwd_cache(w_data, w_scales)
