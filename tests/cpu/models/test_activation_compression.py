@@ -2,7 +2,10 @@
 
 from __future__ import annotations
 
+import copy
 import os
+import subprocess
+import sys
 import weakref
 
 import pytest
@@ -16,11 +19,6 @@ from transformers.models.inkling2_loop.modeling_inkling2_loop import Inkling2Loo
 from halo.callbacks.gradient_checkpointing_plan import MemoryReader, StepMemoryProbe
 from halo.models.activation_compression import (
     ActivationCompressionConfig,
-    _pack_fp8_cpu,
-    _pack_nvfp4_cpu,
-    _unpack_fp8_cpu,
-    _unpack_nvfp4_cpu,
-    activation_compression_context,
     activation_compression_context_from_config,
     collect_static_storage_ptrs,
     pack_flat_tensor,
@@ -28,7 +26,11 @@ from halo.models.activation_compression import (
     resolve_compression_mode,
     unpack_flat_tensor,
 )
-from halo.models.families.inkling2 import apply_inkling2_patches
+from halo.models.families.inkling2 import (
+    _compacted_chunked_softcap_ce,
+    _prepare_compacted_targets,
+    apply_inkling2_patches,
+)
 from halo.models.gradient_checkpointing import apply_op_sac_to_layers, enable_scoped_gradient_checkpointing
 from halo.models.gradient_checkpointing_plan import (
     apply_checkpointing_mask,
@@ -37,6 +39,8 @@ from halo.models.gradient_checkpointing_plan import (
     resolve_layer_mask,
 )
 from halo.models.introspection.loops import layer_passes
+from halo.trainers.metrics.world_metrics import WorldMetrics
+from halo.trainers.sft import _try_fast_single_rank_flush
 
 
 class _LiveBytes(TorchDispatchMode):
@@ -140,9 +144,6 @@ def test_pack_unpack_roundtrip_edge_cases(mode: str, dtype: torch.dtype, numel: 
 @pytest.mark.parametrize("mode", ["fp8", "nvfp4"])
 def test_triton_interpret_matches_cpu_reference(mode: str):
     """Run the actual Triton kernels under TRITON_INTERPRET=1 (set before importing triton) and verify parity."""
-    import subprocess
-    import sys
-
     code = f"""
 import sys
 sys.path.insert(0, {os.path.abspath(os.path.join(os.path.dirname(__file__), "../../.."))!r})
@@ -372,8 +373,6 @@ def test_inkling2_loop_step_memory_probe_and_gradient_parity(mode: str):
 
 def test_inkling2_loop_multistep_loss_mean_parity():
     """Verify multi-step AdamW training loss_mean stays well within ±0.5% under COAT FP8 compression."""
-    import copy
-
     model_ref = _tiny_inkling2_loop()
     model_fp8 = copy.deepcopy(model_ref)
     torch.manual_seed(99)
@@ -440,8 +439,6 @@ def test_non_reentrant_op_sac_with_activation_compression():
 
 def test_precomputed_compacted_ce_parity_and_fallbacks():
     """Verify pre-model target compaction is bit-exact vs inline compaction across standard, shift, empty, and VLM shapes."""
-    from halo.models.families.inkling2 import _compacted_chunked_softcap_ce, _prepare_compacted_targets
-
     torch.manual_seed(11)
     lm_head = nn.Linear(32, 64, bias=False, dtype=torch.bfloat16)
     hidden = torch.randn(2, 16, 32, dtype=torch.bfloat16, requires_grad=True)
@@ -490,9 +487,6 @@ def test_precomputed_compacted_ce_parity_and_fallbacks():
 
 def test_fast_single_rank_flush_parity():
     """Verify _try_fast_single_rank_flush matches WorldMetrics.flush() bit-for-bit on depth-1 single-rank metrics."""
-    from halo.trainers.metrics.world_metrics import WorldMetrics
-    from halo.trainers.sft import _try_fast_single_rank_flush
-
     m_fast, m_ref = WorldMetrics(), WorldMetrics()
     for m in (m_fast, m_ref):
         m.fraction("mean_token_accuracy", torch.tensor(0.75) * 400, 400)
@@ -508,4 +502,49 @@ def test_fast_single_rank_flush_parity():
     m_multi.sum("attended_tokens", 1024)
     m_multi.sum("attended_tokens", 1024)
     assert _try_fast_single_rank_flush(m_multi) is None
+
+
+def test_torch_compile_inductor_sliced_view_stride_preserved():
+    """Regression test for #150: regional torch.compile Inductor assert_size_stride on sliced views like
+    ``messages[..., 3, :]`` (shape (B, S, H), stride (S*4H, 4H, 1)) must pass with exact stride preservation."""
+    torch.manual_seed(5)
+
+    def _mlp_gate_like(h: torch.Tensor, msg_slice: torch.Tensor, w: torch.Tensor) -> torch.Tensor:
+        hf = h.float()
+        mf = msg_slice.float()
+        gate = torch.tanh(torch.nn.functional.linear(hf, w.float()))
+        return (1.0 - gate) * hf + gate * mf
+
+    compiled_fn = torch.compile(_mlp_gate_like, backend="inductor", fullgraph=True, dynamic=False)
+
+    B, S, H = 2, 32, 64
+    h = torch.randn(B, S, H, dtype=torch.bfloat16, requires_grad=True)
+    messages = torch.randn(B, S, 4, H, dtype=torch.bfloat16, requires_grad=True)
+    w = torch.randn(H, H, dtype=torch.bfloat16)
+
+    # Exact non-contiguous slice matching Inkling2Loop's `messages[..., 3, :]` (stride = (S*4H, 4H, 1))!
+    msg_slice = messages[..., 3, :]
+    assert not msg_slice.is_contiguous()
+    assert tuple(msg_slice.stride()) == (S * 4 * H, 4 * H, 1)
+
+    cfg = ActivationCompressionConfig(
+        mode="fp8",
+        fp8_group_size=64,
+        min_bytes_bf16=1024,
+        min_bytes_fp32=1024,
+        compress_fp32=True,
+        skip_ptrs=frozenset({w.untyped_storage().data_ptr()}),
+        allow_cpu=True,
+    )
+
+    with activation_compression_context_from_config(cfg):
+        out = compiled_fn(h, msg_slice, w)
+    out.square().mean().backward()
+
+    assert h.grad is not None and torch.isfinite(h.grad).all()
+    assert messages.grad is not None and torch.isfinite(messages.grad).all()
+    # Slices 0..2 had zero gradient, slice 3 received non-zero gradient.
+    assert torch.all(messages.grad[..., :3, :] == 0)
+    assert messages.grad[..., 3, :].abs().sum().item() > 0
+
 

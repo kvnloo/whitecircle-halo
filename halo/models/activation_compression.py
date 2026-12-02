@@ -1,19 +1,7 @@
-"""COAT-style block-scaled FP8 E4M3 (and optional NVFP4 E2M1) saved-activation compression via
-``torch.autograd.graph.saved_tensors_hooks``.
+"""COAT-style block-scaled FP8 E4M3 / NVFP4 E2M1 saved-activation compression via ``saved_tensors_hooks``.
 
-Designed for single-GPU long-context / ``batch=max`` training on Blackwell (``sm_120``):
-  - **Zero overhead when headroom is ample** (e.g. ``1024x1`` / ``2048x1`` where ``B*S < min_tokens`` already run at
-    ``0/48`` checkpointing with Full 48L Static CUDA Graphs).
-  - **1-kernel Triton pack & unpack** (``do_not_specialize`` on element/group counts, ``int64`` offsets, static shapes,
-    zero D2H syncs) — 100% CUDA-Graph capture & replay safe.
-  - **Both BF16 and large FP32 saved activations** are compressed (while automatically preserving small sensitive FP32
-    tensors like attention ``lse``, ``inv_rms``, ``norms``, ``weights``, LoRA bottlenecks, and all parameters/buffers/
-    cached frozen weights at exact full precision).
-  - **Exact stride preservation & safe storage deduplication** (keyed by root tensor identity + ``_version`` + weakref
-    liveness check, cleared on context exit so nothing leaks out of private CUDA Graph memory pools).
-  - **Seamless ``StepMemoryProbe`` & ``RecomputeScope`` integration** so the dynamic checkpointing controller measures
-    the compressed activation footprint on Step 2 and drops ``4k..10k`` token shapes to ``0/48`` checkpointing.
-"""
+Uses 1-kernel Triton pack/unpack (CUDA-Graph safe, zero D2H syncs, exact stride preservation, version-safe
+deduplication) gated off on short sequences that already fit uncheckpointed."""
 
 from __future__ import annotations
 
@@ -26,11 +14,11 @@ from dataclasses import dataclass
 
 import torch
 import torch.nn as nn
-from torch._subclasses.fake_tensor import is_fake
 import triton
 import triton.language as tl
+from torch._subclasses.fake_tensor import is_fake
 
-from halo.env import env_flag
+from halo.env import env_flag, env_int, env_str
 
 # ---------------------------------------------------------------------------
 # Configuration & Environment Knobs
@@ -43,37 +31,26 @@ _SCALE_MIN = 1e-30
 _LAYOUT_CONTIG = 0
 _LAYOUT_BASE_VIEW = 1
 _LAYOUT_CHANNEL_LAST_3D = 2
-_LAYOUT_MAKE_CONTIG = 3
 
 _SUPPORTED_MODES = frozenset({"off", "fp8", "nvfp4", "auto"})
 
 _local = threading.local()
 # Storage pointers of lazily allocated frozen weight caches (e.g. packed attention/gate weights) registered at creation
 # so they are never compressed even on Step 1 before Step 2 refreshes per-model static pointers.
-_GLOBAL_STATIC_PTRS: set[int] = set()
+_global_static_ptrs: set[int] = set()
 
 
 def register_static_tensor(tensor: torch.Tensor | None) -> None:
     """Register a lazily allocated frozen weight cache tensor so activation compression always skips it."""
     if isinstance(tensor, torch.Tensor) and tensor.numel() > 0:
-        _GLOBAL_STATIC_PTRS.add(tensor.untyped_storage().data_ptr())
-
-
-def _env_int(name: str, default: int) -> int:
-    raw = os.environ.get(name)
-    if raw is None or not raw.strip():
-        return default
-    try:
-        return int(raw.strip())
-    except ValueError:
-        return default
+        _global_static_ptrs.add(tensor.untyped_storage().data_ptr())
 
 
 def activation_compression_enabled() -> bool:
     """Whether COAT saved-activation compression is enabled via environment."""
     if not env_flag("HALO_ACT_COMPRESS", True):
         return False
-    mode = os.environ.get("HALO_ACT_COMPRESS_MODE", "fp8").strip().lower()
+    mode = (env_str("HALO_ACT_COMPRESS_MODE", "fp8") or "fp8").strip().lower()
     return mode != "off"
 
 
@@ -81,20 +58,20 @@ def resolve_compression_mode(num_tokens: int) -> str | None:
     """Return active compression mode (``'fp8'`` or ``'nvfp4'``) for ``num_tokens``, or ``None`` when skipped."""
     if not env_flag("HALO_ACT_COMPRESS", True):
         return None
-    mode = os.environ.get("HALO_ACT_COMPRESS_MODE", "fp8").strip().lower()
+    mode = (env_str("HALO_ACT_COMPRESS_MODE", "fp8") or "fp8").strip().lower()
     if mode not in _SUPPORTED_MODES or mode == "off":
         return None
-    min_tokens = _env_int("HALO_ACT_COMPRESS_MIN_TOKENS", 4096)
+    min_tokens = env_int("HALO_ACT_COMPRESS_MIN_TOKENS", 4096)
     if num_tokens < min_tokens:
         return None
     if mode == "auto":
-        nvfp4_min = _env_int("HALO_ACT_COMPRESS_NVFP4_MIN_TOKENS", 10240)
+        nvfp4_min = env_int("HALO_ACT_COMPRESS_NVFP4_MIN_TOKENS", 10240)
         return "nvfp4" if num_tokens >= nvfp4_min else "fp8"
     return mode
 
 
 def _fp8_group_size() -> int:
-    g = _env_int("HALO_ACT_COMPRESS_FP8_GROUP", 128)
+    g = env_int("HALO_ACT_COMPRESS_FP8_GROUP", 128)
     return g if g in (32, 64, 128) else 128
 
 
@@ -134,8 +111,8 @@ def build_compression_config(
     return ActivationCompressionConfig(
         mode=resolved,
         fp8_group_size=_fp8_group_size(),
-        min_bytes_bf16=_env_int("HALO_ACT_COMPRESS_MIN_BYTES_BF16", 2 * 1024 * 1024),
-        min_bytes_fp32=_env_int("HALO_ACT_COMPRESS_MIN_BYTES_FP32", 5 * 1024 * 1024),
+        min_bytes_bf16=env_int("HALO_ACT_COMPRESS_MIN_BYTES_BF16", 2 * 1024 * 1024),
+        min_bytes_fp32=env_int("HALO_ACT_COMPRESS_MIN_BYTES_FP32", 5 * 1024 * 1024),
         compress_fp32=env_flag("HALO_ACT_COMPRESS_FP32", True),
         skip_ptrs=skip_ptrs,
         allow_cpu=allow_cpu,
@@ -564,7 +541,7 @@ class _PackedPayload:
 class _PackedActivation:
     """Self-contained immutable handle returned by ``pack_hook`` and consumed by ``unpack_hook``."""
 
-    __slots__ = ("payload", "shape", "stride", "layout")
+    __slots__ = ("payload", "shape", "stride", "layout", "storage_offset")
 
     def __init__(
         self,
@@ -572,11 +549,13 @@ class _PackedActivation:
         shape: tuple[int, ...],
         stride: tuple[int, ...],
         layout: int,
+        storage_offset: int = 0,
     ):
         self.payload = payload
         self.shape = shape
         self.stride = stride
         self.layout = layout
+        self.storage_offset = storage_offset
 
 
 def _should_compress_tensor(tensor: torch.Tensor, cfg: ActivationCompressionConfig) -> bool:
@@ -597,9 +576,7 @@ def _should_compress_tensor(tensor: torch.Tensor, cfg: ActivationCompressionConf
     if nbytes < min_bytes:
         return False
     ptr = tensor.untyped_storage().data_ptr()
-    if ptr in _GLOBAL_STATIC_PTRS or (cfg.skip_ptrs and ptr in cfg.skip_ptrs):
-        return False
-    return True
+    return ptr not in _global_static_ptrs and not (cfg.skip_ptrs and ptr in cfg.skip_ptrs)
 
 
 def estimate_compressed_bytes(tensor: torch.Tensor, cfg: ActivationCompressionConfig | None = None) -> int:
@@ -623,11 +600,11 @@ def _unpack_activation(packed: _PackedActivation | torch.Tensor) -> torch.Tensor
     p = packed.payload
     flat = unpack_flat_tensor(p.q, p.scales, p.numel, p.orig_dtype, p.mode, p.fp8_group_size)
     layout = packed.layout
-    if layout == _LAYOUT_CONTIG or layout == _LAYOUT_MAKE_CONTIG:
+    if layout == _LAYOUT_CONTIG:
         return flat.view(packed.shape)
     if layout == _LAYOUT_BASE_VIEW:
-        return flat.as_strided(packed.shape, packed.stride, 0)
-    # _LAYOUT_CHANNEL_LAST_3D: packed was [B, S, D], restore [B, D, S] with stride(1) == 1.
+        return flat.as_strided(packed.shape, packed.stride, packed.storage_offset)
+    # _LAYOUT_CHANNEL_LAST_3D: packed was [B, S, D], restore [B, D, S] with exact stride (D*S, 1, D).
     b, d, s = packed.shape
     return flat.view(b, s, d).transpose(1, 2)
 
@@ -659,6 +636,8 @@ def activation_compression_context_from_config(
     def pack_hook(tensor: torch.Tensor):
         if not _should_compress_tensor(tensor, cfg):
             return tensor
+        # Strict invariant: every compressed tensor unpacks with IDENTICAL (shape, stride) so regional
+        # torch.compile / Inductor `assert_size_stride` and causal_conv1d channel-last checks never fail.
         if tensor.is_contiguous():
             payload = _pack_with_dedup(tensor)
             return _PackedActivation(payload, tuple(tensor.shape), tuple(tensor.stride()), _LAYOUT_CONTIG)
@@ -667,20 +646,24 @@ def activation_compression_context_from_config(
             base is not None
             and base.is_contiguous()
             and base.dtype == tensor.dtype
-            and tensor.storage_offset() == 0
-            and tensor.numel() == base.numel()
+            and base.storage_offset() == 0
+            and base.numel() <= 4 * tensor.numel()
         ):
             payload = _pack_with_dedup(base)
-            return _PackedActivation(payload, tuple(tensor.shape), tuple(tensor.stride()), _LAYOUT_BASE_VIEW)
-        if tensor.ndim == 3 and tensor.stride(1) == 1 and tensor.stride(2) > 1:
+            return _PackedActivation(
+                payload,
+                tuple(tensor.shape),
+                tuple(tensor.stride()),
+                _LAYOUT_BASE_VIEW,
+                tensor.storage_offset(),
+            )
+        if tensor.ndim == 3 and tuple(tensor.stride()) == (tensor.shape[1] * tensor.shape[2], 1, tensor.shape[1]):
             contig = tensor.transpose(1, 2).contiguous()
             q, scales = pack_flat_tensor(contig.reshape(-1), cfg.mode, cfg.fp8_group_size)
             payload = _PackedPayload(q, scales, contig.numel(), tensor.dtype, cfg.mode, cfg.fp8_group_size)
             return _PackedActivation(payload, tuple(tensor.shape), tuple(tensor.stride()), _LAYOUT_CHANNEL_LAST_3D)
-        contig = tensor.contiguous()
-        q, scales = pack_flat_tensor(contig.reshape(-1), cfg.mode, cfg.fp8_group_size)
-        payload = _PackedPayload(q, scales, contig.numel(), tensor.dtype, cfg.mode, cfg.fp8_group_size)
-        return _PackedActivation(payload, tuple(tensor.shape), tuple(tensor.stride()), _LAYOUT_MAKE_CONTIG)
+        # Non-contiguous view whose stride cannot be faithfully restored without copying a huge base: leave untouched.
+        return tensor
 
     stack = getattr(_local, "cfg_stack", None)
     if stack is None:

@@ -205,8 +205,11 @@ class DistributedSFTTrainer(DistributedTrainerMixin, SFTTrainer):
         if self.parallelism_config.is_cp_mode:
             # The CP loss is its own mean: HF's num_items_in_batch scaling would inflate it cp_size x.
             self.model_accepts_loss_kwargs = False
-        gc_enabled_initial = bool(getattr(self.args, "gradient_checkpointing", False))
-        gc_kwargs_initial = dict(getattr(self.args, "gradient_checkpointing_kwargs", None) or {})
+        args_obj = getattr(self, "args", None)
+        gc_enabled_initial = bool(getattr(args_obj, "gradient_checkpointing", False)) if args_obj is not None else False
+        gc_kwargs_initial = (
+            dict(getattr(args_obj, "gradient_checkpointing_kwargs", None) or {}) if args_obj is not None else {}
+        )
         self._configure_distributed_modes()
         self._dynamic_ckpt_callback = self._maybe_attach_dynamic_checkpointing(gc_enabled_initial, gc_kwargs_initial)
 
@@ -217,15 +220,18 @@ class DistributedSFTTrainer(DistributedTrainerMixin, SFTTrainer):
     ) -> DynamicCheckpointingControllerCallback | None:
         """Attach runtime VRAM-budget-aware checkpointing relaxation on single-GPU CUDA SFT runs when no explicit
         plan or per-layer schedule was configured."""
+        args_obj = getattr(self, "args", None)
+        if args_obj is None:
+            return None
         if not env_flag("HALO_DYNAMIC_CKPT", True):
             return None
-        if not torch.cuda.is_available() or getattr(self.args, "use_cpu", False):
+        if not torch.cuda.is_available() or getattr(args_obj, "use_cpu", False):
             return None
         if get_global_world_size() != 1:
             return None
         if self.parallelism_config.pp_size > 1 or self.SYNCS_TO_EXTERNAL_GENERATOR:
             return None
-        if getattr(self.args, "auto_find_batch_size", False) or getattr(self.args, "torch_compile", False):
+        if getattr(args_obj, "auto_find_batch_size", False) or getattr(args_obj, "torch_compile", False):
             return None
         if "every_n_layers" in gc_kwargs_initial or gc_kwargs_initial.get("offload", False):
             return None

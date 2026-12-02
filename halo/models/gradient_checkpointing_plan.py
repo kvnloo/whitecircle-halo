@@ -108,7 +108,7 @@ def refusal_reasons(ctx: PlanContext) -> list[str]:
         )
     if ctx.multimodal_rows:
         reasons.append("multimodal rows: vision activations do not scale with the measured text shape")
-    if ctx.looped_layers and not ctx.layer_passes:
+    if ctx.looped_layers:
         reasons.append(
             "the model loops some of its layers (Inkling-2-Mini): an unchecked looped layer keeps one activation set "
             "per pass, where the plan prices one per layer"

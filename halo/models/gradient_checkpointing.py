@@ -14,6 +14,7 @@ from collections.abc import Callable, Sequence
 import torch
 import torch.nn as nn
 from torch.utils._pytree import tree_leaves
+from torch.utils.checkpoint import CheckpointPolicy, create_selective_checkpoint_contexts
 from transformers.modeling_layers import GradientCheckpointingLayer
 
 from halo.models.activation_compression import (
@@ -156,8 +157,6 @@ def scoped_checkpoint_func(inner: Callable) -> Callable:
 def create_op_sac_context_fn() -> Callable:
     """TorchTitan-style op-level selective activation checkpointing context factory: ``MUST_SAVE`` expensive GEMMs
     and FlexAttention/SDPA outputs while ``PREFER_RECOMPUTE`` cheap norms, gates, activations, and casts."""
-    from torch.utils.checkpoint import CheckpointPolicy, create_selective_checkpoint_contexts
-
     save_ops = set(_OP_SAC_BASE_SAVE_OPS)
     flex_op = getattr(torch.ops.higher_order, "flex_attention", None)
     if flex_op is not None:

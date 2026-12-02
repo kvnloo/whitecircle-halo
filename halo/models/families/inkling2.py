@@ -12,10 +12,10 @@ import weakref
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
-import triton
-import triton.language as tl
 import transformers.models.inkling2.modeling_inkling2 as inkling2_modeling
 import transformers.models.inkling2_loop.modeling_inkling2_loop as inkling2_loop_modeling
+import triton
+import triton.language as tl
 
 from halo.env import env_flag
 from halo.models.activation_compression import (
@@ -29,6 +29,7 @@ from halo.models.gradient_checkpointing import patch_layer_forward
 from halo.models.introspection.param_roles import FP32_INTERLAYER_RESIDUAL_ATTR
 from halo.models.segment_markers import positions_restart
 from halo.models.upstream.upstream_guard import takes_legacy_cache_names, verify_upstream_parameters
+from halo.runtime.ranks import is_multi_rank_run
 
 # ``Inkling2TopKRouter``'s renormalization floor.
 _TOPK_WEIGHT_NORM_EPS = 1e-20
@@ -144,7 +145,7 @@ def _block_attn_res_fwd_kernel(
             a1_vec = tl.where(is_m, dot1 * inv_r * scale, a1_vec)
             a2_vec = tl.where(is_m, dot2 * inv_r * scale, a2_vec)
 
-    # m == K (partial_block_states)
+    # Partial block states slot (index K).
     sum_sq = tl.zeros((), dtype=tl.float32)
     dot0 = tl.zeros((), dtype=tl.float32)
     if Q_VAL == 3:
@@ -299,7 +300,7 @@ def _block_attn_res_bwd_kernel(
             dw1_vec = tl.where(is_m, dw1 * inv_r, dw1_vec)
             dw2_vec = tl.where(is_m, dw2 * inv_r, dw2_vec)
 
-    # m == K (partial_block_states)
+    # Partial block states slot (index K).
     is_k = m_offs == K
     inv_r_ps = tl.sum(tl.where(is_k, inv_r_vec, 0.0), axis=0)
     dw0 = tl.zeros((), dtype=tl.float32)
@@ -1629,7 +1630,7 @@ def _softcap_ce_inplace_kernel(
     y = tl.load(y_ptr + row).to(tl.int64)
 
     target_val = tl.load(row_ptr + y).to(tl.float32)
-    if HAS_SOFTCAP:
+    if HAS_SOFTCAP:  # noqa: SIM108
         target_logit = softcap * _pure_tanh(target_val / softcap)
     else:
         target_logit = target_val
@@ -1694,9 +1695,10 @@ class _CompactedChunkedSoftcapCE(torch.autograd.Function):
         n_active = active_hidden.shape[0]
         vocab_size = weight.shape[0]
         device = active_hidden.device
-        need_dh = active_hidden.requires_grad
-        need_dw = weight.requires_grad
-        need_db = bias is not None and bias.requires_grad
+        grad_enabled = torch.is_grad_enabled()
+        need_dh = grad_enabled and active_hidden.requires_grad
+        need_dw = grad_enabled and weight.requires_grad
+        need_db = grad_enabled and bias is not None and bias.requires_grad
         compute_grad = need_dh or need_dw or need_db
 
         grad_hidden = torch.empty_like(active_hidden) if need_dh else None
@@ -1903,12 +1905,13 @@ def _compacted_causal_lm_forward(upstream, *, has_mm_outputs: bool):
     avoids ``entropy_from_logits`` materialization while keeping unfused/eval/probe paths untouched."""
 
     def forward(self, *args, labels=None, logits_to_keep=0, skip_logits=None, **kwargs):
-        shift_labels = kwargs.get("shift_labels", None)
+        shift_labels = kwargs.get("shift_labels")
         use_token_scaling = bool(kwargs.get("use_token_scaling", False))
         lm_head = getattr(self, "lm_head", None)
         can_use_compacted = (
             _COMPACTED_FP32_CE_ENABLED
             and bool(skip_logits)
+            and logits_to_keep == 0
             and (labels is not None or shift_labels is not None)
             and not use_token_scaling
             and kwargs.get("return_dict", True) is not False
@@ -1924,7 +1927,7 @@ def _compacted_causal_lm_forward(upstream, *, has_mm_outputs: bool):
         shift_labels = kwargs.pop("shift_labels", None)
         loss_only = {k: kwargs.pop(k) for k in _LOSS_ONLY_KWARGS if k in kwargs}
         ignore_index = loss_only.get("ignore_index", -100)
-        num_items_in_batch = loss_only.get("num_items_in_batch", None)
+        num_items_in_batch = loss_only.get("num_items_in_batch")
         precomputed = (
             _prepare_compacted_targets(
                 labels,
@@ -1964,7 +1967,13 @@ def _compacted_causal_lm_forward(upstream, *, has_mm_outputs: bool):
         out = inkling2_loop_modeling.Inkling2LoopCausalLMOutputWithPast(**out_kwargs)
         if token_accuracy is not None:
             out.token_accuracy = token_accuracy
-            if precomputed is not None:
+            if (
+                precomputed is not None
+                and shift_labels is None
+                and ignore_index == -100
+                and hidden_states.dim() >= 3
+                and tuple(hidden_states.shape[:-1]) == precomputed[4]
+            ):
                 out._num_valid_tokens = precomputed[2]
         return out
 
@@ -2220,8 +2229,8 @@ def _packed_attention_forward(upstream, *, is_full: bool):
             value_hidden_states = kwargs.get("value_hidden_states")
             attention_mask = kwargs.get("attention_mask")
             relative_distance = kwargs.get("relative_distance")
-            conv_mask = kwargs.get("conv_mask", None)
-            cache = kwargs.get("cache", None)
+            conv_mask = kwargs.get("conv_mask")
+            cache = kwargs.get("cache")
             cache_offset = kwargs.get("cache_offset", 0)
             extra_kwargs = {
                 k: v
@@ -2245,10 +2254,10 @@ def _packed_attention_forward(upstream, *, is_full: bool):
             hidden_states = kwargs.get("hidden_states")
             attention_mask = kwargs.get("attention_mask")
             relative_distance = kwargs.get("relative_distance")
-            conv_mask = kwargs.get("conv_mask", None)
-            cache = kwargs.get("cache", None)
-            key_hidden_states = kwargs.get("key_hidden_states", None)
-            value_hidden_states = kwargs.get("value_hidden_states", None)
+            conv_mask = kwargs.get("conv_mask")
+            cache = kwargs.get("cache")
+            key_hidden_states = kwargs.get("key_hidden_states")
+            value_hidden_states = kwargs.get("value_hidden_states")
             cache_offset = kwargs.get("cache_offset", 0)
             if key_hidden_states is None:
                 key_hidden_states = hidden_states
@@ -2437,7 +2446,12 @@ def _activation_compressed_text_model_forward(upstream):
 
     @functools.wraps(upstream)
     def forward(self, *args, **kwargs):
-        if self.training and torch.is_grad_enabled() and not torch.compiler.is_compiling():
+        if (
+            self.training
+            and torch.is_grad_enabled()
+            and not torch.compiler.is_compiling()
+            and not is_multi_rank_run()
+        ):
             cache = args[3] if len(args) > 3 else kwargs.get("cache")
             if cache is None and kwargs.get("past_key_values") is None:
                 input_ids = args[0] if len(args) > 0 else kwargs.get("input_ids")
@@ -2491,9 +2505,9 @@ def apply_inkling2_patches() -> None:
         if lm_cls is not None and not getattr(lm_cls.forward, "_halo_compacted_fp32_ce", False):
             wrapped = _compacted_causal_lm_forward(lm_cls.forward, has_mm_outputs=has_mm)
             wrapped._halo_compacted_fp32_ce = True
-            lm_cls.forward = wrapped
+            patch_layer_forward(lm_cls, wrapped)
     text_model_cls = getattr(inkling2_loop_modeling, "Inkling2LoopTextModel", None)
     if text_model_cls is not None and not getattr(text_model_cls.forward, "_halo_act_compress_wrapped", False):
-        text_model_cls.forward = _activation_compressed_text_model_forward(text_model_cls.forward)
+        patch_layer_forward(text_model_cls, _activation_compressed_text_model_forward(text_model_cls.forward))
     for name in ("SlidingLoopDecoderLayer", "FullLoopDecoderLayer"):
         setattr(getattr(inkling2_loop_modeling, f"Inkling2Loop{name}"), FP32_INTERLAYER_RESIDUAL_ATTR, True)
