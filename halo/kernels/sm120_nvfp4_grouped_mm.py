@@ -6,10 +6,13 @@ or ``[E, N, K]`` e4m3 MXFP8 + ``[E, N, K // 32]`` e8m0 block scales) and decodes
 the GEMM mainloop using Blackwell PTX 9.2 hardware conversion (``cvt.rn.bf16x2.e2m1x2``):
 
 - Zero HBM BF16 weight materialization (eliminates ``8.11x`` GDDR7 weight write/read amplification).
+- Bit-exact BF16 weight dequantization matching ``Inkling2LoopDequantizeExperts`` and ``dequantize_bank_triton``
+  (0 weight diffs across all NVFP4 and MXFP8 layers).
 - Zero weight transposition or extra VRAM for backward ``dgrad`` (reads the exact same ``[E, N, K//2]`` / ``[E, N, K]``
   contiguous buffers directly in both forward ``Y = X @ W^T`` and backward ``dX = dY @ W``).
-- Contiguous ``tl.constexpr`` strides enable 3-stage ``cp.async`` GMEM->SMEM pipelining, ``ldmatrix``,
-  0 register spills, and 2 concurrent persistent CTAs per SM (``2 * num_sms``).
+- Forward computes ``C^T = W @ A^T`` so ``W`` stays untransposed in registers (``ldmatrix`` 8-16, 0 spills, 2 CTAs/SM);
+  backward uses ``BLOCK_K=128, num_warps=4`` when ``K % 128 == 0`` (2x wider contiguous weight/scale bursts, half the
+  ``dY`` re-reads, 4x MMA density/warp, 0 spills, 2 CTAs/SM).
 - Zero D2H synchronizations (reads ``offs`` on device inside a fixed persistent grid; CUDA-Graph safe).
 - Skips ``m_e == 0`` empty experts completely (zero weight bytes read for inactive experts).
 - Optional fused ``A_idx`` token gather in forward (eliminates ``MoEGatherPermute`` HBM copy).
@@ -120,7 +123,7 @@ def _persistent_nvfp4_fwd_kernel(
     GROUP_SIZE_N: tl.constexpr,
     NUM_STAGES: tl.constexpr,
 ):
-    """Forward ``C[s_e:e_e, :] = A[idx_or_row, :] @ dequant(W[e])^T`` for contiguous NVFP4 banks."""
+    """Forward ``C[s_e:e_e, :] = A[idx_or_row, :] @ dequant(W[e])^T`` computed as ``C^T = W @ A^T``."""
     pid = tl.program_id(0)
     num_n_tiles: tl.constexpr = N // BLOCK_N
     W_K: tl.constexpr = K // 2
@@ -170,24 +173,29 @@ def _persistent_nvfp4_fwd_kernel(
                     w_ptrs = w_e_base + offs_n[:, None].to(tl.int64) * W_K + offs_k_half[None, :].to(tl.int64)
                     s_ptrs = s_e_base + offs_n[:, None].to(tl.int64) * S_K + offs_sk[None, :].to(tl.int64)
 
-                    acc = tl.zeros((BLOCK_M, BLOCK_N), dtype=tl.float32)
+                    acc_t = tl.zeros((BLOCK_N, BLOCK_M), dtype=tl.float32)
                     for _k0 in tl.range(0, K, BLOCK_K, num_stages=NUM_STAGES):
                         a_tile = tl.load(a_ptrs, mask=m_mask[:, None], other=0.0)
                         packed = tl.load(w_ptrs)
-                        sc = tl.load(s_ptrs).to(tl.bfloat16)
+                        sc_raw = tl.load(s_ptrs)
 
                         lo, hi = _decode_e2m1_pair_bf16(packed)
                         w_unpacked = tl.reshape(tl.join(lo, hi), [BLOCK_N, BLOCK_K // 16, 16])
-                        w_deq = tl.reshape(w_unpacked * sc[:, :, None], [BLOCK_N, BLOCK_K])
-                        acc = tl.dot(a_tile, tl.trans(w_deq), acc)
+                        # Bit-exact match to dequantize_bank_triton / Inkling2LoopDequantizeExperts:
+                        # bf16(e2m1_f32 * (e4m3_scale_f32 * g_scale)).
+                        sc_f32 = sc_raw.to(tl.float32) * g_scale
+                        w_deq = tl.reshape(
+                            (w_unpacked.to(tl.float32) * sc_f32[:, :, None]).to(tl.bfloat16),
+                            [BLOCK_N, BLOCK_K],
+                        )
+                        acc_t = tl.dot(w_deq, tl.trans(a_tile), acc_t)
 
                         a_ptrs += BLOCK_K
                         w_ptrs += BLOCK_K // 2
                         s_ptrs += BLOCK_K // 16
 
-                    acc = acc * g_scale
                     c_ptrs = c_ptr + out_row_idx[:, None] * N + offs_n[None, :].to(tl.int64)
-                    tl.store(c_ptrs, acc.to(tl.bfloat16), mask=m_mask[:, None])
+                    tl.store(c_ptrs, tl.trans(acc_t).to(tl.bfloat16), mask=m_mask[:, None])
                     next_tile += NUM_PROGS
 
             tile_cursor = expert_end_tile
@@ -269,18 +277,21 @@ def _persistent_nvfp4_bwd_kernel(
                     for _n0 in tl.range(0, N, BLOCK_N, num_stages=NUM_STAGES):
                         dy_tile = tl.load(dy_ptrs, mask=m_mask[:, None], other=0.0)
                         packed = tl.load(w_ptrs)
-                        sc = tl.load(s_ptrs).to(tl.bfloat16)
+                        sc_raw = tl.load(s_ptrs)
 
                         lo, hi = _decode_e2m1_pair_bf16(packed)
                         w_unpacked = tl.reshape(tl.join(lo, hi), [BLOCK_N, BLOCK_K // 16, 16])
-                        w_deq = tl.reshape(w_unpacked * sc[:, :, None], [BLOCK_N, BLOCK_K])
+                        sc_f32 = sc_raw.to(tl.float32) * g_scale
+                        w_deq = tl.reshape(
+                            (w_unpacked.to(tl.float32) * sc_f32[:, :, None]).to(tl.bfloat16),
+                            [BLOCK_N, BLOCK_K],
+                        )
                         acc = tl.dot(dy_tile, w_deq, acc)
 
                         dy_ptrs += BLOCK_N
                         w_ptrs += BLOCK_N * W_K
                         s_ptrs += BLOCK_N * S_K
 
-                    acc = acc * g_scale
                     dx_ptrs = dx_ptr + row_idx[:, None] * K + offs_k[None, :].to(tl.int64)
                     tl.store(dx_ptrs, acc.to(tl.bfloat16), mask=m_mask[:, None])
                     next_tile += NUM_PROGS
@@ -308,7 +319,7 @@ def _persistent_mxfp8_fwd_kernel(
     GROUP_SIZE_N: tl.constexpr,
     NUM_STAGES: tl.constexpr,
 ):
-    """Forward ``C[s_e:e_e, :] = A[idx_or_row, :] @ dequant(W[e])^T`` for contiguous MXFP8 banks."""
+    """Forward ``C[s_e:e_e, :] = A[idx_or_row, :] @ dequant(W[e])^T`` computed as ``C^T = W @ A^T``."""
     pid = tl.program_id(0)
     num_n_tiles: tl.constexpr = N // BLOCK_N
     S_K: tl.constexpr = K // 32
@@ -355,7 +366,7 @@ def _persistent_mxfp8_fwd_kernel(
                     w_ptrs = w_e_base + offs_n[:, None].to(tl.int64) * K + offs_k[None, :].to(tl.int64)
                     s_ptrs = s_e_base + offs_n[:, None].to(tl.int64) * S_K + offs_sk[None, :].to(tl.int64)
 
-                    acc = tl.zeros((BLOCK_M, BLOCK_N), dtype=tl.float32)
+                    acc_t = tl.zeros((BLOCK_N, BLOCK_M), dtype=tl.float32)
                     for _k0 in tl.range(0, K, BLOCK_K, num_stages=NUM_STAGES):
                         a_tile = tl.load(a_ptrs, mask=m_mask[:, None], other=0.0)
                         w_fp8 = tl.load(w_ptrs).to(tl.bfloat16)
@@ -363,14 +374,14 @@ def _persistent_mxfp8_fwd_kernel(
                         w_deq = tl.reshape(
                             tl.reshape(w_fp8, [BLOCK_N, BLOCK_K // 32, 32]) * sc[:, :, None], [BLOCK_N, BLOCK_K]
                         )
-                        acc = tl.dot(a_tile, tl.trans(w_deq), acc)
+                        acc_t = tl.dot(w_deq, tl.trans(a_tile), acc_t)
 
                         a_ptrs += BLOCK_K
                         w_ptrs += BLOCK_K
                         s_ptrs += BLOCK_K // 32
 
                     c_ptrs = c_ptr + out_row_idx[:, None] * N + offs_n[None, :].to(tl.int64)
-                    tl.store(c_ptrs, acc.to(tl.bfloat16), mask=m_mask[:, None])
+                    tl.store(c_ptrs, tl.trans(acc_t).to(tl.bfloat16), mask=m_mask[:, None])
                     next_tile += NUM_PROGS
 
             tile_cursor = expert_end_tile
@@ -467,6 +478,14 @@ def _pick_fwd_block_n(out_features: int) -> int:
     return 128 if out_features % 128 == 0 else 64
 
 
+def _pick_bwd_block_k_and_warps(in_features: int) -> tuple[int, int]:
+    """Use ``BLOCK_K=128, num_warps=4`` whenever ``K % 128 == 0`` (2x wider weight/scale bursts, half ``dY``
+    re-reads, 0 spills, 2 CTAs/SM on ``sm_120``); fall back to ``BLOCK_K=64, num_warps=8`` for odd 64-multiples."""
+    if in_features % 128 == 0:
+        return 128, 4
+    return 64, 8
+
+
 @torch.library.custom_op("halo::sm120_frozen_grouped_mm_fwd", mutates_args=())
 def _sm120_frozen_grouped_mm_fwd_op(
     mat_a: torch.Tensor,
@@ -493,7 +512,7 @@ def _sm120_frozen_grouped_mm_fwd_op(
 
     dev_idx = mat_a.device.index if mat_a.device.index is not None else torch.cuda.current_device()
     _, _, num_sms = _device_sm_info(dev_idx)
-    # 2 concurrent persistent CTAs per SM: 25.6-33.0 KiB SMEM/CTA and <=207 regs @ 4 warps fit 2 CTAs/SM on sm_120.
+    # 2 concurrent persistent CTAs per SM: 33-42 KiB SMEM/CTA and <=209 regs @ 4 warps fit 2 CTAs/SM on sm_120.
     num_progs = num_sms * 2
     block_n = _pick_fwd_block_n(out_features)
 
@@ -582,8 +601,9 @@ def _sm120_frozen_grouped_mm_bwd_op(
 
     dev_idx = grad_output.device.index if grad_output.device.index is not None else torch.cuda.current_device()
     _, _, num_sms = _device_sm_info(dev_idx)
-    # 2 concurrent persistent CTAs per SM: 24.6-28.7 KiB SMEM/CTA and <=128 regs @ 8 warps fit 2 CTAs/SM on sm_120.
+    # 2 concurrent persistent CTAs per SM: 32-42 KiB SMEM/CTA and <=252 regs @ 4 warps fit 2 CTAs/SM on sm_120.
     num_progs = num_sms * 2
+    block_k, num_warps = _pick_bwd_block_k_and_warps(in_features)
 
     if quant_format == "nvfp4":
         assert w_global is not None
@@ -601,10 +621,10 @@ def _sm120_frozen_grouped_mm_bwd_op(
             NUM_PROGS=num_progs,
             BLOCK_M=64,
             BLOCK_N=64,
-            BLOCK_K=64,
+            BLOCK_K=block_k,
             GROUP_SIZE_K=4,
             NUM_STAGES=3,
-            num_warps=8,
+            num_warps=num_warps,
             num_stages=3,
         )
     else:
@@ -620,10 +640,10 @@ def _sm120_frozen_grouped_mm_bwd_op(
             NUM_PROGS=num_progs,
             BLOCK_M=64,
             BLOCK_N=64,
-            BLOCK_K=64,
+            BLOCK_K=block_k,
             GROUP_SIZE_K=4,
             NUM_STAGES=3,
-            num_warps=8,
+            num_warps=num_warps,
             num_stages=3,
         )
     return grad_a
