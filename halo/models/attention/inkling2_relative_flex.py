@@ -16,8 +16,11 @@ from transformers.masking_utils import ALL_MASK_ATTENTION_FUNCTIONS, eager_mask,
 from transformers.modeling_utils import ALL_ATTENTION_FUNCTIONS
 
 from halo.models.attention.inkling2_relative_triton import (
+    FactoredPositionBias,
     can_use_inkling2_relative_triton,
+    can_use_inkling2_relative_triton_factored,
     inkling2_relative_triton_attention,
+    inkling2_relative_triton_factored_attention,
     warm_inkling2_relative_triton_kernels,
 )
 
@@ -189,16 +192,36 @@ def inkling2_relative_flex_attention(
             f"{INKLING2_RELATIVE_FLEX} serves Inkling 2's text attention layers, which pass both a relative bias and "
             f"sinks; this call passes one of them."
         )
+    if position_ids is None:
+        position_ids = torch.arange(length, device=query.device).unsqueeze(0)
+    if attention_mask is not None and attention_mask.dim() != 2:
+        raise ValueError(f"{INKLING2_RELATIVE_FLEX} takes a 2D padding mask, got shape {tuple(attention_mask.shape)}.")
+    if isinstance(position_bias, FactoredPositionBias):
+        if can_use_inkling2_relative_triton_factored(
+            query, key, value, position_bias.rel_states, position_bias.proj
+        ):
+            return (
+                inkling2_relative_triton_factored_attention(
+                    query,
+                    key,
+                    value,
+                    position_bias.rel_states,
+                    position_bias.proj,
+                    sinks,
+                    scaling,
+                    sliding_window=sliding_window,
+                    attention_mask=attention_mask,
+                    position_ids=position_ids,
+                ),
+                None,
+            )
+        position_bias = (position_bias.rel_states @ position_bias.proj).transpose(1, 2)
     extent = position_bias.shape[-1]
     if position_bias.shape != (batch, query.shape[1], length, extent):
         raise ValueError(
             f"{INKLING2_RELATIVE_FLEX} reads the compact [batch, heads, q_len, rel_extent] relative logits, got "
             f"{tuple(position_bias.shape)}: the relative-logits patch is not active on this layer."
         )
-    if position_ids is None:
-        position_ids = torch.arange(length, device=query.device).unsqueeze(0)
-    if attention_mask is not None and attention_mask.dim() != 2:
-        raise ValueError(f"{INKLING2_RELATIVE_FLEX} takes a 2D padding mask, got shape {tuple(attention_mask.shape)}.")
     if can_use_inkling2_relative_triton(query, key, value, position_bias):
         return (
             inkling2_relative_triton_attention(

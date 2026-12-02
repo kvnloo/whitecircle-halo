@@ -19,6 +19,7 @@ import transformers.models.inkling2_loop.modeling_inkling2_loop as inkling2_loop
 
 from halo.env import env_flag
 from halo.models.attention.inkling2_relative_flex import INKLING2_RELATIVE_FLEX
+from halo.models.attention.inkling2_relative_triton import FactoredPositionBias, can_use_factored_position_bias
 from halo.models.gradient_checkpointing import patch_layer_forward
 from halo.models.introspection.param_roles import FP32_INTERLAYER_RESIDUAL_ATTR
 from halo.models.segment_markers import positions_restart
@@ -1255,6 +1256,8 @@ def _relative_position_bias_forward(upstream):
             return upstream(self, hidden_states, relative_distance, position_ids)
         relative_states = self.linear(hidden_states).view(*hidden_states.shape[:-1], self.num_heads, -1)
         relative_states = self.norm(relative_states, position_ids)
+        if can_use_factored_position_bias(relative_states, self.proj):
+            return FactoredPositionBias(relative_states, self.proj)
         return (relative_states @ self.proj).transpose(1, 2)
 
     return forward
@@ -2232,7 +2235,10 @@ def _packed_attention_forward(upstream, *, is_full: bool):
 
         rpb = self.relative_position_bias
         rel_states = rpb.norm(r_raw.view(*input_shape, rpb.num_heads, -1), position_ids)
-        position_bias = (rel_states @ rpb.proj).transpose(1, 2)
+        if can_use_factored_position_bias(rel_states, rpb.proj):
+            position_bias = FactoredPositionBias(rel_states, rpb.proj)
+        else:
+            position_bias = (rel_states @ rpb.proj).transpose(1, 2)
         sinks = sink_raw.transpose(1, 2).unsqueeze(-1)
 
         attention_interface = inkling2_loop_modeling.ALL_ATTENTION_FUNCTIONS.get_interface(

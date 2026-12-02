@@ -21,6 +21,7 @@ from __future__ import annotations
 import logging
 import os
 import weakref
+from typing import NamedTuple
 
 import torch
 import triton
@@ -31,11 +32,84 @@ from halo.hardware import is_sm120_gpu
 logger = logging.getLogger(__name__)
 
 _SUPPORTED_HEAD_DIMS = (64, 128, 256)
+_SUPPORTED_FACTORED_D_REL = (16,)
 _BOUNDS_CACHE_MAX = 8
 # Maps key -> (weakref_to_pos, first_k, last_q)
 _bounds_cache: dict[tuple, tuple[weakref.ref, torch.Tensor, torch.Tensor]] = {}
 # Capture-scoped bounds cache (populated on Layer 0 inside torch.cuda.graph capture and cleared immediately after).
 _capture_bounds_cache: dict[tuple, tuple[weakref.ref, torch.Tensor, torch.Tensor]] = {}
+
+
+class FactoredPositionBias(NamedTuple):
+    """Unmaterialized rank-16 relative position bias ``(rel_states [B, S, H, D_rel], proj [D_rel, EXTENT])``.
+
+    Eliminates ``[B, H, S, EXTENT]`` bias/d_bias HBM materialization (-2.3 GiB @ 1k, -18.4 GiB @ 1024x8)
+    and all 96 ``rel_states @ proj`` / ``d_bias @ proj.T`` GEMMs per step.
+    """
+
+    rel_states: torch.Tensor
+    proj: torch.Tensor
+
+
+_FACTORED_BIAS_AUTO_MIN_TOKENS = 4096
+
+
+def _factored_bias_mode() -> str:
+    return os.environ.get("HALO_INKLING2_FACTORED_BIAS", "auto").strip().lower()
+
+
+def can_use_factored_position_bias(rel_states: torch.Tensor, proj: torch.Tensor) -> bool:
+    """Whether ``(rel_states, proj)`` can bypass ``[B, H, S, EXTENT]`` materialization on SM120.
+
+    Default ``HALO_INKLING2_FACTORED_BIAS="auto"`` activates for ``B * S >= 4096`` (saving 9–37 GiB
+    VRAM on 4k/8k/16k and ``batch=max`` with zero ``1024x1`` overhead); ``"1"``/``"0"`` force on/off.
+    """
+    mode = _factored_bias_mode()
+    if mode in ("0", "false", "off", "no"):
+        return False
+    if os.environ.get("HALO_INKLING2_TRITON_ATTN", "1") == "0":
+        return False
+    if not rel_states.is_cuda or not proj.is_cuda or not is_sm120_gpu(rel_states.device):
+        return False
+    if torch.compiler.is_compiling():
+        return False
+    if rel_states.dtype not in (torch.bfloat16, torch.float16) or proj.dtype != rel_states.dtype:
+        return False
+    if rel_states.dim() != 4 or proj.dim() != 2:
+        return False
+    if mode == "auto" and (rel_states.shape[0] * rel_states.shape[1]) < _FACTORED_BIAS_AUTO_MIN_TOKENS:
+        return False
+    d_rel = rel_states.shape[-1]
+    if d_rel not in _SUPPORTED_FACTORED_D_REL or proj.shape[0] != d_rel or proj.shape[1] <= 0:
+        return False
+    if proj.requires_grad or hasattr(proj, "_local_tensor"):
+        return False
+    return True
+
+
+def can_use_inkling2_relative_triton_factored(
+    query: torch.Tensor,
+    key: torch.Tensor,
+    value: torch.Tensor,
+    rel_states: torch.Tensor,
+    proj: torch.Tensor,
+) -> bool:
+    """Whether ``inkling2_relative_triton_factored_attention`` applies to this call."""
+    if not can_use_factored_position_bias(rel_states, proj):
+        return False
+    if not query.is_cuda or query.dtype != rel_states.dtype:
+        return False
+    if key.dtype != query.dtype or value.dtype != query.dtype:
+        return False
+    head_dim = query.shape[-1]
+    if head_dim not in _SUPPORTED_HEAD_DIMS or key.shape[-1] != head_dim or value.shape[-1] != head_dim:
+        return False
+    if query.shape[1] % key.shape[1] != 0:
+        return False
+    b, h, s, _ = query.shape
+    if rel_states.shape[0] != b or rel_states.shape[1] != s or rel_states.shape[2] != h:
+        return False
+    return True
 
 
 def clear_capture_bounds_cache() -> None:
@@ -787,16 +861,562 @@ def warm_inkling2_relative_triton_kernels(calls, *, dtype: torch.dtype, device: 
     """Pre-compile the SM120 Triton kernels for each attention signature (sub-second)."""
     seq = 128
     position_ids = torch.arange(seq, device=device, dtype=torch.int32).unsqueeze(0)
+    mode = _factored_bias_mode()
+    warm_factored_only = mode in ("1", "true", "on", "yes")
     for call in sorted(calls, key=str):
         if call.head_dim not in _SUPPORTED_HEAD_DIMS or call.heads % call.kv_heads != 0:
             continue
         q = torch.zeros((1, seq, call.heads, call.head_dim), device=device, dtype=dtype).transpose(1, 2).detach().requires_grad_()
         k = torch.zeros((1, seq, call.kv_heads, call.head_dim), device=device, dtype=dtype).transpose(1, 2).detach().requires_grad_()
         v = torch.zeros((1, seq, call.kv_heads, call.head_dim), device=device, dtype=dtype).transpose(1, 2).detach().requires_grad_()
-        bias = torch.zeros((1, seq, call.heads, call.extent), device=device, dtype=dtype).transpose(1, 2).detach().requires_grad_()
         sinks = torch.zeros((1, seq, call.heads), device=device, dtype=dtype).transpose(1, 2).unsqueeze(-1).detach().requires_grad_()
-        out = inkling2_relative_triton_attention(
-            q, k, v, bias, sinks, call.scaling, sliding_window=call.extent, position_ids=position_ids
+        if warm_factored_only:
+            rel_states = torch.zeros((1, seq, call.heads, 16), device=device, dtype=dtype, requires_grad=True)
+            proj = torch.zeros((16, call.extent), device=device, dtype=dtype)
+            out = inkling2_relative_triton_factored_attention(
+                q, k, v, rel_states, proj, sinks, call.scaling, sliding_window=call.extent, position_ids=position_ids
+            )
+            out.sum().backward()
+        else:
+            bias = torch.zeros((1, seq, call.heads, call.extent), device=device, dtype=dtype).transpose(1, 2).detach().requires_grad_()
+            out = inkling2_relative_triton_attention(
+                q, k, v, bias, sinks, call.scaling, sliding_window=call.extent, position_ids=position_ids
+            )
+            out.sum().backward()
+    logger.info(f"Compiled SM120 Triton kernels for {len(calls)} inkling2_relative_flex signature(s) (factored_mode={mode})")
+
+
+# ---------------------------------------------------------------------------
+# Tier 5c: Rank-16 Factored Relative Position Bias Fusion (Tensor Core + tl.gather)
+# ---------------------------------------------------------------------------
+
+DEFAULT_SM120_FACTORED_FWD_CFG = (32, 32, 8, 2)
+DEFAULT_SM120_FACTORED_BWD_DQ_CFG = (32, 16, 8, 2)
+DEFAULT_SM120_FACTORED_BWD_DKDV_CFG = (32, 32, 8, 2)
+
+
+@triton.jit
+def _inkling2_attn_factored_fwd_kernel(
+    Q, K, V, R, P, Sinks, Out, LSE,
+    FirstK, Valid,
+    stride_qb, stride_qh, stride_qm, stride_qd,
+    stride_kb, stride_kh, stride_kn, stride_kd,
+    stride_vb, stride_vh, stride_vn, stride_vd,
+    stride_rb, stride_rm, stride_rh, stride_rr,
+    stride_pr, stride_pe,
+    stride_sb, stride_sh, stride_sm,
+    stride_ob, stride_om, stride_oh, stride_od,
+    stride_lb, stride_lh, stride_lm,
+    stride_fb, stride_fm,
+    stride_mb, stride_mn,
+    S, EXTENT,
+    SM_SCALE,
+    H: tl.constexpr,
+    GQA_GROUPS: tl.constexpr,
+    HEAD_DIM: tl.constexpr,
+    D_REL: tl.constexpr,
+    SLICE: tl.constexpr,
+    HAS_VALID_MASK: tl.constexpr,
+    BLOCK_M: tl.constexpr,
+    BLOCK_N: tl.constexpr,
+):
+    pid_m = (tl.num_programs(0) - 1) - tl.program_id(0)
+    pid_bh = tl.program_id(1)
+    b = (pid_bh // H).to(tl.int64)
+    h = (pid_bh % H).to(tl.int64)
+    h_kv = h // GQA_GROUPS
+
+    q_start = pid_m * BLOCK_M
+    local_m = tl.arange(0, BLOCK_M)
+    offs_m = q_start + local_m
+    offs_d = tl.arange(0, HEAD_DIM)
+    offs_r = tl.arange(0, D_REL)
+    offs_s = tl.arange(0, SLICE)
+    local_n = tl.arange(0, BLOCK_N)
+    mask_m = offs_m < S
+
+    q = tl.load(Q + b * stride_qb + h * stride_qh + offs_m[:, None] * stride_qm + offs_d[None, :] * stride_qd, mask=mask_m[:, None], other=0.0)
+    r_tile = tl.load(R + b * stride_rb + h * stride_rh + offs_m[:, None] * stride_rm + offs_r[None, :] * stride_rr, mask=mask_m[:, None], other=0.0)
+    gather_idx = local_m[:, None] + (BLOCK_N - 1) - local_n[None, :]
+
+    sink_val = tl.load(Sinks + b * stride_sb + h * stride_sh + offs_m * stride_sm, mask=mask_m, other=0.0).to(tl.float32)
+    first_k = tl.load(FirstK + b * stride_fb + offs_m * stride_fm, mask=mask_m, other=S)
+    min_k = tl.min(first_k, axis=0)
+    max_k_excl = tl.minimum(q_start + BLOCK_M, S)
+
+    LOG2E: tl.constexpr = 1.4426950408889634
+    qk_scale_log2 = SM_SCALE * LOG2E
+    m_i = sink_val * LOG2E
+    l_i = tl.full([BLOCK_M], 1.0, dtype=tl.float32)
+    acc = tl.zeros([BLOCK_M, HEAD_DIM], dtype=tl.float32)
+
+    k_base = K + b * stride_kb + h_kv * stride_kh
+    v_base = V + b * stride_vb + h_kv * stride_vh
+    k_start = (min_k // BLOCK_N) * BLOCK_N
+
+    for start_n in range(k_start, max_k_excl, BLOCK_N):
+        offs_n = start_n + local_n
+        mask_n = offs_n < S
+        k = tl.load(k_base + offs_n[:, None] * stride_kn + offs_d[None, :] * stride_kd, mask=mask_n[:, None], other=0.0)
+        qk = tl.dot(q, tl.trans(k)) * qk_scale_log2
+
+        d_base = q_start - (start_n + BLOCK_N - 1)
+        d_offs = d_base + offs_s
+        d_mask = (d_offs >= 0) & (d_offs < EXTENT)
+        p_slice = tl.load(P + offs_r[:, None] * stride_pr + d_offs[None, :] * stride_pe, mask=d_mask[None, :], other=0.0)
+        b_toep = tl.dot(r_tile, p_slice)
+        bias = tl.gather(b_toep, gather_idx, axis=1)
+        qk = qk + bias * LOG2E
+
+        valid = (offs_n[None, :] <= offs_m[:, None]) & (offs_n[None, :] >= first_k[:, None]) & mask_n[None, :] & mask_m[:, None]
+        if HAS_VALID_MASK:
+            valid_k = tl.load(Valid + b * stride_mb + offs_n * stride_mn, mask=mask_n, other=0) != 0
+            valid = valid & valid_k[None, :]
+        qk = tl.where(valid, qk, -1.0e20)
+
+        m_ij = tl.maximum(m_i, tl.max(qk, axis=1))
+        p_w = tl.where(valid, tl.math.exp2(qk - m_ij[:, None]), 0.0)
+        alpha = tl.math.exp2(m_i - m_ij)
+        l_i = l_i * alpha + tl.sum(p_w, axis=1)
+        acc = acc * alpha[:, None]
+
+        v = tl.load(v_base + offs_n[:, None] * stride_vn + offs_d[None, :] * stride_vd, mask=mask_n[:, None], other=0.0)
+        acc = tl.dot(p_w.to(v.dtype), v, acc)
+        m_i = m_ij
+
+    inv_l = 1.0 / l_i
+    out = (acc * inv_l[:, None]).to(Out.dtype.element_ty)
+    lse = m_i + tl.math.log2(l_i)
+    tl.store(Out + b * stride_ob + offs_m[:, None] * stride_om + h * stride_oh + offs_d[None, :] * stride_od, out, mask=mask_m[:, None])
+    tl.store(LSE + b * stride_lb + h * stride_lh + offs_m * stride_lm, lse, mask=mask_m)
+
+
+@triton.jit
+def _inkling2_attn_factored_bwd_dq_dr_kernel(
+    Q, K, V, R, P, DO, LSE, Delta, DQ, DR,
+    FirstK, Valid,
+    stride_qb, stride_qh, stride_qm, stride_qd,
+    stride_kb, stride_kh, stride_kn, stride_kd,
+    stride_vb, stride_vh, stride_vn, stride_vd,
+    stride_rb, stride_rm, stride_rh, stride_rr,
+    stride_pr, stride_pe,
+    stride_dob, stride_dom, stride_doh, stride_dod,
+    stride_lb, stride_lh, stride_lm,
+    stride_delb, stride_delh, stride_delm,
+    stride_dqb, stride_dqh, stride_dqm, stride_dqd,
+    stride_drb, stride_drm, stride_drh, stride_drr,
+    stride_fb, stride_fm,
+    stride_mb, stride_mn,
+    S, EXTENT,
+    SM_SCALE,
+    H: tl.constexpr,
+    GQA_GROUPS: tl.constexpr,
+    HEAD_DIM: tl.constexpr,
+    D_REL: tl.constexpr,
+    SLICE: tl.constexpr,
+    HAS_VALID_MASK: tl.constexpr,
+    WRITE_DR: tl.constexpr,
+    BLOCK_M: tl.constexpr,
+    BLOCK_N: tl.constexpr,
+):
+    pid_m = (tl.num_programs(0) - 1) - tl.program_id(0)
+    pid_bh = tl.program_id(1)
+    b = (pid_bh // H).to(tl.int64)
+    h = (pid_bh % H).to(tl.int64)
+    h_kv = h // GQA_GROUPS
+
+    q_start = pid_m * BLOCK_M
+    local_m = tl.arange(0, BLOCK_M)
+    offs_m = q_start + local_m
+    offs_d = tl.arange(0, HEAD_DIM)
+    offs_r = tl.arange(0, D_REL)
+    offs_s = tl.arange(0, SLICE)
+    local_n = tl.arange(0, BLOCK_N)
+    mask_m = offs_m < S
+
+    q = tl.load(Q + b * stride_qb + h * stride_qh + offs_m[:, None] * stride_qm + offs_d[None, :] * stride_qd, mask=mask_m[:, None], other=0.0)
+    r_tile = tl.load(R + b * stride_rb + h * stride_rh + offs_m[:, None] * stride_rm + offs_r[None, :] * stride_rr, mask=mask_m[:, None], other=0.0)
+    do = tl.load(DO + b * stride_dob + offs_m[:, None] * stride_dom + h * stride_doh + offs_d[None, :] * stride_dod, mask=mask_m[:, None], other=0.0)
+    lse = tl.load(LSE + b * stride_lb + h * stride_lh + offs_m * stride_lm, mask=mask_m, other=0.0)
+    delta = tl.load(Delta + b * stride_delb + h * stride_delh + offs_m * stride_delm, mask=mask_m, other=0.0)
+    first_k = tl.load(FirstK + b * stride_fb + offs_m * stride_fm, mask=mask_m, other=S)
+
+    min_k = tl.min(first_k, axis=0)
+    max_k_excl = tl.minimum(q_start + BLOCK_M, S)
+
+    LOG2E: tl.constexpr = 1.4426950408889634
+    qk_scale_log2 = SM_SCALE * LOG2E
+    dq = tl.zeros([BLOCK_M, HEAD_DIM], dtype=tl.float32)
+    if WRITE_DR:
+        dr = tl.zeros([BLOCK_M, D_REL], dtype=tl.float32)
+
+    k_base = K + b * stride_kb + h_kv * stride_kh
+    v_base = V + b * stride_vb + h_kv * stride_vh
+    k_start = (min_k // BLOCK_N) * BLOCK_N
+
+    for start_n in range(k_start, max_k_excl, BLOCK_N):
+        offs_n = start_n + local_n
+        mask_n = offs_n < S
+        k = tl.load(k_base + offs_n[:, None] * stride_kn + offs_d[None, :] * stride_kd, mask=mask_n[:, None], other=0.0)
+        v = tl.load(v_base + offs_n[:, None] * stride_vn + offs_d[None, :] * stride_vd, mask=mask_n[:, None], other=0.0)
+
+        qk = tl.dot(q, tl.trans(k)) * qk_scale_log2
+        d_base = q_start - (start_n + BLOCK_N - 1)
+        d_offs = d_base + offs_s
+        d_mask = (d_offs >= 0) & (d_offs < EXTENT)
+        p_slice = tl.load(P + offs_r[:, None] * stride_pr + d_offs[None, :] * stride_pe, mask=d_mask[None, :], other=0.0)
+        b_toep = tl.dot(r_tile, p_slice)
+        bias = tl.gather(b_toep, local_m[:, None] + (BLOCK_N - 1) - local_n[None, :], axis=1)
+        qk = qk + bias * LOG2E
+
+        valid = (offs_n[None, :] <= offs_m[:, None]) & (offs_n[None, :] >= first_k[:, None]) & mask_n[None, :] & mask_m[:, None]
+        if HAS_VALID_MASK:
+            valid_k = tl.load(Valid + b * stride_mb + offs_n * stride_mn, mask=mask_n, other=0) != 0
+            valid = valid & valid_k[None, :]
+        p_w = tl.where(valid, tl.math.exp2(qk - lse[:, None]), 0.0)
+        dp = tl.dot(do, tl.trans(v))
+        ds = tl.where(valid, p_w * (dp - delta[:, None]), 0.0)
+        dq = tl.dot(ds.to(k.dtype), k, dq)
+
+        if WRITE_DR:
+            inv_n = local_m[:, None] + (BLOCK_N - 1) - offs_s[None, :]
+            inv_valid = (inv_n >= 0) & (inv_n < BLOCK_N)
+            ds_shifted = tl.where(inv_valid, tl.gather(ds, tl.where(inv_valid, inv_n, 0), axis=1), 0.0)
+            dr = tl.dot(ds_shifted.to(p_slice.dtype), tl.trans(p_slice), dr)
+
+    dq = (dq * SM_SCALE).to(DQ.dtype.element_ty)
+    tl.store(DQ + b * stride_dqb + h * stride_dqh + offs_m[:, None] * stride_dqm + offs_d[None, :] * stride_dqd, dq, mask=mask_m[:, None])
+    if WRITE_DR:
+        tl.store(DR + b * stride_drb + offs_m[:, None] * stride_drm + h * stride_drh + offs_r[None, :] * stride_drr, dr.to(DR.dtype.element_ty), mask=mask_m[:, None])
+
+
+@triton.jit
+def _inkling2_attn_factored_bwd_dkdv_kernel(
+    Q, K, V, R, P, DO, LSE, Delta, DK, DV,
+    FirstK, LastQ, Valid,
+    stride_qb, stride_qh, stride_qm, stride_qd,
+    stride_kb, stride_kh, stride_kn, stride_kd,
+    stride_vb, stride_vh, stride_vn, stride_vd,
+    stride_rb, stride_rm, stride_rh, stride_rr,
+    stride_pr, stride_pe,
+    stride_dob, stride_dom, stride_doh, stride_dod,
+    stride_lb, stride_lh, stride_lm,
+    stride_delb, stride_delh, stride_delm,
+    stride_dkb, stride_dkh, stride_dkn, stride_dkd,
+    stride_dvb, stride_dvh, stride_dvn, stride_dvd,
+    stride_fb, stride_fm,
+    stride_lqb, stride_lqm,
+    stride_mb, stride_mn,
+    S, EXTENT,
+    SM_SCALE,
+    H_KV: tl.constexpr,
+    GQA_GROUPS: tl.constexpr,
+    HEAD_DIM: tl.constexpr,
+    D_REL: tl.constexpr,
+    SLICE: tl.constexpr,
+    HAS_VALID_MASK: tl.constexpr,
+    BLOCK_M: tl.constexpr,
+    BLOCK_N: tl.constexpr,
+):
+    pid_n = (tl.num_programs(0) - 1) - tl.program_id(0)
+    pid_bh_kv = tl.program_id(1)
+    b = (pid_bh_kv // H_KV).to(tl.int64)
+    h_kv = (pid_bh_kv % H_KV).to(tl.int64)
+
+    k_start = pid_n * BLOCK_N
+    local_n = tl.arange(0, BLOCK_N)
+    offs_n = k_start + local_n
+    local_m = tl.arange(0, BLOCK_M)
+    offs_d = tl.arange(0, HEAD_DIM)
+    offs_r = tl.arange(0, D_REL)
+    offs_s = tl.arange(0, SLICE)
+    mask_n = offs_n < S
+
+    k = tl.load(K + b * stride_kb + h_kv * stride_kh + offs_n[:, None] * stride_kn + offs_d[None, :] * stride_kd, mask=mask_n[:, None], other=0.0)
+    v = tl.load(V + b * stride_vb + h_kv * stride_vh + offs_n[:, None] * stride_vn + offs_d[None, :] * stride_vd, mask=mask_n[:, None], other=0.0)
+    last_q = tl.load(LastQ + b * stride_lqb + offs_n * stride_lqm, mask=mask_n, other=-1)
+    max_q_excl = tl.minimum(tl.max(last_q, axis=0) + 1, S)
+    if HAS_VALID_MASK:
+        valid_k = tl.load(Valid + b * stride_mb + offs_n * stride_mn, mask=mask_n, other=0) != 0
+
+    gather_idx = local_m[:, None] + (BLOCK_N - 1) - local_n[None, :]
+    LOG2E: tl.constexpr = 1.4426950408889634
+    qk_scale_log2 = SM_SCALE * LOG2E
+
+    dk = tl.zeros([BLOCK_N, HEAD_DIM], dtype=tl.float32)
+    dv = tl.zeros([BLOCK_N, HEAD_DIM], dtype=tl.float32)
+
+    q_start_init = (k_start // BLOCK_M) * BLOCK_M
+    for g in range(GQA_GROUPS):
+        h = h_kv * GQA_GROUPS + g
+        q_base = Q + b * stride_qb + h * stride_qh
+        r_base = R + b * stride_rb + h * stride_rh
+        do_base = DO + b * stride_dob + h * stride_doh
+        lse_base = LSE + b * stride_lb + h * stride_lh
+        delta_base = Delta + b * stride_delb + h * stride_delh
+
+        for start_m in range(q_start_init, max_q_excl, BLOCK_M):
+            offs_m = start_m + local_m
+            mask_m = offs_m < S
+            q = tl.load(q_base + offs_m[:, None] * stride_qm + offs_d[None, :] * stride_qd, mask=mask_m[:, None], other=0.0)
+            r_tile = tl.load(r_base + offs_m[:, None] * stride_rm + offs_r[None, :] * stride_rr, mask=mask_m[:, None], other=0.0)
+            do = tl.load(do_base + offs_m[:, None] * stride_dom + offs_d[None, :] * stride_dod, mask=mask_m[:, None], other=0.0)
+            lse = tl.load(lse_base + offs_m * stride_lm, mask=mask_m, other=0.0)
+            delta = tl.load(delta_base + offs_m * stride_delm, mask=mask_m, other=0.0)
+            first_k = tl.load(FirstK + b * stride_fb + offs_m * stride_fm, mask=mask_m, other=S)
+
+            qk = tl.dot(q, tl.trans(k)) * qk_scale_log2
+            d_base = start_m - (k_start + BLOCK_N - 1)
+            d_offs = d_base + offs_s
+            d_mask = (d_offs >= 0) & (d_offs < EXTENT)
+            p_slice = tl.load(P + offs_r[:, None] * stride_pr + d_offs[None, :] * stride_pe, mask=d_mask[None, :], other=0.0)
+            b_toep = tl.dot(r_tile, p_slice)
+            bias = tl.gather(b_toep, gather_idx, axis=1)
+            qk = qk + bias * LOG2E
+
+            valid = (offs_n[None, :] <= offs_m[:, None]) & (offs_n[None, :] >= first_k[:, None]) & mask_n[None, :] & mask_m[:, None]
+            if HAS_VALID_MASK:
+                valid = valid & valid_k[None, :]
+            p_w = tl.where(valid, tl.math.exp2(qk - lse[:, None]), 0.0)
+            dv = tl.dot(tl.trans(p_w.to(do.dtype)), do, dv)
+            dp = tl.dot(do, tl.trans(v))
+            ds = tl.where(valid, p_w * (dp - delta[:, None]), 0.0)
+            dk = tl.dot(tl.trans(ds.to(q.dtype)), q, dk)
+
+    dk = (dk * SM_SCALE).to(DK.dtype.element_ty)
+    tl.store(DK + b * stride_dkb + h_kv * stride_dkh + offs_n[:, None] * stride_dkn + offs_d[None, :] * stride_dkd, dk, mask=mask_n[:, None])
+    tl.store(DV + b * stride_dvb + h_kv * stride_dvh + offs_n[:, None] * stride_dvn + offs_d[None, :] * stride_dvd, dv.to(DV.dtype.element_ty), mask=mask_n[:, None])
+
+
+class _Inkling2RelativeTritonFactoredFn(torch.autograd.Function):
+    @staticmethod
+    def forward(
+        ctx,
+        query: torch.Tensor,
+        key: torch.Tensor,
+        value: torch.Tensor,
+        rel_states: torch.Tensor,
+        proj: torch.Tensor,
+        sinks: torch.Tensor,
+        first_k: torch.Tensor,
+        last_q: torch.Tensor,
+        valid: torch.Tensor | None,
+        scaling: float,
+        fwd_cfg: tuple[int, int, int, int],
+        bwd_dq_cfg: tuple[int, int, int, int],
+        bwd_dkdv_cfg: tuple[int, int, int, int],
+    ) -> torch.Tensor:
+        B, H, S, D = query.shape
+        H_KV = key.shape[1]
+        gqa_groups = H // H_KV
+        D_REL, E = proj.shape
+        proj_c = proj if proj.stride(1) == 1 else proj.contiguous()
+        sinks_3d = sinks.squeeze(-1)
+
+        out = torch.empty((B, S, H, D), device=query.device, dtype=query.dtype)
+        lse = torch.empty((B, H, S), device=query.device, dtype=torch.float32)
+
+        has_valid = valid is not None
+        valid_buf = valid if has_valid else first_k
+        bm, bn, nw, ns = fwd_cfg
+        slice_w = triton.next_power_of_2(bm + bn - 1)
+        _inkling2_attn_factored_fwd_kernel[(triton.cdiv(S, bm), B * H)](
+            query, key, value, rel_states, proj_c, sinks_3d, out, lse,
+            first_k, valid_buf,
+            query.stride(0), query.stride(1), query.stride(2), query.stride(3),
+            key.stride(0), key.stride(1), key.stride(2), key.stride(3),
+            value.stride(0), value.stride(1), value.stride(2), value.stride(3),
+            rel_states.stride(0), rel_states.stride(1), rel_states.stride(2), rel_states.stride(3),
+            proj_c.stride(0), proj_c.stride(1),
+            sinks_3d.stride(0), sinks_3d.stride(1), sinks_3d.stride(2),
+            out.stride(0), out.stride(1), out.stride(2), out.stride(3),
+            lse.stride(0), lse.stride(1), lse.stride(2),
+            first_k.stride(0), first_k.stride(1),
+            valid_buf.stride(0), valid_buf.stride(1),
+            S, E,
+            scaling,
+            H=H,
+            GQA_GROUPS=gqa_groups,
+            HEAD_DIM=D,
+            D_REL=D_REL,
+            SLICE=slice_w,
+            HAS_VALID_MASK=has_valid,
+            BLOCK_M=bm,
+            BLOCK_N=bn,
+            num_warps=nw,
+            num_stages=ns,
         )
-        out.sum().backward()
-    logger.info(f"Compiled SM120 Triton kernels for {len(calls)} inkling2_relative_flex signature(s)")
+
+        ctx.save_for_backward(
+            query, key, value, rel_states, proj_c, sinks_3d, out, lse, first_k, last_q,
+            valid if has_valid else torch.empty(0, device=query.device, dtype=torch.int8),
+        )
+        ctx.has_valid = has_valid
+        ctx.scaling = scaling
+        ctx.bwd_dq_cfg = bwd_dq_cfg
+        ctx.bwd_dkdv_cfg = bwd_dkdv_cfg
+        return out
+
+    @staticmethod
+    def backward(ctx, grad_out: torch.Tensor):
+        query, key, value, rel_states, proj_c, sinks_3d, out, lse, first_k, last_q, valid_saved = ctx.saved_tensors
+        B, H, S, D = query.shape
+        H_KV = key.shape[1]
+        gqa_groups = H // H_KV
+        D_REL, E = proj_c.shape
+        has_valid = ctx.has_valid
+        valid_buf = valid_saved if has_valid else first_k
+
+        needs_dq = ctx.needs_input_grad[0]
+        needs_dk = ctx.needs_input_grad[1]
+        needs_dv = ctx.needs_input_grad[2]
+        needs_dr = ctx.needs_input_grad[3]
+        needs_dsinks = ctx.needs_input_grad[5]
+
+        delta = torch.empty((B, H, S), device=query.device, dtype=torch.float32)
+        if needs_dsinks:
+            grad_sinks_3d = torch.empty((B, H, S), device=query.device, dtype=sinks_3d.dtype)
+        else:
+            grad_sinks_3d = delta
+
+        pre_bm = 64
+        _inkling2_attn_bwd_preprocess_kernel[(triton.cdiv(S, pre_bm), B * H)](
+            out, grad_out, sinks_3d, lse, delta, grad_sinks_3d,
+            out.stride(0), out.stride(1), out.stride(2), out.stride(3),
+            grad_out.stride(0), grad_out.stride(1), grad_out.stride(2), grad_out.stride(3),
+            sinks_3d.stride(0), sinks_3d.stride(1), sinks_3d.stride(2),
+            lse.stride(0), lse.stride(1), lse.stride(2),
+            delta.stride(0), delta.stride(1), delta.stride(2),
+            grad_sinks_3d.stride(0), grad_sinks_3d.stride(1), grad_sinks_3d.stride(2),
+            S,
+            H=H,
+            HEAD_DIM=D,
+            COMPUTE_DSINKS=needs_dsinks,
+            BLOCK_M=pre_bm,
+            num_warps=4,
+            num_stages=1,
+        )
+        grad_sinks = grad_sinks_3d.unsqueeze(-1) if needs_dsinks else None
+
+        grad_q = None
+        grad_r = None
+        if needs_dq or needs_dr:
+            grad_q = torch.empty((B, H, S, D), device=query.device, dtype=query.dtype)
+            grad_r = torch.empty_like(rel_states) if needs_dr else rel_states
+            bm, bn, nw, ns = ctx.bwd_dq_cfg
+            slice_w = triton.next_power_of_2(bm + bn - 1)
+            _inkling2_attn_factored_bwd_dq_dr_kernel[(triton.cdiv(S, bm), B * H)](
+                query, key, value, rel_states, proj_c, grad_out, lse, delta, grad_q, grad_r,
+                first_k, valid_buf,
+                query.stride(0), query.stride(1), query.stride(2), query.stride(3),
+                key.stride(0), key.stride(1), key.stride(2), key.stride(3),
+                value.stride(0), value.stride(1), value.stride(2), value.stride(3),
+                rel_states.stride(0), rel_states.stride(1), rel_states.stride(2), rel_states.stride(3),
+                proj_c.stride(0), proj_c.stride(1),
+                grad_out.stride(0), grad_out.stride(1), grad_out.stride(2), grad_out.stride(3),
+                lse.stride(0), lse.stride(1), lse.stride(2),
+                delta.stride(0), delta.stride(1), delta.stride(2),
+                grad_q.stride(0), grad_q.stride(1), grad_q.stride(2), grad_q.stride(3),
+                grad_r.stride(0), grad_r.stride(1), grad_r.stride(2), grad_r.stride(3),
+                first_k.stride(0), first_k.stride(1),
+                valid_buf.stride(0), valid_buf.stride(1),
+                S, E,
+                ctx.scaling,
+                H=H,
+                GQA_GROUPS=gqa_groups,
+                HEAD_DIM=D,
+                D_REL=D_REL,
+                SLICE=slice_w,
+                HAS_VALID_MASK=has_valid,
+                WRITE_DR=needs_dr,
+                BLOCK_M=bm,
+                BLOCK_N=bn,
+                num_warps=nw,
+                num_stages=ns,
+            )
+            if not needs_dq:
+                grad_q = None
+            if not needs_dr:
+                grad_r = None
+
+        grad_k = None
+        grad_v = None
+        if needs_dk or needs_dv:
+            grad_k = torch.empty((B, H_KV, S, D), device=query.device, dtype=key.dtype)
+            grad_v = torch.empty((B, H_KV, S, D), device=query.device, dtype=value.dtype)
+            bm, bn, nw, ns = ctx.bwd_dkdv_cfg
+            slice_w = triton.next_power_of_2(bm + bn - 1)
+            _inkling2_attn_factored_bwd_dkdv_kernel[(triton.cdiv(S, bn), B * H_KV)](
+                query, key, value, rel_states, proj_c, grad_out, lse, delta, grad_k, grad_v,
+                first_k, last_q, valid_buf,
+                query.stride(0), query.stride(1), query.stride(2), query.stride(3),
+                key.stride(0), key.stride(1), key.stride(2), key.stride(3),
+                value.stride(0), value.stride(1), value.stride(2), value.stride(3),
+                rel_states.stride(0), rel_states.stride(1), rel_states.stride(2), rel_states.stride(3),
+                proj_c.stride(0), proj_c.stride(1),
+                grad_out.stride(0), grad_out.stride(1), grad_out.stride(2), grad_out.stride(3),
+                lse.stride(0), lse.stride(1), lse.stride(2),
+                delta.stride(0), delta.stride(1), delta.stride(2),
+                grad_k.stride(0), grad_k.stride(1), grad_k.stride(2), grad_k.stride(3),
+                grad_v.stride(0), grad_v.stride(1), grad_v.stride(2), grad_v.stride(3),
+                first_k.stride(0), first_k.stride(1),
+                last_q.stride(0), last_q.stride(1),
+                valid_buf.stride(0), valid_buf.stride(1),
+                S, E,
+                ctx.scaling,
+                H_KV=H_KV,
+                GQA_GROUPS=gqa_groups,
+                HEAD_DIM=D,
+                D_REL=D_REL,
+                SLICE=slice_w,
+                HAS_VALID_MASK=has_valid,
+                BLOCK_M=bm,
+                BLOCK_N=bn,
+                num_warps=nw,
+                num_stages=ns,
+            )
+            if not needs_dk:
+                grad_k = None
+            if not needs_dv:
+                grad_v = None
+
+        return grad_q, grad_k, grad_v, grad_r, None, grad_sinks, None, None, None, None, None, None, None
+
+
+def inkling2_relative_triton_factored_attention(
+    query: torch.Tensor,
+    key: torch.Tensor,
+    value: torch.Tensor,
+    rel_states: torch.Tensor,
+    proj: torch.Tensor,
+    sinks: torch.Tensor,
+    scaling: float,
+    sliding_window: int | None = None,
+    attention_mask: torch.Tensor | None = None,
+    position_ids: torch.Tensor | None = None,
+    *,
+    fwd_cfg: tuple[int, int, int, int] = DEFAULT_SM120_FACTORED_FWD_CFG,
+    bwd_dq_cfg: tuple[int, int, int, int] = DEFAULT_SM120_FACTORED_BWD_DQ_CFG,
+    bwd_dkdv_cfg: tuple[int, int, int, int] = DEFAULT_SM120_FACTORED_BWD_DKDV_CFG,
+) -> torch.Tensor:
+    """Rank-16 factored relative-bias SM120 Triton attention returning ``[B, S, H, D]``."""
+    B, _, S, _ = query.shape
+    if position_ids is None:
+        position_ids = torch.arange(S, device=query.device, dtype=torch.int32).unsqueeze(0)
+    first_k, last_q = get_key_query_bounds(position_ids, sliding_window, B, S)
+    valid = (attention_mask != 0).to(torch.int8).contiguous() if attention_mask is not None else None
+    return _Inkling2RelativeTritonFactoredFn.apply(
+        query,
+        key,
+        value,
+        rel_states,
+        proj,
+        sinks,
+        first_k,
+        last_q,
+        valid,
+        float(scaling),
+        fwd_cfg,
+        bwd_dq_cfg,
+        bwd_dkdv_cfg,
+    )
