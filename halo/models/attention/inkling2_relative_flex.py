@@ -15,6 +15,12 @@ from torch.nn.attention.flex_attention import AuxRequest, BlockMask, create_bloc
 from transformers.masking_utils import ALL_MASK_ATTENTION_FUNCTIONS, eager_mask, flash_attention_mask
 from transformers.modeling_utils import ALL_ATTENTION_FUNCTIONS
 
+from halo.models.attention.inkling2_relative_triton import (
+    can_use_inkling2_relative_triton,
+    inkling2_relative_triton_attention,
+    warm_inkling2_relative_triton_kernels,
+)
+
 logger = logging.getLogger(__name__)
 
 INKLING2_RELATIVE_FLEX = "inkling2_relative_flex"
@@ -193,6 +199,21 @@ def inkling2_relative_flex_attention(
         position_ids = torch.arange(length, device=query.device).unsqueeze(0)
     if attention_mask is not None and attention_mask.dim() != 2:
         raise ValueError(f"{INKLING2_RELATIVE_FLEX} takes a 2D padding mask, got shape {tuple(attention_mask.shape)}.")
+    if can_use_inkling2_relative_triton(query, key, value, position_bias):
+        return (
+            inkling2_relative_triton_attention(
+                query,
+                key,
+                value,
+                position_bias,
+                sinks,
+                scaling,
+                sliding_window=sliding_window,
+                attention_mask=attention_mask,
+                position_ids=position_ids,
+            ),
+            None,
+        )
     block_masks = _row_block_masks(position_ids, attention_mask, sliding_window, batch, length)
     padding = max(_MIN_ROW_LENGTH - length, 0)
     if padding:
@@ -226,8 +247,12 @@ def inkling2_relative_flex_attention(
             )
             outputs.append(out)
             normalizers.append(aux.lse)
-    out = torch.cat(outputs)[:, :, :length]
-    lse = torch.cat(normalizers)[:, :, :length]
+    if len(outputs) == 1:
+        out = outputs[0][:, :, :length]
+        lse = normalizers[0][:, :, :length]
+    else:
+        out = torch.cat(outputs)[:, :, :length]
+        lse = torch.cat(normalizers)[:, :, :length]
     # A query with no key in reach has lse -inf, so a zero share: it attends to the sink alone, as on the eager path.
     sink_share = torch.sigmoid(lse - sinks.squeeze(-1).float())
     out = (out.float() * sink_share.unsqueeze(-1)).to(query.dtype)
@@ -269,6 +294,18 @@ def warm_inkling2_relative_flex_kernels(
         return
     if device is None:
         device = torch.device(f"cuda:{torch.cuda.current_device()}")
+    if (
+        device.type == "cuda"
+        and dtype in (torch.bfloat16, torch.float16)
+        and can_use_inkling2_relative_triton(
+            torch.empty((1, 1, 1, 128), device=device, dtype=dtype),
+            torch.empty((1, 1, 1, 128), device=device, dtype=dtype),
+            torch.empty((1, 1, 1, 128), device=device, dtype=dtype),
+            torch.empty((1, 1, 1, 1), device=device, dtype=dtype),
+        )
+    ):
+        warm_inkling2_relative_triton_kernels(calls, dtype=dtype, device=device)
+        return
     for call in sorted(calls, key=str):
         span = max(call.extent, _TILE)
         seq = 2 * span + 3  # past the relative extent (a sliding layer's window), off the tile edge; two documents

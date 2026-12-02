@@ -5,6 +5,7 @@ invisible to ATen and the low-precision weight cache keys on the counter."""
 import functools
 import logging
 import math
+import os
 from collections import defaultdict
 from collections.abc import Iterable, Sequence
 from typing import Any, NamedTuple
@@ -56,9 +57,12 @@ _ROW_ONE_MINUS_BETA1 = tl.constexpr(6)
 _ROW_ONE_MINUS_BETA2 = tl.constexpr(7)
 # Each program binary-searches its launch's first-program row, one probe per halving: 8 probes at this cap.
 _MAX_TENSORS_PER_LAUNCH = 256
-# B200 and B300, where the multi-tensor launch is measured. Elsewhere each launch steps one tensor at TABLE_SIZE 1,
-# which compiles to a lone tensor's per-element code.
-_MULTI_TENSOR_LAUNCH_CAPABILITIES = frozenset({(10, 0), (10, 3)})
+# Blackwell (B200/B300/RTX PRO 6000 SM120), where the multi-tensor launch is measured. Elsewhere each launch steps
+# one tensor at TABLE_SIZE 1, which compiles to a lone tensor's per-element code.
+_MULTI_TENSOR_LAUNCH_CAPABILITIES = frozenset({(10, 0), (10, 3), (12, 0)})
+# Event-guarded reusable pinned staging buffers for _fused_adam_bf16_step (avoids per-step cudaHostAlloc syscalls).
+_PINNED_STAGING: dict[tuple[tuple[int, ...], torch.dtype], list[tuple[torch.cuda.Event, Tensor]]] = defaultdict(list)
+_MAX_PINNED_STAGING_SLOTS = 4
 # A program's lookup and table reads run once for all its blocks (the two 1 - beta reads run per block), so a block
 # costs about what a lone launch's program does; more would leave a launch of small tensors too few programs to fill
 # the GPU.
@@ -324,9 +328,35 @@ def _launch_fused(
 
 @functools.cache
 def _tensors_per_launch(device: torch.device) -> int:
+    if os.environ.get("HALO_ADAMW_MULTI_TENSOR", "1") == "0":
+        return 1
     if torch.cuda.get_device_capability(device) in _MULTI_TENSOR_LAUNCH_CAPABILITIES:
         return _MAX_TENSORS_PER_LAUNCH
     return 1
+
+
+def _copy_to_device_pinned(host_tensor: Tensor, device: torch.device) -> Tensor:
+    """Copy a small host metadata table to ``device`` asynchronously using an event-guarded reusable pinned buffer."""
+    if device.type != "cuda" or not torch.cuda.is_available() or torch.cuda.is_current_stream_capturing():
+        return host_tensor.pin_memory().to(device, non_blocking=True) if device.type == "cuda" else host_tensor.to(device)
+    key = (tuple(host_tensor.shape), host_tensor.dtype)
+    slots = _PINNED_STAGING[key]
+    chosen = None
+    for idx, (ev, buf) in enumerate(slots):
+        if ev.query():
+            chosen = slots.pop(idx)
+            break
+    if chosen is None:
+        buf = torch.empty_like(host_tensor, pin_memory=True)
+        ev = torch.cuda.Event()
+    else:
+        ev, buf = chosen
+    buf.copy_(host_tensor)
+    dev = buf.to(device, non_blocking=True)
+    ev.record(torch.cuda.current_stream(device))
+    if len(slots) < _MAX_PINNED_STAGING_SLOTS:
+        slots.append((ev, buf))
+    return dev
 
 
 def _fused_adam_bf16_step(updates: Sequence[_FusedUpdate], grad_scale: Tensor | None, skip: Tensor | None) -> None:
@@ -334,8 +364,8 @@ def _fused_adam_bf16_step(updates: Sequence[_FusedUpdate], grad_scale: Tensor | 
     index, hparams, num_programs = _launch_tables(updates)
     device = updates[0].tensors[0].device
     # A pageable copy would synchronize the stream at the step's head.
-    index = index.pin_memory().to(device, non_blocking=True)
-    hparams = hparams.pin_memory().to(device, non_blocking=True)
+    index = _copy_to_device_pinned(index, device)
+    hparams = _copy_to_device_pinned(hparams, device)
     _launch_fused(updates, index, hparams, num_programs, grad_scale, skip, _tensors_per_launch(device))
 
 
