@@ -19,6 +19,7 @@ import triton
 import triton.language as tl
 
 from halo.env import env_flag
+from halo.kernels.inkling2_vertical_fuse import fused_block_attn_res_rmsnorm
 from halo.kernels.sm120_nvfp4_dense import (
     dense_lowp_mm_bwd,
     dense_lowp_mm_fwd,
@@ -1098,28 +1099,179 @@ def _router_forward(self, hidden_states: torch.Tensor) -> tuple[torch.Tensor, to
     return logits, weights * self.routed_scaling_factor, indices
 
 
+_INKLING2_RMSNORM_CLASSES = (
+    inkling2_modeling.Inkling2RMSNorm,
+    inkling2_loop_modeling.Inkling2LoopRMSNorm,
+)
+_bar_v1_allow_cpu = False
+
+
+def _is_plain_rms_norm(module: nn.Module) -> bool:
+    return (
+        type(module) in _INKLING2_RMSNORM_CLASSES
+        and not hasattr(module.weight, "_local_tensor")
+        and not getattr(module, "_forward_hooks", None)
+        and not getattr(module, "_forward_pre_hooks", None)
+    )
+
+
+def _can_fuse_bar_v1(
+    bar: nn.Module | None,
+    block_states: torch.Tensor,
+    partial: torch.Tensor,
+    rms_norms: tuple[nn.Module, ...] | None = None,
+) -> bool:
+    if (
+        not _FUSED_BLOCK_RES_ENABLED
+        or bar is None
+        or not (partial.is_cuda or _bar_v1_allow_cpu)
+        or torch.compiler.is_compiling()
+    ):
+        return False
+    if getattr(bar, "_forward_hooks", None) or getattr(bar, "_forward_pre_hooks", None):
+        return False
+    q = bar.query
+    if hasattr(q, "_local_tensor"):
+        return False
+    h = partial.shape[-1]
+    if h > 4096 or block_states.shape[-2] + 1 > 32:
+        return False
+    num_q = q.numel() // h
+    if num_q not in (1, 3):
+        return False
+    if rms_norms is not None:
+        if len(rms_norms) != num_q:
+            return False
+        eps0 = float(rms_norms[0].variance_epsilon)
+        for ln in rms_norms:
+            if not _is_plain_rms_norm(ln) or float(ln.variance_epsilon) != eps0:
+                return False
+    return True
+
+
+def _get_qkv_stacked_ln_weight(layer: nn.Module) -> torch.Tensor:
+    w_q = layer.q_input_layernorm.weight
+    w_k = layer.k_input_layernorm.weight
+    w_v = layer.v_input_layernorm.weight
+    if w_q.requires_grad or w_k.requires_grad or w_v.requires_grad:
+        return torch.stack((w_q, w_k, w_v), dim=0)
+    key = (w_q.data_ptr(), w_k.data_ptr(), w_v.data_ptr(), w_q._version, w_k._version, w_v._version)
+    cached = getattr(layer, "_halo_qkv_ln_weight_cache", None)
+    if cached is not None and cached[0] == key:
+        return cached[1]
+    stacked = torch.stack((w_q, w_k, w_v), dim=0).contiguous()
+    if not (w_q.is_cuda and torch.cuda.is_current_stream_capturing()):
+        layer._halo_qkv_ln_weight_cache = (key, stacked)
+    return stacked
+
+
+def _bar_rmsnorm_q1(
+    bar: nn.Module,
+    ln: nn.Module,
+    block_states: torch.Tensor,
+    partial_a: torch.Tensor,
+    partial_b: torch.Tensor | None,
+    out_dtype: torch.dtype,
+):
+    if _can_fuse_bar_v1(bar, block_states, partial_a, (ln,)):
+        res = fused_block_attn_res_rmsnorm(
+            block_states,
+            partial_a,
+            bar.query.view(1, -1),
+            partial_b=partial_b,
+            rms_weights=ln.weight,
+            bar_eps=float(bar.norm.eps),
+            rms_eps=float(ln.variance_epsilon),
+            out_dtype=out_dtype,
+            skip_slot0=_dead_slot0_active(),
+        )
+        if partial_b is not None:
+            out, residual = res
+            return out[..., 0, :], residual
+        return res[..., 0, :]
+    if partial_b is not None:
+        residual = partial_a.float() + partial_b.float()
+        return ln(bar(block_states, residual)[0]).to(out_dtype), residual
+    return ln(bar(block_states, partial_a)[0]).to(out_dtype)
+
+
+def _bar_rmsnorm_q3(
+    layer: nn.Module,
+    block_states: torch.Tensor,
+    partial_a: torch.Tensor,
+    out_dtype: torch.dtype,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    norms = (layer.q_input_layernorm, layer.k_input_layernorm, layer.v_input_layernorm)
+    if _can_fuse_bar_v1(layer.attention_input, block_states, partial_a, norms):
+        w_qkv = _get_qkv_stacked_ln_weight(layer)
+        out = fused_block_attn_res_rmsnorm(
+            block_states,
+            partial_a,
+            layer.attention_input.query.view(3, -1),
+            rms_weights=w_qkv,
+            bar_eps=float(layer.attention_input.norm.eps),
+            rms_eps=float(norms[0].variance_epsilon),
+            out_dtype=out_dtype,
+            skip_slot0=_dead_slot0_active(),
+        )
+        return out.unbind(-2)
+    q_h, k_h, v_h = layer.attention_input(block_states, partial_a)
+    return (
+        layer.q_input_layernorm(q_h).to(out_dtype),
+        layer.k_input_layernorm(k_h).to(out_dtype),
+        layer.v_input_layernorm(v_h).to(out_dtype),
+    )
+
+
+def _bar_add_fp32(
+    bar: nn.Module,
+    block_states: torch.Tensor,
+    partial_a: torch.Tensor,
+    partial_b: torch.Tensor,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    if _can_fuse_bar_v1(bar, block_states, partial_a, None):
+        out, residual = fused_block_attn_res_rmsnorm(
+            block_states,
+            partial_a,
+            bar.query.view(1, -1),
+            partial_b=partial_b,
+            rms_weights=None,
+            bar_eps=float(bar.norm.eps),
+            out_dtype=torch.float32,
+            skip_slot0=_dead_slot0_active(),
+        )
+        return out[..., 0, :], residual
+    residual = partial_a.float() + partial_b.float()
+    return bar(block_states, residual)[0], residual
+
+
 def _block_attention_residual_forward(self, block_states, partial_block_states):
-    """Each position's queries attend over its block states. Uses a single fused Triton kernel on CUDA (eliminating
-    ``torch.cat``, ``magma_sgemmEx``, ``gemv2``, and the FP32 ``stacked_states`` activation copy) and falls back to
-    plain matmuls on CPU or unsupported query/block counts."""
+    """Each position's queries attend over its block states. Uses an exact-IEEE fused Triton kernel on CUDA across all
+    sequence lengths (eliminating ``torch.cat``, ``magma_sgemmEx``, ``gemv2``, and FP32 ``stacked_states``) and falls
+    back to plain matmuls on CPU or unsupported query/block counts."""
     hidden_size = partial_block_states.shape[-1]
-    n_tokens = partial_block_states.numel() // hidden_size
     queries = self.query.view(-1, hidden_size)
     num_queries = queries.shape[0]
     num_blocks = block_states.shape[-2] + 1
     if (
         _FUSED_BLOCK_RES_ENABLED
-        and partial_block_states.is_cuda
-        and n_tokens >= _FUSED_BLOCK_RES_MIN_TOKENS
+        and (partial_block_states.is_cuda or _bar_v1_allow_cpu)
         and num_queries in (1, 3)
         and num_blocks <= 32
+        and hidden_size <= 4096
+        and not hasattr(queries, "_local_tensor")
         and not torch.compiler.is_compiling()
     ):
         if block_states.shape[-2] == 0 and not queries.requires_grad:
             normed = F.rms_norm(partial_block_states.float(), (hidden_size,), None, self.norm.eps)
             return (normed,) * num_queries
-        out = _FusedBlockAttnRes.apply(
-            block_states, partial_block_states, queries, float(self.norm.eps), _dead_slot0_active()
+        out = fused_block_attn_res_rmsnorm(
+            block_states,
+            partial_block_states,
+            queries,
+            bar_eps=float(self.norm.eps),
+            out_dtype=torch.float32,
+            skip_slot0=_dead_slot0_active(),
         )
         return out.unbind(-2)
 
@@ -1443,13 +1595,12 @@ def _run_sliding_loop_layer_fused(
         hidden_states, cache=cache, conv_mask=conv_mask, cache_offset=cache_offset, **kwargs
     )
 
-    residual = hidden_states = hidden_states.float()
     if self.is_block_boundary:
+        residual = hidden_states.float()
         block_states = torch.cat([block_states, block_residual.unsqueeze(-2)], dim=-2)
+        hidden_states = self.mlp_input(block_states, hidden_states)[0]
     else:
-        residual = hidden_states = block_residual.float() + hidden_states
-
-    hidden_states = self.mlp_input(block_states, hidden_states)[0]
+        hidden_states, residual = _bar_add_fp32(self.mlp_input, block_states, block_residual, hidden_states)
     hidden_states = self.mlp_message_gate(hidden_states, mlp_message)
     hidden_states = self.mlp(self.post_attention_layernorm(hidden_states).to(dtype))
     hidden_states = self.post_mlp_convolution(
@@ -1497,13 +1648,12 @@ def _run_full_loop_layer_fused(
         hidden_states, cache=cache, conv_mask=conv_mask, cache_offset=cache_offset, **kwargs
     )
 
-    residual = hidden_states = hidden_states.float()
     if self.is_block_boundary:
+        residual = hidden_states.float()
         block_states = torch.cat([block_states, block_residual.unsqueeze(-2)], dim=-2)
+        hidden_states = self.mlp_input(block_states, hidden_states)[0]
     else:
-        residual = hidden_states = block_residual.float() + hidden_states
-
-    hidden_states = self.mlp_input(block_states, hidden_states)[0]
+        hidden_states, residual = _bar_add_fp32(self.mlp_input, block_states, block_residual, hidden_states)
     hidden_states = self.mlp_message_gate(hidden_states, mlp_message)
     hidden_states = self.mlp(self.post_attention_layernorm(hidden_states).to(dtype))
     hidden_states = self.post_mlp_convolution(
@@ -1551,13 +1701,12 @@ def _run_sliding_loop_layer_simplex(
         hidden_states, cache=cache, conv_mask=conv_mask, cache_offset=cache_offset, **kwargs
     )
 
-    residual = hidden_states = hidden_states.float()
     if self.is_block_boundary:
+        residual = hidden_states.float()
         block_states = torch.cat([block_states, block_residual.unsqueeze(-2)], dim=-2)
+        hidden_states = self.mlp_input(block_states, hidden_states)[0]
     else:
-        residual = hidden_states = block_residual.float() + hidden_states
-
-    hidden_states = self.mlp_input(block_states, hidden_states)[0]
+        hidden_states, residual = _bar_add_fp32(self.mlp_input, block_states, block_residual, hidden_states)
     hidden_states = apply_simplex_mlp_gate(hidden_states, u0, u1, alpha_l, ghm_l, layer_w, pack.gate_eps)
     hidden_states = self.mlp(self.post_attention_layernorm(hidden_states).to(dtype))
     hidden_states = self.post_mlp_convolution(
@@ -1605,13 +1754,12 @@ def _run_full_loop_layer_simplex(
         hidden_states, cache=cache, conv_mask=conv_mask, cache_offset=cache_offset, **kwargs
     )
 
-    residual = hidden_states = hidden_states.float()
     if self.is_block_boundary:
+        residual = hidden_states.float()
         block_states = torch.cat([block_states, block_residual.unsqueeze(-2)], dim=-2)
+        hidden_states = self.mlp_input(block_states, hidden_states)[0]
     else:
-        residual = hidden_states = block_residual.float() + hidden_states
-
-    hidden_states = self.mlp_input(block_states, hidden_states)[0]
+        hidden_states, residual = _bar_add_fp32(self.mlp_input, block_states, block_residual, hidden_states)
     hidden_states = apply_simplex_mlp_gate(hidden_states, u0, u1, alpha_l, ghm_l, layer_w, pack.gate_eps)
     hidden_states = self.mlp(self.post_attention_layernorm(hidden_states).to(dtype))
     hidden_states = self.post_mlp_convolution(
@@ -1620,9 +1768,149 @@ def _run_full_loop_layer_simplex(
     return (residual + hidden_states).to(dtype)
 
 
-def _decoder_layer_forward(upstream, *, loop_kind: str | None = None):
+def _run_sliding_layer_v1(
+    self,
+    hidden_states: torch.Tensor,
+    block_states: torch.Tensor,
+    *,
+    is_loop_pass0: bool = False,
+    attention_mask=None,
+    relative_distance=None,
+    conv_mask=None,
+    cache=None,
+    cache_offset: int = 0,
+    **kwargs,
+) -> torch.Tensor:
+    dtype = hidden_states.dtype
+    block_residual = hidden_states
+    if self.attention_input is not None:
+        attn_in = _bar_rmsnorm_q1(self.attention_input, self.input_layernorm, block_states, hidden_states, None, dtype)
+    else:
+        attn_in = self.input_layernorm(hidden_states).to(dtype)
+
+    if is_loop_pass0:
+        self.self_attn._halo_prefer_separate_kv = True
+        hidden_states, _ = self.self_attn(
+            hidden_states=attn_in,
+            key_hidden_states=attn_in,
+            value_hidden_states=attn_in,
+            attention_mask=attention_mask,
+            relative_distance=relative_distance,
+            conv_mask=conv_mask,
+            cache=cache,
+            cache_offset=cache_offset,
+            **kwargs,
+        )
+        hidden_states = self.post_attention_convolution(
+            hidden_states, cache=cache, conv_mask=conv_mask, cache_offset=cache_offset, **kwargs
+        )
+    else:
+        hidden_states, _ = self.self_attn(
+            hidden_states=attn_in,
+            attention_mask=attention_mask,
+            relative_distance=relative_distance,
+            conv_mask=conv_mask,
+            cache=cache,
+            **kwargs,
+        )
+        hidden_states = self.post_attention_convolution(hidden_states, cache=cache, conv_mask=conv_mask, **kwargs)
+
+    if self.is_block_boundary:
+        residual = hidden_states.float()
+        block_states = torch.cat([block_states, block_residual.unsqueeze(-2)], dim=-2)
+        mlp_in = _bar_rmsnorm_q1(
+            self.mlp_input, self.post_attention_layernorm, block_states, hidden_states, None, dtype
+        )
+    else:
+        mlp_in, residual = _bar_rmsnorm_q1(
+            self.mlp_input, self.post_attention_layernorm, block_states, block_residual, hidden_states, dtype
+        )
+
+    hidden_states = self.mlp(mlp_in)
+    if is_loop_pass0:
+        hidden_states = self.post_mlp_convolution(
+            hidden_states, cache=cache, conv_mask=conv_mask, cache_offset=cache_offset, **kwargs
+        )
+    else:
+        hidden_states = self.post_mlp_convolution(hidden_states, cache=cache, conv_mask=conv_mask, **kwargs)
+    return (residual + hidden_states).to(dtype)
+
+
+def _run_full_layer_v1(
+    self,
+    hidden_states: torch.Tensor,
+    block_states: torch.Tensor,
+    *,
+    is_loop_pass0: bool = False,
+    attention_mask=None,
+    relative_distance=None,
+    conv_mask=None,
+    cache=None,
+    cache_offset: int = 0,
+    **kwargs,
+) -> torch.Tensor:
+    dtype = hidden_states.dtype
+    block_residual = hidden_states
+    if self.attention_input is None:
+        q_in = self.q_input_layernorm(hidden_states).to(dtype)
+        k_in = self.k_input_layernorm(hidden_states).to(dtype)
+        v_in = self.v_input_layernorm(hidden_states).to(dtype)
+    else:
+        q_in, k_in, v_in = _bar_rmsnorm_q3(self, block_states, hidden_states, dtype)
+
+    if is_loop_pass0:
+        self.self_attn._halo_prefer_separate_kv = True
+        hidden_states, _ = self.self_attn(
+            hidden_states=q_in,
+            key_hidden_states=k_in,
+            value_hidden_states=v_in,
+            attention_mask=attention_mask,
+            relative_distance=relative_distance,
+            conv_mask=conv_mask,
+            cache=cache,
+            cache_offset=cache_offset,
+            **kwargs,
+        )
+        hidden_states = self.post_attention_convolution(
+            hidden_states, cache=cache, conv_mask=conv_mask, cache_offset=cache_offset, **kwargs
+        )
+    else:
+        hidden_states, _ = self.self_attn(
+            hidden_states=q_in,
+            key_hidden_states=k_in,
+            value_hidden_states=v_in,
+            attention_mask=attention_mask,
+            relative_distance=relative_distance,
+            conv_mask=conv_mask,
+            cache=cache,
+            **kwargs,
+        )
+        hidden_states = self.post_attention_convolution(hidden_states, cache=cache, conv_mask=conv_mask, **kwargs)
+
+    if self.is_block_boundary:
+        residual = hidden_states.float()
+        block_states = torch.cat([block_states, block_residual.unsqueeze(-2)], dim=-2)
+        mlp_in = _bar_rmsnorm_q1(
+            self.mlp_input, self.post_attention_layernorm, block_states, hidden_states, None, dtype
+        )
+    else:
+        mlp_in, residual = _bar_rmsnorm_q1(
+            self.mlp_input, self.post_attention_layernorm, block_states, block_residual, hidden_states, dtype
+        )
+
+    hidden_states = self.mlp(mlp_in)
+    if is_loop_pass0:
+        hidden_states = self.post_mlp_convolution(
+            hidden_states, cache=cache, conv_mask=conv_mask, cache_offset=cache_offset, **kwargs
+        )
+    else:
+        hidden_states = self.post_mlp_convolution(hidden_states, cache=cache, conv_mask=conv_mask, **kwargs)
+    return (residual + hidden_states).to(dtype)
+
+
+def _decoder_layer_forward(upstream, *, layer_kind: str, is_loop: bool = False):
     """Sets what the layer's patched modules read for this call: compact relative logits, document positions for short
-    convolutions, and Theorem 1 / fused Q/K/V message gates on looped layers."""
+    convolutions, Theorem 1 / fused Q/K/V message gates on looped layers, and exact-IEEE V1 BlockAttnRes+RMSNorm."""
 
     @takes_legacy_cache_names
     @functools.wraps(upstream)
@@ -1652,42 +1940,66 @@ def _decoder_layer_forward(upstream, *, loop_kind: str | None = None):
             ):
                 _model_local.dead_slot0 = True
         try:
-            if loop_kind is not None and kwargs.get("cache") is None:
-                messages = args[2] if len(args) >= 3 else kwargs.get("messages")
-                if messages is not None:
-                    is_simplex = (isinstance(messages, tuple) and len(messages) == 4) or (
-                        isinstance(messages, torch.Tensor) and messages.ndim == 2
-                    )
-                    if is_simplex:
-                        binding = getattr(self, "_halo_simplex_layer_binding", None)
-                        if binding is not None:
-                            pack, layer_idx = binding
+            if kwargs.get("cache") is None:
+                if is_loop:
+                    messages = args[2] if len(args) >= 3 else kwargs.get("messages")
+                    if messages is not None:
+                        is_simplex = (isinstance(messages, tuple) and len(messages) == 4) or (
+                            isinstance(messages, torch.Tensor) and messages.ndim == 2
+                        )
+                        if is_simplex:
+                            binding = getattr(self, "_halo_simplex_layer_binding", None)
+                            if binding is not None:
+                                pack, layer_idx = binding
+                                hidden_states = args[0] if len(args) >= 1 else kwargs["hidden_states"]
+                                block_states = args[1] if len(args) >= 2 else kwargs["block_states"]
+                                call_kwargs = {
+                                    k: v for k, v in kwargs.items() if k not in ("hidden_states", "block_states", "messages")
+                                }
+                                if layer_kind == "sliding":
+                                    return _run_sliding_loop_layer_simplex(
+                                        self, hidden_states, block_states, messages, pack, pack.layers[layer_idx], **call_kwargs
+                                    )
+                                return _run_full_loop_layer_simplex(
+                                    self, hidden_states, block_states, messages, pack, pack.layers[layer_idx], **call_kwargs
+                                )
+                        packed = _get_qkv_packed_gate_weights(self)
+                        if packed is not None:
                             hidden_states = args[0] if len(args) >= 1 else kwargs["hidden_states"]
                             block_states = args[1] if len(args) >= 2 else kwargs["block_states"]
                             call_kwargs = {
                                 k: v for k, v in kwargs.items() if k not in ("hidden_states", "block_states", "messages")
                             }
-                            if loop_kind == "sliding":
-                                return _run_sliding_loop_layer_simplex(
-                                    self, hidden_states, block_states, messages, pack, pack.layers[layer_idx], **call_kwargs
+                            if layer_kind == "sliding":
+                                return _run_sliding_loop_layer_fused(
+                                    self, hidden_states, block_states, messages, packed, **call_kwargs
                                 )
-                            return _run_full_loop_layer_simplex(
-                                self, hidden_states, block_states, messages, pack, pack.layers[layer_idx], **call_kwargs
-                            )
-                    packed = _get_qkv_packed_gate_weights(self)
-                    if packed is not None:
-                        hidden_states = args[0] if len(args) >= 1 else kwargs["hidden_states"]
-                        block_states = args[1] if len(args) >= 2 else kwargs["block_states"]
-                        call_kwargs = {
-                            k: v for k, v in kwargs.items() if k not in ("hidden_states", "block_states", "messages")
-                        }
-                        if loop_kind == "sliding":
-                            return _run_sliding_loop_layer_fused(
+                            return _run_full_loop_layer_fused(
                                 self, hidden_states, block_states, messages, packed, **call_kwargs
                             )
-                        return _run_full_loop_layer_fused(
-                            self, hidden_states, block_states, messages, packed, **call_kwargs
-                        )
+                max_pos = 3 if is_loop else 2
+                if _FUSED_BLOCK_RES_ENABLED and len(args) <= max_pos and not torch.compiler.is_compiling():
+                    messages = (args[2] if len(args) >= 3 else kwargs.get("messages")) if is_loop else None
+                    if messages is None:
+                        hidden_states = args[0] if len(args) >= 1 else kwargs.get("hidden_states")
+                        block_states = args[1] if len(args) >= 2 else kwargs.get("block_states")
+                        if (
+                            isinstance(hidden_states, torch.Tensor)
+                            and isinstance(block_states, torch.Tensor)
+                            and (hidden_states.is_cuda or _bar_v1_allow_cpu)
+                        ):
+                            call_kwargs = {
+                                k: v
+                                for k, v in kwargs.items()
+                                if k not in ("hidden_states", "block_states", "messages")
+                            }
+                            if layer_kind == "sliding":
+                                return _run_sliding_layer_v1(
+                                    self, hidden_states, block_states, is_loop_pass0=is_loop, **call_kwargs
+                                )
+                            return _run_full_layer_v1(
+                                self, hidden_states, block_states, is_loop_pass0=is_loop, **call_kwargs
+                            )
             return upstream(self, *args, **kwargs)
         finally:
             for convolution in convolutions:
@@ -2377,19 +2689,25 @@ def _get_packed_attn_projs(attn: nn.Module, include_kv: bool):
     dtype, device = ws[0].dtype, ws[0].device
     if any(w.dtype != dtype or w.device != device for w in ws):
         return None
-    cached = getattr(attn, "_packed_attn_projs_cache", None)
+    cache_map = getattr(attn, "_packed_attn_projs_cache", None)
+    if not isinstance(cache_map, dict):
+        cache_map = {}
+        attn._packed_attn_projs_cache = cache_map
+    cached = cache_map.get(include_kv)
     if torch.compiler.is_compiling():
-        if cached is not None and cached[0][0] == include_kv:
+        if cached is not None:
             w_cat, splits = cached[1]
             return w_cat, splits, tuple(info[1] for info in infos)
         return None
     key = (include_kv, tuple(w.data_ptr() for w in ws), dtype, device)
     if cached is None or cached[0] != key:
+        if device.type == "cuda" and torch.cuda.is_current_stream_capturing():
+            return None
         w_cat = torch.cat([w.detach() for w in ws], dim=0).contiguous()
         register_static_tensor(w_cat)
         splits = tuple(w.shape[0] for w in ws)
         cached = (key, (w_cat, splits))
-        attn._packed_attn_projs_cache = cached
+        cache_map[include_kv] = cached
     w_cat, splits = cached[1]
     loras = tuple(info[1] for info in infos)
     return w_cat, splits, loras
@@ -2612,7 +2930,11 @@ def _packed_attention_forward(upstream, *, is_full: bool):
         ):
             return upstream(self, *args, **kwargs)
 
-        same_qkv = (key_hidden_states is hidden_states) and (value_hidden_states is hidden_states)
+        same_qkv = (
+            (key_hidden_states is hidden_states)
+            and (value_hidden_states is hidden_states)
+            and not getattr(self, "_halo_prefer_separate_kv", False)
+        )
         packed = _get_packed_attn_projs(self, include_kv=same_qkv)
         if packed is None:
             return upstream(self, *args, **kwargs)
@@ -2685,9 +3007,11 @@ def _packed_attention_forward(upstream, *, is_full: bool):
 
 
 _CONVOLUTION_PARAMETERS = ("self", "hidden_states", "dynamic_input", "cache", "conv_mask", "cache_offset", "kwargs")
-_LOOP_LAYER_KIND = {
-    "SlidingLoopDecoderLayer": "sliding",
-    "FullLoopDecoderLayer": "full",
+_LAYER_SPECS = {
+    "SlidingDecoderLayer": ("sliding", False),
+    "FullDecoderLayer": ("full", False),
+    "SlidingLoopDecoderLayer": ("sliding", True),
+    "FullLoopDecoderLayer": ("full", True),
 }
 
 
@@ -2766,7 +3090,8 @@ def _patch_module(modeling, prefix: str, decoder_layers: tuple[str, ...]) -> Non
     cls("DynamicShortConvolution")._halo_compiled_wrapped = True
     for name in decoder_layers:
         layer = cls(name)
-        patch_layer_forward(layer, _decoder_layer_forward(layer.forward, loop_kind=_LOOP_LAYER_KIND.get(name)))
+        layer_kind, is_loop = _LAYER_SPECS[name]
+        patch_layer_forward(layer, _decoder_layer_forward(layer.forward, layer_kind=layer_kind, is_loop=is_loop))
 
 
 def _activation_compressed_text_model_forward(upstream):

@@ -1,0 +1,508 @@
+#!/usr/bin/env python
+"""CPU TRITON_INTERPRET=1 exact autograd parity, end-to-end Inkling-2 decoder-layer V1 parity, and sm_120
+zero-spill / exact-IEEE tests for ``halo/kernels/inkling2_vertical_fuse.py``."""
+
+from __future__ import annotations
+
+import os
+import re
+import shutil
+import subprocess
+import sys
+import tempfile
+
+import pytest
+import torch
+import torch.nn.functional as F
+import triton
+from triton.backends.compiler import GPUTarget
+from triton.compiler import ASTSource
+
+_INTERP_ENV = os.environ.get("TRITON_INTERPRET") == "1"
+
+
+def _cosine_sim(a: torch.Tensor, b: torch.Tensor) -> float:
+    af = a.double().reshape(-1)
+    bf = b.double().reshape(-1)
+    if af.numel() == 0 and bf.numel() == 0:
+        return 1.0
+    if af.norm() == 0.0 and bf.norm() == 0.0:
+        return 1.0
+    return float(F.cosine_similarity(af.unsqueeze(0), bf.unsqueeze(0)).item())
+
+
+def _realistic_bf16(shape: tuple[int, ...], *, seed: int, std: float = 0.7) -> torch.Tensor:
+    gen = torch.Generator(device="cpu").manual_seed(seed)
+    base = torch.randn(shape, generator=gen, dtype=torch.float32) * std
+    ch_scale = torch.exp(torch.randn((1,) * (len(shape) - 1) + (shape[-1],), generator=gen, dtype=torch.float32) * 0.35)
+    t = base * ch_scale + 0.0137 * torch.sin(torch.arange(shape[-1], dtype=torch.float32) * 0.37)
+    return t.to(torch.bfloat16)
+
+
+def _eager_bar_rmsnorm(
+    block_states: torch.Tensor,
+    partial_a: torch.Tensor,
+    partial_b: torch.Tensor | None,
+    queries: torch.Tensor,
+    rms_weights: torch.Tensor | None,
+    bar_eps: float,
+    rms_eps: float,
+    out_dtype: torch.dtype,
+):
+    """Exact eager PyTorch reference matching Inkling2LoopBlockAttentionResidual + Inkling2LoopRMSNorm."""
+    ps = partial_a.float() + partial_b.float() if partial_b is not None else partial_a.float()
+    stacked = torch.cat([block_states.float(), ps.unsqueeze(-2)], dim=-2)
+    normed = F.rms_norm(stacked, (stacked.shape[-1],), None, bar_eps)
+    scale = stacked.shape[-1] ** -0.5
+    logits = torch.einsum("...mh,qh->...mq", normed, queries.float()) * scale
+    w = torch.softmax(logits, dim=-2)
+    y = torch.einsum("...mq,...mh->...qh", w, normed)
+    if rms_weights is not None:
+        w_rms = rms_weights.view(queries.shape[0], -1)
+        outs = [
+            F.rms_norm(y[..., q, :], (y.shape[-1],), w_rms[q].float(), rms_eps).to(out_dtype)
+            for q in range(queries.shape[0])
+        ]
+        out = torch.stack(outs, dim=-2)
+    else:
+        out = y.to(out_dtype)
+    if partial_b is not None:
+        return out, ps
+    return out
+
+
+def _run_in_interpreter(func_name: str) -> None:
+    if _INTERP_ENV:
+        globals()[func_name]()
+        return
+    env = os.environ.copy()
+    env["TRITON_INTERPRET"] = "1"
+    env["CUDA_VISIBLE_DEVICES"] = ""
+    code = f"from tests.cpu.kernels.test_inkling2_vertical_fuse import {func_name}; {func_name}()"
+    proc = subprocess.run([sys.executable, "-c", code], env=env, capture_output=True, text=True, check=False)
+    assert proc.returncode == 0, f"{func_name} failed under TRITON_INTERPRET=1:\nSTDOUT:\n{proc.stdout}\nSTDERR:\n{proc.stderr}"
+
+
+# ---------------------------------------------------------------------------
+# Interpreter test bodies
+# ---------------------------------------------------------------------------
+
+
+def _body_bar_rmsnorm_q1_add_and_no_add() -> None:
+    from halo.kernels.inkling2_vertical_fuse import fused_block_attn_res_rmsnorm  # noqa: PLC0415
+
+    # Case 1: Q=1, HAS_ADD=True, HAS_RMSNORM=True, LoRA mode (frozen query/w_rms) + Full-FT mode.
+    for train_params, skip_slot0 in ((False, True), (True, False)):
+        for dtype, min_cos in ((torch.float32, 0.999999), (torch.bfloat16, 0.99998)):
+            bs_init = _realistic_bf16((2, 8, 3, 288), seed=10).to(dtype)
+            pa_init = _realistic_bf16((2, 8, 288), seed=11).to(dtype)
+            pb_init = _realistic_bf16((2, 8, 288), seed=12).to(dtype)
+            q_init = _realistic_bf16((1, 288), seed=13, std=0.2).float()
+            w_init = (1.0 + _realistic_bf16((288,), seed=14, std=0.1).float()).to(dtype)
+            dout = _realistic_bf16((2, 8, 1, 288), seed=15).to(dtype)
+            dres = _realistic_bf16((2, 8, 288), seed=16).float()
+
+            bs_r = bs_init.clone().requires_grad_(True)
+            pa_r = pa_init.clone().requires_grad_(True)
+            pb_r = pb_init.clone().requires_grad_(True)
+            q_r = q_init.clone().requires_grad_(train_params)
+            w_r = w_init.clone().requires_grad_(train_params)
+            out_r, res_r = _eager_bar_rmsnorm(bs_r, pa_r, pb_r, q_r, w_r, 1e-6, 1e-6, dtype)
+            torch.autograd.backward((out_r, res_r), (dout, dres))
+
+            bs_f = bs_init.clone().requires_grad_(True)
+            pa_f = pa_init.clone().requires_grad_(True)
+            pb_f = pb_init.clone().requires_grad_(True)
+            q_f = q_init.clone().requires_grad_(train_params)
+            w_f = w_init.clone().requires_grad_(train_params)
+            out_f, res_f = fused_block_attn_res_rmsnorm(
+                bs_f,
+                pa_f,
+                q_f,
+                partial_b=pb_f,
+                rms_weights=w_f,
+                bar_eps=1e-6,
+                rms_eps=1e-6,
+                out_dtype=dtype,
+                skip_slot0=skip_slot0,
+            )
+            torch.autograd.backward((out_f, res_f), (dout, dres))
+
+            assert _cosine_sim(out_f, out_r) >= min_cos
+            assert _cosine_sim(res_f, res_r) >= 0.999999
+            assert _cosine_sim(pa_f.grad, pa_r.grad) >= min_cos
+            assert _cosine_sim(pb_f.grad, pb_r.grad) >= min_cos
+            if skip_slot0:
+                assert bs_f.grad[..., 0, :].abs().max().item() == 0.0
+                assert _cosine_sim(bs_f.grad[..., 1:, :], bs_r.grad[..., 1:, :]) >= min_cos
+            else:
+                assert _cosine_sim(bs_f.grad, bs_r.grad) >= min_cos
+            if train_params:
+                assert _cosine_sim(q_f.grad, q_r.grad) >= 0.99999
+                assert _cosine_sim(w_f.grad, w_r.grad) >= min_cos
+
+    # Case 2: Q=1, K=0 (layer 0), HAS_ADD=False, HAS_RMSNORM=True.
+    bs0 = torch.empty((1, 6, 0, 192), dtype=torch.bfloat16)
+    pa0 = _realistic_bf16((1, 6, 192), seed=21)
+    q0 = _realistic_bf16((1, 192), seed=22, std=0.2).float()
+    w0 = (1.0 + _realistic_bf16((192,), seed=23, std=0.1).float()).to(torch.bfloat16)
+    dout0 = _realistic_bf16((1, 6, 1, 192), seed=24)
+
+    pa0_r = pa0.clone().requires_grad_(True)
+    out0_r = _eager_bar_rmsnorm(bs0, pa0_r, None, q0, w0, 1e-6, 1e-6, torch.bfloat16)
+    out0_r.backward(dout0)
+
+    pa0_f = pa0.clone().requires_grad_(True)
+    out0_f = fused_block_attn_res_rmsnorm(bs0, pa0_f, q0, rms_weights=w0, out_dtype=torch.bfloat16)
+    out0_f.backward(dout0)
+    assert _cosine_sim(out0_f, out0_r) >= 0.99998
+    assert _cosine_sim(pa0_f.grad, pa0_r.grad) >= 0.99998
+
+    # Case 3: Q=1, HAS_ADD=True, HAS_RMSNORM=False + mixed pa(FP32) + pb(BF16).
+    bs3 = _realistic_bf16((1, 6, 2, 192), seed=30)
+    pa3 = _realistic_bf16((1, 6, 192), seed=31).float()
+    pb3 = _realistic_bf16((1, 6, 192), seed=32)
+    q3 = _realistic_bf16((1, 192), seed=33, std=0.2).float()
+    dout3 = _realistic_bf16((1, 6, 1, 192), seed=34).float()
+    dres3 = _realistic_bf16((1, 6, 192), seed=35).float()
+
+    bs3_r, pa3_r, pb3_r = (
+        bs3.clone().requires_grad_(True),
+        pa3.clone().requires_grad_(True),
+        pb3.clone().requires_grad_(True),
+    )
+    out3_r, res3_r = _eager_bar_rmsnorm(bs3_r, pa3_r, pb3_r, q3, None, 1e-6, 1e-6, torch.float32)
+    torch.autograd.backward((out3_r, res3_r), (dout3, dres3))
+
+    bs3_f, pa3_f, pb3_f = (
+        bs3.clone().requires_grad_(True),
+        pa3.clone().requires_grad_(True),
+        pb3.clone().requires_grad_(True),
+    )
+    out3_f, res3_f = fused_block_attn_res_rmsnorm(
+        bs3_f, pa3_f, q3, partial_b=pb3_f, rms_weights=None, out_dtype=torch.float32
+    )
+    torch.autograd.backward((out3_f, res3_f), (dout3, dres3))
+    assert _cosine_sim(out3_f, out3_r) >= 0.999999
+    assert _cosine_sim(res3_f, res3_r) >= 0.999999
+    assert _cosine_sim(bs3_f.grad, bs3_r.grad) >= 0.99998
+    assert _cosine_sim(pa3_f.grad, pa3_r.grad) >= 0.999999
+    assert _cosine_sim(pb3_f.grad, pb3_r.grad) >= 0.99998
+
+    # Case 4: Guard checks (grad_out=None fast path & invalid Q).
+    pa_g = _realistic_bf16((1, 4, 192), seed=89).requires_grad_(True)
+    pb_g = _realistic_bf16((1, 4, 192), seed=90).requires_grad_(True)
+    bs_g = _realistic_bf16((1, 4, 2, 192), seed=91).requires_grad_(True)
+    dres_g = _realistic_bf16((1, 4, 192), seed=92).float()
+    _, res_only = fused_block_attn_res_rmsnorm(bs_g, pa_g, q0, partial_b=pb_g, rms_weights=w0, out_dtype=torch.bfloat16)
+    res_only.backward(dres_g)
+    assert torch.equal(pa_g.grad, dres_g.to(torch.bfloat16))
+    assert torch.equal(pb_g.grad, dres_g.to(torch.bfloat16))
+    assert bs_g.grad is None
+
+    with pytest.raises(ValueError, match="Q in"):
+        fused_block_attn_res_rmsnorm(bs_g.detach(), pa_g.detach(), torch.zeros(2, 192))
+
+
+def _body_bar_rmsnorm_q3() -> None:
+    from halo.kernels.inkling2_vertical_fuse import fused_block_attn_res_rmsnorm  # noqa: PLC0415
+
+    for k_blocks in (0, 3):
+        for dtype, min_cos in ((torch.float32, 0.999999), (torch.bfloat16, 0.99998)):
+            bs = (
+                torch.empty((2, 6, 0, 256), dtype=dtype)
+                if k_blocks == 0
+                else _realistic_bf16((2, 6, k_blocks, 256), seed=40).to(dtype)
+            )
+            pa = _realistic_bf16((2, 6, 256), seed=41).to(dtype)
+            q = _realistic_bf16((3, 256), seed=42, std=0.2).float()
+            w_rms = (1.0 + _realistic_bf16((3, 256), seed=43, std=0.1).float()).to(dtype)
+            dout = _realistic_bf16((2, 6, 3, 256), seed=44).to(dtype)
+
+            bs_r = bs.clone().requires_grad_(k_blocks > 0)
+            pa_r = pa.clone().requires_grad_(True)
+            q_r = q.clone().requires_grad_(True)
+            w_r = w_rms.clone().requires_grad_(True)
+            out_r = _eager_bar_rmsnorm(bs_r, pa_r, None, q_r, w_r, 1e-6, 1e-6, dtype)
+            out_r.backward(dout)
+
+            bs_f = bs.clone().requires_grad_(k_blocks > 0)
+            pa_f = pa.clone().requires_grad_(True)
+            q_f = q.clone().requires_grad_(True)
+            w_f = w_rms.clone().requires_grad_(True)
+            out_f = fused_block_attn_res_rmsnorm(bs_f, pa_f, q_f, rms_weights=w_f, out_dtype=dtype)
+            out_f.backward(dout)
+
+            assert _cosine_sim(out_f, out_r) >= min_cos
+            if k_blocks > 0:
+                assert _cosine_sim(bs_f.grad, bs_r.grad) >= min_cos
+            assert _cosine_sim(pa_f.grad, pa_r.grad) >= min_cos
+            assert _cosine_sim(q_f.grad, q_r.grad) >= 0.99999
+            assert _cosine_sim(w_f.grad, w_r.grad) >= min_cos
+
+
+def _body_decoder_layer_v1_e2e_parity() -> None:
+    """Verify patched Inkling2LoopForCausalLM with V1 fused BlockAttnRes+RMSNorm matches eager upstream end-to-end."""
+    from halo.models.families import inkling2  # noqa: PLC0415
+    from tests.common.inkling2 import TINY_INKLING2_LOOP_TEXT, excite_messages  # noqa: PLC0415
+    from tests.common.tiny_models import TINY_MOE_FAMILIES, tiny_family_model  # noqa: PLC0415
+
+    inkling2.apply_inkling2_patches()
+    torch.manual_seed(0)
+    # Use FP32 end-to-end (Triton 3.6 CPU interpreter uses RTZ for BF16 casts, whereas sm_120 uses hardware RTNE).
+    model = tiny_family_model(TINY_MOE_FAMILIES["inkling2_loop_text"]).to(torch.float32).train()
+    excite_messages(model)
+    vocab = TINY_INKLING2_LOOP_TEXT["vocab_size"]
+    input_ids = torch.randint(3, vocab, (1, 16), generator=torch.Generator().manual_seed(7))
+
+    # Reference (V1 disabled on CPU).
+    inkling2._bar_v1_allow_cpu = False
+    model.zero_grad(set_to_none=True)
+    logits_r = model(input_ids=input_ids, use_cache=False).logits
+    loss_r = logits_r.square().mean()
+    loss_r.backward()
+    grads_r = {name: p.grad.clone() for name, p in model.named_parameters() if p.grad is not None}
+
+    # V1 enabled via TRITON_INTERPRET=1 + _bar_v1_allow_cpu=True (exercises ALL 4 layer types, Pass 0 & Pass 1!).
+    inkling2._bar_v1_allow_cpu = True
+    try:
+        model.zero_grad(set_to_none=True)
+        logits_f = model(input_ids=input_ids, use_cache=False).logits
+        loss_f = logits_f.square().mean()
+        loss_f.backward()
+        grads_f = {name: p.grad.clone() for name, p in model.named_parameters() if p.grad is not None}
+    finally:
+        inkling2._bar_v1_allow_cpu = False
+
+    assert _cosine_sim(logits_f, logits_r) >= 0.999999
+    assert (logits_f - logits_r).abs().max().item() < 1e-5
+    assert grads_f.keys() == grads_r.keys()
+    for name in grads_r:
+        if grads_r[name].abs().max().item() > 1e-6:
+            assert _cosine_sim(grads_f[name], grads_r[name]) >= 0.999999, f"grad mismatch on {name}"
+
+
+# ---------------------------------------------------------------------------
+# Pytest entrypoints
+# ---------------------------------------------------------------------------
+
+
+def test_fused_bar_rmsnorm_q1_parity():
+    _run_in_interpreter("_body_bar_rmsnorm_q1_add_and_no_add")
+
+
+def test_fused_bar_rmsnorm_q3_parity():
+    _run_in_interpreter("_body_bar_rmsnorm_q3")
+
+
+def test_decoder_layer_v1_e2e_parity():
+    _run_in_interpreter("_body_decoder_layer_v1_e2e_parity")
+
+
+def _body_packed_attn_projs_cache_and_loop_pass0() -> None:
+    from halo.models.families import inkling2  # noqa: PLC0415
+    from tests.common.tiny_models import TINY_MOE_FAMILIES, tiny_family_model  # noqa: PLC0415
+
+    inkling2.apply_inkling2_patches()
+    torch.manual_seed(0)
+    model = tiny_family_model(TINY_MOE_FAMILIES["inkling2_loop_text"]).to(torch.float32).eval()
+    for p in model.parameters():
+        p.requires_grad_(False)
+    attn = model.model.layers[0].self_attn
+    w4, s4, _ = inkling2._get_packed_attn_projs(attn, include_kv=False)
+    w6, s6, _ = inkling2._get_packed_attn_projs(attn, include_kv=True)
+    assert len(s4) == 4 and len(s6) == 6
+    assert inkling2._get_packed_attn_projs(attn, include_kv=False)[0] is w4
+    assert inkling2._get_packed_attn_projs(attn, include_kv=True)[0] is w6
+    assert set(attn._packed_attn_projs_cache.keys()) == {False, True}
+
+    loop_start = model.config.loop_layer_index_start
+    loop_layer = model.model.layers[loop_start]
+    inkling2._bar_v1_allow_cpu = True
+    try:
+        input_ids = torch.randint(3, model.config.vocab_size, (1, 8))
+        with torch.no_grad():
+            model(input_ids=input_ids, use_cache=False)
+    finally:
+        inkling2._bar_v1_allow_cpu = False
+    assert getattr(loop_layer.self_attn, "_halo_prefer_separate_kv", False) is True
+
+
+def test_packed_attn_projs_cache_keyed_by_include_kv_and_loop_pass0():
+    """Verify _get_packed_attn_projs separates include_kv slots and SlidingLoop Pass 0 pins separate KV."""
+    _run_in_interpreter("_body_packed_attn_projs_cache_and_loop_pass0")
+
+
+def test_sm120_offline_zero_spill_exact_ieee_and_128bit():
+    """Compile all V1 Triton kernels offline to sm_120 and assert STACK:0, LOCAL:0, approx=0, LDG128>0."""
+    if shutil.which("cuobjdump") is None:
+        pytest.skip("cuobjdump not available")
+    if _INTERP_ENV:
+        pytest.skip("skip offline cubin check when TRITON_INTERPRET=1 is set")
+
+    from halo.kernels.inkling2_vertical_fuse import (  # noqa: PLC0415
+        _fused_bar_rmsnorm_bwd_kernel,
+        _fused_bar_rmsnorm_fwd_kernel,
+    )
+
+    target = GPUTarget("cuda", 120, 32)
+    fwd_sig = {
+        "bs_ptr": "*bf16",
+        "pa_ptr": "*bf16",
+        "pb_ptr": "*bf16",
+        "res_out_ptr": "*fp32",
+        "q_ptr": "*fp32",
+        "w_rms_ptr": "*bf16",
+        "out_ptr": "*bf16",
+        "inv_rms_m_ptr": "*fp32",
+        "weights_ptr": "*fp32",
+        "logits_ptr": "*fp32",
+        "inv_rms_out_ptr": "*fp32",
+        "N": "i32",
+        "K": "i32",
+        "stride_bs_n": "i32",
+        "stride_bs_k": "i32",
+        "stride_pa_n": "i32",
+        "stride_pb_n": "i32",
+        "stride_res_n": "i32",
+        "stride_q_row": "i32",
+        "stride_wrms_q": "i32",
+        "stride_out_n": "i32",
+        "stride_out_q": "i32",
+        "stride_ir_n": "i32",
+        "stride_w_n": "i32",
+        "stride_w_m": "i32",
+        "stride_iro_n": "i32",
+        "bar_eps": "fp32",
+        "rms_eps": "fp32",
+        "scale": "fp32",
+    }
+    bwd_sig = {
+        "bs_ptr": "*bf16",
+        "ps_ptr": "*fp32",
+        "q_ptr": "*fp32",
+        "w_rms_ptr": "*bf16",
+        "dout_ptr": "*bf16",
+        "dres_ptr": "*fp32",
+        "inv_rms_m_ptr": "*fp32",
+        "weights_ptr": "*fp32",
+        "logits_ptr": "*fp32",
+        "inv_rms_out_ptr": "*fp32",
+        "da_ptr": "*fp32",
+        "dbs_ptr": "*bf16",
+        "dps_ptr": "*bf16",
+        "dw_rms_part_ptr": "*fp32",
+        "N": "i32",
+        "K": "i32",
+        "stride_bs_n": "i32",
+        "stride_bs_k": "i32",
+        "stride_ps_n": "i32",
+        "stride_q_row": "i32",
+        "stride_wrms_q": "i32",
+        "stride_dout_n": "i32",
+        "stride_dout_q": "i32",
+        "stride_dres_n": "i32",
+        "stride_ir_n": "i32",
+        "stride_w_n": "i32",
+        "stride_w_m": "i32",
+        "stride_iro_n": "i32",
+        "stride_dbs_n": "i32",
+        "stride_dbs_k": "i32",
+        "stride_dps_n": "i32",
+        "stride_dwp_s": "i32",
+        "stride_dwp_q": "i32",
+        "scale": "fp32",
+    }
+    div16_keys = {
+        "stride_bs_n",
+        "stride_bs_k",
+        "stride_pa_n",
+        "stride_pb_n",
+        "stride_res_n",
+        "stride_q_row",
+        "stride_wrms_q",
+        "stride_out_n",
+        "stride_out_q",
+        "stride_ps_n",
+        "stride_dout_n",
+        "stride_dout_q",
+        "stride_dres_n",
+        "stride_dbs_n",
+        "stride_dbs_k",
+        "stride_dps_n",
+    }
+    specs = [
+        (
+            "bar_rms_fwd_Q1_add",
+            _fused_bar_rmsnorm_fwd_kernel,
+            fwd_sig,
+            {"H": 2304, "H_PAD": 4096, "Q_VAL": 1, "M_PAD": 8, "HAS_ADD": True, "HAS_RMSNORM": True},
+            {"num_warps": 8},
+        ),
+        (
+            "bar_rms_fwd_Q3",
+            _fused_bar_rmsnorm_fwd_kernel,
+            fwd_sig,
+            {"H": 2304, "H_PAD": 4096, "Q_VAL": 3, "M_PAD": 8, "HAS_ADD": False, "HAS_RMSNORM": True},
+            {"num_warps": 8},
+        ),
+        (
+            "bar_rms_bwd_Q1_dres",
+            _fused_bar_rmsnorm_bwd_kernel,
+            bwd_sig,
+            {
+                "H": 2304,
+                "H_PAD": 4096,
+                "Q_VAL": 1,
+                "M_PAD": 8,
+                "HAS_RMSNORM": True,
+                "HAS_DRES": True,
+                "STORE_DA": False,
+                "COMPUTE_DBS": True,
+                "COMPUTE_DPS": True,
+                "COMPUTE_DW_RMS": False,
+                "SKIP_SLOT0": True,
+            },
+            {"num_warps": 8},
+        ),
+        (
+            "bar_rms_bwd_Q3",
+            _fused_bar_rmsnorm_bwd_kernel,
+            bwd_sig,
+            {
+                "H": 2304,
+                "H_PAD": 4096,
+                "Q_VAL": 3,
+                "M_PAD": 8,
+                "HAS_RMSNORM": True,
+                "HAS_DRES": False,
+                "STORE_DA": False,
+                "COMPUTE_DBS": True,
+                "COMPUTE_DPS": True,
+                "COMPUTE_DW_RMS": False,
+                "SKIP_SLOT0": True,
+            },
+            {"num_warps": 8},
+        ),
+    ]
+    for name, fn, sig, consts, opts in specs:
+        attrs = {
+            (idx,): [["tt.divisibility", 16]]
+            for idx, (k, v) in enumerate(sig.items())
+            if v.startswith("*") or k in div16_keys
+        }
+        compiled = triton.compile(ASTSource(fn, sig, consts, attrs), target=target, options=opts)
+        ptx = compiled.asm["ptx"]
+        assert not re.findall(r"(?:rsqrt|sqrt)\.approx", ptx), f"{name} emitted approximate rsqrt/sqrt in PTX"
+        with tempfile.NamedTemporaryFile(suffix=".cubin") as f:
+            f.write(compiled.asm["cubin"])
+            f.flush()
+            res = subprocess.check_output(["cuobjdump", "--dump-resource-usage", f.name], text=True)
+            sass = subprocess.check_output(["cuobjdump", "--dump-sass", f.name], text=True)
+        assert "STACK:0" in res and "LOCAL:0" in res, f"{name} spilled:\n{res}"
+        ldg128 = len(re.findall(r"LDG\.E(?:\.[A-Z0-9]+)*\.128", sass))
+        assert ldg128 > 0, f"{name} emitted zero 128-bit loads"
+
+
+if __name__ == "__main__":
+    raise SystemExit(pytest.main([__file__, "-v"]))
