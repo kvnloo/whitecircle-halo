@@ -23,6 +23,7 @@ from halo.models.mtp.acceptance import MTP_ACCEPTANCE_GREEDY, MTP_ACCEPTANCE_TV,
 from halo.runtime.ranks import is_global_main_process
 from halo.trainers.construction.ctor_slots import get_ctor_arg, get_ctor_config, resolve_ctor_positions
 from halo.trainers.construction.trainer_rules import reject_cp_packed_collator, reject_multi_document_collator
+from halo.trainers.cuda_graph_runner import build_cuda_graph_runner, supports_cuda_graph_for_trainer
 from halo.trainers.distributed_trainer import DistributedTrainerMixin
 from halo.trainers.metrics.world_metrics import WorldMetrics
 
@@ -137,6 +138,8 @@ class DistributedSFTTrainer(DistributedTrainerMixin, SFTTrainer):
     # False for a subclass whose own loss records none of the loss metrics below: their per-log flush would be a
     # world collective carrying nothing.
     RECORDS_LOSS_METRICS: ClassVar[bool] = True
+    # Direct opt-in: a subclass overriding compute_loss (e.g. self-distillation) must not inherit SFT graph capture.
+    SUPPORTS_CUDA_GRAPH_SFT: ClassVar[bool] = True
 
     def __init__(self, *args, **kwargs):
         _replace_chunked_nll_loss_type(get_ctor_config(args, kwargs, _CTOR_POSITIONS))
@@ -156,6 +159,57 @@ class DistributedSFTTrainer(DistributedTrainerMixin, SFTTrainer):
         self._configure_distributed_modes()
 
         self._loss_metrics = {"train": WorldMetrics(), "eval": WorldMetrics()}
+        self._cuda_graph_runner = None
+        self._cuda_graph_runner_checked = False
+
+    def _ensure_cuda_graph_runner(self):
+        if not self._cuda_graph_runner_checked:
+            self._cuda_graph_runner_checked = True
+            if supports_cuda_graph_for_trainer(self, base_trainer_cls=DistributedSFTTrainer):
+                self._cuda_graph_runner = build_cuda_graph_runner(self)
+        return self._cuda_graph_runner
+
+    def _run_training_step(self, model, inputs, num_items_in_batch=None):
+        runner = self._ensure_cuda_graph_runner()
+        if runner is None:
+            return super()._run_training_step(model, inputs, num_items_in_batch)
+        eager = super()._run_training_step
+        return runner.step(
+            model,
+            inputs,
+            num_items_in_batch=num_items_in_batch,
+            eager_step=lambda: eager(model, inputs, num_items_in_batch),
+        )
+
+    def _forward_sft_loss(
+        self,
+        model,
+        inputs,
+        *,
+        num_items_in_batch=None,
+        record_metrics: bool = False,
+        accumulation_divisor: torch.Tensor | None = None,
+    ):
+        """Non-CP SFT forward + router aux-loss weighting, shared by eager ``compute_loss`` and CUDA Graph capture."""
+        tree_plan = inputs.get(TREE_ATTENTION_KEY)
+        with expert_load_token_weights(None if tree_plan is None else tree_plan["leaf_count"]):
+            loss, outputs = Trainer.compute_loss(
+                self, model, inputs, return_outputs=True, num_items_in_batch=num_items_in_batch
+            )
+        loss = self._weigh_router_aux_loss(
+            model, loss, outputs, num_items_in_batch, accumulation_divisor=accumulation_divisor
+        )
+        if record_metrics:
+            training = self.model.training
+            _record_loss_metrics(
+                self._loss_metrics["train" if training else "eval"],
+                outputs,
+                inputs,
+                inputs.get("labels"),
+                None,
+                training=training,
+            )
+        return loss, outputs
 
     def compute_loss(self, model, inputs, return_outputs=False, num_items_in_batch=None):
         """Under CP, the wrapper's loss on this rank's chunk. Metrics are recorded for the once-per-log flush, where
@@ -174,12 +228,9 @@ class DistributedSFTTrainer(DistributedTrainerMixin, SFTTrainer):
             loss, outputs = Trainer.compute_loss(self, model, inputs, return_outputs=True)
         else:
             self._add_trl_forward_inputs(inputs, prediction_loss_only)
-            tree_plan = inputs.get(TREE_ATTENTION_KEY)
-            with expert_load_token_weights(None if tree_plan is None else tree_plan["leaf_count"]):
-                loss, outputs = Trainer.compute_loss(
-                    self, model, inputs, return_outputs=True, num_items_in_batch=num_items_in_batch
-                )
-            loss = self._weigh_router_aux_loss(model, loss, outputs, num_items_in_batch)
+            loss, outputs = self._forward_sft_loss(
+                model, inputs, num_items_in_batch=num_items_in_batch, record_metrics=False
+            )
         training = self.model.training
         _record_loss_metrics(
             self._loss_metrics["train" if training else "eval"], outputs, inputs, labels, cp_shard, training=training
@@ -225,7 +276,7 @@ class DistributedSFTTrainer(DistributedTrainerMixin, SFTTrainer):
             if key in inputs:
                 inputs[key] = torch.nn.functional.pad(inputs[key], (0, pad_len), value=fill)
 
-    def _weigh_router_aux_loss(self, model, loss, outputs, num_items_in_batch):
+    def _weigh_router_aux_loss(self, model, loss, outputs, num_items_in_batch, *, accumulation_divisor=None):
         """``coef x mean(aux)`` per optimizer step, ``coef x aux`` in an eval batch; HF's ``num_items_in_batch`` path
         would weigh the aux mean ``processes x accumulation`` times. The forward adds the term only when handed labels,
         which HF withholds under a label smoother or ``compute_loss_func``; it is then added here alone."""
@@ -234,7 +285,15 @@ class DistributedSFTTrainer(DistributedTrainerMixin, SFTTrainer):
             return loss
         weighted = require_router_aux_loss_coef(base_transformers_model(model).config) * aux.to(loss.dtype)
         forward_added = weighted if self.label_smoother is None and self.compute_loss_func is None else 0.0
-        target = weighted / self.current_gradient_accumulation_steps if model.training else weighted
+        if model.training:
+            divisor = (
+                self.current_gradient_accumulation_steps if accumulation_divisor is None else accumulation_divisor
+            )
+            if isinstance(divisor, torch.Tensor):
+                divisor = divisor.to(dtype=weighted.dtype)
+            target = weighted / divisor
+        else:
+            target = weighted
         # The factor Trainer.compute_loss multiplies a loss by on the num_items_in_batch path.
         if not self.args.average_tokens_across_devices:
             hf_loss_scale = 1
