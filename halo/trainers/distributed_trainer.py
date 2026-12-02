@@ -21,7 +21,9 @@ from halo.distributed.parallelism_rules import (
     reject_custom_parallelism_under_accelerate,
 )
 from halo.distributed.rank_uniform_env import agree_rank_uniform_env
-from halo.kernels.fused_lora import patch_peft_lora_linear
+from halo.env import sm120_dense_lowp_mode
+from halo.kernels.fused_lora import patch_peft_lora_linear, warm_sm120_dense_lora_model
+from halo.kernels.sm120_dense_lowp import sm120_dense_weight_cache_stats
 from halo.model_loading.liger.dispatch import (
     sanitize_liger_config,
     trl_reapplication_config,
@@ -561,6 +563,18 @@ class DistributedTrainerMixin(
         # FSDP2's dynamic subclass is absent from _CAN_RECORD_REGISTRY, so router logits go uncaptured.
         if self._fsdp_wrapped:
             self._register_output_capturing_for_fsdp()
+        # Post-PEFT, post-cast, post-wrap: pack grouped frozen base weights and pre-quantize/precompile SM120
+        # MXFP8/NVFP4 caches before torch.compile, step 1, or static CUDA Graph capture.
+        if peft_model is not None:
+            before_count, _ = sm120_dense_weight_cache_stats()
+            cached_count, cached_bytes = warm_sm120_dense_lora_model(peft_model)
+            if cached_count > before_count and is_global_main_process():
+                logger.info(
+                    "Pre-quantized %d frozen dense LoRA base projections for SM120 %s (%.2f GB cache)",
+                    cached_count,
+                    sm120_dense_lowp_mode(),
+                    cached_bytes / 1e9,
+                )
         self._apply_torch_compile()
 
     def _move_model_to_device(self, model, device):

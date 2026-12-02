@@ -16,7 +16,11 @@ import transformers.models.qwen3.modeling_qwen3 as qwen3_modeling
 from transformers.modeling_utils import ALL_ATTENTION_FUNCTIONS
 
 from halo.env import qwen3_fused_ops_enabled, qwen3_fused_weights_enabled
-from halo.kernels.fused_lora import extract_vanilla_lora_parts, fused_grouped_projection
+from halo.kernels.fused_lora import (
+    extract_vanilla_lora_parts,
+    fused_grouped_projection,
+    warm_sm120_dense_lora_model,
+)
 from halo.kernels.fused_transformer import (
     fused_add_rms_norm,
     fused_packed_swiglu_down_proj,
@@ -135,21 +139,22 @@ def _fused_qwen3_mlp_forward(mlp: nn.Module, hidden_states: torch.Tensor) -> tor
     if _has_hooks(mlp) or hidden_states.ndim < 2 or hidden_states.numel() == 0 or not _is_silu_mlp(mlp):
         return mlp(hidden_states)
 
-    down_parts = _extract_down_proj_parts(mlp.down_proj, hidden_states)
-    if down_parts is None:
-        return mlp(hidden_states)
-
     gate_up = (
         fused_grouped_projection(mlp, "gate_up", (mlp.gate_proj, mlp.up_proj), hidden_states)
         if qwen3_fused_weights_enabled()
         else None
     )
+    down_parts = _extract_down_proj_parts(mlp.down_proj, hidden_states)
+    if down_parts is not None:
+        if gate_up is not None:
+            return fused_packed_swiglu_down_proj(gate_up, *down_parts)
+        gate = mlp.gate_proj(hidden_states)
+        up = mlp.up_proj(hidden_states)
+        return fused_swiglu_down_proj(gate, up, *down_parts)
     if gate_up is not None:
-        return fused_packed_swiglu_down_proj(gate_up, *down_parts)
-
-    gate = mlp.gate_proj(hidden_states)
-    up = mlp.up_proj(hidden_states)
-    return fused_swiglu_down_proj(gate, up, *down_parts)
+        gate, up = gate_up.chunk(2, dim=-1)
+        return mlp.down_proj(F.silu(gate) * up)
+    return mlp(hidden_states)
 
 
 def warm_qwen3_kernels(model: nn.Module) -> None:
@@ -191,6 +196,7 @@ def warm_qwen3_kernels(model: nn.Module) -> None:
             head_dim=head_dim,
             eps=float(module.input_layernorm.variance_epsilon),
         )
+    warm_sm120_dense_lora_model(model)
 
 
 def patch_qwen3_fused_forwards() -> None:
