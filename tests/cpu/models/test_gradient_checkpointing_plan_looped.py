@@ -5,8 +5,10 @@ from __future__ import annotations
 
 import dataclasses
 import functools
+import json
 import weakref
 from types import SimpleNamespace
+from unittest import mock
 
 import pytest
 import torch
@@ -18,6 +20,17 @@ from transformers.modeling_layers import GradientCheckpointingLayer
 from transformers.models.inkling2_loop.configuration_inkling2_loop import Inkling2LoopTextConfig
 from transformers.models.inkling2_loop.modeling_inkling2_loop import Inkling2LoopForCausalLM
 
+from halo.callbacks import gradient_checkpointing_plan as plan_callback
+from halo.callbacks.gradient_checkpointing_plan import (
+    GradientCheckpointingPlanCallback,
+    MemoryReader,
+    build_plan_context,
+    build_plan_fingerprint,
+    maybe_build_gradient_checkpointing_plan_callback,
+    restore_invocation_recompute_floor,
+)
+from halo.checkpoint.format import RUN_PLAN_FILE
+from halo.distributed.parallelism_config import ParallelismConfig
 from halo.models.gradient_checkpointing import enable_scoped_gradient_checkpointing, install_recompute_scopes
 from halo.models.gradient_checkpointing_plan import (
     CHECKPOINTING_OFF,
@@ -677,6 +690,237 @@ def test_invocation_recompute_floor_ratchets_unfinished_runs_and_resets_when_fin
     assert invocation_recompute_floor(unfinished, {**FINGERPRINT, "max_length": 8192}, total) == 0
     with pytest.raises(ValueError, match="checkpointed_invocations=49"):
         invocation_recompute_floor(dataclasses.replace(unfinished, checkpointed_invocations=49), FINGERPRINT, total)
+
+
+class _SFTTrainerStub:
+    SYNCS_TO_EXTERNAL_GENERATOR = False
+    POLICY_GRADIENT_LOSS = False
+    LOSS_READS_LOGITS = False
+
+
+class _SelfDistillTrainerStub:
+    SYNCS_TO_EXTERNAL_GENERATOR = False
+    POLICY_GRADIENT_LOSS = False
+    LOSS_READS_LOGITS = True
+
+
+class _GRPOTrainerStub:
+    SYNCS_TO_EXTERNAL_GENERATOR = True
+    POLICY_GRADIENT_LOSS = True
+
+
+def _sft_config_stub(output_dir: str, **overrides) -> SimpleNamespace:
+    defaults = {
+        "output_dir": output_dir,
+        "gradient_checkpointing": True,
+        "gradient_checkpointing_kwargs": {"use_reentrant": True},
+        "torch_compile": False,
+        "auto_find_batch_size": False,
+        "max_length": 16,
+        "per_device_train_batch_size": 1,
+        "gradient_accumulation_steps": 1,
+    }
+    return SimpleNamespace(**{**defaults, **overrides})
+
+
+def _memory_reader(tracker: _LiveBytes) -> MemoryReader:
+    return MemoryReader(lambda: tracker.cur, lambda: tracker.peak, lambda: tracker.peak, tracker.reset_peak, lambda: 0)
+
+
+def test_build_plan_context_and_fingerprint_include_looped_layer_passes(tmp_path):
+    """``build_plan_context`` admits bounded unpacked SFT on ``Inkling2LoopForCausalLM`` and ``build_plan_fingerprint``
+    records ``layer_passes`` so a changed loop schedule invalidates stale floors."""
+    model = _tiny_inkling2_loop()
+    cfg = _sft_config_stub(str(tmp_path), max_length=16, per_device_train_batch_size=2)
+    ctx = build_plan_context(
+        cfg, model, ParallelismConfig(), _SFTTrainerStub, packed_rows=False, multimodal_rows=False
+    )
+    assert refusal_reasons(ctx) == []
+    assert ctx.looped_layers is True
+    assert ctx.layer_passes == (1, 1, 3, 3, 1, 1)
+    assert ctx.max_tokens_per_micro_batch == 32
+
+    with mock.patch.object(plan_callback, "detect_gpu_model", return_value="RTX 6000 PRO"):
+        fp = build_plan_fingerprint(
+            cfg, model, ParallelismConfig(), num_layers=ctx.num_layers, total_device_bytes=96 * GB
+        )
+    assert fp["layer_passes"] == [1, 1, 3, 3, 1, 1]
+
+
+def test_callback_end_to_end_drives_looped_model_through_probe_apply_and_oom_ratchet(tmp_path):
+    """Full callback lifecycle on ``Inkling2LoopForCausalLM`` (unpacked, 10 invocations): step 1 warms up fully
+    checkpointed, step 2 measures and relaxes to 0 recomputes on a roomy budget, an unfinished record ratchets the
+    relaunch floor up, and ``on_train_end`` lifts the floor back to 0."""
+    model = _tiny_inkling2_loop()
+    enable_scoped_gradient_checkpointing(model, gradient_checkpointing_kwargs={"use_reentrant": True})
+    model.enable_input_require_grads()
+
+    calls = [0]
+    for layer in plan_layers(model):
+        layer.mlp.register_forward_hook(lambda *_args: calls.__setitem__(0, calls[0] + 1))
+
+    cfg = _sft_config_stub(str(tmp_path), max_length=16, per_device_train_batch_size=1)
+    ctx = build_plan_context(
+        cfg, model, ParallelismConfig(), _SFTTrainerStub, packed_rows=False, multimodal_rows=False
+    )
+    ctx = dataclasses.replace(ctx, fingerprint=FINGERPRINT)
+    tracker = _LiveBytes()
+    callback = GradientCheckpointingPlanCallback(ctx, total_device_bytes=16 * GB, reader=_memory_reader(tracker))
+
+    optimizer = torch.optim.AdamW(model.parameters(), lr=1e-4)
+    ids = torch.randint(0, 64, (1, 16), generator=torch.Generator().manual_seed(21))
+    args = SimpleNamespace(output_dir=str(tmp_path))
+    state = SimpleNamespace(global_step=0)
+
+    step_calls: list[int] = []
+    for _ in range(3):
+        calls[0] = 0
+        callback.on_step_begin(args, state, None, model=model)
+        with tracker:
+            model(input_ids=ids, labels=ids).loss.backward()
+            callback.on_pre_optimizer_step(args, state, None)
+            optimizer.step()
+            optimizer.zero_grad(set_to_none=True)
+        state.global_step += 1
+        callback.on_step_end(args, state, None, model=model)
+        step_calls.append(calls[0])
+
+    # Steps 1 & 2 ran fully checkpointed (10 forward + 10 recompute = 20); step 3 skipped all 10 recomputes!
+    assert step_calls == [20, 20, 10]
+    assert callback.plan is not None
+    assert callback.plan.checkpointed_invocations == 0
+    assert callback.plan.every_n_layers == CHECKPOINTING_OFF
+
+    # Unfinished record ratchets relaunch floor up from 0 -> 1.
+    saved = json.loads((tmp_path / RUN_PLAN_FILE).read_text())
+    assert saved["finished"] is False and saved["checkpointed_invocations"] == 0
+    assert restore_invocation_recompute_floor(str(tmp_path), FINGERPRINT, 10) == 1
+
+    # Finishing the run lifts the floor back to 0.
+    callback.on_train_end(args, state, None)
+    assert json.loads((tmp_path / RUN_PLAN_FILE).read_text())["finished"] is True
+    assert restore_invocation_recompute_floor(str(tmp_path), FINGERPRINT, 10) == 0
+
+
+def test_callback_unpacked_short_measured_step_scales_conservatively(tmp_path):
+    """When step 2 measures a shorter unpacked batch than ``max_tokens_per_micro_batch``, the callback scales
+    activation deltas conservatively before resolving the invocation plan."""
+    torch.manual_seed(3)
+    model = _ToyLoopedModel(num_layers=3, num_passes=4, hidden=32, intermediate=64).train()
+    model.enable_checkpointing(use_reentrant=True)
+    # 12 invocations; max_tokens is 4x larger than the 16-token measured micro-batch.
+    ctx = _base_context(
+        num_layers=3,
+        packed_rows=False,
+        looped_layers=True,
+        layer_passes=(4, 4, 4),
+        max_tokens_per_micro_batch=64,
+    )
+    tracker = _LiveBytes()
+    # Tight enough that 4x scaled activations cannot skip all 12 invocations, while unscaled 16-token activations would.
+    short_ids = torch.randint(0, 64, (1, 16), generator=torch.Generator().manual_seed(5))
+    optimizer = torch.optim.AdamW(model.parameters(), lr=1e-4)
+
+    # First measure unscaled step 2 peak to pick a discriminating device budget.
+    probe_cb = GradientCheckpointingPlanCallback(ctx, total_device_bytes=64 * GB, reader=_memory_reader(tracker))
+    args = SimpleNamespace(output_dir=str(tmp_path / "probe"))
+    state = SimpleNamespace(global_step=0)
+    for _ in range(2):
+        probe_cb.on_step_begin(args, state, None, model=model)
+        with tracker:
+            logits = model(short_ids)
+            loss = torch.nn.functional.cross_entropy(
+                logits[:, :-1].reshape(-1, logits.shape[-1]), short_ids[:, 1:].reshape(-1)
+            )
+            loss.backward()
+            probe_cb.on_pre_optimizer_step(args, state, None)
+            optimizer.step()
+            optimizer.zero_grad(set_to_none=True)
+        state.global_step += 1
+        probe_cb.on_step_end(args, state, None, model=model)
+    assert probe_cb.plan is not None and probe_cb.plan.checkpointed_invocations == 0
+
+    # With budget = 1.5x the 16-token peak, unscaled would skip all 12, but 4x token scaling forces checkpointing!
+    tight_device = int(tracker.peak * 1.5 / UNPACKED_DENSE_BUDGET_FRACTION)
+    tight_model = _ToyLoopedModel(num_layers=3, num_passes=4, hidden=32, intermediate=64).train()
+    tight_model.load_state_dict(model.state_dict())
+    tight_model.enable_checkpointing(use_reentrant=True)
+    tight_opt = torch.optim.AdamW(tight_model.parameters(), lr=1e-4)
+    tight_tracker = _LiveBytes()
+    tight_cb = GradientCheckpointingPlanCallback(
+        ctx, total_device_bytes=tight_device, reader=_memory_reader(tight_tracker)
+    )
+    tight_args = SimpleNamespace(output_dir=str(tmp_path / "tight"))
+    tight_state = SimpleNamespace(global_step=0)
+    for _ in range(2):
+        tight_cb.on_step_begin(tight_args, tight_state, None, model=tight_model)
+        with tight_tracker:
+            logits = tight_model(short_ids)
+            loss = torch.nn.functional.cross_entropy(
+                logits[:, :-1].reshape(-1, logits.shape[-1]), short_ids[:, 1:].reshape(-1)
+            )
+            loss.backward()
+            tight_cb.on_pre_optimizer_step(tight_args, tight_state, None)
+            tight_opt.step()
+            tight_opt.zero_grad(set_to_none=True)
+        tight_state.global_step += 1
+        tight_cb.on_step_end(tight_args, tight_state, None, model=tight_model)
+    assert tight_cb.plan is not None and tight_cb.plan.checkpointed_invocations > 0
+
+
+def test_maybe_build_callback_activates_on_eligible_cuda_sft_and_honors_env_override(tmp_path, monkeypatch):
+    """Unmodified SFT configs with ``gradient_checkpointing: true`` activate the planner automatically on CUDA when
+    ``HALO_GRADIENT_CHECKPOINTING_PLAN`` is unset (default on), disable cleanly with ``0``, and skip ineligible runs
+    without raising."""
+    monkeypatch.delenv("HALO_GRADIENT_CHECKPOINTING_PLAN", raising=False)
+    model = _tiny_inkling2_loop()
+    cfg = _sft_config_stub(str(tmp_path), max_length=16, per_device_train_batch_size=1)
+    pc = ParallelismConfig()
+
+    def _call(config=cfg, target_model=model, parallelism=pc, trainer_cls=_SFTTrainerStub, **kwargs):
+        return maybe_build_gradient_checkpointing_plan_callback(
+            config,
+            target_model,
+            parallelism,
+            trainer_cls,
+            packed_rows=kwargs.get("packed_rows", False),
+            multimodal_rows=kwargs.get("multimodal_rows", False),
+        )
+
+    # CPU-only: never activates.
+    with mock.patch.object(torch.cuda, "is_available", return_value=False):
+        assert _call() is None
+
+    with (
+        mock.patch.object(torch.cuda, "is_available", return_value=True),
+        mock.patch.object(torch.cuda, "current_device", return_value=0),
+        mock.patch.object(torch.cuda, "get_device_properties", return_value=SimpleNamespace(total_memory=96 * GB)),
+        mock.patch.object(plan_callback, "detect_gpu_model", return_value="RTX 6000 PRO"),
+    ):
+        # Eligible unpacked looped SFT activates automatically with default env.
+        cb = _call()
+        assert isinstance(cb, GradientCheckpointingPlanCallback)
+        assert cb.context.layer_passes == (1, 1, 3, 3, 1, 1)
+        assert cb.context.max_tokens_per_micro_batch == 16
+
+        # Explicit env disable turns implicit activation off.
+        monkeypatch.setenv("HALO_GRADIENT_CHECKPOINTING_PLAN", "0")
+        assert _call() is None
+        monkeypatch.setenv("HALO_GRADIENT_CHECKPOINTING_PLAN", "1")
+        assert isinstance(_call(), GradientCheckpointingPlanCallback)
+
+        # Ineligible runs skip silently instead of raising.
+        assert _call(target_model="not-a-module") is None
+        assert _call(trainer_cls=_SelfDistillTrainerStub) is None
+        assert _call(trainer_cls=_GRPOTrainerStub) is None
+        assert _call(config=_sft_config_stub(str(tmp_path), gradient_checkpointing=False)) is None
+        assert (
+            _call(config=_sft_config_stub(str(tmp_path), gradient_checkpointing_kwargs={"every_n_layers": 2})) is None
+        )
+        assert _call(config=_sft_config_stub(str(tmp_path), torch_compile=True)) is None
+        assert _call(config=_sft_config_stub(str(tmp_path), max_length=None)) is None
+        assert _call(multimodal_rows=True) is None
+        assert _call(parallelism=ParallelismConfig(pp_size=2, world_size=4, gpus_per_node=2)) is None
 
 
 if __name__ == "__main__":
