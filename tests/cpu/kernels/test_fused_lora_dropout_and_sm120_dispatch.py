@@ -26,12 +26,20 @@ from halo.kernels.fused_lora import (
 from halo.kernels.fused_transformer import fused_packed_swiglu_down_proj, fused_swiglu_down_proj
 from halo.kernels.lora_triton import (
     _cpu_philox_mask,
+    _cpu_philox_u01,
     lora_dropout_checkpoint_rng_context,
     resolve_lora_dropout_seed,
 )
 from halo.kernels.sm120_dense_lowp import compute_nvfp4_per_tensor_scale
 from halo.models.families import qwen3 as qwen3_mod
 from halo.models.families.qwen3 import apply_qwen3_patches
+
+try:
+    import triton
+    import triton.language as tl
+except ImportError:  # pragma: no cover - CPU-only hosts without Triton
+    triton = None
+    tl = None
 
 
 def _tiny_qwen3(*, seed: int = 7, num_hidden_layers: int = 1) -> Qwen3ForCausalLM:
@@ -376,9 +384,55 @@ def test_compute_nvfp4_per_tensor_scale_exact_and_edge_cases(e4m3_cap):
     assert torch.isnan(pts_nan).all()
 
 
+def test_cpu_philox_u01_matches_triton_rand_spec():
+    """``_cpu_philox_u01`` must match Triton's per-element ``tl.rand(seed_i32, offset)``
+    counter layout ``(offset, 0, 0, 0)`` and ``uint_to_uniform_float(c0)`` conversion bit-for-bit."""
+
+    def _scalar_triton_rand(seed: int, offset: int) -> float:
+        mask32 = 0xFFFFFFFF
+        seed_i32 = ((seed + 0x80000000) & mask32) - 0x80000000
+        seed_u64 = seed_i32 & 0xFFFFFFFFFFFFFFFF
+        k0, k1 = seed_u64 & mask32, (seed_u64 >> 32) & mask32
+        c0, c1, c2, c3 = offset & mask32, 0, 0, 0
+        for _ in range(10):
+            p0 = c0 * 0xD2511F53
+            p1 = c2 * 0xCD9E8D57
+            c0 = (((p1 >> 32) & mask32) ^ c1 ^ k0) & mask32
+            c1 = p1 & mask32
+            c2 = (((p0 >> 32) & mask32) ^ c3 ^ k1) & mask32
+            c3 = p0 & mask32
+            k0 = (k0 + 0x9E3779B9) & mask32
+            k1 = (k1 + 0xBB67AE85) & mask32
+        signed = c0 - 0x100000000 if c0 >= 0x80000000 else c0
+        nonneg = ~signed if signed < 0 else signed
+        return float(torch.tensor(nonneg, dtype=torch.float32) * 4.6566127342e-10)
+
+    assert _cpu_philox_u01(1, 0, torch.device("cpu")).numel() == 0
+    for seed in (0, 1337, -42, 0x7FFFFFFF):
+        u = _cpu_philox_u01(seed, 19, torch.device("cpu"))
+        assert u.dtype == torch.float32
+        assert bool(((u >= 0.0) & (u < 1.0)).all())
+        expected = torch.tensor([_scalar_triton_rand(seed, i) for i in range(19)], dtype=torch.float32)
+        assert torch.equal(u, expected), f"Mismatch for seed={seed}"
+
+    if torch.cuda.is_available() and triton is not None and tl is not None:
+
+        @triton.jit
+        def _ref_rand_kernel(out_ptr, seed_i32, n_elems, BLOCK: tl.constexpr):
+            offs = tl.arange(0, BLOCK)
+            mask = offs < n_elems
+            tl.store(out_ptr + offs, tl.rand(seed_i32, offs.to(tl.int32)), mask=mask)
+
+        for seed in (0, 1337, -42):
+            gpu_out = torch.empty((19,), dtype=torch.float32, device="cuda")
+            _ref_rand_kernel[(1,)](gpu_out, seed, 19, BLOCK=32)
+            cpu_out = _cpu_philox_u01(seed, 19, torch.device("cpu"))
+            assert torch.equal(cpu_out, gpu_out.cpu()), f"CPU vs Triton tl.rand mismatch for seed={seed}"
+
+
 def test_warm_sm120_dense_lora_model_warms_bf16_triton_for_fp32_stored_weights(monkeypatch):
-    """When both stored base and LoRA weights are fp32 (e.g. trained under bf16 autocast),
-    ``warm_sm120_dense_lora_model`` must still precompile bf16 Triton LoRA kernels before capture."""
+    """When both stored base and LoRA weights are fp32, ``warm_sm120_dense_lora_model`` must
+    precompile both native ``(fp32, fp32)`` and bf16-autocast ``(bf16, bf16)`` Triton LoRA kernels."""
 
     class _FakeCudaParam(nn.Parameter):
         @property
@@ -408,11 +462,67 @@ def test_warm_sm120_dense_lora_model_warms_bf16_triton_for_fp32_stored_weights(m
         fused_lora.warm_sm120_dense_lora_model(model)
 
     assert len(warmed_calls) > 0
-    assert all(c["base_dtype"] == torch.bfloat16 for c in warmed_calls)
-    assert all(c["lora_dtype"] == torch.bfloat16 for c in warmed_calls)
+    assert {(c["base_dtype"], c["lora_dtype"]) for c in warmed_calls} == {
+        (torch.float32, torch.float32),
+        (torch.bfloat16, torch.bfloat16),
+    }
     assert all(c["weight_dtype"] == torch.float32 for c in warmed_calls)
     assert {c["n_branches"] for c in warmed_calls} == {1, 2, 3}
     assert {c["use_dropout"] for c in warmed_calls} == {False, True}
+
+
+@pytest.mark.parametrize(
+    ("base_dtype", "lora_weight_dtype", "expected_pairs"),
+    [
+        (
+            torch.bfloat16,
+            torch.float32,
+            {(torch.bfloat16, torch.bfloat16), (torch.bfloat16, torch.float32)},
+        ),
+        (
+            torch.bfloat16,
+            torch.bfloat16,
+            {(torch.bfloat16, torch.bfloat16)},
+        ),
+    ],
+)
+def test_warm_sm120_dense_lora_model_fp32_warmup_follows_weight_dtypes(
+    monkeypatch, base_dtype, lora_weight_dtype, expected_pairs
+):
+    """Load-time warmup includes ``torch.float32`` whenever fp32 LoRA/base weights exist,
+    and skips unnecessary ``fp32`` compilation when all base and adapter weights are ``bf16``."""
+
+    class _FakeCudaParam(nn.Parameter):
+        @property
+        def device(self):
+            return torch.device("cuda", 0)
+
+    base = _tiny_qwen3(seed=37, num_hidden_layers=1).to(dtype=base_dtype)
+    lora_cfg = LoraConfig(
+        r=8,
+        lora_alpha=16,
+        lora_dropout=0.05,
+        target_modules=["q_proj", "k_proj", "v_proj", "o_proj", "gate_proj", "up_proj", "down_proj"],
+    )
+    model = get_peft_model(base, lora_cfg)
+    for name, mod in model.named_modules():
+        if type(mod) is nn.Linear and mod.weight is not None:
+            target_dtype = lora_weight_dtype if ("lora_A" in name or "lora_B" in name) else base_dtype
+            mod._parameters["weight"] = _FakeCudaParam(
+                mod.weight.data.to(dtype=target_dtype), requires_grad=mod.weight.requires_grad
+            )
+
+    warmed_calls: list[dict] = []
+    monkeypatch.setattr(torch.cuda, "is_bf16_supported", lambda: True)
+    monkeypatch.setattr(fused_lora, "warm_fused_lora_triton_kernels", lambda **kw: warmed_calls.append(kw))
+    monkeypatch.setattr(fused_lora, "warm_sm120_dense_lowp_weights", lambda *_a, **_k: (0, 0))
+    monkeypatch.setattr(fused_lora, "_cached_packed_weights", lambda _o, _k, ws, _bs: (ws[0], None))
+
+    with env_pinned("HALO_QWEN3_FUSED_OPS", "1"), env_pinned("HALO_QWEN3_FUSED_WEIGHTS", "1"):
+        fused_lora.warm_sm120_dense_lora_model(model)
+
+    assert len(warmed_calls) > 0
+    assert {(c["base_dtype"], c["lora_dtype"]) for c in warmed_calls} == expected_pairs
 
 
 def test_nvfp4_amax_scratch_is_stream_keyed_and_skips_caching_during_capture(monkeypatch):

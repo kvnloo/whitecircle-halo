@@ -113,17 +113,19 @@ def _dropout_inv_keep(p: float) -> tuple[float, float]:
 
 
 def _cpu_philox_u01(seed: int, n_elems: int, device: torch.device) -> torch.Tensor:
-    """Pure-PyTorch 10-round Philox4x32-10 matching ``tl.rand(seed, offset)`` for CPU reference parity tests."""
+    """Pure-PyTorch 10-round Philox4x32-10 matching ``tl.rand(seed, offset)`` bit-for-bit."""
     if n_elems == 0:
         return torch.empty((0,), dtype=torch.float32, device=device)
-    n_quads = (n_elems + 3) // 4
-    c0 = torch.arange(n_quads, dtype=torch.int64, device=device) * 4
-    c1 = c0 + 1
-    c2 = c0 + 2
-    c3 = c0 + 3
     mask32 = 0xFFFFFFFF
-    k0 = seed & mask32
-    k1 = (seed >> 32) & mask32
+    c0 = torch.arange(n_elems, dtype=torch.int64, device=device) & mask32
+    c1 = torch.zeros_like(c0)
+    c2 = torch.zeros_like(c0)
+    c3 = torch.zeros_like(c0)
+    # Match Triton's philox(seed_i32, ...): sign-extend int32 seed to uint64 before splitting (k0, k1).
+    seed_i32 = ((int(seed) + 0x80000000) & mask32) - 0x80000000
+    seed_u64 = seed_i32 & 0xFFFFFFFFFFFFFFFF
+    k0 = seed_u64 & mask32
+    k1 = (seed_u64 >> 32) & mask32
     mul0 = 0xD2511F53
     mul1 = 0xCD9E8D57
     bump0 = 0x9E3779B9
@@ -141,9 +143,9 @@ def _cpu_philox_u01(seed: int, n_elems: int, device: torch.device) -> torch.Tens
         c3 = lo0
         k0 = (k0 + bump0) & mask32
         k1 = (k1 + bump1) & mask32
-    # Convert uint32 -> float32 in [0, 1) matching Triton's uint_to_uniform_float (24-bit mantissa).
-    out = torch.stack((c0, c1, c2, c3), dim=1).reshape(-1)[:n_elems]
-    return ((out >> 8).to(torch.float32)) * (1.0 / float(1 << 24))
+    # Match Triton's uint_to_uniform_float(c0): bitcast uint32 -> int32, fold negative via ~x, scale to [0, 1).
+    nonneg = torch.where(c0 >= 0x80000000, c0 ^ mask32, c0)
+    return nonneg.to(torch.float32) * 4.6566127342e-10
 
 
 def _cpu_philox_mask(seed: int, m_rows: int, k_dim: int, p: float, device: torch.device) -> torch.Tensor:

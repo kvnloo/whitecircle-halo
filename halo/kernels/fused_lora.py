@@ -1264,7 +1264,7 @@ def warm_sm120_dense_lora_model(model: nn.Module) -> tuple[int, int]:
     ) in lora_triton_geoms:
         dtype_pairs: list[tuple[torch.dtype, torch.dtype]] = []
         for lora_dtype in dict.fromkeys((base_dtype, weight_dtype)):
-            if lora_dtype in (torch.bfloat16, torch.float16):
+            if lora_dtype in (torch.bfloat16, torch.float16, torch.float32):
                 dtype_pairs.append((base_dtype, lora_dtype))
         # Always include (bf16, bf16) when CUDA supports bf16 so fp32-stored base+adapter models
         # trained under bf16 autocast precompile before static CUDA Graph capture.
