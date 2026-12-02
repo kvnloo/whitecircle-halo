@@ -1776,6 +1776,44 @@ class _CompactedChunkedSoftcapCE(torch.autograd.Function):
         return dh, dw, db, None, None, None, None, None
 
 
+def _prepare_compacted_targets(
+    labels: torch.Tensor | None,
+    shift_labels: torch.Tensor | None,
+    *,
+    device: torch.device,
+    ignore_index: int,
+    num_items_in_batch: torch.Tensor | int | float | None,
+) -> tuple[torch.Tensor, torch.Tensor, int, float, tuple[int, ...] | int, bool] | None:
+    """Precompute active target indices and ``inv_denom`` BEFORE ``self.model(...)`` runs.
+
+    Eliminates the post-``fwd_graph`` ``cudaStreamSynchronize`` inside boolean indexing (``flat_hidden[valid_mask]``)
+    and removes a duplicate ``nonzero`` pass so CPU can enqueue ``index_select`` -> ``lm_head`` -> ``softcap_ce`` ->
+    ``bwd_graph`` -> ``clip_grad_norm`` -> ``optimizer.step`` completely overlapped with ``fwd_graph``!
+    """
+    if shift_labels is not None:
+        flat_labels = shift_labels.reshape(-1)
+        expected: tuple[int, ...] | int = flat_labels.shape[0]
+        is_shift = True
+    elif labels is not None and labels.ndim >= 2:
+        flat_labels = labels[..., 1:].reshape(-1)
+        expected = tuple(labels.shape)
+        is_shift = False
+    else:
+        return None
+
+    if flat_labels.device != device:
+        flat_labels = flat_labels.to(device)
+    valid_idx = torch.nonzero(flat_labels != ignore_index, as_tuple=False).squeeze(-1)
+    n_active = int(valid_idx.shape[0])
+    active_labels = flat_labels.index_select(0, valid_idx) if n_active > 0 else flat_labels[:0]
+    if num_items_in_batch is not None:
+        denom = float(num_items_in_batch.item() if isinstance(num_items_in_batch, torch.Tensor) else num_items_in_batch)
+    else:
+        denom = float(n_active)
+    inv_denom = 1.0 / max(denom, 1.0)
+    return valid_idx, active_labels, n_active, inv_denom, expected, is_shift
+
+
 def _compacted_chunked_softcap_ce(
     hidden_states: torch.Tensor,
     lm_head: nn.Linear,
@@ -1787,37 +1825,55 @@ def _compacted_chunked_softcap_ce(
     num_items_in_batch: torch.Tensor | int | float | None = None,
     return_token_accuracy: bool = False,
     chunk_rows: int = _COMPACTED_CE_CHUNK_ROWS,
+    precomputed_targets: tuple[torch.Tensor, torch.Tensor, int, float, tuple[int, ...] | int, bool] | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor | None]:
     hidden_size = lm_head.weight.shape[-1]
-    if shift_labels is None:
-        if labels is None:
-            raise ValueError("Either labels or shift_labels must be provided")
-        if hidden_states.dim() >= 3 and hidden_states.shape[:-1] == labels.shape:
-            flat_hidden = hidden_states[..., :-1, :].reshape(-1, hidden_size)
-            flat_labels = labels[..., 1:].reshape(-1)
-        else:
-            padded = F.pad(labels, (0, 1), value=ignore_index)
+    use_precomputed = False
+    if precomputed_targets is not None:
+        valid_idx, active_labels, n_active, inv_denom, expected, is_shift = precomputed_targets
+        if is_shift:
             flat_hidden = hidden_states.reshape(-1, hidden_size)
-            flat_labels = padded[..., 1:].reshape(-1)
-    else:
-        flat_hidden = hidden_states.reshape(-1, hidden_size)
-        flat_labels = shift_labels.reshape(-1)
+            use_precomputed = flat_hidden.shape[0] == expected and valid_idx.device == flat_hidden.device
+        elif hidden_states.dim() >= 3 and tuple(hidden_states.shape[:-1]) == expected:
+            flat_hidden = hidden_states[..., :-1, :].reshape(-1, hidden_size)
+            use_precomputed = valid_idx.device == flat_hidden.device
 
-    flat_labels = flat_labels.to(flat_hidden.device)
-    valid_mask = flat_labels != ignore_index
-    active_hidden = flat_hidden[valid_mask]
-    active_labels = flat_labels[valid_mask]
-    n_active = active_labels.shape[0]
-    if n_active == 0:
-        zero_loss = hidden_states.sum().float() * 0.0
-        zero_acc = hidden_states.new_zeros((), dtype=torch.float32) if return_token_accuracy else None
-        return zero_loss, zero_acc
-
-    if num_items_in_batch is not None:
-        denom = float(num_items_in_batch.item() if isinstance(num_items_in_batch, torch.Tensor) else num_items_in_batch)
+    if use_precomputed:
+        if n_active == 0:
+            zero_loss = hidden_states.sum().float() * 0.0
+            zero_acc = hidden_states.new_zeros((), dtype=torch.float32) if return_token_accuracy else None
+            return zero_loss, zero_acc
+        active_hidden = flat_hidden.index_select(0, valid_idx)
     else:
-        denom = float(n_active)
-    inv_denom = 1.0 / max(denom, 1.0)
+        if shift_labels is None:
+            if labels is None:
+                raise ValueError("Either labels or shift_labels must be provided")
+            if hidden_states.dim() >= 3 and hidden_states.shape[:-1] == labels.shape:
+                flat_hidden = hidden_states[..., :-1, :].reshape(-1, hidden_size)
+                flat_labels = labels[..., 1:].reshape(-1)
+            else:
+                padded = F.pad(labels, (0, 1), value=ignore_index)
+                flat_hidden = hidden_states.reshape(-1, hidden_size)
+                flat_labels = padded[..., 1:].reshape(-1)
+        else:
+            flat_hidden = hidden_states.reshape(-1, hidden_size)
+            flat_labels = shift_labels.reshape(-1)
+
+        flat_labels = flat_labels.to(flat_hidden.device)
+        valid_idx = torch.nonzero(flat_labels != ignore_index, as_tuple=False).squeeze(-1)
+        n_active = int(valid_idx.shape[0])
+        if n_active == 0:
+            zero_loss = hidden_states.sum().float() * 0.0
+            zero_acc = hidden_states.new_zeros((), dtype=torch.float32) if return_token_accuracy else None
+            return zero_loss, zero_acc
+        active_hidden = flat_hidden.index_select(0, valid_idx)
+        active_labels = flat_labels.index_select(0, valid_idx)
+
+        if num_items_in_batch is not None:
+            denom = float(num_items_in_batch.item() if isinstance(num_items_in_batch, torch.Tensor) else num_items_in_batch)
+        else:
+            denom = float(n_active)
+        inv_denom = 1.0 / max(denom, 1.0)
 
     if active_hidden.is_cuda:
         loss, acc = _CompactedChunkedSoftcapCE.apply(
@@ -1867,6 +1923,19 @@ def _compacted_causal_lm_forward(upstream, *, has_mm_outputs: bool):
 
         shift_labels = kwargs.pop("shift_labels", None)
         loss_only = {k: kwargs.pop(k) for k in _LOSS_ONLY_KWARGS if k in kwargs}
+        ignore_index = loss_only.get("ignore_index", -100)
+        num_items_in_batch = loss_only.get("num_items_in_batch", None)
+        precomputed = (
+            _prepare_compacted_targets(
+                labels,
+                shift_labels,
+                device=lm_head.weight.device,
+                ignore_index=ignore_index,
+                num_items_in_batch=num_items_in_batch,
+            )
+            if logits_to_keep == 0
+            else None
+        )
         outputs = self.model(*args, **kwargs)
         hidden_states = inkling2_loop_modeling.slice_logits_to_keep(outputs.last_hidden_state, logits_to_keep)
         softcap = getattr(getattr(self, "logit_softcap", None), "softcap", None)
@@ -1876,9 +1945,10 @@ def _compacted_causal_lm_forward(upstream, *, has_mm_outputs: bool):
             labels,
             shift_labels=shift_labels,
             softcap=softcap,
-            ignore_index=loss_only.get("ignore_index", -100),
-            num_items_in_batch=loss_only.get("num_items_in_batch", None),
+            ignore_index=ignore_index,
+            num_items_in_batch=num_items_in_batch,
             return_token_accuracy=bool(loss_only.get("return_token_accuracy", False)),
+            precomputed_targets=precomputed,
         )
         out_kwargs = {
             "loss": loss,
@@ -1894,6 +1964,8 @@ def _compacted_causal_lm_forward(upstream, *, has_mm_outputs: bool):
         out = inkling2_loop_modeling.Inkling2LoopCausalLMOutputWithPast(**out_kwargs)
         if token_accuracy is not None:
             out.token_accuracy = token_accuracy
+            if precomputed is not None:
+                out._num_valid_tokens = precomputed[2]
         return out
 
     forward.__name__ = upstream.__name__

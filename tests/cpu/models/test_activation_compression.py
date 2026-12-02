@@ -436,3 +436,76 @@ def test_non_reentrant_op_sac_with_activation_compression():
         out = model(input_ids=input_ids, position_ids=pos, use_cache=False).last_hidden_state
     out.float().square().mean().backward()
     assert all(p.grad is not None and torch.isfinite(p.grad).all() for p in model.parameters() if p.requires_grad)
+
+
+def test_precomputed_compacted_ce_parity_and_fallbacks():
+    """Verify pre-model target compaction is bit-exact vs inline compaction across standard, shift, empty, and VLM shapes."""
+    from halo.models.families.inkling2 import _compacted_chunked_softcap_ce, _prepare_compacted_targets
+
+    torch.manual_seed(11)
+    lm_head = nn.Linear(32, 64, bias=False, dtype=torch.bfloat16)
+    hidden = torch.randn(2, 16, 32, dtype=torch.bfloat16, requires_grad=True)
+    labels = torch.randint(0, 64, (2, 16))
+    labels[:, :5] = -100  # masked prompt prefix
+
+    pre = _prepare_compacted_targets(labels, None, device=hidden.device, ignore_index=-100, num_items_in_batch=None)
+    assert pre is not None and pre[2] == int((labels[:, 1:] != -100).sum().item())
+
+    h_ref = hidden.detach().clone().requires_grad_(True)
+    loss_ref, acc_ref = _compacted_chunked_softcap_ce(
+        h_ref, lm_head, labels, softcap=30.0, return_token_accuracy=True
+    )
+    loss_ref.backward()
+
+    h_pre = hidden.detach().clone().requires_grad_(True)
+    loss_pre, acc_pre = _compacted_chunked_softcap_ce(
+        h_pre, lm_head, labels, softcap=30.0, return_token_accuracy=True, precomputed_targets=pre
+    )
+    loss_pre.backward()
+
+    assert torch.equal(loss_pre, loss_ref)
+    assert torch.equal(acc_pre, acc_ref)
+    assert torch.equal(h_pre.grad, h_ref.grad)
+
+    # All-ignored labels edge case
+    all_ign = torch.full_like(labels, -100)
+    pre_empty = _prepare_compacted_targets(all_ign, None, device=hidden.device, ignore_index=-100, num_items_in_batch=None)
+    loss_e, acc_e = _compacted_chunked_softcap_ce(
+        hidden.detach().clone().requires_grad_(True),
+        lm_head,
+        all_ign,
+        softcap=30.0,
+        return_token_accuracy=True,
+        precomputed_targets=pre_empty,
+    )
+    assert loss_e.item() == 0.0 and acc_e.item() == 0.0
+
+    # Multimodal shape-mismatch fallback (hidden_states longer than labels -> falls back cleanly!)
+    vlm_hidden = torch.randn(2, 20, 32, dtype=torch.bfloat16, requires_grad=True)
+    loss_vlm, _ = _compacted_chunked_softcap_ce(
+        vlm_hidden, lm_head, labels, softcap=30.0, return_token_accuracy=False, precomputed_targets=pre
+    )
+    assert torch.isfinite(loss_vlm)
+
+
+def test_fast_single_rank_flush_parity():
+    """Verify _try_fast_single_rank_flush matches WorldMetrics.flush() bit-for-bit on depth-1 single-rank metrics."""
+    from halo.trainers.metrics.world_metrics import WorldMetrics
+    from halo.trainers.sft import _try_fast_single_rank_flush
+
+    m_fast, m_ref = WorldMetrics(), WorldMetrics()
+    for m in (m_fast, m_ref):
+        m.fraction("mean_token_accuracy", torch.tensor(0.75) * 400, 400)
+        m.sum("attended_tokens", torch.tensor(1024))
+        m.fraction("aux_loss", torch.tensor(0.125), 1)
+    fast_out = _try_fast_single_rank_flush(m_fast)
+    ref_out = m_ref.flush()
+    assert fast_out == ref_out
+    assert not m_fast  # cleared after flush
+
+    # Multi-microbatch (depth > 1) falls back cleanly to None (so WorldMetrics.flush handles Neumaier folding).
+    m_multi = WorldMetrics()
+    m_multi.sum("attended_tokens", 1024)
+    m_multi.sum("attended_tokens", 1024)
+    assert _try_fast_single_rank_flush(m_multi) is None
+

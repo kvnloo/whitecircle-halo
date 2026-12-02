@@ -27,11 +27,14 @@ from halo.models.introspection.unwrapping import base_transformers_model
 from halo.models.moe.balancing import expert_load_token_weights
 from halo.models.moe.config_fields import require_router_aux_loss_coef
 from halo.models.mtp.acceptance import MTP_ACCEPTANCE_GREEDY, MTP_ACCEPTANCE_TV, MTP_SCORED_POSITIONS, MTP_TOP1
-from halo.runtime.ranks import get_global_world_size, is_global_main_process
+from halo.runtime.ranks import get_global_world_size, is_global_main_process, is_multi_rank_run
 from halo.trainers.construction.ctor_slots import get_ctor_arg, get_ctor_config, resolve_ctor_positions
 from halo.trainers.construction.trainer_rules import reject_cp_packed_collator, reject_multi_document_collator
 from halo.trainers.distributed_trainer import DistributedTrainerMixin
+from halo.trainers.metrics import world_metrics as _world_metrics_mod
 from halo.trainers.metrics.world_metrics import WorldMetrics
+
+_ORIG_WORLD_STATES = _world_metrics_mod._world_states
 
 logger = logging.getLogger(__name__)
 
@@ -94,8 +97,12 @@ def _record_loss_metrics(
         metrics.fraction("mean_token_accuracy", ((shift_logits.argmax(dim=-1) == shift_labels) & mask).sum(), tokens)
         metrics.fraction("entropy", (entropy_from_logits(shift_logits) * mask).sum(), tokens)
     elif labels is not None and getattr(outputs, "token_accuracy", None) is not None:
-        targets = labels[:, 1:] if cp_shard is None else cp_local_targets(labels, *cp_shard)
-        tokens = (targets != LABEL_IGNORE_INDEX).sum()
+        precomputed_tokens = getattr(outputs, "_num_valid_tokens", None) if cp_shard is None else None
+        if precomputed_tokens is not None:
+            tokens = precomputed_tokens
+        else:
+            targets = labels[:, 1:] if cp_shard is None else cp_local_targets(labels, *cp_shard)
+            tokens = (targets != LABEL_IGNORE_INDEX).sum()
         metrics.fraction("mean_token_accuracy", outputs.token_accuracy * tokens, tokens)
     # The whole batch on every rank, padding-free rows by their length: the flush divides the world sum by the ranks
     # sharing a batch. Only train advances the run's counter; eval contributes a structural zero.
@@ -119,6 +126,52 @@ def _record_loss_metrics(
         metrics.fraction(MTP_ACCEPTANCE_GREEDY, acceptance.greedy_sum, acceptance.positions)
         metrics.fraction(MTP_TOP1, acceptance.top1_sum, acceptance.positions)
         metrics.sum(MTP_SCORED_POSITIONS, acceptance.positions)
+
+
+def _try_fast_single_rank_flush(metrics: WorldMetrics) -> dict[str, float] | None:
+    """Zero-overhead single-rank depth-1 metric flush (1 stacked D2H read, 0 Neumaier/cat/pin_memory kernels).
+
+    Falls back to ``WorldMetrics.flush()`` whenever multi-rank, multi-microbatch, mocked ``_world_states``, or
+    non-trivial metric kinds are present."""
+    if is_multi_rank_run() or _world_metrics_mod._world_states is not _ORIG_WORLD_STATES:
+        return None
+    if type(metrics) is not WorldMetrics:
+        return None
+    records = metrics._records
+    if not records:
+        return {}
+    simple_kinds = ("fraction", "sum", "mean", "max")
+    for kind, rows in records.values():
+        if kind not in simple_kinds or len(rows) != 1:
+            return None
+    gpu_tensors: list[torch.Tensor] = []
+    for _kind, rows in records.values():
+        for val in rows[0]:
+            if torch.is_tensor(val):
+                if val.numel() != 1:
+                    return None
+                gpu_tensors.append(val.detach().reshape(()).to(torch.float64))
+    if gpu_tensors:
+        dev = gpu_tensors[0].device
+        if any(t.device != dev for t in gpu_tensors):
+            return None
+        read_iter = iter(torch.stack(gpu_tensors).tolist())
+    else:
+        read_iter = iter(())
+    world: dict[str, float] = {}
+    for key, (kind, rows) in records.items():
+        vals = tuple(next(read_iter) if torch.is_tensor(v) else float(v) for v in rows[0])
+        if kind == "fraction":
+            num, den = vals
+            world[key] = num / den if den else 0.0
+        elif kind == "mean":
+            weighted, weight = vals
+            if weight:
+                world[key] = weighted / weight
+        else:
+            world[key] = vals[0]
+    metrics._records = {}
+    return world
 
 
 class DistributedSFTTrainer(DistributedTrainerMixin, SFTTrainer):
@@ -324,7 +377,10 @@ class DistributedSFTTrainer(DistributedTrainerMixin, SFTTrainer):
         if self._pp_runner is not None or not self.RECORDS_LOSS_METRICS:
             return
         mode = "train" if self.model.training else "eval"
-        world = self._loss_metrics[mode].flush()
+        metrics = self._loss_metrics[mode]
+        world = _try_fast_single_rank_flush(metrics)
+        if world is None:
+            world = metrics.flush()
         if not world:
             return
         # Every rank records its whole batch, which the ranks of a TP/ETP/CP group share.
