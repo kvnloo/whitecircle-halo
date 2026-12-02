@@ -38,7 +38,8 @@ class DirectionConfigs(NamedTuple):
     backward: LaunchConfig
 
 
-# Tunable per SM major; any other takes ``DEFAULT_LAUNCH_CONFIG``.
+# Tunable per SM major: 10 (datacenter Blackwell SM100/103, 227 KiB opt-in SMEM) uses keys=64/stages=2, whereas
+# workstation Blackwell SM12x (99 KiB opt-in SMEM) and Hopper fall back to ``DEFAULT_LAUNCH_CONFIG``.
 LAUNCH_CONFIGS = {10: DirectionConfigs(LaunchConfig(64, 4, 2), LaunchConfig(32, 4, 1))}
 DEFAULT_LAUNCH_CONFIG = DirectionConfigs(LaunchConfig(32, 4, 1), LaunchConfig(32, 4, 1))
 _NO_SOFTMAX = tl.constexpr(-1.0e20)

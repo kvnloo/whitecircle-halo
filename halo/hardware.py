@@ -24,8 +24,13 @@ def current_device() -> torch.device:
 
 
 def is_blackwell_gpu() -> bool:
-    """Data-center Blackwell (SM100+), the FA4 architecture; open-ended so a later SM keeps FA4."""
-    return torch.cuda.is_available() and torch.cuda.get_device_capability()[0] >= 10
+    """Data-center Blackwell (SM100/SM103/SM110), the FA4 architecture; excludes workstation/consumer SM12x."""
+    return torch.cuda.is_available() and torch.cuda.get_device_capability()[0] in (10, 11)
+
+
+def is_workstation_blackwell_gpu() -> bool:
+    """Workstation/consumer Blackwell (SM12x, e.g. RTX PRO 6000), which lacks SM100 TMEM/FA4."""
+    return torch.cuda.is_available() and torch.cuda.get_device_capability()[0] == 12
 
 
 def is_hopper_gpu() -> bool:
