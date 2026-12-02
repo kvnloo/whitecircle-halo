@@ -20,24 +20,20 @@ from triton.language.extra.libdevice import tanh
 from halo.env import env_flag, env_float, env_int, env_non_negative_int, env_str
 
 try:
-    import quack.gemm_interface as _quack_gi
+    import quack.gemm as _quack_gemm
     from quack.blockscaled.operand import (
         MXFP8_E4M3 as _QUACK_MXFP8_E4M3,
     )
     from quack.blockscaled.operand import (
         NVFP4 as _QUACK_NVFP4,
     )
-    from quack.blockscaled.operand import (
-        BlockScaledOperand as _QuackBlockScaledOperand,
-    )
     from quack.blockscaled.quantize import pack_scale_2d_to_blocked_contig as _quack_pack_scale_2d_to_blocked_contig
 
     _HAS_QUACK_BLOCKSCALED = True
 except Exception:
-    _quack_gi = None
+    _quack_gemm = None
     _QUACK_MXFP8_E4M3 = None
     _QUACK_NVFP4 = None
-    _QuackBlockScaledOperand = None
     _quack_pack_scale_2d_to_blocked_contig = None
     _HAS_QUACK_BLOCKSCALED = False
 
@@ -2221,6 +2217,51 @@ def _pick_rk_per_tile(k: int) -> int:
     return 2 if (k // 64) % 2 == 0 else 1
 
 
+def _quack_sm120_varlen_blockscaled_gemm(
+    a_q: torch.Tensor,
+    b_q: torch.Tensor,
+    sfa: torch.Tensor,
+    sfb: torch.Tensor,
+    cu_seqlens_m: torch.Tensor,
+    *,
+    bs_format: str,
+    out_dtype: torch.dtype,
+    alpha: float | torch.Tensor = 1.0,
+) -> torch.Tensor:
+    """SM120 varlen_m blockscaled GEMM using Colfax-tuned ``sw1_128x128`` (bit-exact vs ``sw8``,
+    +5.8..24.9% faster on RTX PRO 6000 and avoids ``tuned=True`` Step-1 autotune warmup)."""
+    assert _quack_gemm is not None
+    total_m = a_q.shape[0]
+    out_features = b_q.shape[1]
+    out = torch.empty((total_m, out_features), device=a_q.device, dtype=out_dtype)
+    if total_m == 0:
+        return out
+    swizzle = env_int("HALO_SM120_NVFP4_SWIZZLE", 1)
+    is_dynamic = env_flag("HALO_SM120_NVFP4_DYNAMIC_PERSISTENT", True)
+    _quack_gemm.gemm(
+        a_q,
+        b_q,
+        out,
+        None,
+        None,
+        128,
+        128,
+        1,
+        1,
+        pingpong=True,
+        persistent=True,
+        is_dynamic_persistent=is_dynamic,
+        max_swizzle_size=swizzle,
+        alpha=alpha,
+        cu_seqlens_m=cu_seqlens_m,
+        SFA=sfa,
+        SFB=sfb,
+        bs_format_a=bs_format,
+        bs_format_b=bs_format,
+    )
+    return out
+
+
 def sm120_weighted_unpermute_dw(
     grad_out: torch.Tensor,
     expert_out: torch.Tensor,
@@ -2294,9 +2335,7 @@ def _sm120_w4a4_grouped_mm_fwd_op(
     a_idx: torch.Tensor | None,
     use_rht: bool = False,
 ) -> torch.Tensor:
-    assert _quack_gi is not None and _QuackBlockScaledOperand is not None and _QUACK_NVFP4 is not None
-    gi = _quack_gi
-    BlockScaledOperand = _QuackBlockScaledOperand
+    assert _quack_gemm is not None and _QUACK_NVFP4 is not None
     NVFP4 = _QUACK_NVFP4
 
     num_experts, out_features, half_k = w_data.shape
@@ -2393,28 +2432,15 @@ def _sm120_w4a4_grouped_mm_fwd_op(
             num_stages=2,
         )
 
-    op_a = BlockScaledOperand(
-        qdata=qa_u8.view(NVFP4.qdata_dtype),
-        scale=sfa_blocked,
-        format=NVFP4,
-        per_tensor_scale=pts_a,
-        orig_dtype=mat_a_c.dtype,
-        quant_dim=-1,
-    )
-    op_b = BlockScaledOperand(
-        qdata=w_data_c.view(NVFP4.qdata_dtype),
-        scale=sfb_blocked,
-        format=NVFP4,
-        per_tensor_scale=g_max,
-        orig_dtype=mat_a_c.dtype,
-        quant_dim=-1,
-    ).mT
-    return gi.gemm(
-        op_a,
-        op_b,
-        cu_seqlens_m=cu_seqlens_m,
+    return _quack_sm120_varlen_blockscaled_gemm(
+        qa_u8.view(NVFP4.qdata_dtype),
+        w_data_c.view(NVFP4.qdata_dtype),
+        sfa_blocked,
+        sfb_blocked,
+        cu_seqlens_m,
+        bs_format=NVFP4.name,
         out_dtype=mat_a_c.dtype,
-        tuned=True,
+        alpha=(pts_a * g_max).reshape(1),
     )
 
 
@@ -2445,9 +2471,7 @@ def _run_sonicmoe_glu_down_fwd(
     use_rht: bool,
     save_fp8_gu: bool,
 ) -> tuple[torch.Tensor, torch.Tensor | None, torch.Tensor | None]:
-    assert _quack_gi is not None and _QuackBlockScaledOperand is not None and _QUACK_NVFP4 is not None
-    gi = _quack_gi
-    BlockScaledOperand = _QuackBlockScaledOperand
+    assert _quack_gemm is not None and _QUACK_NVFP4 is not None
     NVFP4 = _QUACK_NVFP4
 
     num_experts, out_features, half_k = w_data.shape
@@ -2514,28 +2538,15 @@ def _run_sonicmoe_glu_down_fwd(
         num_stages=2,
     )
 
-    op_a = BlockScaledOperand(
-        qdata=qa_u8.view(NVFP4.qdata_dtype),
-        scale=sfa_blocked,
-        format=NVFP4,
-        per_tensor_scale=pts_a,
-        orig_dtype=gu_c.dtype,
-        quant_dim=-1,
-    )
-    op_b = BlockScaledOperand(
-        qdata=w_data_c.view(NVFP4.qdata_dtype),
-        scale=sfb_blocked,
-        format=NVFP4,
-        per_tensor_scale=g_max,
-        orig_dtype=gu_c.dtype,
-        quant_dim=-1,
-    ).mT
-    out = gi.gemm(
-        op_a,
-        op_b,
-        cu_seqlens_m=cu_seqlens_m,
+    out = _quack_sm120_varlen_blockscaled_gemm(
+        qa_u8.view(NVFP4.qdata_dtype),
+        w_data_c.view(NVFP4.qdata_dtype),
+        sfa_blocked,
+        sfb_blocked,
+        cu_seqlens_m,
+        bs_format=NVFP4.name,
         out_dtype=gu_c.dtype,
-        tuned=True,
+        alpha=(pts_a * g_max).reshape(1),
     )
     return out, gu_f8, gu_sc
 
@@ -2660,9 +2671,7 @@ def _sm120_w4a4_grouped_mm_bwd_op(
     wt_g_ratio: torch.Tensor,
     offs: torch.Tensor,
 ) -> torch.Tensor:
-    assert _quack_gi is not None and _QuackBlockScaledOperand is not None and _QUACK_NVFP4 is not None
-    gi = _quack_gi
-    BlockScaledOperand = _QuackBlockScaledOperand
+    assert _quack_gemm is not None and _QUACK_NVFP4 is not None
     NVFP4 = _QUACK_NVFP4
 
     num_experts, in_features, half_n = wt_data.shape
@@ -2716,28 +2725,15 @@ def _sm120_w4a4_grouped_mm_bwd_op(
         num_stages=2,
     )
 
-    op_a = BlockScaledOperand(
-        qdata=qdy_u8.view(NVFP4.qdata_dtype),
-        scale=sfa_blocked,
-        format=NVFP4,
-        per_tensor_scale=pts_dy,
-        orig_dtype=dy_c.dtype,
-        quant_dim=-1,
-    )
-    op_b = BlockScaledOperand(
-        qdata=wt_data_c.view(NVFP4.qdata_dtype),
-        scale=sfb_t_blocked,
-        format=NVFP4,
-        per_tensor_scale=wt_g_max,
-        orig_dtype=dy_c.dtype,
-        quant_dim=-1,
-    ).mT
-    return gi.gemm(
-        op_a,
-        op_b,
-        cu_seqlens_m=cu_seqlens_m,
+    return _quack_sm120_varlen_blockscaled_gemm(
+        qdy_u8.view(NVFP4.qdata_dtype),
+        wt_data_c.view(NVFP4.qdata_dtype),
+        sfa_blocked,
+        sfb_t_blocked,
+        cu_seqlens_m,
+        bs_format=NVFP4.name,
         out_dtype=dy_c.dtype,
-        tuned=True,
+        alpha=(pts_dy * wt_g_max).reshape(1),
     )
 
 
@@ -2764,9 +2760,7 @@ def _sm120_w4a4_grouped_mm_bwd_gather_op(
     a_idx: torch.Tensor,
 ) -> torch.Tensor:
     """Serialize-Once backward W4A4 dgrad: quantize ``[N, H]`` ``dY`` once, gather NVFP4 bytes, run ``quack`` GEMM."""
-    assert _quack_gi is not None and _QuackBlockScaledOperand is not None and _QUACK_NVFP4 is not None
-    gi = _quack_gi
-    BlockScaledOperand = _QuackBlockScaledOperand
+    assert _quack_gemm is not None and _QUACK_NVFP4 is not None
     NVFP4 = _QUACK_NVFP4
 
     num_experts, in_features, half_n = wt_data.shape
@@ -2834,28 +2828,15 @@ def _sm120_w4a4_grouped_mm_bwd_gather_op(
         num_stages=2,
     )
 
-    op_a = BlockScaledOperand(
-        qdata=qdy_u8.view(NVFP4.qdata_dtype),
-        scale=sfa_blocked,
-        format=NVFP4,
-        per_tensor_scale=pts_dy,
-        orig_dtype=dy_c.dtype,
-        quant_dim=-1,
-    )
-    op_b = BlockScaledOperand(
-        qdata=wt_data_c.view(NVFP4.qdata_dtype),
-        scale=sfb_t_blocked,
-        format=NVFP4,
-        per_tensor_scale=wt_g_max,
-        orig_dtype=dy_c.dtype,
-        quant_dim=-1,
-    ).mT
-    return gi.gemm(
-        op_a,
-        op_b,
-        cu_seqlens_m=cu_seqlens_m,
+    return _quack_sm120_varlen_blockscaled_gemm(
+        qdy_u8.view(NVFP4.qdata_dtype),
+        wt_data_c.view(NVFP4.qdata_dtype),
+        sfa_blocked,
+        sfb_t_blocked,
+        cu_seqlens_m,
+        bs_format=NVFP4.name,
         out_dtype=dy_c.dtype,
-        tuned=True,
+        alpha=(pts_dy * wt_g_max).reshape(1),
     )
 
 
@@ -2952,9 +2933,7 @@ def _sm120_w4a4_softcapped_glu_bwd_gate_up_op(
     saved_fp8_gu: bool,
 ) -> torch.Tensor:
     """Reverse SonicMoE: fused ``glu_bwd -> Philox-SR NVFP4`` (Theorem 5A bound + FMA tanh) -> ``gate_up`` W4A4 bwd."""
-    assert _quack_gi is not None and _QuackBlockScaledOperand is not None and _QUACK_NVFP4 is not None
-    gi = _quack_gi
-    BlockScaledOperand = _QuackBlockScaledOperand
+    assert _quack_gemm is not None and _QUACK_NVFP4 is not None
     NVFP4 = _QUACK_NVFP4
 
     num_experts, in_features, half_out = wt_data.shape
@@ -3017,28 +2996,15 @@ def _sm120_w4a4_softcapped_glu_bwd_gate_up_op(
         num_stages=2,
     )
 
-    op_a = BlockScaledOperand(
-        qdata=qdgu_u8.view(NVFP4.qdata_dtype),
-        scale=sfa_blocked,
-        format=NVFP4,
-        per_tensor_scale=pts_dgu,
-        orig_dtype=d_mid_c.dtype,
-        quant_dim=-1,
-    )
-    op_b = BlockScaledOperand(
-        qdata=wt_data_c.view(NVFP4.qdata_dtype),
-        scale=sfb_t_blocked,
-        format=NVFP4,
-        per_tensor_scale=wt_g_max,
-        orig_dtype=d_mid_c.dtype,
-        quant_dim=-1,
-    ).mT
-    return gi.gemm(
-        op_a,
-        op_b,
-        cu_seqlens_m=cu_seqlens_m,
+    return _quack_sm120_varlen_blockscaled_gemm(
+        qdgu_u8.view(NVFP4.qdata_dtype),
+        wt_data_c.view(NVFP4.qdata_dtype),
+        sfa_blocked,
+        sfb_t_blocked,
+        cu_seqlens_m,
+        bs_format=NVFP4.name,
         out_dtype=d_mid_c.dtype,
-        tuned=True,
+        alpha=(pts_dgu * wt_g_max).reshape(1),
     )
 
 
@@ -3111,9 +3077,7 @@ def _sm120_w8a8_mxfp8_grouped_mm_op(
     offs: torch.Tensor,
     a_idx: torch.Tensor | None,
 ) -> torch.Tensor:
-    assert _quack_gi is not None and _QuackBlockScaledOperand is not None and _QUACK_MXFP8_E4M3 is not None
-    gi = _quack_gi
-    BlockScaledOperand = _QuackBlockScaledOperand
+    assert _quack_gemm is not None and _QUACK_MXFP8_E4M3 is not None
     MXFP8_E4M3 = _QUACK_MXFP8_E4M3
 
     num_experts, out_features, in_features = w_data.shape
@@ -3153,26 +3117,14 @@ def _sm120_w8a8_mxfp8_grouped_mm_op(
         num_stages=2,
     )
 
-    op_a = BlockScaledOperand(
-        qdata=qa_f8,
-        scale=sfa_u8.view(torch.float8_e8m0fnu),
-        format=MXFP8_E4M3,
-        orig_dtype=mat_a_c.dtype,
-        quant_dim=-1,
-    )
-    op_b = BlockScaledOperand(
-        qdata=w_data_c,
-        scale=sfb_blocked,
-        format=MXFP8_E4M3,
-        orig_dtype=mat_a_c.dtype,
-        quant_dim=-1,
-    ).mT
-    return gi.gemm(
-        op_a,
-        op_b,
-        cu_seqlens_m=cu_seqlens_m,
+    return _quack_sm120_varlen_blockscaled_gemm(
+        qa_f8,
+        w_data_c,
+        sfa_u8.view(torch.float8_e8m0fnu),
+        sfb_blocked,
+        cu_seqlens_m,
+        bs_format=MXFP8_E4M3.name,
         out_dtype=mat_a_c.dtype,
-        tuned=True,
     )
 
 
