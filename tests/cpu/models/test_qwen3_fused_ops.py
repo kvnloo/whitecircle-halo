@@ -8,6 +8,7 @@ from __future__ import annotations
 import copy
 import json
 import time
+from contextlib import nullcontext
 
 import pytest
 import torch
@@ -401,20 +402,108 @@ def test_fused_grouped_lora_projection_matches_peft_and_invalidates_cache(dtype,
     torch.testing.assert_close(y_after, y_expected, **tol)
 
 
+@pytest.mark.parametrize("dtype", [torch.float32, torch.bfloat16])
+@pytest.mark.parametrize("use_autocast", [False, True])
+def test_fused_grouped_projection_lora_dropout_matches_stock_peft(monkeypatch, dtype, use_autocast):
+    """With training dropout active, grouped QKV and Gate+Up still use one grouped frozen-base GEMM each,
+    while each adapter sees exactly its own stock PEFT dropout mask and gradients."""
+    torch.manual_seed(6)
+    base_model = _tiny_qwen3(seed=6).to(dtype)
+    lora_cfg = LoraConfig(
+        r=8,
+        lora_alpha=16,
+        lora_dropout=0.05,
+        target_modules=["q_proj", "k_proj", "v_proj", "gate_proj", "up_proj"],
+    )
+    peft_ref = get_peft_model(copy.deepcopy(base_model), lora_cfg).train()
+    peft_opt = get_peft_model(copy.deepcopy(base_model), lora_cfg).train()
+    with torch.no_grad():
+        for (n1, p1), (_, p2) in zip(peft_ref.named_parameters(), peft_opt.named_parameters(), strict=True):
+            if "lora_B" in n1:
+                p1.normal_(0.0, 0.1)
+            p2.copy_(p1)
+
+    layer_ref = peft_ref.base_model.model.model.layers[0]
+    layer_opt = peft_opt.base_model.model.model.layers[0]
+    attn_ref, mlp_ref = layer_ref.self_attn, layer_ref.mlp
+    attn_opt, mlp_opt = layer_opt.self_attn, layer_opt.mlp
+    clear_packed_weight_cache(attn_opt)
+    clear_packed_weight_cache(mlp_opt)
+
+    x_base = torch.randn(2, 8, 64, dtype=dtype)
+    x_qkv_ref = x_base.clone().requires_grad_(True)
+    x_qkv_opt = x_base.clone().requires_grad_(True)
+    x_gu_ref = x_base.clone().requires_grad_(True)
+    x_gu_opt = x_base.clone().requires_grad_(True)
+
+    fwd_ctx = torch.autocast("cpu", dtype=torch.bfloat16) if use_autocast else nullcontext()
+    with fwd_ctx:
+        torch.manual_seed(1234)
+        y_qkv_ref = torch.cat(
+            [attn_ref.q_proj(x_qkv_ref), attn_ref.k_proj(x_qkv_ref), attn_ref.v_proj(x_qkv_ref)], dim=-1
+        )
+        y_gu_ref = torch.cat([mlp_ref.gate_proj(x_gu_ref), mlp_ref.up_proj(x_gu_ref)], dim=-1)
+
+    linear_calls = []
+    orig_linear = F.linear
+
+    def counting_linear(input, weight, bias=None):
+        linear_calls.append(tuple(weight.shape))
+        return orig_linear(input, weight, bias)
+
+    monkeypatch.setattr(torch.nn.functional, "linear", counting_linear)
+    fwd_ctx = torch.autocast("cpu", dtype=torch.bfloat16) if use_autocast else nullcontext()
+    with fwd_ctx:
+        torch.manual_seed(1234)
+        y_qkv_opt = fused_grouped_projection(
+            attn_opt, "qkv", (attn_opt.q_proj, attn_opt.k_proj, attn_opt.v_proj), x_qkv_opt
+        )
+        y_gu_opt = fused_grouped_projection(mlp_opt, "gate_up", (mlp_opt.gate_proj, mlp_opt.up_proj), x_gu_opt)
+    monkeypatch.undo()
+
+    assert y_qkv_opt is not None and y_gu_opt is not None
+    # Exactly two base F.linear calls total: one [sum(q,k,v) x hidden] GEMM and one [sum(gate,up) x hidden] GEMM.
+    assert linear_calls == [(128, 64), (256, 64)]
+
+    grad_qkv = torch.randn_like(y_qkv_ref)
+    grad_gu = torch.randn_like(y_gu_ref)
+    y_qkv_ref.backward(grad_qkv)
+    y_qkv_opt.backward(grad_qkv)
+    y_gu_ref.backward(grad_gu)
+    y_gu_opt.backward(grad_gu)
+
+    tol = _tol(torch.bfloat16 if use_autocast else dtype)
+    torch.testing.assert_close(y_qkv_opt, y_qkv_ref, **tol)
+    torch.testing.assert_close(y_gu_opt, y_gu_ref, **tol)
+    torch.testing.assert_close(x_qkv_opt.grad, x_qkv_ref.grad, **tol)
+    torch.testing.assert_close(x_gu_opt.grad, x_gu_ref.grad, **tol)
+    for owner_ref, owner_opt, names in (
+        (attn_ref, attn_opt, ("q_proj", "k_proj", "v_proj")),
+        (mlp_ref, mlp_opt, ("gate_proj", "up_proj")),
+    ):
+        for proj_name in names:
+            p_ref = getattr(owner_ref, proj_name)
+            p_opt = getattr(owner_opt, proj_name)
+            torch.testing.assert_close(p_opt.lora_A["default"].weight.grad, p_ref.lora_A["default"].weight.grad, **tol)
+            torch.testing.assert_close(p_opt.lora_B["default"].weight.grad, p_ref.lora_B["default"].weight.grad, **tol)
+
+
 def test_fused_grouped_projection_falls_back_on_non_vanilla_cases():
     model = _tiny_qwen3(seed=6)
     lora_cfg = LoraConfig(r=4, lora_alpha=8, lora_dropout=0.1, target_modules=["q_proj", "k_proj", "v_proj"])
     peft_model = get_peft_model(model, lora_cfg).train()
     attn = peft_model.base_model.model.model.layers[0].self_attn
     x = torch.randn(2, 5, 64)
-    # Active dropout -> must fall back to None.
-    assert fused_grouped_projection(attn, "qkv", (attn.q_proj, attn.k_proj, attn.v_proj), x) is None
-    # Eval mode disables dropout -> eligible.
-    peft_model.eval()
+    # Active dropout no longer disables the grouped frozen-base GEMM.
     assert fused_grouped_projection(attn, "qkv", (attn.q_proj, attn.k_proj, attn.v_proj), x) is not None
-    # Disabled adapters -> falls back cleanly.
+    # Disabled adapters still fall back cleanly.
     with peft_model.disable_adapter():
         assert fused_grouped_projection(attn, "qkv", (attn.q_proj, attn.k_proj, attn.v_proj), x) is None
+
+    # Projection hooks are non-vanilla and must fall back to stock PEFT.
+    handle = attn.q_proj.register_forward_hook(lambda *args: None)
+    assert fused_grouped_projection(attn, "qkv", (attn.q_proj, attn.k_proj, attn.v_proj), x) is None
+    handle.remove()
 
 
 def test_grouped_frozen_base_weights_share_one_storage_zero_duplication(tmp_path):
@@ -767,6 +856,7 @@ def test_cuda_graph_capture_and_replay_qwen3_fused_ops(mode):
             loss = model(input_ids=static_ids, labels=static_labels).loss
             loss.backward()
         eager_loss = loss.detach().clone()
+        del loss
         torch.cuda.synchronize()
 
         graph = torch.cuda.CUDAGraph()

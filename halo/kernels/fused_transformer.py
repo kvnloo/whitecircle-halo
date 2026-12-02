@@ -272,14 +272,19 @@ if _HAS_TRITON:
         mask = cols < hidden
         w = tl.load(w_ptr + cols, mask=mask, other=0.0).to(tl.float32)
         acc_dw = tl.zeros((BLOCK_H,), dtype=tl.float32)
+        comp_dw = tl.zeros((BLOCK_H,), dtype=tl.float32)
         row = pid
         while row < n_rows:
             base = row * hidden + cols
             dy = tl.load(dy_ptr + base, mask=mask, other=0.0).to(tl.float32)
             x = tl.load(x_ptr + base, mask=mask, other=0.0).to(tl.float32)
             rstd = tl.load(rstd_ptr + row)
-            x_norm = (x * rstd).to(x_ptr.dtype.element_ty).to(tl.float32)
-            acc_dw += dy * x_norm
+            x_norm = x * rstd
+            term = dy * x_norm
+            delta = term - comp_dw
+            total = acc_dw + delta
+            comp_dw = (total - acc_dw) - delta
+            acc_dw = total
             m = dy * w
             coeff = (rstd * rstd * rstd) * tl.sum(m * x, axis=0) / hidden
             dx = m * rstd - x * coeff
@@ -341,14 +346,19 @@ if _HAS_TRITON:
         cols = pid_c * BLOCK_H + tl.arange(0, BLOCK_H)
         mask = cols < hidden
         acc = tl.zeros((BLOCK_H,), dtype=tl.float32)
+        comp = tl.zeros((BLOCK_H,), dtype=tl.float32)
         row = pid_g
         while row < n_rows:
             base = row * hidden + cols
             dy = tl.load(dy_ptr + base, mask=mask, other=0.0).to(tl.float32)
             x = tl.load(x_ptr + base, mask=mask, other=0.0).to(tl.float32)
             rstd = tl.load(rstd_ptr + row)
-            x_norm = (x * rstd).to(x_ptr.dtype.element_ty).to(tl.float32)
-            acc += dy * x_norm
+            x_norm = x * rstd
+            term = dy * x_norm
+            delta = term - comp
+            total = acc + delta
+            comp = (total - acc) - delta
+            acc = total
             row += num_groups
         tl.store(partial_dw_ptr + pid_g * hidden + cols, acc, mask=mask)
 
@@ -554,6 +564,8 @@ if _HAS_TRITON:
             w_hi = tl.load(qw_ptr + half_d + offs, mask=mask, other=0.0).to(tl.float32)
             acc_dw_lo = tl.zeros((HALF_D_PAD,), dtype=tl.float32)
             acc_dw_hi = tl.zeros((HALF_D_PAD,), dtype=tl.float32)
+            comp_dw_lo = tl.zeros((HALF_D_PAD,), dtype=tl.float32)
+            comp_dw_hi = tl.zeros((HALF_D_PAD,), dtype=tl.float32)
             h_start = tile_id * HEAD_TILE
             tok = pid_tok
             while tok < n_tokens:
@@ -582,10 +594,18 @@ if _HAS_TRITON:
                         x_hi = tl.load(q_ptr + in_base + half_d + offs, mask=mask, other=0.0).to(tl.float32)
                         rstd = tl.load(q_rstd_ptr + tok * num_q_heads + h)
                         if COMPUTE_DW_Q:
-                            xn_lo = (x_lo * rstd).to(q_ptr.dtype.element_ty).to(tl.float32)
-                            xn_hi = (x_hi * rstd).to(q_ptr.dtype.element_ty).to(tl.float32)
-                            acc_dw_lo += dy_lo * xn_lo
-                            acc_dw_hi += dy_hi * xn_hi
+                            xn_lo = x_lo * rstd
+                            xn_hi = x_hi * rstd
+                            term_lo = dy_lo * xn_lo
+                            delta_lo = term_lo - comp_dw_lo
+                            total_lo = acc_dw_lo + delta_lo
+                            comp_dw_lo = (total_lo - acc_dw_lo) - delta_lo
+                            acc_dw_lo = total_lo
+                            term_hi = dy_hi * xn_hi
+                            delta_hi = term_hi - comp_dw_hi
+                            total_hi = acc_dw_hi + delta_hi
+                            comp_dw_hi = (total_hi - acc_dw_hi) - delta_hi
+                            acc_dw_hi = total_hi
                         m_lo = dy_lo * w_lo
                         m_hi = dy_hi * w_hi
                         dot = tl.sum(m_lo * x_lo, axis=0) + tl.sum(m_hi * x_hi, axis=0)
@@ -606,6 +626,8 @@ if _HAS_TRITON:
             w_hi = tl.load(kw_ptr + half_d + offs, mask=mask, other=0.0).to(tl.float32)
             acc_dw_lo = tl.zeros((HALF_D_PAD,), dtype=tl.float32)
             acc_dw_hi = tl.zeros((HALF_D_PAD,), dtype=tl.float32)
+            comp_dw_lo = tl.zeros((HALF_D_PAD,), dtype=tl.float32)
+            comp_dw_hi = tl.zeros((HALF_D_PAD,), dtype=tl.float32)
             h_start = k_tile * HEAD_TILE
             tok = pid_tok
             while tok < n_tokens:
@@ -634,10 +656,18 @@ if _HAS_TRITON:
                         x_hi = tl.load(k_ptr + in_base + half_d + offs, mask=mask, other=0.0).to(tl.float32)
                         rstd = tl.load(k_rstd_ptr + tok * num_kv_heads + h)
                         if COMPUTE_DW_K:
-                            xn_lo = (x_lo * rstd).to(k_ptr.dtype.element_ty).to(tl.float32)
-                            xn_hi = (x_hi * rstd).to(k_ptr.dtype.element_ty).to(tl.float32)
-                            acc_dw_lo += dy_lo * xn_lo
-                            acc_dw_hi += dy_hi * xn_hi
+                            xn_lo = x_lo * rstd
+                            xn_hi = x_hi * rstd
+                            term_lo = dy_lo * xn_lo
+                            delta_lo = term_lo - comp_dw_lo
+                            total_lo = acc_dw_lo + delta_lo
+                            comp_dw_lo = (total_lo - acc_dw_lo) - delta_lo
+                            acc_dw_lo = total_lo
+                            term_hi = dy_hi * xn_hi
+                            delta_hi = term_hi - comp_dw_hi
+                            total_hi = acc_dw_hi + delta_hi
+                            comp_dw_hi = (total_hi - acc_dw_hi) - delta_hi
+                            acc_dw_hi = total_hi
                         m_lo = dy_lo * w_lo
                         m_hi = dy_hi * w_hi
                         dot = tl.sum(m_lo * x_lo, axis=0) + tl.sum(m_hi * x_hi, axis=0)

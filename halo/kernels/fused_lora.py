@@ -1,5 +1,6 @@
-"""Fused cuBLAS fast paths for vanilla PEFT LoRA ``Linear`` layers when dropout is inactive: single-projection
-in-place ``addmm_`` and grouped frozen-base projections (QKV, Gate+Up) with stacked LoRA-A GEMMs."""
+"""Fused cuBLAS fast paths for vanilla PEFT LoRA ``Linear`` layers: single-projection in-place ``addmm_``
+when dropout is inactive, and grouped frozen-base projections (QKV, Gate+Up) whose base GEMM stays grouped
+with active LoRA dropout while the adapter path applies each projection's exact stock PEFT dropout."""
 
 from __future__ import annotations
 
@@ -193,7 +194,9 @@ def fused_lora_linear(
     )
 
 
-def _can_use_fused_lora(layer: PeftLoraLinear, x: torch.Tensor, args: tuple, kwargs: dict) -> bool:
+def _validate_vanilla_lora(
+    layer: PeftLoraLinear, x: torch.Tensor, args: tuple, kwargs: dict, *, allow_active_dropout: bool = False
+) -> bool:
     if (
         args
         or kwargs
@@ -218,7 +221,7 @@ def _can_use_fused_lora(layer: PeftLoraLinear, x: torch.Tensor, args: tuple, kwa
         return False
     if lora_a.bias is not None:
         return False
-    if not _dropout_is_inactive(layer.lora_dropout[adapter], training=layer.training):
+    if not allow_active_dropout and not _dropout_is_inactive(layer.lora_dropout[adapter], training=layer.training):
         return False
     if _has_module_hooks(base) or _has_module_hooks(lora_a) or _has_module_hooks(lora_b):
         return False
@@ -229,6 +232,10 @@ def _can_use_fused_lora(layer: PeftLoraLinear, x: torch.Tensor, args: tuple, kwa
         and _is_plain_tensor_param(lora_b.weight)
         and _is_plain_tensor_param(lora_b.bias)
     )
+
+
+def _can_use_fused_lora(layer: PeftLoraLinear, x: torch.Tensor, args: tuple, kwargs: dict) -> bool:
+    return _validate_vanilla_lora(layer, x, args, kwargs)
 
 
 def patch_peft_lora_linear() -> None:
@@ -278,6 +285,49 @@ def extract_vanilla_lora_parts(
         lora_b.weight,
         lora_b.bias,
         float(layer.scaling[adapter]),
+    )
+
+
+def _extract_grouped_lora_parts(
+    layer: nn.Module, x: torch.Tensor
+) -> (
+    tuple[
+        torch.Tensor,
+        torch.Tensor | None,
+        torch.Tensor,
+        torch.Tensor,
+        torch.Tensor | None,
+        float,
+        nn.Module,
+        PeftLoraLinear,
+    ]
+    | None
+):
+    """Vanilla-LoRA parts plus the dropout module for grouped sibling projections.
+
+    Unlike ``extract_vanilla_lora_parts`` (which serves single-projection and down-projection custom autograd
+    paths), active dropout is allowed here: the grouped base GEMM never consumes dropout, while each adapter
+    input does so in stock PEFT order outside any custom autograd boundary.
+    """
+    if (
+        not isinstance(layer, PeftLoraLinear)
+        or _has_module_hooks(layer)
+        or not _validate_vanilla_lora(layer, x, (), {}, allow_active_dropout=True)
+    ):
+        return None
+    adapter = layer.active_adapters[0]
+    base = layer.base_layer
+    lora_a = layer.lora_A[adapter]
+    lora_b = layer.lora_B[adapter]
+    return (
+        base.weight,
+        base.bias,
+        lora_a.weight,
+        lora_b.weight,
+        lora_b.bias,
+        float(layer.scaling[adapter]),
+        layer.lora_dropout[adapter],
+        layer,
     )
 
 
@@ -536,6 +586,63 @@ class _FusedGroupedLoraLinearFunction(torch.autograd.Function):
         return (grad_x, None, None, None, None, None, None, *grad_w_a_list, *grad_w_b_list, *grad_b_b_list)
 
 
+def _fused_grouped_lora_dropout_projection(
+    x: torch.Tensor,
+    packed_base_weight: torch.Tensor,
+    packed_base_bias: torch.Tensor | None,
+    out_splits: tuple[int, ...],
+    lora_parts: Sequence[tuple],
+) -> torch.Tensor:
+    """Grouped frozen-base GEMM with per-projection stock-order LoRA dropout.
+
+    This intentionally stays in normal autograd (no custom Function) so each ``nn.Dropout`` backward uses the
+    exact mask PEFT would use. The expensive frozen base projection remains one grouped GEMM; only the tiny
+    low-rank adapter GEMMs are per-projection.
+    """
+    leading_shape = x.shape[:-1]
+    in_features = x.shape[-1]
+    total_out = packed_base_weight.shape[0]
+    x_2d = x.reshape(-1, in_features)
+
+    autocast_enabled = torch.is_autocast_enabled(x.device.type)
+    autocast_dtype = torch.get_autocast_dtype(x.device.type) if autocast_enabled else None
+    base_dtype = autocast_dtype if autocast_enabled else packed_base_weight.dtype
+    lora_dtype = autocast_dtype if autocast_enabled else lora_parts[0][2].dtype
+
+    x_base = x_2d if x_2d.dtype == base_dtype else x_2d.to(base_dtype)
+    w_base = packed_base_weight if packed_base_weight.dtype == base_dtype else packed_base_weight.to(base_dtype)
+    b_base = (
+        None
+        if packed_base_bias is None
+        else (packed_base_bias if packed_base_bias.dtype == base_dtype else packed_base_bias.to(base_dtype))
+    )
+    out = F.linear(x_base, w_base, b_base)
+    target = out if base_dtype == lora_dtype else out.to(lora_dtype)
+
+    out_offset = 0
+    for idx, part in enumerate(lora_parts):
+        _, _, lora_a_weight, lora_b_weight, lora_b_bias, scaling, dropout, layer = part
+        # Stock PEFT first casts x to the adapter weight dtype, then invokes this projection's dropout module.
+        # Keeping those two operations outside a custom autograd boundary preserves both RNG order and masks.
+        x_lora = layer._cast_input_dtype(x, lora_a_weight.dtype)
+        x_dropped = dropout(x_lora).reshape(-1, in_features)
+        if x_dropped.dtype != lora_dtype:
+            x_dropped = x_dropped.to(lora_dtype)
+        w_a = lora_a_weight if lora_a_weight.dtype == lora_dtype else lora_a_weight.to(lora_dtype)
+        w_b = lora_b_weight if lora_b_weight.dtype == lora_dtype else lora_b_weight.to(lora_dtype)
+        h = torch.mm(x_dropped, w_a.t())
+        width = out_splits[idx]
+        out_slice = target[:, out_offset : out_offset + width]
+        out_slice.addmm_(h, w_b.t(), beta=1.0, alpha=scaling)
+        if lora_b_bias is not None:
+            b_b = lora_b_bias if lora_b_bias.dtype == lora_dtype else lora_b_bias.to(lora_dtype)
+            out_slice.add_(b_b, alpha=scaling)
+        out_offset += width
+    if base_dtype != lora_dtype:
+        out = target.to(base_dtype)
+    return out.view(*leading_shape, total_out)
+
+
 def fused_grouped_projection(
     owner: nn.Module,
     group_key: str,
@@ -547,7 +654,7 @@ def fused_grouped_projection(
     if x.ndim < 2 or x.numel() == 0 or len(layers) < 2:
         return None
     # Path 1: All sibling projections are eligible vanilla LoRA layers with frozen base weights.
-    lora_parts = [extract_vanilla_lora_parts(layer, x) for layer in layers]
+    lora_parts = [_extract_grouped_lora_parts(layer, x) for layer in layers]
     if all(part is not None for part in lora_parts):
         base_weights = [part[0] for part in lora_parts]
         base_biases = [part[1] for part in lora_parts]
@@ -567,6 +674,9 @@ def fused_grouped_projection(
             return None
         packed_w, packed_b = _cached_packed_weights(owner, group_key, base_weights, base_biases)
         out_splits = tuple(w.shape[0] for w in base_weights)
+        active_dropout = any(not _dropout_is_inactive(part[6], training=part[7].training) for part in lora_parts)
+        if active_dropout:
+            return _fused_grouped_lora_dropout_projection(x, packed_w, packed_b, out_splits, lora_parts)
         rank_splits = tuple(w.shape[0] for w in lora_a_weights)
         has_b_biases = tuple(b is not None for b in lora_b_biases)
         return _FusedGroupedLoraLinearFunction.apply(
