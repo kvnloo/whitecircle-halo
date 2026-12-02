@@ -264,22 +264,22 @@ def test_auto_skip_coat_and_fp32_only_relaxation_and_runtime_tighten(monkeypatch
         == "fp32_only"
     )
 
-    # Case 2b (calibrated 1024x8 on 96 GiB GPU): unlocks "fp32_only" while keeping 2048x5 on full COAT (None)!
+    # Case 2b (calibrated Iter 26 1024x8 on 96 GiB GPU): unlocks "fp32_only" while keeping 2048x5 on full COAT (None)!
     step_1024x8 = StepMemory(
         peak=int(41.46 * _GIB),
         head_phase_peak=int(41.46 * _GIB),
         backward_peak=int(41.46 * _GIB),
         layer_recompute_bytes=int(0.70 * _GIB),
         layer_input_bytes=int(0.04 * _GIB),
-        reserved_peak=int(42.65 * _GIB),
+        reserved_peak=int(42.73 * _GIB),
         non_torch_bytes=int(1.8 * _GIB),
-        coat_bf16_saved_bytes=int(16.2 * _GIB),
-        coat_fp32_saved_bytes=int(2.5 * _GIB),
+        coat_bf16_saved_bytes=int(18.96 * _GIB),
+        coat_fp32_saved_bytes=int(18.91 * _GIB),
     )
     assert (
         resolve_runtime_compression_override(
             step_1024x8,
-            int(85.11 * _GIB),
+            int(84.95 * _GIB),
             int(72.87 * _GIB),
             any_ckpt=False,
             compress_mode="fp8",
@@ -293,15 +293,15 @@ def test_auto_skip_coat_and_fp32_only_relaxation_and_runtime_tighten(monkeypatch
         backward_peak=int(42.77 * _GIB),
         layer_recompute_bytes=int(0.85 * _GIB),
         layer_input_bytes=int(0.05 * _GIB),
-        reserved_peak=int(44.36 * _GIB),
+        reserved_peak=int(44.22 * _GIB),
         non_torch_bytes=int(1.8 * _GIB),
-        coat_bf16_saved_bytes=int(20.0 * _GIB),
-        coat_fp32_saved_bytes=int(3.0 * _GIB),
+        coat_bf16_saved_bytes=int(23.70 * _GIB),
+        coat_fp32_saved_bytes=int(23.64 * _GIB),
     )
     assert (
         resolve_runtime_compression_override(
             step_2048x5,
-            int(84.43 * _GIB),
+            int(84.69 * _GIB),
             int(82.03 * _GIB),
             any_ckpt=False,
             compress_mode="fp8",
@@ -316,10 +316,10 @@ def test_auto_skip_coat_and_fp32_only_relaxation_and_runtime_tighten(monkeypatch
         backward_peak=int(41.46 * _GIB),
         layer_recompute_bytes=int(0.70 * _GIB),
         layer_input_bytes=int(0.04 * _GIB),
-        reserved_peak=int(42.65 * _GIB),
+        reserved_peak=int(42.73 * _GIB),
         non_torch_bytes=12 * _GIB,
-        coat_bf16_saved_bytes=int(16.2 * _GIB),
-        coat_fp32_saved_bytes=int(2.5 * _GIB),
+        coat_bf16_saved_bytes=int(18.96 * _GIB),
+        coat_fp32_saved_bytes=int(18.91 * _GIB),
     )
     assert (
         resolve_runtime_compression_override(

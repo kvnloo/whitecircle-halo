@@ -276,6 +276,9 @@ _LATE_PASS_FALLBACK_WEIGHT = 1.7
 _COAT_RELAX_OFF_MARGIN_BYTES = 2 * 2**30
 _COAT_RELAX_FP32_ONLY_MARGIN_BYTES = 2 * 2**30
 _COAT_FP32_ONLY_DEVICE_FRACTION = 0.97
+# Step-2 full-ckpt COAT probe sums every packed tensor across forward boundaries + 48 layer recomputes (~18% are
+# boundary or non-coincident tensors not simultaneously live at steady-state 0/N peak: measured 15.55/18.96 = 0.82).
+_COAT_MEASURED_PEAK_COINCIDENCE = 0.85
 
 
 def _resolved_per_call_costs(
@@ -391,8 +394,8 @@ def resolve_runtime_compression_override(
         return None
     has_measured = step.coat_bf16_saved_bytes > 0 or step.coat_fp32_saved_bytes > 0
     if has_measured:
-        extra_bf16 = step.coat_bf16_saved_bytes
-        extra_fp32 = step.coat_fp32_saved_bytes
+        extra_bf16 = int(step.coat_bf16_saved_bytes * _COAT_MEASURED_PEAK_COINCIDENCE)
+        extra_fp32 = int(step.coat_fp32_saved_bytes * _COAT_MEASURED_PEAK_COINCIDENCE)
     else:
         total_passes = sum(passes_per_layer) if passes_per_layer else max(len(step.per_layer_recompute_bytes), 1)
         total_act = sum(step.per_layer_recompute_bytes) or (step.layer_recompute_bytes * total_passes)
