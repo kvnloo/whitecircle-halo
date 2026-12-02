@@ -5,7 +5,6 @@ invisible to ATen and the low-precision weight cache keys on the counter."""
 import functools
 import logging
 import math
-import os
 from collections import defaultdict
 from collections.abc import Iterable, Sequence
 from typing import Any, NamedTuple
@@ -15,6 +14,7 @@ import triton
 import triton.language as tl
 from torch import Tensor
 
+from halo.env import env_flag
 from halo.optimizers.param_groups import decay_groups
 from halo.optimizers.step_skip import DeviceStepSkipMixin, write_unless_skipped
 from halo.optimizers.stochastic_rounding import (
@@ -61,7 +61,7 @@ _MAX_TENSORS_PER_LAUNCH = 256
 # one tensor at TABLE_SIZE 1, which compiles to a lone tensor's per-element code.
 _MULTI_TENSOR_LAUNCH_CAPABILITIES = frozenset({(10, 0), (10, 3), (12, 0)})
 # Event-guarded reusable pinned staging buffers for _fused_adam_bf16_step (avoids per-step cudaHostAlloc syscalls).
-_PINNED_STAGING: dict[tuple[tuple[int, ...], torch.dtype], list[tuple[torch.cuda.Event, Tensor]]] = defaultdict(list)
+_pinned_staging: dict[tuple[tuple[int, ...], torch.dtype], list[tuple[torch.cuda.Event, Tensor]]] = defaultdict(list)
 _MAX_PINNED_STAGING_SLOTS = 4
 # A program's lookup and table reads run once for all its blocks (the two 1 - beta reads run per block), so a block
 # costs about what a lone launch's program does; more would leave a launch of small tensors too few programs to fill
@@ -328,7 +328,7 @@ def _launch_fused(
 
 @functools.cache
 def _tensors_per_launch(device: torch.device) -> int:
-    if os.environ.get("HALO_ADAMW_MULTI_TENSOR", "1") == "0":
+    if not env_flag("HALO_ADAMW_MULTI_TENSOR", True):
         return 1
     if torch.cuda.get_device_capability(device) in _MULTI_TENSOR_LAUNCH_CAPABILITIES:
         return _MAX_TENSORS_PER_LAUNCH
@@ -340,9 +340,9 @@ def _copy_to_device_pinned(host_tensor: Tensor, device: torch.device) -> Tensor:
     if device.type != "cuda" or not torch.cuda.is_available() or torch.cuda.is_current_stream_capturing():
         return host_tensor.pin_memory().to(device, non_blocking=True) if device.type == "cuda" else host_tensor.to(device)
     key = (tuple(host_tensor.shape), host_tensor.dtype)
-    slots = _PINNED_STAGING[key]
+    slots = _pinned_staging[key]
     chosen = None
-    for idx, (ev, buf) in enumerate(slots):
+    for idx, (ev, _buf) in enumerate(slots):
         if ev.query():
             chosen = slots.pop(idx)
             break

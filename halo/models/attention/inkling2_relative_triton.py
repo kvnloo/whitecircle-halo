@@ -1,25 +1,11 @@
-"""Dedicated SM120 (99 KiB SMEM, 188 SMs) Triton FlashAttention kernel for Inkling-2's
-compact relative position logits and per-query softmax sinks.
+"""Dedicated SM120 Triton FlashAttention kernels for Inkling-2 relative position bias and softmax sinks.
 
-Key optimizations over PyTorch FlexAttention on sm_120:
-  - Eliminates FlexAttention's 672-976 B/thread local-memory register spills via split
-    fwd / bwd_dq / bwd_dkdv kernels and SM120-sized tiles (<= 48 KiB SMEM, 2-3 CTAs/SM)
-  - Eliminates FlexAttention backward's FP32 tl.atomic_add storm on d_position_bias via direct
-    coalesced BF16 tl.store (1-to-1 injective (q_idx, q_idx - kv_idx)), halving d_bias peak VRAM
-  - Fuses per-query softmax sinks directly into online softmax (m_i = sink * LOG2E, l_i = 1.0)
-    and fuses d_sinks into backward preprocess (exact even on all-masked/left-padded rows)
-  - Reads strided Q/K/V/bias/sinks directly (zero .contiguous() copies) and writes Out directly
-    in [B, S, H, D] layout (zero transpose.contiguous() copy)
-  - Native batched B >= 1 execution (7.5x+ faster at batch=8 vs row-by-row FlexAttention loop)
-  - Reverse-CTA causal scheduling for balanced SM utilization on causal/sliding masks
-  - O(1) per-step (first_k, last_q) bounds cache without setattr(position_ids, ...) Dynamo breaks
-  - Zero 6.6-14.5 s Step-1 Inductor FlexAttention compile penalty; 100% CUDA-Graph safe
-"""
+Split fwd/bwd_dq/bwd_dkdv kernels eliminate FlexAttention register spills and d_bias atomic storms while
+supporting native batched execution, fused sinks, O(1) bounds caching, and rank-16 factored bias."""
 
 from __future__ import annotations
 
 import logging
-import os
 import weakref
 from typing import NamedTuple
 
@@ -27,6 +13,7 @@ import torch
 import triton
 import triton.language as tl
 
+from halo.env import env_flag, env_str
 from halo.hardware import is_sm120_gpu
 
 logger = logging.getLogger(__name__)
@@ -41,8 +28,8 @@ _capture_bounds_cache: dict[tuple, tuple[weakref.ref, torch.Tensor, torch.Tensor
 # Maps key -> (weakref_to_mask, valid_i8) so 48 layers share one int8 mask conversion per step.
 _valid_mask_cache: dict[tuple, tuple[weakref.ref, torch.Tensor]] = {}
 _capture_valid_mask_cache: dict[tuple, tuple[weakref.ref, torch.Tensor]] = {}
-# Max transient bias tensor size (bytes) for hybrid recompute-bias backward in factored attention (1 GiB covers <= 16k).
-_FACTORED_RECOMPUTE_BWD_MAX_BIAS_BYTES = 1024 * (1024**2)
+# Max transient bias tensor size (bytes) for hybrid recompute-bias in factored attention (2 GiB covers <= 32k).
+_FACTORED_RECOMPUTE_BWD_MAX_BIAS_BYTES = 2 * (1024**3)
 
 
 class FactoredPositionBias(NamedTuple):
@@ -60,7 +47,7 @@ _FACTORED_BIAS_AUTO_MIN_TOKENS = 4096
 
 
 def _factored_bias_mode() -> str:
-    return os.environ.get("HALO_INKLING2_FACTORED_BIAS", "auto").strip().lower()
+    return (env_str("HALO_INKLING2_FACTORED_BIAS", "auto") or "auto").strip().lower()
 
 
 def can_use_factored_position_bias(rel_states: torch.Tensor, proj: torch.Tensor) -> bool:
@@ -72,7 +59,7 @@ def can_use_factored_position_bias(rel_states: torch.Tensor, proj: torch.Tensor)
     mode = _factored_bias_mode()
     if mode in ("0", "false", "off", "no"):
         return False
-    if os.environ.get("HALO_INKLING2_TRITON_ATTN", "1") == "0":
+    if not env_flag("HALO_INKLING2_TRITON_ATTN", True):
         return False
     if not rel_states.is_cuda or not proj.is_cuda or not is_sm120_gpu(rel_states.device):
         return False
@@ -87,9 +74,7 @@ def can_use_factored_position_bias(rel_states: torch.Tensor, proj: torch.Tensor)
     d_rel = rel_states.shape[-1]
     if d_rel not in _SUPPORTED_FACTORED_D_REL or proj.shape[0] != d_rel or proj.shape[1] <= 0:
         return False
-    if proj.requires_grad or hasattr(proj, "_local_tensor"):
-        return False
-    return True
+    return not (proj.requires_grad or hasattr(proj, "_local_tensor"))
 
 
 def can_use_inkling2_relative_triton_factored(
@@ -112,9 +97,7 @@ def can_use_inkling2_relative_triton_factored(
     if query.shape[1] % key.shape[1] != 0:
         return False
     b, h, s, _ = query.shape
-    if rel_states.shape[0] != b or rel_states.shape[1] != s or rel_states.shape[2] != h:
-        return False
-    return True
+    return rel_states.shape[0] == b and rel_states.shape[1] == s and rel_states.shape[2] == h
 
 
 def clear_capture_bounds_cache() -> None:
@@ -154,7 +137,7 @@ def can_use_inkling2_relative_triton(
     position_bias: torch.Tensor,
 ) -> bool:
     """Whether ``inkling2_relative_triton_attention`` applies to this call."""
-    if os.environ.get("HALO_INKLING2_TRITON_ATTN", "1") == "0":
+    if not env_flag("HALO_INKLING2_TRITON_ATTN", True):
         return False
     if not query.is_cuda or not is_sm120_gpu(query.device):
         return False
@@ -167,9 +150,7 @@ def can_use_inkling2_relative_triton(
         return False
     if query.shape[1] % key.shape[1] != 0:
         return False
-    if position_bias.shape[-1] <= 0:
-        return False
-    return True
+    return position_bias.shape[-1] > 0
 
 
 def compute_key_query_bounds(
@@ -188,10 +169,7 @@ def compute_key_query_bounds(
 
     is_start = pos == 0
     doc_start = torch.where(is_start, index, 0).cummax(dim=-1).values
-    if window is not None:
-        first_k = torch.maximum(doc_start, index - (window - 1))
-    else:
-        first_k = doc_start
+    first_k = torch.maximum(doc_start, index - (window - 1)) if window is not None else doc_start
 
     if length > 1:
         next_starts = torch.where(is_start[:, 1:], index[1:], length)
@@ -206,10 +184,7 @@ def compute_key_query_bounds(
     else:
         doc_last = torch.zeros((batch, 1), device=device, dtype=torch.int32)
 
-    if window is not None:
-        last_q = torch.minimum(doc_last, index + (window - 1))
-    else:
-        last_q = doc_last
+    last_q = torch.minimum(doc_last, index + (window - 1)) if window is not None else doc_last
 
     return first_k.contiguous(), last_q.contiguous()
 
@@ -901,7 +876,7 @@ def inkling2_relative_triton_attention(
     first_k, last_q = get_key_query_bounds(position_ids, sliding_window, B, S)
     valid = get_valid_mask(attention_mask)
     extent = position_bias.shape[-1]
-    window_fits_extent = (sliding_window is not None and sliding_window <= extent) or (S <= extent)
+    window_fits_extent = (sliding_window is not None and sliding_window <= extent) or (extent >= S)
     return _Inkling2RelativeTritonFn.apply(
         query,
         key,
@@ -924,7 +899,8 @@ def warm_inkling2_relative_triton_kernels(calls, *, dtype: torch.dtype, device: 
     seq = 128
     position_ids = torch.arange(seq, device=device, dtype=torch.int32).unsqueeze(0)
     mode = _factored_bias_mode()
-    warm_factored_only = mode in ("1", "true", "on", "yes")
+    warm_factored = mode in ("1", "true", "on", "yes", "auto")
+    warm_standard = mode not in ("1", "true", "on", "yes")
     for call in sorted(calls, key=str):
         if call.head_dim not in _SUPPORTED_HEAD_DIMS or call.heads % call.kv_heads != 0:
             continue
@@ -932,17 +908,17 @@ def warm_inkling2_relative_triton_kernels(calls, *, dtype: torch.dtype, device: 
         k = torch.zeros((1, seq, call.kv_heads, call.head_dim), device=device, dtype=dtype).transpose(1, 2).detach().requires_grad_()
         v = torch.zeros((1, seq, call.kv_heads, call.head_dim), device=device, dtype=dtype).transpose(1, 2).detach().requires_grad_()
         sinks = torch.zeros((1, seq, call.heads), device=device, dtype=dtype).transpose(1, 2).unsqueeze(-1).detach().requires_grad_()
-        if warm_factored_only:
+        if warm_standard:
+            bias = torch.zeros((1, seq, call.heads, call.extent), device=device, dtype=dtype).transpose(1, 2).detach().requires_grad_()
+            out = inkling2_relative_triton_attention(
+                q, k, v, bias, sinks, call.scaling, sliding_window=call.extent, position_ids=position_ids
+            )
+            out.sum().backward()
+        if warm_factored:
             rel_states = torch.zeros((1, seq, call.heads, 16), device=device, dtype=dtype, requires_grad=True)
             proj = torch.zeros((16, call.extent), device=device, dtype=dtype)
             out = inkling2_relative_triton_factored_attention(
                 q, k, v, rel_states, proj, sinks, call.scaling, sliding_window=call.extent, position_ids=position_ids
-            )
-            out.sum().backward()
-        else:
-            bias = torch.zeros((1, seq, call.heads, call.extent), device=device, dtype=dtype).transpose(1, 2).detach().requires_grad_()
-            out = inkling2_relative_triton_attention(
-                q, k, v, bias, sinks, call.scaling, sliding_window=call.extent, position_ids=position_ids
             )
             out.sum().backward()
     logger.info(f"Compiled SM120 Triton kernels for {len(calls)} inkling2_relative_flex signature(s) (factored_mode={mode})")
@@ -1294,7 +1270,7 @@ class _Inkling2RelativeTritonFactoredFn(torch.autograd.Function):
         # bias so ONLY rank-16 rel_states is saved across all 48 layers (preserving 100% of the -18..-36 GiB VRAM win!).
         bias_bytes = B * H * S * E * rel_states.element_size()
         use_recompute = (
-            os.environ.get("HALO_INKLING2_FACTORED_RECOMPUTE_BWD", "1") != "0"
+            env_flag("HALO_INKLING2_FACTORED_RECOMPUTE_BWD", True)
             and bias_bytes <= _FACTORED_RECOMPUTE_BWD_MAX_BIAS_BYTES
         )
         if use_recompute:
@@ -1389,10 +1365,7 @@ class _Inkling2RelativeTritonFactoredFn(torch.autograd.Function):
         needs_dsinks = ctx.needs_input_grad[5]
 
         delta = torch.empty((B, H, S), device=query.device, dtype=torch.float32)
-        if needs_dsinks:
-            grad_sinks_3d = torch.empty((B, H, S), device=query.device, dtype=sinks_3d.dtype)
-        else:
-            grad_sinks_3d = delta
+        grad_sinks_3d = torch.empty((B, H, S), device=query.device, dtype=sinks_3d.dtype) if needs_dsinks else delta
 
         pre_bm = 64
         _inkling2_attn_bwd_preprocess_kernel[(triton.cdiv(S, pre_bm), B * H)](
@@ -1418,7 +1391,7 @@ class _Inkling2RelativeTritonFactoredFn(torch.autograd.Function):
         # bwd_dq & bwd_dkdv kernels, avoiding factored bwd_dq_dr's (32, 16) register-spill cliff (~3.2x faster bwd_dq).
         bias_bytes = B * H * S * E * rel_states.element_size()
         use_recompute_bwd = (
-            os.environ.get("HALO_INKLING2_FACTORED_RECOMPUTE_BWD", "1") != "0"
+            env_flag("HALO_INKLING2_FACTORED_RECOMPUTE_BWD", True)
             and (needs_dq or needs_dr or needs_dk or needs_dv)
             and bias_bytes <= _FACTORED_RECOMPUTE_BWD_MAX_BIAS_BYTES
         )
@@ -1620,7 +1593,7 @@ def inkling2_relative_triton_factored_attention(
     first_k, last_q = get_key_query_bounds(position_ids, sliding_window, B, S)
     valid = get_valid_mask(attention_mask)
     extent = proj.shape[-1]
-    window_fits_extent = (sliding_window is not None and sliding_window <= extent) or (S <= extent)
+    window_fits_extent = (sliding_window is not None and sliding_window <= extent) or (extent >= S)
     return _Inkling2RelativeTritonFactoredFn.apply(
         query,
         key,
