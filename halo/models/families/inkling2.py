@@ -19,6 +19,11 @@ import triton
 import triton.language as tl
 
 from halo.env import env_flag
+from halo.kernels.sm120_nvfp4_dense import (
+    dense_lowp_mm_bwd,
+    dense_lowp_mm_fwd,
+    get_lm_head_lowp_weight_pair,
+)
 from halo.models.activation_compression import (
     activation_compression_context,
     register_static_tensor,
@@ -2026,14 +2031,19 @@ class _CompactedChunkedSoftcapCE(torch.autograd.Function):
         num_warps = 8 if block_size >= 2048 else 4
 
         h_w = active_hidden if active_hidden.dtype == weight.dtype else active_hidden.to(weight.dtype)
+        lm_pair, eff_chunk_rows = (
+            get_lm_head_lowp_weight_pair(weight, n_active, base_chunk_rows=chunk_rows)
+            if (not need_dw and bias is None)
+            else (None, chunk_rows)
+        )
 
-        for start in range(0, n_active, chunk_rows):
-            end = min(start + chunk_rows, n_active)
+        for start in range(0, n_active, eff_chunk_rows):
+            end = min(start + eff_chunk_rows, n_active)
             m_rows = end - start
             h_c = h_w[start:end]
             y_c = active_labels[start:end].contiguous()
 
-            raw = F.linear(h_c, weight, bias)
+            raw = dense_lowp_mm_fwd(h_c, lm_pair) if lm_pair is not None else F.linear(h_c, weight, bias)
             if raw.stride(-1) != 1:
                 raw = raw.contiguous()
 
@@ -2062,7 +2072,7 @@ class _CompactedChunkedSoftcapCE(torch.autograd.Function):
                 total_hits = total_hits + hit_1d.sum()
 
             if need_dh:
-                dh_c = raw @ weight
+                dh_c = dense_lowp_mm_bwd(raw, lm_pair) if lm_pair is not None else (raw @ weight)
                 grad_hidden[start:end] = dh_c if dh_c.dtype == grad_hidden.dtype else dh_c.to(grad_hidden.dtype)
             if need_dw:
                 grad_weight.add_(raw.T @ h_c)

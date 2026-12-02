@@ -141,6 +141,64 @@ def test_quantize_2d_nvfp4_bwd_sr_blocked_unbiased():
     _run_in_triton_interpret("_check_nvfp4_bwd_sr_unbiased")
 
 
+def _check_unaligned_vocab_lmhead_roundtrip() -> None:
+    """Verify unaligned ``n_out`` (e.g., Inkling-2-Mini ``200058 % 8 == 2``) zero-pad fwd + strided MXFP8 bwd."""
+    n_out, k_in, m_rows = 134, 128, 40
+    n_pad = m._padded_out_features(n_out, m._LM_HEAD_PAD_OUT_MULTIPLE)
+    assert n_pad == 192
+
+    h = _make_realistic_bf16(m_rows, k_in, seed=71)
+    w = _make_realistic_bf16(n_out, k_in, seed=73)
+    w_pad = F.pad(w, (0, 0, 0, n_pad - n_out))
+
+    # Forward NVFP4 4/6 on padded [n_pad, k_in] -> zero-copy strided slice [m_rows, n_out].
+    op_h = m.quantize_2d_nvfp4_fwd_blocked(h)
+    op_w_fwd = m.quantize_2d_nvfp4_fwd_blocked(w_pad)
+    dq_h = _dequant_nvfp4_op(op_h, k_in)
+    dq_w_pad = _dequant_nvfp4_op(op_w_fwd, k_in)
+    assert torch.all(dq_w_pad[n_out:] == 0.0)
+    raw_pad = (dq_h @ dq_w_pad.T).to(torch.bfloat16)
+    raw = raw_pad[:, :n_out]
+    assert raw.shape == (m_rows, n_out) and raw.stride() == (n_pad, 1) and raw.stride(-1) == 1
+
+    # Backward MXFP8 reads strided raw[:, :n_out] directly (zero copy) and matches wt_det k_pad.
+    raw_pad[:, n_out:] = 123.0  # Poison padded tail to prove k_mask ignores columns >= n_out.
+    op_dy = m.quantize_2d_mxfp8_blocked(raw)
+    op_wt = m.quantize_2d_mxfp8_blocked(w.t().contiguous())
+    assert op_dy.qdata.shape == (m_rows, 256)
+    assert op_wt.qdata.shape == (k_in, 256)
+    assert op_dy.scale.shape[1] == op_wt.scale.shape[1] == 2
+    assert torch.all(op_dy.qdata[:, n_out:].float() == 0.0)
+    assert torch.all(op_wt.qdata[:, n_out:].float() == 0.0)
+
+    dh_q = _dequant_mxfp8_op(op_dy, n_out) @ _dequant_mxfp8_op(op_wt, n_out).T
+    dh_ref = raw.float() @ w.float()
+    cos_dh = float(F.cosine_similarity(dh_q.flatten(), dh_ref.flatten(), dim=0).item())
+    assert cos_dh > 0.996, f"Unaligned vocab MXFP8 bwd cosine too low: {cos_dh}"
+
+
+def test_unaligned_vocab_lmhead_roundtrip():
+    _run_in_triton_interpret("_check_unaligned_vocab_lmhead_roundtrip")
+
+
+def test_padded_out_features_and_lmhead_defaults(monkeypatch):
+    monkeypatch.delenv("HALO_DENSE_LOWP_MODE", raising=False)
+    monkeypatch.delenv("HALO_LM_HEAD_LOWP_MODE", raising=False)
+    monkeypatch.delenv("HALO_LM_HEAD_LOWP_MIN_TOKENS", raising=False)
+    assert m.dense_lowp_mode() == "off"
+    assert m.lm_head_lowp_mode() == "mxfp8"
+    assert m.lm_head_lowp_min_tokens() == 1024
+
+    assert m._padded_out_features(200058, 64) == 200064
+    assert m._padded_out_features(200058, 1) is None
+    assert m._padded_out_features(201024, 64) == 201024
+    assert m._padded_out_features(8600, 64) == 8600
+
+    w_cpu = torch.randn(134, 128, dtype=torch.bfloat16)
+    pair, eff_chunk = m.get_lm_head_lowp_weight_pair(w_cpu, n_active=1024, base_chunk_rows=512)
+    assert pair is None and eff_chunk == 512
+
+
 def test_env_knobs_and_cpu_fallback(monkeypatch):
     monkeypatch.setenv("HALO_DENSE_LOWP_MODE", "mxfp8_fwd_nvfp4_bwd")
     monkeypatch.setenv("HALO_DENSE_LOWP_MIN_TOKENS", "4096")

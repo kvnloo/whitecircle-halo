@@ -195,8 +195,8 @@ Read from the environment (not the YAML); set in the launch command / `.env`. To
 | `HALO_INKLING2_FACTORED_BIAS` | `auto` | Controls Inkling2 relative-attention bias storage (`auto`, `on`, `off`): `auto` activates causal-panel factored bias for `B * S >= 1024` (`halo/models/attention/inkling2_relative_triton.py`). |
 | `HALO_INKLING2_FACTORED_RECOMPUTE_BWD` | on | `0` disables transient-bias recomputation in Inkling2 factored relative-attention backward. |
 | `HALO_INKLING2_TRITON_ATTN` | on | `0` disables the fused Triton relative-bias attention kernel on Inkling2 and falls back to FlexAttention. |
-| `HALO_LM_HEAD_LOWP_MIN_TOKENS` | `2048` | Minimum active token count at which frozen SM120 MXFP8/NVFP4 `lm_head` projection helpers activate (`halo/kernels/sm120_nvfp4_dense.py`). |
-| `HALO_LM_HEAD_LOWP_MODE` | `off` | Selects frozen `lm_head` low-precision mode (`off`, `mxfp8`, `nvfp4`, `mxfp8_fwd_nvfp4_bwd`, or `nvfp4_fwd_mxfp8_bwd`) in `halo/kernels/sm120_nvfp4_dense.py`. |
+| `HALO_LM_HEAD_LOWP_MIN_TOKENS` | `1024` | Minimum active token count at which frozen SM120 MXFP8/NVFP4 `lm_head` projection helpers activate (`halo/kernels/sm120_nvfp4_dense.py`). |
+| `HALO_LM_HEAD_LOWP_MODE` | `mxfp8` | Selects frozen `lm_head` low-precision mode (`mxfp8`, `nvfp4_fwd_mxfp8_bwd`, `nvfp4`, `mxfp8_fwd_nvfp4_bwd`, or `off`) in `halo/kernels/sm120_nvfp4_dense.py`. |
 | `HALO_MXFP8_W8A8` | on | `0` disables native SM120 MXFP8 W8A8 grouped GEMMs on MXFP8 frozen expert banks (`halo/kernels/sm120_nvfp4_grouped_mm.py`). |
 | `HALO_MXFP8_W8A8_FWD` | `gate_up` | Selects which MXFP8 expert projections run native W8A8 forward: `gate_up` (default), `full`, or `off`. |
 | `HALO_NVFP4_BWD_MODE` | `philox_sr` | Backward activation quantization mode for SM120 NVFP4 W4A4 grouped GEMMs: `philox_sr` (exact E4M3-ceil stochastic rounding) or `ms_eden`. |

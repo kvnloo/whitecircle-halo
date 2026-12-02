@@ -48,8 +48,10 @@ except Exception:
 
 _VALID_MODES = ("off", "mxfp8", "nvfp4", "mxfp8_fwd_nvfp4_bwd", "nvfp4_fwd_mxfp8_bwd")
 _DENSE_LOWP_MIN_FREE_VRAM_BYTES = 4 * (1024**3)
+_LM_HEAD_CHUNK_ROWS = 1024
+_LM_HEAD_PAD_OUT_MULTIPLE = 64
 
-_dense_lowp_weight_cache: dict[tuple[int, str], tuple[tuple, DenseLowpWeightPair]] = {}
+_dense_lowp_weight_cache: dict[tuple[int, str, int], tuple[tuple, DenseLowpWeightPair]] = {}
 _dense_sr_seed_counters: dict[tuple[str, int], torch.Tensor] = {}
 
 
@@ -75,12 +77,12 @@ def dense_lowp_min_tokens() -> int:
 
 
 def lm_head_lowp_mode() -> str:
-    mode = env_str("HALO_LM_HEAD_LOWP_MODE", "off").strip().lower()
+    mode = env_str("HALO_LM_HEAD_LOWP_MODE", "mxfp8").strip().lower()
     return mode if mode in _VALID_MODES else "off"
 
 
 def lm_head_lowp_min_tokens() -> int:
-    return env_int("HALO_LM_HEAD_LOWP_MIN_TOKENS", 2048)
+    return env_int("HALO_LM_HEAD_LOWP_MIN_TOKENS", 1024)
 
 
 @dataclass(frozen=True)
@@ -106,6 +108,7 @@ class DenseLowpWeightPair:
     k_in: int
     op_w_fwd: Any
     op_wt_bwd: Any
+    n_pad: int = 0
 
 
 # ---------------------------------------------------------------------------
@@ -335,6 +338,8 @@ def quantize_2d_nvfp4_fwd_blocked(x: torch.Tensor, *, scale_mode: int = 1):
     """Quantize 2D ``[M, K]`` tensor into a ``quack`` ``BlockScaledOperand(NVFP4)`` using 4/6 scaling."""
     if not _HAS_QUACK_BLOCKSCALED:
         raise RuntimeError("quack blockscaled is required for quantize_2d_nvfp4_fwd_blocked")
+    if not x.is_contiguous():
+        x = x.contiguous()
     m_rows, k_cols = x.shape
     rm = (m_rows + 127) // 128
     rk = (k_cols + 63) // 64
@@ -377,6 +382,8 @@ def quantize_2d_nvfp4_bwd_sr_blocked(x: torch.Tensor):
     """Quantize 2D ``[M, K]`` gradient into an unbiased Philox-SR ``BlockScaledOperand(NVFP4)``."""
     if not _HAS_QUACK_BLOCKSCALED:
         raise RuntimeError("quack blockscaled is required for quantize_2d_nvfp4_bwd_sr_blocked")
+    if not x.is_contiguous():
+        x = x.contiguous()
     m_rows, k_cols = x.shape
     rm = (m_rows + 127) // 128
     rk = (k_cols + 63) // 64
@@ -428,21 +435,41 @@ def _split_mode(mode: str) -> tuple[str, str]:
     raise ValueError(f"Unsupported dense lowp mode: {mode!r}")
 
 
+def _padded_out_features(n_out: int, pad_out_multiple: int) -> int | None:
+    """Return aligned ``n_pad >= n_out`` (divisible by 8 for TMA) or ``None`` if padding disallowed."""
+    if (n_out % 8) == 0:
+        return n_out
+    if pad_out_multiple <= 1:
+        return None
+    eff_mult = max(8, pad_out_multiple)
+    if (eff_mult % 8) != 0:
+        eff_mult = ((eff_mult + 7) // 8) * 8
+    return ((n_out + eff_mult - 1) // eff_mult) * eff_mult
+
+
 def get_dense_lowp_weight_pair(
     w: torch.Tensor,
     *,
     mode: str,
     min_free_vram_bytes: int = _DENSE_LOWP_MIN_FREE_VRAM_BYTES,
+    pad_out_multiple: int = 1,
 ) -> DenseLowpWeightPair | None:
     """Return cached ``DenseLowpWeightPair`` for frozen 2D BF16 weight ``w [N, K]``, or ``None``."""
     if mode == "off" or not _HAS_QUACK_BLOCKSCALED:
         return None
     if not w.is_cuda or w.dtype != torch.bfloat16 or w.requires_grad or w.dim() != 2 or hasattr(w, "_local_tensor"):
         return None
-    n_out, k_in = w.shape
-    if n_out < 128 or k_in < 128 or (n_out % 8) != 0 or (k_in % 8) != 0:
+    dev_idx = w.device.index if w.device.index is not None else torch.cuda.current_device()
+    major, _, _ = _device_sm_info(dev_idx)
+    if major < 10:
         return None
-    cache_key = (id(w), mode)
+    n_out, k_in = w.shape
+    if n_out < 128 or k_in < 128 or (k_in % 8) != 0:
+        return None
+    n_pad = _padded_out_features(n_out, pad_out_multiple)
+    if n_pad is None:
+        return None
+    cache_key = (id(w), mode, n_pad)
     version_key = (w.data_ptr(), w._version, n_out, k_in, w.device)
     cached = _dense_lowp_weight_cache.get(cache_key)
     if cached is not None and cached[0] == version_key:
@@ -457,10 +484,11 @@ def get_dense_lowp_weight_pair(
         with torch.no_grad():
             w_det = w.detach().contiguous()
             wt_det = w_det.t().contiguous()
+            w_fwd_src = torch.nn.functional.pad(w_det, (0, 0, 0, n_pad - n_out)) if n_pad > n_out else w_det
             op_w_fwd = (
-                quantize_2d_nvfp4_fwd_blocked(w_det).mT
+                quantize_2d_nvfp4_fwd_blocked(w_fwd_src).mT
                 if fwd_fmt == "nvfp4"
-                else quantize_2d_mxfp8_blocked(w_det).mT
+                else quantize_2d_mxfp8_blocked(w_fwd_src).mT
             )
             op_wt_bwd = (
                 quantize_2d_nvfp4_fwd_blocked(wt_det).mT
@@ -477,6 +505,7 @@ def get_dense_lowp_weight_pair(
         k_in=k_in,
         op_w_fwd=op_w_fwd,
         op_wt_bwd=op_wt_bwd,
+        n_pad=n_pad,
     )
     _dense_lowp_weight_cache[cache_key] = (version_key, pair)
     weakref.finalize(w, _dense_lowp_weight_cache.pop, cache_key, None)
@@ -535,9 +564,12 @@ def dense_lowp_mm_fwd(
     *,
     colfax_cfg: ColfaxDenseConfig | None = None,
 ) -> torch.Tensor:
-    """Compute ``x_2d @ w^T`` using ``pair.fwd_fmt`` (4/6 NVFP4 or MXFP8)."""
+    """Compute ``x_2d @ w^T`` using ``pair.fwd_fmt`` (4/6 NVFP4 or MXFP8); zero-copy slices padded ``N``."""
     op_x = quantize_2d_nvfp4_fwd_blocked(x_2d) if pair.fwd_fmt == "nvfp4" else quantize_2d_mxfp8_blocked(x_2d)
-    return _run_blockscaled_dense_gemm(op_x, pair.op_w_fwd, out_dtype=x_2d.dtype, colfax_cfg=colfax_cfg)
+    out = _run_blockscaled_dense_gemm(op_x, pair.op_w_fwd, out_dtype=x_2d.dtype, colfax_cfg=colfax_cfg)
+    if pair.n_pad > pair.n_out:
+        return out[:, : pair.n_out]
+    return out
 
 
 def dense_lowp_mm_bwd(
@@ -571,6 +603,32 @@ class _DenseLowpLinearFn(torch.autograd.Function):
         return dx_2d.reshape(ctx.x_shape), None, None
 
 
+def get_lm_head_lowp_weight_pair(
+    w: torch.Tensor,
+    n_active: int,
+    *,
+    base_chunk_rows: int = 512,
+) -> tuple[DenseLowpWeightPair | None, int]:
+    """Return ``(pair, eff_chunk_rows)`` for frozen ``lm_head`` (zero-pads unaligned ``V`` and uses ``cr=1024``)."""
+    mode = lm_head_lowp_mode()
+    if mode == "off" or n_active < lm_head_lowp_min_tokens():
+        return None, base_chunk_rows
+    pair = get_dense_lowp_weight_pair(
+        w,
+        mode=mode,
+        min_free_vram_bytes=_DENSE_LOWP_MIN_FREE_VRAM_BYTES,
+        pad_out_multiple=_LM_HEAD_PAD_OUT_MULTIPLE,
+    )
+    if pair is None:
+        return None, base_chunk_rows
+    eff_chunk = base_chunk_rows
+    if n_active > base_chunk_rows and w.is_cuda and not torch.cuda.is_current_stream_capturing():
+        free_bytes, _ = torch.cuda.mem_get_info(w.device)
+        if free_bytes >= _DENSE_LOWP_MIN_FREE_VRAM_BYTES:
+            eff_chunk = max(base_chunk_rows, _LM_HEAD_CHUNK_ROWS)
+    return pair, eff_chunk
+
+
 def dense_lowp_linear(
     x: torch.Tensor,
     weight: torch.Tensor,
@@ -600,6 +658,7 @@ __all__ = [
     "dense_lowp_mm_fwd",
     "dense_lowp_mode",
     "get_dense_lowp_weight_pair",
+    "get_lm_head_lowp_weight_pair",
     "lm_head_lowp_min_tokens",
     "lm_head_lowp_mode",
     "quantize_2d_mxfp8_blocked",
