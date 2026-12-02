@@ -29,6 +29,7 @@ from halo.data.collators.collator_rules import (
 )
 from halo.distributed.tensor_parallel.hf_plan import is_input_embedding_tp_sharded
 from halo.entrypoints.script import ScriptContext
+from halo.hardware import is_workstation_blackwell_gpu
 from halo.model_loading.dtype import resolve_quantization_config, resolve_training_dtype
 from halo.model_loading.liger.dispatch import finalize_liger_after_direct_load
 from halo.model_loading.parallel.frozen_models import load_reference_model_for_preference
@@ -53,6 +54,7 @@ from halo.models.attention.selection import (
     is_fa4_demoted_by_determinism,
     preferred_flash_impl,
     uses_fa4_dedicated_head_dim,
+    workstation_blackwell_prefers_sdpa,
 )
 from halo.models.introspection.context_window import is_bounded_length, resolve_length_to_context
 from halo.models.introspection.modality import is_vlm_model
@@ -133,10 +135,13 @@ def default_training_rows_attn_implementation(
     dtype: torch.dtype,
     checkpoint_config=None,
     per_device_eval_batch_size: int = 0,
+    context_parallel: bool = False,
 ) -> str | None:
     """Attention request for a script that knows its row shape (SFT, self-distillation, embedding):
     ``flash_attention_2`` where the load would resolve FA4 on rows reaching its varlen call
-    (:func:`rows_reach_varlen_kernel`) and a kernel limit applies, else the pin (``None``: the loader's pick).
+    (:func:`rows_reach_varlen_kernel`) and a kernel limit applies, ``sdpa`` on workstation Blackwell (SM12x) for
+    single-document ``head_dim <= 128`` checkpoints without CP (where cuDNN SDPA outperforms SM80 FA2), else the pin
+    (``None``: the loader's pick).
 
     - FA4's varlen kernels are not validated with the checkpoint's attention (:func:`fa4_varlen_refusal`, Gemma 2's
       softcap), FA4 unpinned; raises where no FA2 build imports. A pinned FA4 is refused instead. One unpadded row per
@@ -155,6 +160,24 @@ def default_training_rows_attn_implementation(
     deterministic_fa4_pin = pinned == "flash_attention_4" and several_documents and flash_attention_deterministic()
     if pinned is not None and not deterministic_fa4_pin:
         return pinned
+    if (
+        pinned is None
+        and is_workstation_blackwell_gpu()
+        and not several_documents
+        and not context_parallel
+        and dtype != torch.float32
+    ):
+        if checkpoint_config is None:
+            checkpoint_config = fetch_checkpoint_config(model_config, tag="training_rows_attn_default")
+        if workstation_blackwell_prefers_sdpa(checkpoint_config):
+            if is_global_main_process():
+                logger.info(
+                    "Workstation Blackwell (SM12x) lacks FA4 and runs cuDNN SDPA faster than SM80 "
+                    "FlashAttention-2 on single-document head_dim<=128 rows: requesting "
+                    "attn_implementation='sdpa'. Pin attn_implementation: flash_attention_2 to keep "
+                    "FlashAttention-2."
+                )
+            return "sdpa"
     varlen_rows = rows_reach_varlen_kernel(
         packing=packing,
         padding_free=padding_free,
@@ -231,6 +254,7 @@ def plan_row_attention(
     padding_free: bool = False,
     checkpoint_config=None,
     init_from_scratch: bool = False,
+    context_parallel: bool = False,
 ) -> RowAttentionPlan:
     """For a script shaping its own rows: the request :func:`default_training_rows_attn_implementation` makes and
     whether rows reach the varlen call, evaluation batches included, refusing a pinned FA4 there before any weight
@@ -251,7 +275,7 @@ def plan_row_attention(
     dtype = resolve_training_dtype(training_args)
     plan = RowAttentionPlan(
         attn_default=default_training_rows_attn_implementation(
-            model_config, **rows, dtype=dtype, checkpoint_config=checkpoint_config
+            model_config, **rows, dtype=dtype, checkpoint_config=checkpoint_config, context_parallel=context_parallel
         ),
         varlen_rows=rows_reach_varlen_kernel(**rows),
     )

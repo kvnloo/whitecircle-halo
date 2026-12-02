@@ -20,6 +20,7 @@ from trl.trainer.utils import disable_dropout_in_model
 
 from halo.distributed.expert_parallel.moe_layer.expert_lora import model_has_expert_lora
 from halo.distributed.expert_parallel.moe_layer.layer import named_ep_layers
+from halo.kernels.fused_lora import patch_peft_lora_linear
 from halo.log import KEY_PREVIEW_COUNT
 from halo.model_loading.dtype import is_kbit_quantized
 from halo.model_loading.parallel.freeze_patterns import freeze_parameters_by_patterns, unfreeze_modules_by_patterns
@@ -493,6 +494,7 @@ def build_peft_model(model, peft_config, args, *, merge_existing: bool = True):
         model = prepare_model_for_kbit_training(model, **prepare_kwargs)
 
     model = get_peft_model(model, peft_config)
+    patch_peft_lora_linear()
 
     casted = bool(getattr(args, "bf16", False) and getattr(model, "is_loaded_in_4bit", False))
     if casted:

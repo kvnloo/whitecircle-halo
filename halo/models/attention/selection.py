@@ -56,6 +56,8 @@ FLASH_SINK_PARAM_NAMES = ("s_aux", "learnable_sink")
 
 # The widest head FA2 takes; FA4's SM100 kernel overflows tensor memory past it.
 FLASH_MAX_HEAD_DIM = 256
+# Maximum head width served by cuDNN's native Blackwell SDPA flash kernel on SM12x.
+CUDNN_SDPA_MAX_HEAD_DIM = 128
 # The query/key head width flash-attn-4 trains on its dedicated SM100/SM110 2-CTA backward kernel.
 FA4_DEDICATED_HEAD_DIM = 256
 # transformers' switch for its flash kernels' ``deterministic`` argument; ``full_determinism`` sets it.
@@ -157,6 +159,27 @@ def effective_attn_implementation(model_config) -> str | None:
 def has_head_dim_beyond_flash(model_config) -> bool:
     """Gemma 4's 512-wide global heads; ``False`` on an attention-free config (Mamba)."""
     return declares_attention_heads(model_config) and resolve_head_dim(model_config) > FLASH_MAX_HEAD_DIM
+
+
+def workstation_blackwell_prefers_sdpa(model_config) -> bool:
+    """Whether a single-document checkpoint should take cuDNN SDPA over SM80 FlashAttention-2 on SM12x."""
+    if model_config is None or not declares_attention_backends(model_config):
+        return False
+    if not getattr(declared_model_class(model_config), "_supports_sdpa", True):
+        return False
+    if (
+        has_attention_logit_softcap(model_config)
+        or has_sliding_window_layers(model_config)
+        or uses_gpt_oss_sinks(model_config)
+        or has_prefix_lm_attention(model_config)
+    ):
+        return False
+    spec = find_moe_family_spec_for_config(model_config)
+    if spec is not None and (spec.toolkit_attention or spec.eager_only_attention):
+        return False
+    if not declares_attention_heads(model_config):
+        return False
+    return max(resolve_qk_v_head_dims(model_config)) <= CUDNN_SDPA_MAX_HEAD_DIM
 
 
 def has_attention_logit_softcap(model_config) -> bool:

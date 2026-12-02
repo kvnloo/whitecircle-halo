@@ -86,10 +86,18 @@ def _record_loss_metrics(
         tokens = mask.sum()
         metrics.fraction("mean_token_accuracy", ((shift_logits.argmax(dim=-1) == shift_labels) & mask).sum(), tokens)
         metrics.fraction("entropy", (entropy_from_logits(shift_logits) * mask).sum(), tokens)
-    elif labels is not None and getattr(outputs, "token_accuracy", None) is not None:
-        targets = labels[:, 1:] if cp_shard is None else cp_local_targets(labels, *cp_shard)
+    elif (labels is not None or inputs.get("shift_labels") is not None) and getattr(
+        outputs, "token_accuracy", None
+    ) is not None:
+        if labels is not None:
+            targets = labels[:, 1:] if cp_shard is None else cp_local_targets(labels, *cp_shard)
+        else:
+            targets = inputs["shift_labels"]
         tokens = (targets != LABEL_IGNORE_INDEX).sum()
-        metrics.fraction("mean_token_accuracy", outputs.token_accuracy * tokens, tokens)
+        accuracy = torch.as_tensor(outputs.token_accuracy, device=tokens.device)
+        # where, not a bare product: an all-ignored micro-batch (tokens == 0) must never turn a NaN accuracy into NaN.
+        weighted = torch.where(tokens > 0, accuracy * tokens, accuracy.new_zeros(()))
+        metrics.fraction("mean_token_accuracy", weighted, tokens)
     # The whole batch on every rank, padding-free rows by their length: the flush divides the world sum by the ranks
     # sharing a batch. Only train advances the run's counter; eval contributes a structural zero.
     attention_mask = inputs.get("attention_mask")
