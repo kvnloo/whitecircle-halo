@@ -130,6 +130,9 @@ class _TinyDenseBlock(nn.Module):
         self.gate_proj = _TinyLoRALinear(hidden, hidden * 2, rank=rank)
         self.up_proj = _TinyLoRALinear(hidden, hidden * 2, rank=rank)
         self.down_proj = _TinyLoRALinear(hidden * 2, hidden, rank=rank)
+        # LoRA-style dropout, inactive by default; tests set ``p`` to exercise the dropout eligibility paths. It is
+        # applied inside ``_body`` so a non-zero rate really enters the captured forward.
+        self.dropout = nn.Dropout(0.0)
         self.gradient_checkpointing = False
         self._gradient_checkpointing_func = None
 
@@ -139,7 +142,7 @@ class _TinyDenseBlock(nn.Module):
         attn = F.scaled_dot_product_attention(q.unsqueeze(1), k.unsqueeze(1), v.unsqueeze(1), is_causal=True)
         x = x + self.o_proj(attn.squeeze(1))
         h2 = self.norm2(x)
-        x = x + self.down_proj(F.silu(self.gate_proj(h2)) * self.up_proj(h2))
+        x = x + self.down_proj(self.dropout(F.silu(self.gate_proj(h2)) * self.up_proj(h2)))
         return x
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
@@ -237,7 +240,8 @@ class _TinyLoopedMoELM(nn.Module):
             layer._gradient_checkpointing_func = fn if enabled else None
 
     def _static_moe(self, h: torch.Tensor) -> torch.Tensor:
-        probs = torch.softmax(self.router(h.float()), dim=-1).to(h.dtype)
+        # Router input stays at the run dtype to match the cast weight; the softmax upcasts after the matmul.
+        probs = torch.softmax(self.router(h).float(), dim=-1).to(h.dtype)
         # Static-shape expert combination (no torch.nonzero / dynamic shapes).
         projected = torch.einsum("bsh,ehk->bsek", h, self.experts_w1)
         activated = F.silu(projected)
@@ -498,14 +502,38 @@ def test_eligibility_gates_reject_unsafe_configs(monkeypatch, args_kw, par_kw, e
 def test_eligibility_gates_reject_dropout_ep_loop_and_dynamic_moe(monkeypatch):
     monkeypatch.delenv("HALO_CUDA_GRAPH_SFT", raising=False)
 
+    # Dropout outside any gradient-checkpointed module is capture-safe: CUDA graphs track the Philox RNG, and
+    # autograd saves the mask the backward graph reads back, so no recompute can desynchronize it.
     drop_model = nn.Sequential(nn.Linear(8, 8), nn.Dropout(0.1))
     v_drop = resolve_cuda_graph_eligibility(drop_model, _make_args(), _make_parallelism(), require_cuda=False)
-    assert not v_drop.eligible and "dropout" in v_drop.reason
+    assert v_drop.eligible, v_drop.reason
 
+    # Config-level dropout with no checkpointed layers arms cleanly (Qwen3 LoRA recipes carry lora_dropout=0.05
+    # while the checkpointing plan skips every layer).
+    cfg_free = _TinyDenseLoRALM()
+    cfg_free.config.attention_dropout = 0.05
+    v_free = resolve_cuda_graph_eligibility(cfg_free, _make_args(), _make_parallelism(), require_cuda=False)
+    assert v_free.eligible, v_free.reason
+
+    # The same dropout inside gradient-checkpointed layers is rejected: the backward recompute's redrawn mask can
+    # never match the forward replay's draw.
     cfg_drop = _TinyDenseLoRALM()
     cfg_drop.config.attention_dropout = 0.05
+    cfg_drop.set_gradient_checkpointing(True)
     v_cfg = resolve_cuda_graph_eligibility(cfg_drop, _make_args(), _make_parallelism(), require_cuda=False)
     assert not v_cfg.eligible and "attention_dropout" in v_cfg.reason
+
+    # A dropout module inside a checkpointed layer is rejected even with a dropout-free config.
+    inner_drop = _TinyDenseLoRALM()
+    inner_drop.layers[0].dropout.p = 0.05
+    inner_drop.set_gradient_checkpointing(True)
+    v_inner = resolve_cuda_graph_eligibility(inner_drop, _make_args(), _make_parallelism(), require_cuda=False)
+    assert not v_inner.eligible and "dropout" in v_inner.reason
+
+    # The same module placement is capture-safe once checkpointing is off.
+    inner_drop.set_gradient_checkpointing(False)
+    v_inner_off = resolve_cuda_graph_eligibility(inner_drop, _make_args(), _make_parallelism(), require_cuda=False)
+    assert v_inner_off.eligible, v_inner_off.reason
 
     ep_loop = _StubEPLayer(ep_size=1, grouped_mm=False)
     v_loop = resolve_cuda_graph_eligibility(ep_loop, _make_args(), _make_parallelism(), require_cuda=False)
@@ -1074,6 +1102,74 @@ def test_gpu_looped_moe_inkling_like_parity_and_speedup(use_gc: bool):
         use_gc=use_gc,
         use_reentrant=True,
     )
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required")
+def test_gpu_dropout_rng_advances_across_replays():
+    """``F.dropout`` captured in a CUDA graph replays correctly: PyTorch tracks the CUDA Philox RNG inside capture,
+    advancing the offset per replay, so each replay draws a fresh mask rather than freezing the capture-time one."""
+    device = torch.device("cuda:0")
+    torch.manual_seed(0)
+    dropout = nn.Dropout(0.5).to(device)
+    dropout.train()
+    static_x = torch.randn(64, 64, device=device)
+
+    side = torch.cuda.Stream(device=device)
+    side.wait_stream(torch.cuda.current_stream(device))
+    with torch.cuda.stream(side):
+        for _ in range(3):
+            dropout(static_x)
+    torch.cuda.current_stream(device).wait_stream(side)
+
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph):
+        static_out = dropout(static_x)
+
+    outs = []
+    for _ in range(4):
+        graph.replay()
+        outs.append(static_out.clone())
+
+    # The masks differ across replays: the RNG offset advances rather than freezing at capture time.
+    assert any(not torch.equal(outs[0], later) for later in outs[1:])
+    # Every replayed entry is still a valid dropout scaling of the input: zeroed or scaled by 1 / (1 - p).
+    for out in outs:
+        nonzero = out != 0
+        assert nonzero.any()
+        assert torch.allclose(out[nonzero], static_x[nonzero] / (1 - 0.5), atol=1e-5, rtol=1e-5)
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required")
+def test_gpu_runner_captures_uncheckpointed_dropout_model():
+    """A model carrying active dropout arms and captures when no dropout sits inside a checkpointed layer."""
+    device = torch.device("cuda:0")
+    torch.manual_seed(42)
+    model = _TinyDenseLoRALM(vocab=64, hidden=64, layers=4, rank=8)
+    for layer in model.layers:
+        layer.dropout.p = 0.05
+    model = model.to(device=device, dtype=torch.bfloat16)
+    model.set_gradient_checkpointing(False)
+
+    trainer = _FakeTrainer(model, ga_steps=1, model_accepts_loss_kwargs=True)
+    trainer.optimizer = torch.optim.AdamW([p for p in model.parameters() if p.requires_grad], lr=1e-3, fused=True)
+    runner = CudaGraphSftRunner(trainer, warmup_steps=2, side_stream_warmup_steps=2)
+
+    ids = torch.randint(0, 64, (1, 128), device=device)
+    labels = ids.clone()
+    num_items = (labels[:, 1:] != -100).sum().to(torch.float32)
+    batch = {"input_ids": ids, "labels": labels, "attention_mask": torch.ones_like(ids)}
+    for _ in range(4):
+        runner.step(
+            model,
+            batch,
+            num_items_in_batch=num_items,
+            eager_step=lambda: trainer.eager_step(model, batch, num_items_in_batch=num_items),
+        )
+        trainer.optimizer.step()
+        model.zero_grad()
+    assert runner.capture_count == 1
+    assert runner.capture_failures == 0
+    assert runner.replay_steps >= 1
 
 
 if __name__ == "__main__":
