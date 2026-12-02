@@ -1033,6 +1033,9 @@ def _get_compiled_ops() -> dict[str, Any]:
     return _compiled_ops
 
 
+_ink2_module_patches: set[str] = set()
+
+
 def install_inkling2_regional_optimizations(backbone: nn.Module) -> dict[str, int]:
     """Install fused ``addmm`` LoRA and stateless regional ``torch.compile`` on ``Inkling2LoopTextModel``."""
     counts = {"lora_addmm": 0, "regional_compile": 0}
@@ -1047,13 +1050,13 @@ def install_inkling2_regional_optimizations(backbone: nn.Module) -> dict[str, in
     # Patch packed MXFP8 base projection onto inkling2 even if HALO_REGIONAL_COMPILE=0.
     if (
         _dense_mxfp8_enabled()
-        and not getattr(ink2, "_halo_packed_mxfp8_patched", False)
+        and "packed_mxfp8" not in _ink2_module_patches
         and hasattr(ink2, "_FusedPackedBaseAndLoraFn")
     ):
         ink2._FusedPackedBaseAndLoraFn = _FusedPackedBaseAndLoraMXFP8Fn
-        ink2._halo_packed_mxfp8_patched = True
+        _ink2_module_patches.add("packed_mxfp8")
 
-    if ops is not None and not getattr(ink2, "_halo_regional_qkv_compiled", False):
+    if ops is not None and "regional_qkv" not in _ink2_module_patches:
         orig_shared = ink2._fused_qkv_message_gates_shared
         orig_distinct = ink2._fused_qkv_message_gates_distinct
         orig_msg_all = ink2._message_attention_residual_all
@@ -1107,7 +1110,7 @@ def install_inkling2_regional_optimizations(backbone: nn.Module) -> dict[str, in
         ink2._fused_qkv_message_gates_shared = _qkv_shared_dispatch
         ink2._fused_qkv_message_gates_distinct = _qkv_distinct_dispatch
         ink2._message_attention_residual_all = _msg_all_dispatch
-        ink2._halo_regional_qkv_compiled = True
+        _ink2_module_patches.add("regional_qkv")
         counts["regional_compile"] += 3
 
     for module in backbone.modules():
@@ -1678,7 +1681,7 @@ def _build_causal_mask_mapping(
 def _seed_bgt1_nonpacked_cache(pos: torch.Tensor) -> None:
     """For ``B > 1`` non-packed batches when regional convs are off, pre-populate ``_restarts_cache[pos] = False``
     so ``_layer_crossing_taps`` never runs ``positions_restart`` (D2H sync) inside graph capture."""
-    tbl = getattr(ink2, "_restarts_cache", getattr(ink2, "_RESTARTS_CACHE", None))
+    tbl = getattr(ink2, "_restarts_cache", None)
     if isinstance(tbl, dict) and hasattr(ink2, "_tensor_cache_set"):
         ink2._tensor_cache_set(tbl, pos, False)
 
@@ -1693,10 +1696,6 @@ def _clear_pos_caches(pos: torch.Tensor) -> None:
         "_conv_window_mask_cache",
         "_restarts_cache",
         "_crossing_taps_cache",
-        "_SEQ_IDX_CACHE",
-        "_CONV_WINDOW_MASK_CACHE",
-        "_RESTARTS_CACHE",
-        "_CROSSING_TAPS_CACHE",
     ):
         tbl = getattr(ink2, attr, None)
         if isinstance(tbl, dict):

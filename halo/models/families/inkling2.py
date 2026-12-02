@@ -50,10 +50,10 @@ UPSTREAM_MESSAGE_ATTENTION_RESIDUAL_FORWARD = inkling2_loop_modeling.Inkling2Loo
 
 # Side-table caches keyed by tensor identity + weakref finalizer (WeakKeyDictionary calls Tensor.__eq__, and setattr on
 # Tensors triggers TorchDynamo graph breaks).
-_CROSSING_TAPS_CACHE: dict[int, tuple[weakref.ref[torch.Tensor], dict[int, tuple[tuple[int, torch.Tensor], ...]]]] = {}
-_RESTARTS_CACHE: dict[int, tuple[weakref.ref[torch.Tensor], bool]] = {}
-_SEQ_IDX_CACHE: dict[int, tuple[weakref.ref[torch.Tensor], torch.Tensor]] = {}
-_CONV_WINDOW_MASK_CACHE: dict[int, tuple[weakref.ref[torch.Tensor], dict[int, torch.Tensor]]] = {}
+_crossing_taps_cache: dict[int, tuple[weakref.ref[torch.Tensor], dict[int, tuple[tuple[int, torch.Tensor], ...]]]] = {}
+_restarts_cache: dict[int, tuple[weakref.ref[torch.Tensor], bool]] = {}
+_seq_idx_cache: dict[int, tuple[weakref.ref[torch.Tensor], torch.Tensor]] = {}
+_conv_window_mask_cache: dict[int, tuple[weakref.ref[torch.Tensor], dict[int, torch.Tensor]]] = {}
 
 
 def _tensor_cache_get(cache: dict, tensor: torch.Tensor):
@@ -1426,7 +1426,7 @@ def _decoder_layer_forward(upstream, *, loop_kind: str | None = None):
 
 def _document_seq_idx(position_ids: torch.Tensor) -> torch.Tensor:
     """``[1, S]`` int32 document index computed once per ``position_ids`` tensor with zero D2H syncs."""
-    seq_idx = _tensor_cache_get(_SEQ_IDX_CACHE, position_ids)
+    seq_idx = _tensor_cache_get(_seq_idx_cache, position_ids)
     if seq_idx is None:
         pos = position_ids[0]
         if pos.shape[0] <= 1:
@@ -1434,17 +1434,17 @@ def _document_seq_idx(position_ids: torch.Tensor) -> torch.Tensor:
         else:
             restarts = F.pad((pos[1:] <= pos[:-1]).to(torch.int32), (1, 0))
             seq_idx = restarts.cumsum(0, dtype=torch.int32).unsqueeze(0)
-        _tensor_cache_set(_SEQ_IDX_CACHE, position_ids, seq_idx)
+        _tensor_cache_set(_seq_idx_cache, position_ids, seq_idx)
     return seq_idx
 
 
 def crossing_taps(position_ids: torch.Tensor, kernel_size: int) -> tuple[tuple[int, torch.Tensor], ...]:
     """Per lag, the tokens of a one-row ``position_ids`` whose tap at that lag reaches into the previous document:
     ``position < lag <= token index``. Empty on a row holding one document."""
-    cache = _tensor_cache_get(_CROSSING_TAPS_CACHE, position_ids)
+    cache = _tensor_cache_get(_crossing_taps_cache, position_ids)
     if cache is None:
         cache = {}
-        _tensor_cache_set(_CROSSING_TAPS_CACHE, position_ids, cache)
+        _tensor_cache_set(_crossing_taps_cache, position_ids, cache)
     if kernel_size not in cache:
         positions = position_ids[0]
         index = torch.arange(positions.shape[0], device=positions.device)
@@ -1458,10 +1458,10 @@ def crossing_taps(position_ids: torch.Tensor, kernel_size: int) -> tuple[tuple[i
 
 
 def _has_restart(position_ids: torch.Tensor) -> bool:
-    restarts = _tensor_cache_get(_RESTARTS_CACHE, position_ids)
+    restarts = _tensor_cache_get(_restarts_cache, position_ids)
     if restarts is None:
         restarts = positions_restart(position_ids)
-        _tensor_cache_set(_RESTARTS_CACHE, position_ids, restarts)
+        _tensor_cache_set(_restarts_cache, position_ids, restarts)
     return restarts
 
 
@@ -1533,10 +1533,10 @@ def _short_convolution_forward(upstream):
 def _document_conv_window_mask(position_ids: torch.Tensor, kernel_size: int) -> torch.Tensor:
     """``[1, S, 1, 1, K]`` boolean mask zeroing dynamic-conv taps that cross document boundaries, computed once per
     ``(position_ids, kernel_size)`` with zero D2H syncs."""
-    cache = _tensor_cache_get(_CONV_WINDOW_MASK_CACHE, position_ids)
+    cache = _tensor_cache_get(_conv_window_mask_cache, position_ids)
     if cache is None:
         cache = {}
-        _tensor_cache_set(_CONV_WINDOW_MASK_CACHE, position_ids, cache)
+        _tensor_cache_set(_conv_window_mask_cache, position_ids, cache)
     mask = cache.get(kernel_size)
     if mask is None:
         seq_idx = _document_seq_idx(position_ids)

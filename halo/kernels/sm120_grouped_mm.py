@@ -1,20 +1,12 @@
 """Persistent single-launch SM120 (Blackwell GB202) grouped GEMM powered by CuTeDSL ``quack.GemmSm120``.
 
-PyTorch's ``F.grouped_mm`` lacks native CUTLASS kernels for ``sm_120`` (PyTorch #160891) and falls back to
-a device-to-host sync of ``offs`` plus one ``aten::mm`` launch per expert. This module replaces that fallback
-with a single persistent ``GemmSm120`` launch (zero D2H syncs, TMA + warp MMA + CLC dynamic persistence):
-
-- ``varlen_m`` (``2D [total_M, K] @ 3D [E, K, N] -> 2D [total_M, N]``): forward and ``grad_a`` backward,
-  supporting both N-major and K-major 3D weights as well as optional ``A_idx`` gather fusion.
-- ``varlen_k`` (``2D [M, total_K] @ 2D [total_K, N] -> 3D [E, M, N]``): ``grad_b`` backward when expert
-  weights require gradients, guaranteeing exact zeros for empty experts.
-- Persistent ``.o`` kernel caching (directed outside ephemeral ``/tmp`` when ``QUACK_CACHE_DIR`` is unset)
-  and shape-independent ``_GemmPlan`` caching for minimal Python dispatch overhead and zero runtime autotuning.
-- ``torch.library.custom_op`` wrappers with fake-tensor registrations for ``torch.compile`` compatibility.
+Replaces PyTorch's D2H-syncing ``F.grouped_mm`` fallback on ``sm_120`` with persistent ``varlen_m`` / ``varlen_k``
+TMA + CLC launches, shape-independent plan caching, and ``torch.library.custom_op`` registrations.
 """
 
 from __future__ import annotations
 
+import importlib
 import logging
 import os
 from typing import Optional
@@ -22,6 +14,7 @@ from typing import Optional
 import torch
 import torch.nn.functional as F
 
+from halo.env import env_flag
 from halo.hardware import is_sm120_gpu
 
 logger = logging.getLogger(__name__)
@@ -32,25 +25,20 @@ _ALIGNMENT_BYTES = 16
 # Matches ``GROUPED_MM_SMALL_TILE_DIM = 128`` so Halo's existing ``_warm_expert_gemm`` warms both binaries.
 _SMALL_TILE_MEAN_M = 128
 
-_QUACK_INITIALIZED = False
-_QUACK_AVAILABLE = False
+_quack_initialized = False
+_quack_available = False
 _quack_gemm_dispatch = None
 _quack_run_gemm_plan = None
 
 # Cache per-CUDA-device SM120 check (fast path; avoids repeated driver queries in hot loops).
-_SM120_DEVICE_CACHE: dict[int, bool] = {}
+_sm120_device_cache: dict[int, bool] = {}
 
-# Shape-independent launch plan cache:
-# key = (mode, a_dtype, b_dtype, a_major_flag, b_major_flag, gather_a, tile_m, tile_n, pingpong, dev_idx)
-# where mode 0 = varlen_m, mode 1 = varlen_k.
-_VARLEN_PLAN_CACHE: dict[tuple, object] = {}
+# Shape-independent launch plan cache keyed by mode (0=varlen_m, 1=varlen_k), dtypes, layout flags, tiles, and device.
+_varlen_plan_cache: dict[tuple, object] = {}
 
 
 def _enabled_by_env() -> bool:
-    val = os.environ.get("HALO_SM120_GROUPED_MM")
-    if val is None:
-        return True
-    return val.strip().lower() not in ("0", "false", "no", "off")
+    return env_flag("HALO_SM120_GROUPED_MM", True)
 
 
 def _configure_quack_cache_dir() -> None:
@@ -73,36 +61,35 @@ def _configure_quack_cache_dir() -> None:
 
 
 def _init_quack() -> bool:
-    global _QUACK_INITIALIZED, _QUACK_AVAILABLE
+    global _quack_initialized, _quack_available
     global _quack_gemm_dispatch, _quack_run_gemm_plan
-    if _QUACK_INITIALIZED:
-        return _QUACK_AVAILABLE
-    _QUACK_INITIALIZED = True
+    if _quack_initialized:
+        return _quack_available
+    _quack_initialized = True
     try:
         _configure_quack_cache_dir()
-        import quack.cache as quack_cache
-        from quack.gemm import gemm as quack_gemm_dispatch
-        from quack.gemm import run_gemm_plan as quack_run_gemm_plan
+        quack_cache = importlib.import_module("quack.cache")
+        quack_gemm = importlib.import_module("quack.gemm")
 
         if not quack_cache.CACHE_DIR and os.environ.get("QUACK_CACHE_DIR"):
             quack_cache.CACHE_DIR = os.environ["QUACK_CACHE_DIR"]
-        _quack_gemm_dispatch = quack_gemm_dispatch
-        _quack_run_gemm_plan = quack_run_gemm_plan
-        _QUACK_AVAILABLE = True
+        _quack_gemm_dispatch = quack_gemm.gemm
+        _quack_run_gemm_plan = quack_gemm.run_gemm_plan
+        _quack_available = True
     except Exception:
         logger.debug("quack SM120 grouped GEMM unavailable; falling back to F.grouped_mm", exc_info=True)
-        _QUACK_AVAILABLE = False
-    return _QUACK_AVAILABLE
+        _quack_available = False
+    return _quack_available
 
 
 def _is_sm120_device(device: torch.device) -> bool:
     idx = device.index
     if idx is None:
         return is_sm120_gpu(device)
-    cached = _SM120_DEVICE_CACHE.get(idx)
+    cached = _sm120_device_cache.get(idx)
     if cached is None:
         cached = is_sm120_gpu(device)
-        _SM120_DEVICE_CACHE[idx] = cached
+        _sm120_device_cache[idx] = cached
     return cached
 
 
@@ -190,9 +177,10 @@ def can_use_sm120_varlen_m(
         return False
     if a.size(1) != b.size(1) or a.size(1) <= 0 or b.size(2) <= 0:
         return False
-    if a_idx is not None:
-        if a_idx.ndim != 1 or a_idx.dtype != torch.int32 or not a_idx.is_contiguous() or a_idx.device != a.device:
-            return False
+    if a_idx is not None and (
+        a_idx.ndim != 1 or a_idx.dtype != torch.int32 or not a_idx.is_contiguous() or a_idx.device != a.device
+    ):
+        return False
     if not (_aligned_2d_k_major(a, compiling=compiling) and _aligned_3d_matrix(b, compiling=compiling)):
         return False
     return _init_quack()
@@ -280,7 +268,7 @@ def _run_quack_varlen_m(
         pingpong,
         a.device.index,
     )
-    plan = _VARLEN_PLAN_CACHE.get(key)
+    plan = _varlen_plan_cache.get(key)
     if plan is not None:
         _quack_run_gemm_plan(plan, a, b_nk, out, None, cu_seqlens_m=cu_seqlens_m, A_idx=a_idx)
         return out
@@ -304,7 +292,7 @@ def _run_quack_varlen_m(
         A_idx=a_idx,
         b_kn=False,
     )
-    _VARLEN_PLAN_CACHE[key] = plan
+    _varlen_plan_cache[key] = plan
     return out
 
 
@@ -334,7 +322,7 @@ def _run_quack_varlen_k(
         pingpong,
         a.device.index,
     )
-    plan = _VARLEN_PLAN_CACHE.get(key)
+    plan = _varlen_plan_cache.get(key)
     if plan is not None:
         _quack_run_gemm_plan(plan, a, b_nk, out, None, cu_seqlens_k=cu_seqlens_k)
         return out
@@ -357,7 +345,7 @@ def _run_quack_varlen_k(
         cu_seqlens_k=cu_seqlens_k,
         b_kn=False,
     )
-    _VARLEN_PLAN_CACHE[key] = plan
+    _varlen_plan_cache[key] = plan
     return out
 
 

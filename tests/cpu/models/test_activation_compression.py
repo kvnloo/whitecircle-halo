@@ -583,4 +583,8 @@ def test_compacted_ce_grad_enabled_flag_and_causal_lm_grad_norm():
     assert torch.isfinite(out_eval.loss) and all(p.grad is None for p in lm.parameters())
 
 
+if __name__ == "__main__":
+    raise SystemExit(pytest.main([__file__, "-v"]))
+
+
 
