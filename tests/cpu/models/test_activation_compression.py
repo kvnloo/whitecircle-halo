@@ -92,12 +92,14 @@ def test_mode_gating_zero_overhead_on_short_sequences(monkeypatch):
 
     assert resolve_compression_mode(1024) is None
     assert resolve_compression_mode(2048) is None
-    assert resolve_compression_mode(4096) == "fp8"
+    assert resolve_compression_mode(4096) is None
+    assert resolve_compression_mode(6144) == "fp8"
     assert resolve_compression_mode(8192) == "fp8"
 
     monkeypatch.setenv("HALO_ACT_COMPRESS_MODE", "auto")
     assert resolve_compression_mode(2048) is None
-    assert resolve_compression_mode(4096) == "fp8"
+    assert resolve_compression_mode(4096) is None
+    assert resolve_compression_mode(6144) == "fp8"
     assert resolve_compression_mode(8192) == "fp8"
     assert resolve_compression_mode(10240) == "nvfp4"
     assert resolve_compression_mode(16384) == "nvfp4"

@@ -61,7 +61,7 @@ def resolve_compression_mode(num_tokens: int) -> str | None:
     mode = (env_str("HALO_ACT_COMPRESS_MODE", "fp8") or "fp8").strip().lower()
     if mode not in _SUPPORTED_MODES or mode == "off":
         return None
-    min_tokens = env_int("HALO_ACT_COMPRESS_MIN_TOKENS", 4096)
+    min_tokens = env_int("HALO_ACT_COMPRESS_MIN_TOKENS", 6144)
     if num_tokens < min_tokens:
         return None
     if mode == "auto":
