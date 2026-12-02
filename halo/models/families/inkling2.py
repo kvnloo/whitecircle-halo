@@ -50,6 +50,7 @@ from halo.runtime.ranks import is_multi_rank_run
 # ``Inkling2TopKRouter``'s renormalization floor.
 _TOPK_WEIGHT_NORM_EPS = 1e-20
 _FUSED_BLOCK_RES_ENABLED = env_flag("HALO_FUSED_BLOCK_RES", True)
+_FUSED_BLOCK_RES_MIN_TOKENS = 2048
 _FUSED_L2_CLIP_ENABLED = env_flag("HALO_FUSED_L2_CLIP", True)
 _FUSED_MSG_GATE_ENABLED = env_flag("HALO_FUSED_MSG_GATE", True)
 _FUSED_SIGMOID_GATE_ENABLED = env_flag("HALO_FUSED_SIGMOID_GATE", True)
@@ -1097,12 +1098,14 @@ def _block_attention_residual_forward(self, block_states, partial_block_states):
     ``torch.cat``, ``magma_sgemmEx``, ``gemv2``, and the FP32 ``stacked_states`` activation copy) and falls back to
     plain matmuls on CPU or unsupported query/block counts."""
     hidden_size = partial_block_states.shape[-1]
+    n_tokens = partial_block_states.numel() // hidden_size
     queries = self.query.view(-1, hidden_size)
     num_queries = queries.shape[0]
     num_blocks = block_states.shape[-2] + 1
     if (
         _FUSED_BLOCK_RES_ENABLED
         and partial_block_states.is_cuda
+        and n_tokens >= _FUSED_BLOCK_RES_MIN_TOKENS
         and num_queries in (1, 3)
         and num_blocks <= 32
         and not torch.compiler.is_compiling()
