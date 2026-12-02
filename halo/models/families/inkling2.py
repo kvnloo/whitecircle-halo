@@ -175,7 +175,7 @@ def _block_attn_res_fwd_kernel(
                 q2 = tl.load(q_ptr + 2 * stride_q_row + offs, mask=mask, other=0.0).to(tl.float32)
                 dot1 += tl.sum(x * q1, axis=0)
                 dot2 += tl.sum(x * q2, axis=0)
-        inv_r = tl.rsqrt(sum_sq / H + eps)
+        inv_r = tl.div_rn(1.0, tl.sqrt_rn(tl.div_rn(sum_sq, float(H)) + eps))
         is_m = m_offs == m
         inv_r_vec = tl.where(is_m, inv_r, inv_r_vec)
         a0_vec = tl.where(is_m, dot0 * inv_r * scale, a0_vec)
@@ -201,7 +201,7 @@ def _block_attn_res_fwd_kernel(
             q2 = tl.load(q_ptr + 2 * stride_q_row + offs, mask=mask, other=0.0).to(tl.float32)
             dot1 += tl.sum(x * q1, axis=0)
             dot2 += tl.sum(x * q2, axis=0)
-    inv_r_ps = tl.rsqrt(sum_sq / H + eps)
+    inv_r_ps = tl.div_rn(1.0, tl.sqrt_rn(tl.div_rn(sum_sq, float(H)) + eps))
     is_k = m_offs == K
     inv_r_vec = tl.where(is_k, inv_r_ps, inv_r_vec)
     a0_vec = tl.where(is_k, dot0 * inv_r_ps * scale, a0_vec)
@@ -212,7 +212,7 @@ def _block_attn_res_fwd_kernel(
     # Softmax over m in [0, M) per query purely in registers; write inv_rms, weights, and logits ONCE for backward.
     a0_masked = tl.where(m_mask, a0_vec, -1e30)
     e0 = tl.where(m_mask, tl.exp(a0_masked - tl.max(a0_masked, axis=0)), 0.0)
-    w0_vec = e0 / tl.sum(e0, axis=0)
+    w0_vec = tl.div_rn(e0, tl.sum(e0, axis=0))
     c0_vec = w0_vec * inv_r_vec
     tl.store(ir_row + m_offs, inv_r_vec, mask=m_mask)
     tl.store(w_row + m_offs * stride_w_m + 0, w0_vec, mask=m_mask)
@@ -220,19 +220,19 @@ def _block_attn_res_fwd_kernel(
     if Q_VAL == 3:
         a1_masked = tl.where(m_mask, a1_vec, -1e30)
         e1 = tl.where(m_mask, tl.exp(a1_masked - tl.max(a1_masked, axis=0)), 0.0)
-        w1_vec = e1 / tl.sum(e1, axis=0)
+        w1_vec = tl.div_rn(e1, tl.sum(e1, axis=0))
         c1_vec = w1_vec * inv_r_vec
         tl.store(w_row + m_offs * stride_w_m + 1, w1_vec, mask=m_mask)
         tl.store(a_row + m_offs * stride_w_m + 1, a1_vec, mask=m_mask)
 
         a2_masked = tl.where(m_mask, a2_vec, -1e30)
         e2 = tl.where(m_mask, tl.exp(a2_masked - tl.max(a2_masked, axis=0)), 0.0)
-        w2_vec = e2 / tl.sum(e2, axis=0)
+        w2_vec = tl.div_rn(e2, tl.sum(e2, axis=0))
         c2_vec = w2_vec * inv_r_vec
         tl.store(w_row + m_offs * stride_w_m + 2, w2_vec, mask=m_mask)
         tl.store(a_row + m_offs * stride_w_m + 2, a2_vec, mask=m_mask)
 
-    # Pass 2: weighted sum out[row, q, h] = sum_m (w[m, q] * inv_rms[m]) * x[m, h].
+    # Pass 2: weighted sum out[row, q, h] = sum_m w[m, q] * (x[m, h] * inv_rms[m]), m=0..K-1 then K.
     out_row = out_ptr + row * stride_out_n
     c0_ps = tl.sum(tl.where(is_k, c0_vec, 0.0), axis=0)
     if Q_VAL == 3:
@@ -241,11 +241,10 @@ def _block_attn_res_fwd_kernel(
     for h0 in range(0, H, BLOCK_H):
         offs = h0 + tl.arange(0, BLOCK_H)
         mask = offs < H
-        x_ps = tl.load(ps_row + offs, mask=mask, other=0.0).to(tl.float32)
-        acc0 = c0_ps * x_ps
+        acc0 = tl.zeros((BLOCK_H,), dtype=tl.float32)
         if Q_VAL == 3:
-            acc1 = c1_ps * x_ps
-            acc2 = c2_ps * x_ps
+            acc1 = tl.zeros((BLOCK_H,), dtype=tl.float32)
+            acc2 = tl.zeros((BLOCK_H,), dtype=tl.float32)
         for m in range(K):
             src_ptr = bs_row + m * stride_bs_k
             x = tl.load(src_ptr + offs, mask=mask, other=0.0).to(tl.float32)
@@ -257,8 +256,12 @@ def _block_attn_res_fwd_kernel(
                 c2 = tl.sum(tl.where(is_m, c2_vec, 0.0), axis=0)
                 acc1 += c1 * x
                 acc2 += c2 * x
+        x_ps = tl.load(ps_row + offs, mask=mask, other=0.0).to(tl.float32)
+        acc0 += c0_ps * x_ps
         tl.store(out_row + offs, acc0, mask=mask)
         if Q_VAL == 3:
+            acc1 += c1_ps * x_ps
+            acc2 += c2_ps * x_ps
             tl.store(out_row + stride_out_q + offs, acc1, mask=mask)
             tl.store(out_row + 2 * stride_out_q + offs, acc2, mask=mask)
 

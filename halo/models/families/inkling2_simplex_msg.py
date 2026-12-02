@@ -207,8 +207,12 @@ def _simplex_prep_norm_kernel(
         ss0 += tl.sum(x0 * x0, axis=0)
         ss1 += tl.sum(x1 * x1, axis=0)
 
-    inv_r0 = tl.rsqrt(ss0 / H + eps)
-    inv_r1 = tl.rsqrt(ss1 / H + eps)
+    if ACC_FP64:
+        inv_r0 = 1.0 / tl.sqrt(ss0 / H + eps)
+        inv_r1 = 1.0 / tl.sqrt(ss1 / H + eps)
+    else:
+        inv_r0 = tl.div_rn(1.0, tl.sqrt_rn(tl.div_rn(ss0, float(H)) + eps))
+        inv_r1 = tl.div_rn(1.0, tl.sqrt_rn(tl.div_rn(ss1, float(H)) + eps))
     tl.store(inv_r0_ptr + row, inv_r0)
     tl.store(inv_r1_ptr + row, inv_r1)
 
