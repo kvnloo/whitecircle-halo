@@ -15,6 +15,7 @@ import torch
 import torch.nn as nn
 from torch.autograd import Function
 
+from halo.kernels.fused_glu import GluCombine, softcapped_glu_bwd_fp8, softcapped_glu_bwd_packed
 from halo.kernels.grouped_mm import grouped_mm_forward, grouped_mm_grads
 from halo.kernels.lowp.dequant_triton import FUSED_DEQUANT_BLOCK, dequantize_bank_triton, supports_fused_dequant
 from halo.kernels.lowp.quantization import FORMAT_BLOCK_SIZE, BlockScaledTensor, dequantize
@@ -24,7 +25,10 @@ from halo.kernels.sm120_nvfp4_grouped_mm import (
     register_frozen_banks_order,
     sm120_frozen_grouped_mm_bwd,
     sm120_frozen_grouped_mm_fwd,
+    sm120_sonicmoe_glu_down_fwd,
+    sonicmoe_fp8_gu_min_m,
     supports_sm120_frozen_grouped_mm,
+    supports_sm120_sonicmoe_glu_down_fwd,
 )
 from halo.log import warn_once
 
@@ -215,6 +219,86 @@ class _FrozenBankGatherGroupedMM(Function):
         return gather_reduce_rows(grad_sorted, inv_map), None, None, None, None
 
 
+class _FrozenBankSoftcappedGluDownMM(Function):
+    """SonicMoE fused SoftcappedSwiGLU -> 4/6 NVFP4 ``down_proj`` grouped GEMM (zero ``[M, K]`` BF16 intermediate,
+    zero ``absmax`` pass, optional block-64 FP8 ``gate_up`` save for ``M >= HALO_SONICMOE_FP8_GU_MIN_M``)."""
+
+    @staticmethod
+    def forward(
+        ctx,
+        gate_up: torch.Tensor,
+        offs: torch.Tensor | None,
+        bank: FrozenExpertBank,
+        gate_cap: float,
+        up_cap: float,
+    ) -> torch.Tensor:
+        offs_i32 = None if offs is None else offs.to(torch.int32)
+        ctx.bank = bank
+        ctx.gate_cap = float(gate_cap)
+        ctx.up_cap = float(up_cap)
+        if (
+            offs_i32 is not None
+            and bank.global_scale is not None
+            and supports_sm120_sonicmoe_glu_down_fwd(gate_up, offs_i32, bank.quant_format, bank.data, bank.global_scale)
+        ):
+            min_m = sonicmoe_fp8_gu_min_m()
+            save_fp8 = min_m > 0 and gate_up.shape[0] >= min_m
+            res = sm120_sonicmoe_glu_down_fwd(
+                gate_up,
+                bank.data,
+                bank.scales,
+                bank.global_scale,
+                offs_i32,
+                gate_cap,
+                up_cap,
+                bank=bank,
+                save_fp8_gu=save_fp8,
+            )
+            if res is not None:
+                out, gu_f8, gu_sc = res
+                if save_fp8 and gu_f8 is not None and gu_sc is not None:
+                    ctx.saved_fp8 = True
+                    ctx.save_for_backward(gu_f8, gu_sc, offs_i32)
+                else:
+                    ctx.saved_fp8 = False
+                    ctx.save_for_backward(gate_up, offs_i32)
+                return out
+
+        # Clean fallback if stream-capturing with cold cache or ineligible shape.
+        ctx.saved_fp8 = False
+        ctx.save_for_backward(gate_up, offs_i32)
+        combine = GluCombine.softcapped_silu(gate_cap, up_cap)
+        with torch.no_grad():
+            mid = combine.packed(gate_up)
+            if supports_sm120_frozen_grouped_mm(mid, offs_i32, bank.quant_format, bank.out_features, bank.in_features):
+                return sm120_frozen_grouped_mm_fwd(
+                    mid, bank.data, bank.scales, bank.global_scale, offs_i32, bank.quant_format, bank=bank
+                )
+            return grouped_mm_forward(mid, bank.dequantize_linear().to(mid.dtype).transpose(1, 2), offs=offs_i32)
+
+    @staticmethod
+    def backward(ctx, grad_output: torch.Tensor):
+        if not ctx.needs_input_grad[0]:
+            return None, None, None, None, None
+        bank = ctx.bank
+        if ctx.saved_fp8:
+            gu_f8, gu_sc, offs = ctx.saved_tensors
+        else:
+            gate_up, offs = ctx.saved_tensors
+        if supports_sm120_frozen_grouped_mm(grad_output, offs, bank.quant_format, bank.out_features, bank.in_features):
+            d_mid = sm120_frozen_grouped_mm_bwd(
+                grad_output, bank.data, bank.scales, bank.global_scale, offs, bank.quant_format, bank=bank
+            )
+        else:
+            weight = bank.dequantize_linear().to(grad_output.dtype).transpose(1, 2)
+            d_mid, _ = grouped_mm_grads(None, weight, grad_output, offs, needs_a=True, needs_b=False)
+        if ctx.saved_fp8:
+            d_gate_up = softcapped_glu_bwd_fp8(gu_f8, gu_sc, d_mid, ctx.gate_cap, ctx.up_cap)
+        else:
+            d_gate_up = softcapped_glu_bwd_packed(gate_up, d_mid, ctx.gate_cap, ctx.up_cap)
+        return d_gate_up, None, None, None, None
+
+
 def frozen_bank_grouped_mm(mat_a: torch.Tensor, bank: FrozenExpertBank, *, offs: torch.Tensor | None) -> torch.Tensor:
     """``[total_tokens, K]`` activations stacked by expert times the bank's ``[E, K, N]`` weights."""
     return _FrozenBankGroupedMM.apply(mat_a, offs, bank)
@@ -230,3 +314,15 @@ def frozen_bank_gather_grouped_mm(
 ) -> torch.Tensor:
     """Unsorted ``[T, K]`` tokens gathered via ``a_idx`` inside the bank's fused grouped GEMM."""
     return _FrozenBankGatherGroupedMM.apply(tokens, a_idx, inv_map, offs, bank)
+
+
+def frozen_bank_softcapped_glu_down_mm(
+    gate_up: torch.Tensor,
+    bank: FrozenExpertBank,
+    *,
+    offs: torch.Tensor | None,
+    gate_cap: float,
+    up_cap: float,
+) -> torch.Tensor:
+    """SonicMoE fused SoftcappedSwiGLU -> 4/6 NVFP4 ``down_proj`` grouped GEMM."""
+    return _FrozenBankSoftcappedGluDownMM.apply(gate_up, offs, bank, gate_cap, up_cap)

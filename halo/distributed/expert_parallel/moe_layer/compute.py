@@ -14,11 +14,18 @@ from halo.kernels.expert_gemm import expert_gemm
 from halo.kernels.fused_glu import GluCombine, fused_glu_enabled, resolve_fused_glu_mul
 from halo.kernels.grouped_mm import GROUPED_MM_SMALL_TILE_DIM
 from halo.kernels.lowp.deepgemm import warm_fp8_wgrad
-from halo.kernels.lowp.frozen_bank import FrozenExpertBank, frozen_bank_gather_grouped_mm
+from halo.kernels.lowp.frozen_bank import (
+    FrozenExpertBank,
+    frozen_bank_gather_grouped_mm,
+    frozen_bank_softcapped_glu_down_mm,
+)
 from halo.kernels.lowp.spec import LowpSpec
 from halo.kernels.moe_permute import MoEGatherPermute, MoEWeightedUnpermute, build_inv_map, warm_permute_kernels
 from halo.kernels.moe_route_sort import RECEIVE_COUNTS_DISAGREE, sort_routing_by_expert, warm_route_sort_kernels
-from halo.kernels.sm120_nvfp4_grouped_mm import supports_sm120_frozen_grouped_mm
+from halo.kernels.sm120_nvfp4_grouped_mm import (
+    supports_sm120_frozen_grouped_mm,
+    supports_sm120_sonicmoe_glu_down_fwd,
+)
 from halo.models.moe.expert_layout import ExpertLayoutKind
 from halo.runtime.ranks import is_global_main_process
 
@@ -201,6 +208,22 @@ class EPExpertComputeMixin:
             tokens, tokens, bank.quant_format, bank.out_features, bank.in_features
         )
 
+    def _can_fuse_sonicmoe_glu_down(
+        self, gate_up: torch.Tensor, offs: torch.Tensor, down_bank: FrozenExpertBank
+    ) -> bool:
+        """Whether SoftcappedSwiGLU + NVFP4 ``down_proj`` can fuse via SonicMoE epilogue."""
+        combine = self._fused_glu_mul
+        if not (
+            isinstance(combine, GluCombine)
+            and combine.name == "softcapped_silu"
+            and fused_glu_enabled()
+            and not (self._expert_adapters_enabled and "down_proj" in self._expert_lora_attrs)
+        ):
+            return False
+        return supports_sm120_sonicmoe_glu_down_fwd(
+            gate_up, offs, down_bank.quant_format, down_bank.data, down_bank.global_scale
+        )
+
     def _warm_expert_gemm(self, device: torch.device, dtype: torch.dtype, hidden: int) -> None:
         """Run :meth:`_grouped_expert_ffn`, forward and backward, over zero tokens at one row per local expert and at
         one past :data:`GROUPED_MM_SMALL_TILE_DIM`: torch's bf16 grouped GEMM picks its tile by mean rows per group,
@@ -222,8 +245,23 @@ class EPExpertComputeMixin:
                 for bank in banks
             ):
                 fuse_gather = self._stores_fused_glu and dtype == torch.bfloat16 and device.type == "cuda"
+                down_bank = self.build_frozen_bank("down_proj") if fuse_gather else None
+                fuse_sonicmoe = (
+                    down_bank is not None
+                    and self._can_fuse_sonicmoe_glu_down(
+                        torch.empty((1, 2 * down_bank.in_features), device=device, dtype=dtype),
+                        torch.empty((1,), device=device, dtype=torch.int32),
+                        down_bank,
+                    )
+                )
                 keys = [
-                    (b.quant_format, b.num_experts, b.out_features, b.in_features, fuse_gather and i == 0)
+                    (
+                        b.quant_format,
+                        b.num_experts,
+                        b.out_features,
+                        b.in_features,
+                        (fuse_gather and i == 0) or (fuse_sonicmoe and i == 1),
+                    )
                     for i, b in enumerate(banks)
                 ]
                 if all(k in _warmed_frozen_bank_shapes for k in keys):
@@ -240,7 +278,16 @@ class EPExpertComputeMixin:
                             gate_up = frozen_bank_gather_grouped_mm(
                                 tokens, self.build_frozen_bank("gate_up_proj"), offs=offs, a_idx=a_idx, inv_map=inv_map
                             )
-                            out = self._expert_proj(self._glu_combine_packed(gate_up), "down_proj", offs, dtype)
+                            if fuse_sonicmoe and down_bank is not None and isinstance(self._fused_glu_mul, GluCombine):
+                                out = frozen_bank_softcapped_glu_down_mm(
+                                    gate_up,
+                                    down_bank,
+                                    offs=offs,
+                                    gate_cap=self._fused_glu_mul.alpha,
+                                    up_cap=self._fused_glu_mul.limit,
+                                )
+                            else:
+                                out = self._expert_proj(self._glu_combine_packed(gate_up), "down_proj", offs, dtype)
                         else:
                             out = self._grouped_expert_ffn(tokens, offs, expert_ids, dtype)
                     torch.autograd.grad(out.sum(), [tokens], allow_unused=True)
@@ -313,7 +360,19 @@ class EPExpertComputeMixin:
                     a_idx=sorted_token_idx,
                     inv_map=inv_map,
                 )
-                expert_out = self._expert_proj(self._glu_combine_packed(gate_up), "down_proj", offs, output_dtype)
+                down_bank = self.build_frozen_bank("down_proj")
+                if self._can_fuse_sonicmoe_glu_down(gate_up, offs, down_bank) and isinstance(
+                    self._fused_glu_mul, GluCombine
+                ):
+                    expert_out = frozen_bank_softcapped_glu_down_mm(
+                        gate_up,
+                        down_bank,
+                        offs=offs,
+                        gate_cap=self._fused_glu_mul.alpha,
+                        up_cap=self._fused_glu_mul.limit,
+                    )
+                else:
+                    expert_out = self._expert_proj(self._glu_combine_packed(gate_up), "down_proj", offs, output_dtype)
             return MoEWeightedUnpermute.apply(
                 expert_out.to(output_dtype).contiguous(), sorted_weights.to(output_dtype), sorted_token_idx, inv_map
             )
