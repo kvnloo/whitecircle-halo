@@ -123,6 +123,12 @@ def weight_sync_gather_ahead() -> int:
     return env_non_negative_int("HALO_WEIGHT_SYNC_GATHER_AHEAD", 1)
 
 
+def gradient_checkpointing_plan_auto() -> bool:
+    """Implicit activation of the gradient-checkpointing planner on eligible CUDA SFT runs with
+    ``gradient_checkpointing: true`` and no explicit ``every_n_layers``; ``0`` requires ``gradient_checkpointing_plan: auto``."""
+    return env_flag("HALO_GRADIENT_CHECKPOINTING_PLAN", default=True)
+
+
 def watchdog_bounded_seconds() -> float:
     """Longest a rank may block in one rollout call, since every peer waits at the next collective."""
     return nccl_timeout().total_seconds() * WATCHDOG_WARN_FRACTION
