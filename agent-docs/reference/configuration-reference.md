@@ -184,6 +184,8 @@ Read from the environment (not the YAML); set in the launch command / `.env`. To
 | `HALO_DENSE_LOWP_MODE` | `off` | Selects standalone SM120 dense frozen-linear mode (`off`, `mxfp8`, `nvfp4`, `mxfp8_fwd_nvfp4_bwd`, or `nvfp4_fwd_mxfp8_bwd`) in `halo/kernels/sm120_nvfp4_dense.py`. |
 | `HALO_DENSE_MXFP8` | on | `0` disables native SM120 `quack` MXFP8 frozen dense-base projections (`halo/trainers/cuda_graph_decoder.py`); LoRA adapters remain exact BF16. |
 | `HALO_DENSE_MXFP8_MIN_TOKENS` | `4096` | Minimum token count `M` at which native SM120 MXFP8 dense-base GEMMs activate (shorter runs stay BF16). |
+| `HALO_DENSE_NVFP4_MIN_TOKENS` | `4096` | Minimum token count `M` at which Quartet II 4/6 + Philox-SR NVFP4 frozen dense attention projections activate (`halo/kernels/sm120_nvfp4_dense.py`). |
+| `HALO_DENSE_NVFP4_PROJ` | `bwd` | Quartet II 4/6 + Philox-SR NVFP4 mode for wide (`min(N, K) >= 2048`) frozen dense attention base projections (`off`, `o_proj`, `qkv`, `all`, `bwd`, or `o_proj_qkv_bwd`) in `halo/trainers/cuda_graph_decoder.py`; default `bwd` keeps MXFP8/BF16 forward and uses unbiased Philox-SR NVFP4 backward while LoRA adapters stay exact BF16. |
 | `HALO_DYNAMIC_CKPT` | on | `0` disables automatic dynamic gradient-checkpointing planning (`StepMemoryProbe`) on single-GPU SFT runs (`halo/trainers/sft.py`). |
 | `HALO_FUSED_BLOCK_RES` | on | `0` disables the fused Triton block attention-residual kernel on Inkling2 (`halo/models/families/inkling2.py`). |
 | `HALO_FUSED_L2_CLIP` | on | `0` disables the fused Triton L2-norm clip kernel on Inkling2 (`halo/models/families/inkling2.py`). |

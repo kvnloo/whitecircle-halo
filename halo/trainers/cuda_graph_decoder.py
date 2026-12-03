@@ -27,6 +27,14 @@ from halo.kernels.lorafusion_attn import (
     fused_lora_bwd_dy_dh_db_packed,
     fused_mxfp8_quant_and_lora_a,
 )
+from halo.kernels.sm120_nvfp4_dense import (
+    DenseLowpWeightPair,
+    dense_lowp_mm_bwd,
+    dense_lowp_mm_fwd,
+    dense_nvfp4_proj_mode,
+    get_dense_lowp_weight_pair,
+    resolve_dense_proj_pair_mode,
+)
 from halo.models.attention.inkling2_relative_triton import clear_capture_bounds_cache
 from halo.models.families import inkling2 as ink2
 from halo.models.gradient_checkpointing import scoped_checkpoint_func
@@ -225,6 +233,87 @@ def _dense_mxfp8_mm_from_operand(op_x, op_w_t) -> torch.Tensor:
 def _dense_mxfp8_mm(x_2d: torch.Tensor, op_w_t) -> torch.Tensor:
     """Compute ``x_2d @ w^T`` via native ``sm_120`` ``quack`` ``MmaMXF8Op`` with 1-kernel activation quant."""
     return _dense_mxfp8_mm_from_operand(_quantize_2d_mxfp8_blocked(x_2d), op_w_t)
+
+
+def _classify_dense_proj_role(module_name: str) -> str:
+    """Classify a wrapped PEFT ``LoraLinear`` module into ``"o_proj"``, ``"qkv"``, or ``"other"``."""
+    if module_name.endswith("o_proj.linear") or module_name == "o_proj":
+        return "o_proj"
+    if module_name.endswith(("q_proj.linear", "k_proj.linear", "v_proj.linear", "relative_position_bias.linear")):
+        return "qkv"
+    return "other"
+
+
+def _dense_base_fwd_and_lora_a(
+    x_2d: torch.Tensor,
+    base_w: torch.Tensor,
+    lora_a_w: torch.Tensor | None,
+    *,
+    proj_role: str,
+) -> tuple[torch.Tensor, torch.Tensor | None, object | None]:
+    """Dispatch frozen dense base forward (NVFP4 / MXFP8 / BF16) + optional LoRA-A matmul."""
+    m_rows = x_2d.shape[0]
+    n_out, k_in = base_w.shape
+    pair_mode = resolve_dense_proj_pair_mode(
+        proj_role,
+        m_rows,
+        mxfp8_enabled=_dense_mxfp8_enabled(),
+        mxfp8_min_tokens=_dense_mxfp8_min_tokens(),
+        n_out=n_out,
+        k_in=k_in,
+    )
+    if pair_mode is not None:
+        pair = get_dense_lowp_weight_pair(
+            base_w,
+            mode=pair_mode,
+            min_free_vram_bytes=_DENSE_MXFP8_MIN_FREE_VRAM_BYTES,
+        )
+        if pair is not None:
+            if pair.fwd_fmt == "nvfp4" and pair.op_w_fwd is not None:
+                base_out = dense_lowp_mm_fwd(x_2d, pair)
+                h = torch.mm(x_2d, lora_a_w.t()) if lora_a_w is not None else None
+            elif pair.fwd_fmt == "mxfp8" and pair.op_w_fwd is not None:
+                if (
+                    lora_a_w is not None
+                    and m_rows >= _FUSED_MXFP8_LORA_A_MIN_TOKENS
+                    and lora_a_w.dtype == x_2d.dtype
+                ):
+                    op_x, h = fused_mxfp8_quant_and_lora_a(x_2d, lora_a_w, return_operand=True)
+                    base_out = _dense_mxfp8_mm_from_operand(op_x, pair.op_w_fwd)
+                else:
+                    base_out = _dense_mxfp8_mm(x_2d, pair.op_w_fwd)
+                    h = torch.mm(x_2d, lora_a_w.t()) if lora_a_w is not None else None
+            else:
+                base_out = torch.mm(x_2d, base_w.t())
+                h = torch.mm(x_2d, lora_a_w.t()) if lora_a_w is not None else None
+            bwd_spec: object | None = pair if (pair.bwd_fmt != "bf16" and pair.op_wt_bwd is not None) else None
+            return base_out, h, bwd_spec
+
+    mx_ops = _get_dense_mxfp8_weight_ops(base_w) if m_rows >= _dense_mxfp8_min_tokens() else None
+    if mx_ops is not None:
+        if (
+            lora_a_w is not None
+            and m_rows >= _FUSED_MXFP8_LORA_A_MIN_TOKENS
+            and lora_a_w.dtype == x_2d.dtype
+        ):
+            op_x, h = fused_mxfp8_quant_and_lora_a(x_2d, lora_a_w, return_operand=True)
+            base_out = _dense_mxfp8_mm_from_operand(op_x, mx_ops[0])
+        else:
+            base_out = _dense_mxfp8_mm(x_2d, mx_ops[0])
+            h = torch.mm(x_2d, lora_a_w.t()) if lora_a_w is not None else None
+        return base_out, h, mx_ops[1]
+    base_out = torch.mm(x_2d, base_w.t())
+    h = torch.mm(x_2d, lora_a_w.t()) if lora_a_w is not None else None
+    return base_out, h, None
+
+
+def _dense_base_bwd_mm(dy: torch.Tensor, base_w: torch.Tensor, op_wt_bwd: object | None) -> torch.Tensor:
+    """Dispatch frozen dense base backward ``dy @ base_w`` (NVFP4 Philox-SR / MXFP8 / BF16)."""
+    if op_wt_bwd is None:
+        return torch.mm(dy, base_w)
+    if isinstance(op_wt_bwd, DenseLowpWeightPair):
+        return dense_lowp_mm_bwd(dy, op_wt_bwd)
+    return _dense_mxfp8_mm(dy, op_wt_bwd)
 
 
 # --- Small-M Batched Weighted Mix (eliminates MessageAttentionResidual n=2..6 gridZ=B*S SIMT SGEMM!) ---
@@ -666,25 +755,17 @@ class _FusedLoraLinearFn(torch.autograd.Function):
         lora_a_w: torch.Tensor,
         lora_b_w: torch.Tensor,
         scaling: float,
+        proj_role: str = "other",
     ) -> torch.Tensor:
         x_shape = x.shape
         x_2d = x.reshape(-1, x_shape[-1])
-        mx_ops = _get_dense_mxfp8_weight_ops(base_w) if x_2d.shape[0] >= _dense_mxfp8_min_tokens() else None
-        if mx_ops is not None:
-            if x_2d.shape[0] >= _FUSED_MXFP8_LORA_A_MIN_TOKENS and lora_a_w.dtype == x_2d.dtype:
-                op_x, h = fused_mxfp8_quant_and_lora_a(x_2d, lora_a_w, return_operand=True)
-                base_out = _dense_mxfp8_mm_from_operand(op_x, mx_ops[0])
-            else:
-                base_out = _dense_mxfp8_mm(x_2d, mx_ops[0])
-                h = torch.mm(x_2d, lora_a_w.t())
-        else:
-            base_out = torch.mm(x_2d, base_w.t())
-            h = torch.mm(x_2d, lora_a_w.t())
+        base_out, h, op_wt_bwd = _dense_base_fwd_and_lora_a(x_2d, base_w, lora_a_w, proj_role=proj_role)
+        assert h is not None
         out = torch.addmm(base_out, h, lora_b_w.t(), beta=1.0, alpha=scaling)
         ctx.save_for_backward(x_2d, h, base_w, lora_a_w, lora_b_w)
         ctx.x_shape = x_shape
         ctx.scaling = scaling
-        ctx.op_wt_bwd = mx_ops[1] if mx_ops is not None else None
+        ctx.op_wt_bwd = op_wt_bwd
         return out.reshape(*x_shape[:-1], base_w.shape[0])
 
     @staticmethod
@@ -707,7 +788,7 @@ class _FusedLoraLinearFn(torch.autograd.Function):
         if need_da or need_dx:
             d_h = torch.mm(dy, lora_b_w)
             if need_da and need_dx and x_2d.is_cuda and x_2d.dtype == d_h.dtype == lora_a_w.dtype:
-                dx_base = _dense_mxfp8_mm(dy, op_wt_bwd) if op_wt_bwd is not None else torch.mm(dy, base_w)
+                dx_base = _dense_base_bwd_mm(dy, base_w, op_wt_bwd)
                 d_lora_a, dx_2d = fused_lora_bwd_da_dx(
                     x_2d, dx_base, d_h, lora_a_w, scaling, inplace=True, compute_da=True, compute_dx=True
                 )
@@ -717,9 +798,9 @@ class _FusedLoraLinearFn(torch.autograd.Function):
                 if need_da:
                     d_lora_a = torch.addmm(z1.expand(lora_a_w.shape), d_h.t(), x_2d, beta=0.0, alpha=scaling)
                 if need_dx:
-                    dx_base = _dense_mxfp8_mm(dy, op_wt_bwd) if op_wt_bwd is not None else torch.mm(dy, base_w)
+                    dx_base = _dense_base_bwd_mm(dy, base_w, op_wt_bwd)
                     dx = torch.addmm(dx_base, d_h, lora_a_w, beta=1.0, alpha=scaling).reshape(ctx.x_shape)
-        return dx, None, d_lora_a, d_lora_b, None
+        return dx, None, d_lora_a, d_lora_b, None, None
 
 
 def _packed_base_and_lora_mxfp8_fwd_raw(
@@ -730,8 +811,7 @@ def _packed_base_and_lora_mxfp8_fwd_raw(
     scaling: float,
     ab_weights: tuple[torch.Tensor, ...],
 ) -> tuple[list[torch.Tensor], torch.Tensor, tuple[int, ...], object | None]:
-    """MXFP8 + LoRAFusion B4 packed base & LoRA forward returning per-projection slices and ``h_all``."""
-    mx_ops = _get_dense_mxfp8_weight_ops(w_cat) if x_2d.shape[0] >= _dense_mxfp8_min_tokens() else None
+    """NVFP4/MXFP8 + LoRAFusion B4 packed base & LoRA forward returning per-projection slices and ``h_all``."""
     n_lora = len(lora_indices)
     a_ws = ab_weights[0::2]
     b_ws = ab_weights[1::2]
@@ -739,25 +819,17 @@ def _packed_base_and_lora_mxfp8_fwd_raw(
 
     if n_lora > 0:
         a_cat = torch.cat(a_ws, dim=0) if n_lora > 1 else a_ws[0]
-        if mx_ops is not None:
-            if x_2d.shape[0] >= _FUSED_MXFP8_LORA_A_MIN_TOKENS and a_cat.dtype == x_2d.dtype:
-                op_x, h_all = fused_mxfp8_quant_and_lora_a(x_2d, a_cat, return_operand=True)
-                base_all = _dense_mxfp8_mm_from_operand(op_x, mx_ops[0])
-            else:
-                base_all = _dense_mxfp8_mm(x_2d, mx_ops[0])
-                h_all = torch.mm(x_2d, a_cat.t())
-        else:
-            base_all = torch.mm(x_2d, w_cat.t())
-            h_all = torch.mm(x_2d, a_cat.t())
+        base_all, h_all, op_wt_bwd = _dense_base_fwd_and_lora_a(x_2d, w_cat, a_cat, proj_role="qkv")
+        assert h_all is not None
         outs = list(base_all.split(splits, dim=-1))
         h_list = h_all.split(ranks, dim=-1) if n_lora > 1 else (h_all,)
         for idx, h_i, b_i in zip(lora_indices, h_list, b_ws, strict=True):
             outs[idx] = torch.addmm(outs[idx], h_i, b_i.t(), beta=1.0, alpha=scaling)
     else:
-        base_all = _dense_mxfp8_mm(x_2d, mx_ops[0]) if mx_ops is not None else torch.mm(x_2d, w_cat.t())
+        base_all, _, op_wt_bwd = _dense_base_fwd_and_lora_a(x_2d, w_cat, None, proj_role="qkv")
         outs = list(base_all.split(splits, dim=-1))
         h_all = torch.empty(0, device=x_2d.device, dtype=x_2d.dtype)
-    return outs, h_all, ranks, (mx_ops[1] if mx_ops is not None else None)
+    return outs, h_all, ranks, op_wt_bwd
 
 
 def _packed_base_and_lora_mxfp8_bwd_from_dy(
@@ -775,15 +847,12 @@ def _packed_base_and_lora_mxfp8_bwd_from_dy(
     need_dbs: tuple[bool, ...],
     op_wt_bwd: object | None,
 ) -> tuple[torch.Tensor | None, list[torch.Tensor | None]]:
-    """MXFP8 + LoRAFusion B2/B3 packed backward consuming pre-assembled contiguous ``dy_all`` with zero ``torch.cat``."""
+    """NVFP4/MXFP8 + LoRAFusion B2/B3 packed backward consuming pre-assembled contiguous ``dy_all`` with zero ``torch.cat``."""
     n_lora = len(lora_indices)
     a_ws = ab_weights[0::2]
     b_ws = ab_weights[1::2]
 
-    if need_dx:
-        dx = _dense_mxfp8_mm(dy_all, op_wt_bwd) if op_wt_bwd is not None else torch.mm(dy_all, w_cat)
-    else:
-        dx = None
+    dx = _dense_base_bwd_mm(dy_all, w_cat, op_wt_bwd) if need_dx else None
 
     ab_grads: list[torch.Tensor | None] = [None] * (2 * n_lora)
     if n_lora > 0:
@@ -900,7 +969,7 @@ class _FusedPackedBaseAndLoraMXFP8Fn(torch.autograd.Function):
         return (dx_out, None, None, None, None, *ab_grads)
 
 
-def _wrap_lora_linear_fused(module: nn.Module) -> bool:
+def _wrap_lora_linear_fused(module: nn.Module, *, proj_role: str = "other") -> bool:
     """Wrap a PEFT ``LoraLinear`` instance with ``_FusedLoraLinearFn`` when safe, else fall back."""
     if getattr(module, "_halo_fused_lora_installed", False):
         return False
@@ -939,7 +1008,7 @@ def _wrap_lora_linear_fused(module: nn.Module) -> bool:
                     and x.dtype == base_w.dtype == lora_a.weight.dtype == lora_b.weight.dtype
                 ):
                     return _FusedLoraLinearFn.apply(
-                        x, base_w, lora_a.weight, lora_b.weight, float(self.scaling[adapter])
+                        x, base_w, lora_a.weight, lora_b.weight, float(self.scaling[adapter]), proj_role
                     )
         return orig_forward(x, *args, **kwargs)
 
@@ -1219,9 +1288,9 @@ def install_inkling2_regional_optimizations(backbone: nn.Module) -> dict[str, in
 
     ops = _get_compiled_ops() if use_regional_compile else None
 
-    # Patch packed MXFP8 + LoRAFusion B2/B3/B4 hooks onto inkling2 even if HALO_REGIONAL_COMPILE=0.
+    # Patch packed NVFP4/MXFP8 + LoRAFusion B2/B3/B4 hooks onto inkling2 even if HALO_REGIONAL_COMPILE=0.
     if (
-        _dense_mxfp8_enabled()
+        (_dense_mxfp8_enabled() or dense_nvfp4_proj_mode() != "off")
         and "packed_mxfp8" not in _ink2_module_patches
         and hasattr(ink2, "_FusedPackedBaseAndLoraFn")
     ):
@@ -1289,12 +1358,12 @@ def install_inkling2_regional_optimizations(backbone: nn.Module) -> dict[str, in
         _ink2_module_patches.add("regional_qkv")
         counts["regional_compile"] += 3
 
-    for module in backbone.modules():
+    for mod_name, module in backbone.named_modules():
         cls_name = type(module).__name__
 
         # 1. Fused addmm PEFT LoRA Linear
         if use_lora_addmm and hasattr(module, "lora_A") and hasattr(module, "lora_B") and hasattr(module, "base_layer"):
-            if _wrap_lora_linear_fused(module):
+            if _wrap_lora_linear_fused(module, proj_role=_classify_dense_proj_role(mod_name)):
                 counts["lora_addmm"] += 1
             continue
 

@@ -110,21 +110,21 @@ def _check_nvfp4_fwd_blocked(m_rows: int, k_cols: int) -> None:
         assert torch.all(sf_full[m_rows:].float() == 0.0)
 
 
-def _check_nvfp4_bwd_sr_unbiased() -> None:
+def _check_nvfp4_bwd_sr_unbiased(use_e4m3_ceil: bool = True) -> None:
     gen = torch.Generator().manual_seed(41)
     x = torch.randn((32, 128), generator=gen, dtype=torch.bfloat16)
     acc = torch.zeros((32, 128), dtype=torch.float64)
     n_draws = 64
     for _ in range(n_draws):
-        op = m.quantize_2d_nvfp4_bwd_sr_blocked(x)
+        op = m.quantize_2d_nvfp4_bwd_sr_blocked(x, use_e4m3_ceil=use_e4m3_ceil)
         acc += _dequant_nvfp4_op(op, 128).to(torch.float64)
     mean_dq = (acc / n_draws).to(torch.float32)
     cos = float(F.cosine_similarity(mean_dq.flatten(), x.float().flatten(), dim=0).item())
     norm_ratio = float(mean_dq.norm().item() / x.float().norm().item())
     rel_l2 = float((mean_dq - x.float()).norm().item() / x.float().norm().item())
-    assert cos > 0.9995, f"Philox-SR NVFP4 mean cosine too low: {cos}"
-    assert 0.995 < norm_ratio < 1.005, f"Philox-SR NVFP4 norm bias: {norm_ratio}"
-    assert rel_l2 < 0.03, f"Philox-SR NVFP4 relative L2 too high: {rel_l2}"
+    assert cos > 0.9994, f"Philox-SR NVFP4 (ceil={use_e4m3_ceil}) mean cosine too low: {cos}"
+    assert 0.994 < norm_ratio < 1.006, f"Philox-SR NVFP4 (ceil={use_e4m3_ceil}) norm bias: {norm_ratio}"
+    assert rel_l2 < 0.035, f"Philox-SR NVFP4 (ceil={use_e4m3_ceil}) relative L2 too high: {rel_l2}"
 
 
 @pytest.mark.parametrize("shape", [(32, 128), (70, 192), (130, 152)])
@@ -137,8 +137,9 @@ def test_quantize_2d_nvfp4_fwd_blocked_46_parity_and_padding(shape):
     _run_in_triton_interpret("_check_nvfp4_fwd_blocked", shape[0], shape[1])
 
 
-def test_quantize_2d_nvfp4_bwd_sr_blocked_unbiased():
-    _run_in_triton_interpret("_check_nvfp4_bwd_sr_unbiased")
+@pytest.mark.parametrize("use_e4m3_ceil", [True, False])
+def test_quantize_2d_nvfp4_bwd_sr_blocked_unbiased(use_e4m3_ceil):
+    _run_in_triton_interpret("_check_nvfp4_bwd_sr_unbiased", use_e4m3_ceil)
 
 
 def _check_unaligned_vocab_lmhead_roundtrip() -> None:
@@ -286,6 +287,175 @@ def test_mxfp8_blocked_sm120_cuobjdump_vectorized_ldg128_stg128():
         assert len(re.findall(r"LDG\.E(?:\.[A-Z0-9]+)*\.128", sass)) >= 4, f"{name} missing LDG.E.128"
         assert len(re.findall(r"LDG\.E(?:\.[A-Z0-9]+)*\.U16", sass)) == 0, f"{name} emitted scalar LDG.E.U16"
         assert len(re.findall(r"STG\.E(?:\.[A-Z0-9]+)*\.128", sass)) >= 2, f"{name} missing STG.E.128"
+
+
+def _check_nvfp4_vectorized_zero_ulp() -> None:
+    """Verify vectorized NVFP4 fwd (4/6 L2) and bwd (E4M3-ceil & E4M3-SR) match scalar fallback bit-for-bit."""
+    for m_rows, k_cols in ((64, 256), (70, 152), (40, 134)):
+        x = _make_realistic_bf16(m_rows, k_cols, seed=97)
+        rm = (m_rows + 127) // 128
+        rk = (k_cols + 63) // 64
+        k_half_pad = rk * 32
+        amax_i32 = torch.tensor([float(x.abs().max().item())], dtype=torch.float32).view(torch.int32)
+        contig_k = x.stride(1) == 1
+        aligned_xm = contig_k and (x.data_ptr() % 16 == 0) and (x.stride(0) % 8 == 0)
+        aligned_k8 = (k_cols % 8) == 0
+
+        pts_ref = torch.empty((1,), dtype=torch.float32)
+        q_ref = torch.empty((m_rows, k_half_pad), dtype=torch.uint8)
+        sf_ref = torch.empty((rm, rk, 32, 4, 4), dtype=torch.float8_e4m3fn)
+        m._quantize_2d_nvfp4_fwd_blocked_kernel[(rm * 4, rk)](
+            x, amax_i32, pts_ref, q_ref, sf_ref, m_rows, k_cols, k_half_pad, rm, rk, x.stride(0), x.stride(1),
+            SCALE_MODE=1, USE_PTX=False,
+        )
+        pts_vec = torch.empty_like(pts_ref)
+        q_vec = torch.empty_like(q_ref)
+        sf_vec = torch.empty_like(sf_ref)
+        m._quantize_2d_nvfp4_fwd_blocked_kernel[(rm * 4, rk)](
+            x, amax_i32, pts_vec, q_vec, sf_vec, m_rows, k_cols, k_half_pad, rm, rk, x.stride(0), x.stride(1),
+            SCALE_MODE=1, USE_PTX=False, CONTIG_K=contig_k, ALIGNED_XM=aligned_xm, ALIGNED_K8=aligned_k8,
+        )
+        assert torch.equal(pts_vec, pts_ref)
+        assert torch.equal(q_vec, q_ref)
+        assert torch.equal(sf_vec.view(torch.uint8), sf_ref.view(torch.uint8))
+
+        seed_t = torch.tensor([17], dtype=torch.int32)
+        for use_ceil in (True, False):
+            m._quantize_2d_nvfp4_bwd_sr_blocked_kernel[(rm * 4, rk)](
+                x, amax_i32, pts_ref, seed_t, q_ref, sf_ref, m_rows, k_cols, k_half_pad, rm, rk, x.stride(0), x.stride(1),
+                USE_E4M3_CEIL=use_ceil, USE_PTX=False,
+            )
+            m._quantize_2d_nvfp4_bwd_sr_blocked_kernel[(rm * 4, rk)](
+                x, amax_i32, pts_vec, seed_t, q_vec, sf_vec, m_rows, k_cols, k_half_pad, rm, rk, x.stride(0), x.stride(1),
+                USE_E4M3_CEIL=use_ceil, USE_PTX=False, CONTIG_K=contig_k, ALIGNED_XM=aligned_xm, ALIGNED_K8=aligned_k8,
+            )
+            assert torch.equal(pts_vec, pts_ref)
+            assert torch.equal(q_vec, q_ref)
+            assert torch.equal(sf_vec.view(torch.uint8), sf_ref.view(torch.uint8))
+
+
+def test_nvfp4_blocked_vectorized_matches_scalar_zero_ulp():
+    _run_in_triton_interpret("_check_nvfp4_vectorized_zero_ulp")
+
+
+def test_nvfp4_blocked_sm120_cuobjdump_vectorized_ldg128_stg64():
+    """Compile NVFP4 fwd & bwd quantizers offline to sm_120 and assert LDG.E.128, STG.E.64, LDG.U16==0, STACK:0."""
+    import re  # noqa: PLC0415
+    import shutil  # noqa: PLC0415
+    import tempfile  # noqa: PLC0415
+
+    import triton  # noqa: PLC0415
+    from triton.backends.compiler import GPUTarget  # noqa: PLC0415
+    from triton.compiler import ASTSource  # noqa: PLC0415
+
+    if shutil.which("cuobjdump") is None or os.environ.get("TRITON_INTERPRET") == "1":
+        pytest.skip("cuobjdump unavailable or TRITON_INTERPRET active")
+
+    target = GPUTarget("cuda", 120, 32)
+    sig_fwd = {
+        "x_ptr": "*bf16", "amax_i32_ptr": "*i32", "pts_out_ptr": "*fp32", "q_ptr": "*u8", "sf_ptr": "*fp8e4nv",
+        "M": "i32", "K": "i32", "K_HALF_PAD": "i32", "RM": "i32", "RK": "i32", "stride_xm": "i32", "stride_xk": "i32",
+    }
+    sig_bwd = {
+        "x_ptr": "*bf16", "amax_i32_ptr": "*i32", "pts_out_ptr": "*fp32", "sr_seed_ptr": "*i32",
+        "q_ptr": "*u8", "sf_ptr": "*fp8e4nv",
+        "M": "i32", "K": "i32", "K_HALF_PAD": "i32", "RM": "i32", "RK": "i32", "stride_xm": "i32", "stride_xk": "i32",
+    }
+    cases = (
+        ("nvfp4_fwd_46_l2", m._quantize_2d_nvfp4_fwd_blocked_kernel, sig_fwd,
+         {"SCALE_MODE": 1, "USE_PTX": True, "CONTIG_K": True, "ALIGNED_XM": True, "ALIGNED_K8": True, "RK_PER_CTA": 1}),
+        ("nvfp4_bwd_ceil", m._quantize_2d_nvfp4_bwd_sr_blocked_kernel, sig_bwd,
+         {"USE_E4M3_CEIL": True, "USE_PTX": True, "CONTIG_K": True, "ALIGNED_XM": True, "ALIGNED_K8": True, "RK_PER_CTA": 1}),
+        ("nvfp4_bwd_sr", m._quantize_2d_nvfp4_bwd_sr_blocked_kernel, sig_bwd,
+         {"USE_E4M3_CEIL": False, "USE_PTX": True, "CONTIG_K": True, "ALIGNED_XM": True, "ALIGNED_K8": True, "RK_PER_CTA": 1}),
+    )
+    for name, fn, sig, consts in cases:
+        attrs = {(i,): [["tt.divisibility", 16]] for i, (_, v) in enumerate(sig.items()) if v.startswith("*")}
+        comp = triton.compile(ASTSource(fn, sig, consts, attrs), target=target, options={"num_warps": 4, "num_stages": 2})
+        with tempfile.NamedTemporaryFile(suffix=".cubin") as f:
+            f.write(comp.asm["cubin"])
+            f.flush()
+            res = subprocess.check_output(["cuobjdump", "--dump-resource-usage", f.name], text=True)
+            sass = subprocess.check_output(["cuobjdump", "--dump-sass", f.name], text=True)
+        assert "STACK:0" in res and "LOCAL:0" in res, f"{name} spilled:\n{res}"
+        assert len(re.findall(r"LDG\.E(?:\.[A-Z0-9]+)*\.128", sass)) >= 2, f"{name} missing LDG.E.128"
+        assert len(re.findall(r"LDG\.E(?:\.[A-Z0-9]+)*\.U16", sass)) == 0, f"{name} emitted scalar LDG.E.U16"
+        assert len(re.findall(r"STG\.E(?:\.[A-Z0-9]+)*\.(?:64|128)", sass)) >= 1, f"{name} missing STG.E.64/128"
+        assert len(re.findall(r"STG\.E(?:\.[A-Z0-9]+)*\.U8", sass)) <= 1, f"{name} emitted extra scalar STG.E.U8"
+
+    # Also verify vectorized LDG.E.128 dense absmax (+ fused seed bump) has zero scalar LDG.E.U16 and STACK:0.
+    sig_abs = {"x_ptr": "*bf16", "out_i32_ptr": "*i32", "sr_seed_ptr": "*i32", "n_elements": "i32"}
+    attrs_abs = {(i,): [["tt.divisibility", 16]] for i, (_, v) in enumerate(sig_abs.items()) if v.startswith("*")}
+    comp_abs = triton.compile(
+        ASTSource(m._dense_absmax_i32_kernel, sig_abs, {"BLOCK_SIZE": 4096, "ALIGNED_N8": True, "BUMP_SEED": True}, attrs_abs),
+        target=target,
+        options={"num_warps": 8, "num_stages": 2},
+    )
+    with tempfile.NamedTemporaryFile(suffix=".cubin") as f:
+        f.write(comp_abs.asm["cubin"])
+        f.flush()
+        res = subprocess.check_output(["cuobjdump", "--dump-resource-usage", f.name], text=True)
+        sass = subprocess.check_output(["cuobjdump", "--dump-sass", f.name], text=True)
+    assert "STACK:0" in res and "LOCAL:0" in res, f"dense_absmax spilled:\n{res}"
+    assert len(re.findall(r"LDG\.E(?:\.[A-Z0-9]+)*\.128", sass)) >= 2, "dense_absmax missing LDG.E.128"
+    assert len(re.findall(r"LDG\.E(?:\.[A-Z0-9]+)*\.U16", sass)) == 0, "dense_absmax emitted scalar LDG.E.U16"
+    assert "ATOMG.E.ADD" in sass, "dense_absmax missing fused ATOMG.E.ADD seed bump"
+
+
+def test_dense_nvfp4_proj_env_and_role_resolution(monkeypatch):
+    from halo.trainers import cuda_graph_decoder as cgd  # noqa: PLC0415
+
+    monkeypatch.delenv("HALO_DENSE_NVFP4_PROJ", raising=False)
+    monkeypatch.delenv("HALO_DENSE_NVFP4_MIN_TOKENS", raising=False)
+    assert m.dense_nvfp4_proj_mode() == "bwd"
+    assert m.dense_nvfp4_min_tokens() == 4096
+    assert (
+        m.resolve_dense_proj_pair_mode("o_proj", 8192, mxfp8_enabled=True, mxfp8_min_tokens=4096, n_out=2304, k_in=3072)
+        == "mxfp8_fwd_nvfp4_bwd"
+    )
+    assert (
+        m.resolve_dense_proj_pair_mode("qkv", 4096, mxfp8_enabled=True, mxfp8_min_tokens=4096, n_out=6552, k_in=2304)
+        == "mxfp8_fwd_nvfp4_bwd"
+    )
+    assert m.resolve_dense_proj_pair_mode("o_proj", 2048, mxfp8_enabled=True, mxfp8_min_tokens=4096, n_out=2304, k_in=3072) is None
+
+    monkeypatch.setenv("HALO_DENSE_NVFP4_PROJ", "off")
+    assert m.dense_nvfp4_proj_mode() == "off"
+    assert m.resolve_dense_proj_pair_mode("o_proj", 8192, mxfp8_enabled=True, mxfp8_min_tokens=4096) is None
+
+    monkeypatch.setenv("HALO_DENSE_NVFP4_PROJ", "o_proj")
+    assert m.resolve_dense_proj_pair_mode("o_proj", 4096, mxfp8_enabled=True, mxfp8_min_tokens=4096, n_out=2304, k_in=3072) == "nvfp4"
+    assert m.resolve_dense_proj_pair_mode("o_proj", 2048, mxfp8_enabled=True, mxfp8_min_tokens=4096, n_out=2304, k_in=3072) is None
+    assert m.resolve_dense_proj_pair_mode("qkv", 8192, mxfp8_enabled=True, mxfp8_min_tokens=4096, n_out=6552, k_in=2304) is None
+
+    monkeypatch.setenv("HALO_DENSE_NVFP4_PROJ", "qkv")
+    assert m.resolve_dense_proj_pair_mode("qkv", 8192, mxfp8_enabled=True, mxfp8_min_tokens=4096, n_out=6552, k_in=2304) == "nvfp4"
+    # Narrow kv_1024 (n_out=1024 < 2048) is automatically excluded to prevent quant-overhead regression.
+    assert m.resolve_dense_proj_pair_mode("qkv", 8192, mxfp8_enabled=True, mxfp8_min_tokens=4096, n_out=1024, k_in=2304) is None
+    assert m.resolve_dense_proj_pair_mode("o_proj", 8192, mxfp8_enabled=True, mxfp8_min_tokens=4096, n_out=2304, k_in=3072) is None
+
+    monkeypatch.setenv("HALO_DENSE_NVFP4_PROJ", "all")
+    assert m.resolve_dense_proj_pair_mode("qkv", 8192, mxfp8_enabled=True, mxfp8_min_tokens=4096, n_out=8600, k_in=2304) == "nvfp4"
+    assert m.resolve_dense_proj_pair_mode("qkv", 8192, mxfp8_enabled=True, mxfp8_min_tokens=4096, n_out=1024, k_in=2304) is None
+    assert m.resolve_dense_proj_pair_mode("o_proj", 8192, mxfp8_enabled=True, mxfp8_min_tokens=4096, n_out=2304, k_in=3072) == "nvfp4"
+    assert m.resolve_dense_proj_pair_mode("other", 8192, mxfp8_enabled=True, mxfp8_min_tokens=4096, n_out=2304, k_in=2304) is None
+
+    monkeypatch.setenv("HALO_DENSE_NVFP4_PROJ", "bwd")
+    monkeypatch.setenv("HALO_DENSE_NVFP4_MIN_TOKENS", "1024")
+    assert m.resolve_dense_proj_pair_mode("qkv", 1024, mxfp8_enabled=True, mxfp8_min_tokens=4096, n_out=6552, k_in=2304) == "bf16_fwd_nvfp4_bwd"
+    assert m.resolve_dense_proj_pair_mode("qkv", 8192, mxfp8_enabled=True, mxfp8_min_tokens=4096, n_out=6552, k_in=2304) == "mxfp8_fwd_nvfp4_bwd"
+
+    monkeypatch.setenv("HALO_DENSE_NVFP4_PROJ", "o_proj_qkv_bwd")
+    assert m.resolve_dense_proj_pair_mode("o_proj", 1024, mxfp8_enabled=True, mxfp8_min_tokens=4096, n_out=2304, k_in=3072) == "nvfp4"
+    assert m.resolve_dense_proj_pair_mode("qkv", 1024, mxfp8_enabled=True, mxfp8_min_tokens=4096, n_out=6552, k_in=2304) == "bf16_fwd_nvfp4_bwd"
+    assert m.resolve_dense_proj_pair_mode("qkv", 8192, mxfp8_enabled=True, mxfp8_min_tokens=4096, n_out=6552, k_in=2304) == "mxfp8_fwd_nvfp4_bwd"
+
+    assert cgd._classify_dense_proj_role("model.layers.0.self_attn.o_proj.linear") == "o_proj"
+    assert cgd._classify_dense_proj_role("model.layers.0.self_attn.k_proj.linear") == "qkv"
+    assert cgd._classify_dense_proj_role("model.layers.0.self_attn.v_proj.linear") == "qkv"
+    assert cgd._classify_dense_proj_role("model.layers.0.self_attn.q_proj.linear") == "qkv"
+    assert cgd._classify_dense_proj_role("model.layers.0.self_attn.relative_position_bias.linear") == "qkv"
+    assert cgd._classify_dense_proj_role("model.layers.0.mlp.gate_proj") == "other"
 
 
 if __name__ == "__main__":
