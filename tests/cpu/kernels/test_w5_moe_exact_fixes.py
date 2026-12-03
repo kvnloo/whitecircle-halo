@@ -79,12 +79,12 @@ def test_weighted_absmax_and_router_sm120_cuobjdump_zero_spill() -> None:
             max_reg=48,
         )
 
-    for x_bf16, w_bf16, bm, bn, max_reg in (
-        (True, True, 16, 32, 96),
-        (True, True, 32, 32, 128),
-        (True, True, 32, 64, 176),
-        (True, False, 32, 32, 168),
-        (False, True, 32, 32, 168),
+    for x_bf16, w_bf16, bm, bn, nw, max_reg in (
+        (True, True, 16, 32, 4, 96),
+        (True, True, 32, 32, 4, 128),
+        (True, True, 64, 64, 8, 176),
+        (True, False, 32, 32, 4, 168),
+        (False, True, 32, 32, 4, 168),
     ):
         _audit(
             f"router_fwd_{int(x_bf16)}_{int(w_bf16)}_{bm}x{bn}",
@@ -110,7 +110,7 @@ def test_weighted_absmax_and_router_sm120_cuobjdump_zero_spill() -> None:
                 "BLOCK_K": 64,
                 "INTERPRET_MODE": False,
             },
-            num_warps=4,
+            num_warps=nw,
             num_stages=3,
             max_reg=max_reg,
             require_ptx="f32.bf16.bf16.f32",

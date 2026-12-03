@@ -197,7 +197,8 @@ class _Sm120ExactRouterLinearFn(torch.autograd.Function):
         elif n_rows <= 4096 or not both_bf16:
             bm, bn, bk, nw, ns = 32, min(32, max(16, triton.next_power_of_2(e_dim))), 64, 4, 3
         else:
-            bm, bn, bk, nw, ns = 32, min(64, max(16, triton.next_power_of_2(e_dim))), 64, 4, 3
+            # 64x64x64 8w3s: REG=166 STACK=0, 256 CTAs @ 8k / 320 CTAs @ 2k5 (>188 SMs, 2x weight reuse).
+            bm, bn, bk, nw, ns = 64, min(64, max(16, triton.next_power_of_2(e_dim))), 64, 8, 3
 
         _router_exact_fwd_kernel[(triton.cdiv(n_rows, bm), triton.cdiv(e_dim, bn))](
             x_c,
@@ -230,35 +231,39 @@ class _Sm120ExactRouterLinearFn(torch.autograd.Function):
     def backward(ctx, grad_logits: torch.Tensor):
         x_saved, w_c = ctx.saved_tensors
         x_dtype, w_dtype, n_rows, e_dim, k_dim = ctx.meta
-        dl = grad_logits.float().contiguous()
 
         dx = None
         if ctx.needs_input_grad[0]:
-            dx = torch.empty((n_rows, k_dim), device=dl.device, dtype=x_dtype)
-            # 32x64 uses REG=122 (4 CTAs/SM, 2x occupancy over 64x64) while W [128, 2304] (~590 KB) stays L2-resident.
-            bm = 32
-            bn = 64
-            bk = min(32, max(16, triton.next_power_of_2(e_dim)))
-            _router_tf32_bwd_dx_kernel[(triton.cdiv(n_rows, bm), triton.cdiv(k_dim, bn))](
-                dl,
-                w_c,
-                dx,
-                n_rows,
-                e_dim,
-                k_dim,
-                w_c.stride(0),
-                w_c.stride(1),
-                EVEN_E=(e_dim % bk == 0),
-                BLOCK_M=bm,
-                BLOCK_N=bn,
-                BLOCK_K=bk,
-                num_warps=4,
-                num_stages=3,
-            )
+            if x_dtype == torch.bfloat16 and w_dtype == torch.bfloat16:
+                # Native Blackwell cublasLt BF16 Tensor Core dX (avoids SIMT SGEMM even when allow_tf32=False!).
+                dx = torch.matmul(grad_logits.to(torch.bfloat16), w_c)
+            else:
+                dl = grad_logits.float().contiguous()
+                dx = torch.empty((n_rows, k_dim), device=dl.device, dtype=x_dtype)
+                # 32x64 uses REG=122 (4 CTAs/SM, 2x occupancy over 64x64) while W [128, 2304] (~590 KB) stays L2-resident.
+                bm = 32
+                bn = 64
+                bk = min(32, max(16, triton.next_power_of_2(e_dim)))
+                _router_tf32_bwd_dx_kernel[(triton.cdiv(n_rows, bm), triton.cdiv(k_dim, bn))](
+                    dl,
+                    w_c,
+                    dx,
+                    n_rows,
+                    e_dim,
+                    k_dim,
+                    w_c.stride(0),
+                    w_c.stride(1),
+                    EVEN_E=(e_dim % bk == 0),
+                    BLOCK_M=bm,
+                    BLOCK_N=bn,
+                    BLOCK_K=bk,
+                    num_warps=4,
+                    num_stages=3,
+                )
 
         dw = None
         if ctx.needs_input_grad[1]:
-            dw = torch.matmul(dl.t(), x_saved.float()).to(w_dtype)
+            dw = torch.matmul(grad_logits.float().t(), x_saved.float()).to(w_dtype)
 
         return dx, dw
 
