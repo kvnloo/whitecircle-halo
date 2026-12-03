@@ -1117,11 +1117,18 @@ _bar_v1_allow_cpu = False
 
 
 def _is_plain_rms_norm(module: nn.Module) -> bool:
+    """True for Inkling-2 RMSNorm instances (including Liger/native rebranded subclasses) with standard Gemma math."""
     return (
-        type(module) in _INKLING2_RMSNORM_CLASSES
+        isinstance(module, _INKLING2_RMSNORM_CLASSES)
+        and getattr(module, "with_scale", True)
+        and getattr(module, "offset", 0.0) == 0.0
+        and getattr(module, "weight", None) is not None
         and not hasattr(module.weight, "_local_tensor")
+        and not hasattr(module, "_hf_hook")
         and not getattr(module, "_forward_hooks", None)
         and not getattr(module, "_forward_pre_hooks", None)
+        and not getattr(module, "_backward_hooks", None)
+        and not getattr(module, "_backward_pre_hooks", None)
     )
 
 
@@ -1150,6 +1157,9 @@ def _can_fuse_bar_v1(
     if num_q not in (1, 3):
         return False
     if rms_norms is not None:
+        # Gate fused RMSNorm on >= 2048 tokens on CUDA (matches _apply_rms_norm_to_dtype; preserves 1024x1 s1 parity).
+        if partial.is_cuda and (partial.numel() // h) < _FUSED_BLOCK_RES_MIN_TOKENS:
+            return False
         if len(rms_norms) != num_q:
             return False
         eps0 = float(rms_norms[0].variance_epsilon)
@@ -1171,6 +1181,7 @@ def _get_qkv_stacked_ln_weight(layer: nn.Module) -> torch.Tensor:
         return cached[1]
     stacked = torch.stack((w_q, w_k, w_v), dim=0).contiguous()
     if not (w_q.is_cuda and torch.cuda.is_current_stream_capturing()):
+        register_static_tensor(stacked)
         layer._halo_qkv_ln_weight_cache = (key, stacked)
     return stacked
 
@@ -1223,8 +1234,9 @@ def _bar_rmsnorm_q3(
             rms_eps=float(norms[0].variance_epsilon),
             out_dtype=out_dtype,
             skip_slot0=_dead_slot0_active(),
+            q_first=True,
         )
-        return out.unbind(-2)
+        return out.unbind(0)
     q_h, k_h, v_h = layer.attention_input(block_states, partial_a)
     return (
         layer.q_input_layernorm(q_h).to(out_dtype),

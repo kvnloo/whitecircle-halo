@@ -240,6 +240,22 @@ def _body_bar_rmsnorm_q3() -> None:
             assert _cosine_sim(q_f.grad, q_r.grad) >= 0.99999
             assert _cosine_sim(w_f.grad, w_r.grad) >= min_cos
 
+            # Also verify q_first=True produces contiguous [B, S, H] unbind(0) slices with identical autograd parity.
+            bs_q = bs.clone().requires_grad_(k_blocks > 0)
+            pa_q = pa.clone().requires_grad_(True)
+            q_q = q.clone().requires_grad_(True)
+            w_q = w_rms.clone().requires_grad_(True)
+            out_q = fused_block_attn_res_rmsnorm(bs_q, pa_q, q_q, rms_weights=w_q, out_dtype=dtype, q_first=True)
+            q_slices = out_q.unbind(0)
+            assert all(s.is_contiguous() for s in q_slices)
+            out_q.backward(dout.permute(2, 0, 1, 3).contiguous())
+            assert _cosine_sim(out_q.permute(1, 2, 0, 3), out_r) >= min_cos
+            if k_blocks > 0:
+                assert _cosine_sim(bs_q.grad, bs_r.grad) >= min_cos
+            assert _cosine_sim(pa_q.grad, pa_r.grad) >= min_cos
+            assert _cosine_sim(q_q.grad, q_r.grad) >= 0.99999
+            assert _cosine_sim(w_q.grad, w_r.grad) >= min_cos
+
 
 def _body_decoder_layer_v1_e2e_parity() -> None:
     """Verify patched Inkling2LoopForCausalLM with V1 fused BlockAttnRes+RMSNorm matches eager upstream end-to-end."""
@@ -502,6 +518,54 @@ def test_sm120_offline_zero_spill_exact_ieee_and_128bit():
         assert "STACK:0" in res and "LOCAL:0" in res, f"{name} spilled:\n{res}"
         ldg128 = len(re.findall(r"LDG\.E(?:\.[A-Z0-9]+)*\.128", sass))
         assert ldg128 > 0, f"{name} emitted zero 128-bit loads"
+
+
+def test_is_plain_rms_norm_accepts_liger_native_subclass_and_gates_tokens():
+    """Verify _is_plain_rms_norm accepts Liger's rebranded _NativeRMSNorm subclass (fixing the silent V1 bypass)
+    while rejecting non-standard norms/hooks and gating CUDA RMSNorm fusion on >= 2048 tokens."""
+    import transformers.models.inkling2_loop.modeling_inkling2_loop as ink_loop  # noqa: PLC0415
+
+    from halo.model_loading.liger.fused_modules import _native_rms_norm_class  # noqa: PLC0415
+    from halo.models.families import inkling2 as ink2  # noqa: PLC0415
+
+    raw = ink_loop.Inkling2LoopRMSNorm(64)
+    native_cls = _native_rms_norm_class(ink_loop.Inkling2LoopRMSNorm, casting_mode="gemma")
+    native = native_cls(64)
+    assert type(native) is not ink_loop.Inkling2LoopRMSNorm
+    assert ink2._is_plain_rms_norm(raw)
+    assert ink2._is_plain_rms_norm(native)
+
+    # Non-zero offset, with_scale=False, or forward hooks MUST be rejected.
+    native_offset = native_cls(64)
+    native_offset.offset = 1.0
+    assert not ink2._is_plain_rms_norm(native_offset)
+
+    native_noscale = native_cls(64)
+    native_noscale.with_scale = False
+    assert not ink2._is_plain_rms_norm(native_noscale)
+
+    native_hook = native_cls(64)
+    handle = native_hook.register_forward_hook(lambda _m, _i, o: o)
+    try:
+        assert not ink2._is_plain_rms_norm(native_hook)
+    finally:
+        handle.remove()
+
+    # CUDA token threshold gate: < 2048 skips BAR+RMSNorm fusion to preserve exact 1024x1 s1 margin, >= 2048 enables it.
+    class _FakeCudaTensor(torch.Tensor):
+        @property
+        def is_cuda(self):
+            return True
+
+    bar = ink_loop.Inkling2LoopBlockAttentionResidual(ink_loop.Inkling2LoopTextConfig(hidden_size=64, num_hidden_layers=2))
+    bs_1k = torch.zeros((1, 1024, 1, 64))
+    pa_1k = torch.zeros((1, 1024, 64)).as_subclass(_FakeCudaTensor)
+    bs_2k = torch.zeros((1, 2048, 1, 64))
+    pa_2k = torch.zeros((1, 2048, 64)).as_subclass(_FakeCudaTensor)
+    assert not ink2._can_fuse_bar_v1(bar, bs_1k, pa_1k, (native,))
+    assert ink2._can_fuse_bar_v1(bar, bs_2k, pa_2k, (native,))
+    # Without rms_norms (HAS_RMSNORM=False), BAR fusion still works at 1024 tokens.
+    assert ink2._can_fuse_bar_v1(bar, bs_1k, pa_1k, None)
 
 
 if __name__ == "__main__":
