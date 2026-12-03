@@ -11,20 +11,30 @@ import pytest
 from halo.env import env_pinned
 from halo.models.attention.inkling2_relative_triton import (
     can_use_ring_bias_layout,
+    resolve_ring_bias_mode,
     ring_bias_mode,
 )
 
 
 def test_ring_bias_env_defaults_and_power_of_two_guard():
     with env_pinned("HALO_INKLING2_RING_BIAS", ""):
-        assert ring_bias_mode() == "off"
+        assert ring_bias_mode() == "auto"
+        assert resolve_ring_bias_mode(1024, 1024, 32) == "off"
+        assert resolve_ring_bias_mode(2047, 1024, 32) == "off"
+        assert resolve_ring_bias_mode(2048, 1024, 32) == "slot"
+        assert resolve_ring_bias_mode(8192, 1024, 32) == "slot"
+        assert resolve_ring_bias_mode(8192, 1000, 32) == "off"
     with env_pinned("HALO_INKLING2_RING_BIAS", "on"):
         assert ring_bias_mode() == "slot"
-    for mode in ("slot", "asc", "scatter", "off"):
+        assert resolve_ring_bias_mode(1024, 1024, 32) == "slot"
+    for mode in ("auto", "slot", "asc", "scatter", "off"):
         with env_pinned("HALO_INKLING2_RING_BIAS", mode):
             assert ring_bias_mode() == mode
-    with env_pinned("HALO_INKLING2_RING_BIAS", "invalid_mode"):
+    with env_pinned("HALO_INKLING2_RING_BIAS", "0"):
         assert ring_bias_mode() == "off"
+        assert resolve_ring_bias_mode(8192, 1024, 32) == "off"
+    with env_pinned("HALO_INKLING2_RING_BIAS", "invalid_mode"):
+        assert ring_bias_mode() == "auto"
 
     # Power-of-2 >= block_n succeeds; non-power-of-2 or extent < block_n falls back safely to distance layout!
     assert can_use_ring_bias_layout(1024, 32) is True

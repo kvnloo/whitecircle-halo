@@ -53,22 +53,33 @@ def _factored_bias_mode() -> str:
     return (env_str("HALO_INKLING2_FACTORED_BIAS", "auto") or "auto").strip().lower()
 
 
-_VALID_RING_BIAS_MODES = frozenset({"off", "slot", "asc", "scatter"})
+_RING_BIAS_AUTO_MIN_TOKENS = 2048
+_VALID_RING_BIAS_MODES = frozenset({"auto", "off", "slot", "asc", "scatter"})
 
 
 def ring_bias_mode() -> str:
-    """Circular-slot relative-bias layout mode (``off`` default; opt-in ``slot``/``asc``/``scatter``)."""
-    raw = (env_str("HALO_INKLING2_RING_BIAS") or "off").strip().lower()
+    """Circular-slot relative-bias layout mode (``auto`` default; ``off``/``slot``/``asc``/``scatter``)."""
+    raw = (env_str("HALO_INKLING2_RING_BIAS", "auto") or "auto").strip().lower()
     if raw in ("0", "false", "no", "none", "off"):
         return "off"
     if raw in ("1", "true", "on", "yes"):
         return "slot"
-    return raw if raw in _VALID_RING_BIAS_MODES else "off"
+    return raw if raw in _VALID_RING_BIAS_MODES else "auto"
 
 
 def can_use_ring_bias_layout(extent: int, block_n: int) -> bool:
     """True iff ``extent`` is a power of 2 >= ``block_n`` so tile ``(k_start + offs_n) & (E-1)`` never wraps."""
     return extent > 0 and (extent & (extent - 1)) == 0 and extent >= block_n
+
+
+def resolve_ring_bias_mode(n_tokens: int, extent: int, block_n: int) -> str:
+    """Resolve effective circular-slot ring layout mode for ``(n_tokens, extent, block_n)``."""
+    mode = ring_bias_mode()
+    if mode == "auto":
+        mode = "slot" if n_tokens >= _RING_BIAS_AUTO_MIN_TOKENS else "off"
+    if mode == "off" or not can_use_ring_bias_layout(extent, block_n):
+        return "off"
+    return mode
 
 
 def can_use_factored_position_bias(rel_states: torch.Tensor, proj: torch.Tensor) -> bool:
@@ -1938,10 +1949,9 @@ class _Inkling2RelativeTritonFactoredFn(torch.autograd.Function):
             and bias_bytes <= _FACTORED_RECOMPUTE_BWD_MAX_BIAS_BYTES
         )
         saved_bias: torch.Tensor | None = None
-        req_ring = ring_bias_mode()
         bm, bn, nw, ns = _resolve_sm120_fwd_cfg(DEFAULT_SM120_FWD_CFG, D, window_fits_extent)
         max_bn = max(bn, DEFAULT_SM120_BWD_DQ_CFG[1], DEFAULT_SM120_BWD_DKDV_CFG[1])
-        active_ring = req_ring if (req_ring != "off" and can_use_ring_bias_layout(E, max_bn)) else "off"
+        active_ring = resolve_ring_bias_mode(B * S, E, max_bn)
         use_ring = active_ring != "off"
         if use_recompute:
             rel_c = rel_states if rel_states.is_contiguous() else rel_states.contiguous()
