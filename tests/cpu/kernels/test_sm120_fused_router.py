@@ -72,24 +72,27 @@ for N, E, K, b_dtype, w_req_grad in cases:
     g_sw = torch.randn_like(sw_ref_bf16)
     ref_grads = torch.autograd.grad(sw_ref_bf16, (x_ref, w_ref) if w_req_grad else (x_ref,), grad_outputs=g_sw)
 
-    # Fused router+sort
-    x_f = x0.clone().requires_grad_(True)
-    w_f = w0.clone().requires_grad_(w_req_grad)
-    st_f, sw_f, offs_f, inv_f, top_idx_f = fused_sm120_router_sort(x_f, w_f, b0, scale, out_dtype=torch.bfloat16)
-    f_grads = torch.autograd.grad(sw_f, (x_f, w_f) if w_req_grad else (x_f,), grad_outputs=g_sw)
+    # Test BOTH exact FP32 logits path (N < 2048, 0 top-8 flips) and fused BF16-MMA logits path (N >= 2048).
+    for exact_logits in (True, False):
+        x_f = x0.clone().requires_grad_(True)
+        w_f = w0.clone().requires_grad_(w_req_grad)
+        st_f, sw_f, offs_f, inv_f, top_idx_f = fused_sm120_router_sort(
+            x_f, w_f, b0, scale, out_dtype=torch.bfloat16, exact_logits=exact_logits
+        )
+        f_grads = torch.autograd.grad(sw_f, (x_f, w_f) if w_req_grad else (x_f,), grad_outputs=g_sw)
 
-    assert torch.equal(idx_ref.sort(dim=-1).values, top_idx_f.long().sort(dim=-1).values), (N, E, K)
-    assert torch.equal(offs_ref, offs_f), (N, E, K)
-    assert torch.equal(st_ref, st_f), (N, E, K)
-    assert torch.equal(inv_ref, inv_f), (N, E, K)
-    assert sw_f.dtype == torch.bfloat16
-    assert (sw_ref_bf16.float() - sw_f.float()).abs().max().item() <= 1e-2, (N, E, K)
+        assert torch.equal(idx_ref.sort(dim=-1).values, top_idx_f.long().sort(dim=-1).values), (N, E, K, exact_logits)
+        assert torch.equal(offs_ref, offs_f), (N, E, K, exact_logits)
+        assert torch.equal(st_ref, st_f), (N, E, K, exact_logits)
+        assert torch.equal(inv_ref, inv_f), (N, E, K, exact_logits)
+        assert sw_f.dtype == torch.bfloat16
+        assert (sw_ref_bf16.float() - sw_f.float()).abs().max().item() <= 1e-2, (N, E, K, exact_logits)
 
-    dx_cos = F.cosine_similarity(f_grads[0].float().reshape(1, -1), ref_grads[0].float().reshape(1, -1)).item()
-    assert dx_cos > 0.9995, f"dx_cos={dx_cos} for {(N, E, K, b_dtype, w_req_grad)}"
-    if w_req_grad:
-        dw_cos = F.cosine_similarity(f_grads[1].float().reshape(1, -1), ref_grads[1].float().reshape(1, -1)).item()
-        assert dw_cos > 0.9995, f"dw_cos={dw_cos} for {(N, E, K, b_dtype, w_req_grad)}"
+        dx_cos = F.cosine_similarity(f_grads[0].float().reshape(1, -1), ref_grads[0].float().reshape(1, -1)).item()
+        assert dx_cos > 0.9995, f"dx_cos={dx_cos} for {(N, E, K, b_dtype, w_req_grad, exact_logits)}"
+        if w_req_grad:
+            dw_cos = F.cosine_similarity(f_grads[1].float().reshape(1, -1), ref_grads[1].float().reshape(1, -1)).item()
+            assert dw_cos > 0.9995, f"dw_cos={dw_cos} for {(N, E, K, b_dtype, w_req_grad, exact_logits)}"
 """
     _run_triton_interpret(snippet)
 
@@ -101,6 +104,35 @@ def test_fused_sm120_router_kernels_sm120_sass_zero_spill():
         pytest.skip("cuobjdump not available")
 
     specs = [
+        (
+            "_fused_router_logits_topk_hist_fwd_kernel",
+            ASTSource(
+                fn=fr._fused_router_logits_topk_hist_fwd_kernel,
+                signature={
+                    "logits_ptr": "*fp32",
+                    "bias_ptr": "*bf16",
+                    "top_idx_ptr": "*i32",
+                    "top_w_ptr": "*fp32",
+                    "s_topk_ptr": "*fp32",
+                    "denom_ptr": "*fp32",
+                    "hist_ptr": "*i32",
+                    "N": "i32",
+                    "stride_lm": "i32",
+                    "scale": "fp32",
+                },
+                attrs={
+                    (0,): [["tt.divisibility", 16]],
+                    (1,): [["tt.divisibility", 16]],
+                    (2,): [["tt.divisibility", 16]],
+                    (3,): [["tt.divisibility", 16]],
+                    (4,): [["tt.divisibility", 16]],
+                    (5,): [["tt.divisibility", 16]],
+                    (6,): [["tt.divisibility", 16]],
+                },
+                constexprs={"E": 128, "HAS_BIAS": True, "EVEN_E": True, "BLOCK_M": 16, "BLOCK_N": 128},
+            ),
+            {"num_warps": 8, "num_stages": 2},
+        ),
         (
             "_fused_router_topk_hist_fwd_kernel",
             ASTSource(

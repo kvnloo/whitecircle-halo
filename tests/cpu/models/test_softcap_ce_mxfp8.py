@@ -235,6 +235,38 @@ def test_compacted_chunked_softcap_ce_fused_mxfp8_dispatch(monkeypatch):
     loss2.backward()
     assert calls["inplace_kernel"] == 1 and calls["legacy_bwd"] == 1
 
+    # Case 3: exact BF16 forward (bf16_fwd_mxfp8_bwd) -> skips dense_lowp_mm_fwd, pads ldC to 384, hits fused CE->MXFP8 bwd
+    fwd_calls = {"lowp_fwd": 0}
+    seen_raw: list[torch.Tensor] = []
+
+    def fail_if_lowp_fwd(h_c, pair, *, colfax_cfg=None):
+        fwd_calls["lowp_fwd"] += 1
+        return fake_fwd(h_c, pair, colfax_cfg=colfax_cfg)
+
+    def capture_fused_grid(_grid):
+        def _launch(raw, y_c, loss_1d, hit_1d, q_f8, sf_u8, raw_stride0, *_args, **kwargs):
+            seen_raw.append(raw.detach().clone())
+            assert raw_stride0 == 384 and raw.stride(0) == 384
+            calls["fused_kernel"] += 1
+            loss_1d.fill_(1.25)
+            if kwargs.get("RETURN_HITS"):
+                hit_1d.fill_(1.0)
+
+        return _launch
+
+    monkeypatch.setattr(ink2_mod, "dense_lowp_mm_fwd", fail_if_lowp_fwd)
+    monkeypatch.setattr(ink2_mod, "_softcap_ce_to_mxfp8_kernel", _FakeKernel(capture_fused_grid))
+    pair_bf16_mxfp8 = SimpleNamespace(fwd_fmt="bf16", bwd_fmt="mxfp8", n_out=370, n_pad=384, k_in=64)
+    monkeypatch.setattr(
+        ink2_mod, "get_lm_head_lowp_weight_pair", lambda w, n, base_chunk_rows=512: (pair_bf16_mxfp8, 512)
+    )
+    h3 = torch.randn((16, 64), dtype=torch.bfloat16, requires_grad=True)
+    loss3, _ = ink2_mod._CompactedChunkedSoftcapCE.apply(h3, w, None, y, 1.0 / 16, 30.0, True, 512, True)
+    loss3.backward()
+    assert fwd_calls["lowp_fwd"] == 0
+    assert calls["fused_kernel"] == 2 and calls["prequant_bwd"] == 2
+    assert torch.equal(seen_raw[0], torch.mm(h3.detach(), w.t()))
+
 
 if __name__ == "__main__":
     raise SystemExit(pytest.main([__file__, "-v"]))

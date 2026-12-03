@@ -199,6 +199,25 @@ def test_padded_out_features_and_lmhead_defaults(monkeypatch):
     pair, eff_chunk = m.get_lm_head_lowp_weight_pair(w_cpu, n_active=1024, base_chunk_rows=512)
     assert pair is None and eff_chunk == 512
 
+    # Verify bwd-only MXFP8 dispatch band: [max(512, min//2), min) selects bf16_fwd_mxfp8_bwd, >= min selects mxfp8.
+    seen_modes: list[str] = []
+
+    def fake_pair(_w, *, mode, **_kwargs):
+        seen_modes.append(mode)
+        return None
+
+    monkeypatch.setattr(m, "get_dense_lowp_weight_pair", fake_pair)
+    m.get_lm_head_lowp_weight_pair(w_cpu, n_active=511, base_chunk_rows=512)
+    assert seen_modes == []
+    m.get_lm_head_lowp_weight_pair(w_cpu, n_active=858, base_chunk_rows=512)
+    assert seen_modes == ["bf16_fwd_mxfp8_bwd"]
+    m.get_lm_head_lowp_weight_pair(w_cpu, n_active=1024, base_chunk_rows=512)
+    assert seen_modes == ["bf16_fwd_mxfp8_bwd", "mxfp8"]
+    monkeypatch.setenv("HALO_LM_HEAD_LOWP_MIN_TOKENS", "2048")
+    seen_modes.clear()
+    m.get_lm_head_lowp_weight_pair(w_cpu, n_active=858, base_chunk_rows=512)
+    assert seen_modes == []
+
 
 def test_env_knobs_and_cpu_fallback(monkeypatch):
     monkeypatch.setenv("HALO_DENSE_LOWP_MODE", "mxfp8_fwd_nvfp4_bwd")

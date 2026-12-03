@@ -1,19 +1,7 @@
-"""Fused SM120 Persistent MoE Router + Sigmoid + Bias + Top-8 + Norm + Scale + Histogram + Sparse Backward.
+"""Fused SM120 MoE router + sigmoid + bias + top-8 + counting sort + 8-sparse backward.
 
-Eliminates the ``[N, E]`` FP32 router logits/scores HBM materialization, ``gatherTopK``, separate
-``sort_routing_by_expert`` counting-sort histogram/large-bitonic-sort passes, ``sorted_weights.to(bf16)``
-cast, and dense ``[N, E] @ [E, K]`` backward GEMM for single-rank (``ep_size == 1``) sigmoid top-8 MoE
-layers with ``E <= 128``:
-  - Forward (3 kernels):
-      1. ``_fused_router_topk_hist_fwd_kernel``: exact BF16xBF16 -> FP32 Tensor Core MMA (``BLOCK_K=64``,
-         single HBM pass over ``X``), in-register ``sigmoid + bias`` + 8-pass exact argmax top-8 + unbiased
-         renormalization (``sum + 1e-20``) * ``scale`` + per-tile 128-bin expert histogram.
-      2. ``_fused_scan_kernel``: single-CTA prefix scan over ``hist[n_tiles, E_PAD]`` -> ``offs[E]``, ``shift``.
-      3. ``_fused_place_bf16_kernel``: ``ROWS=16/32`` high-occupancy expert placement writing ``sorted_weights``
-         directly in ``out_dtype`` (BF16).
-  - Backward (1 kernel when router weight is frozen; exact sparse scatter + matmul when trainable):
-      4. ``_fused_router_sparse_bwd_dx_kernel``: fuses ``_CountingSort.backward`` gather + scale/norm/sigmoid
-         VJP + 8-sparse vectorized ``dX = d_logits @ W`` (16x fewer FLOPs than dense ``[N, 128] @ [128, K]``).
+Uses exact-FP32 ``F.linear`` logits with fused post-router/sort/sparse-backward below
+``HALO_SM120_FUSED_ROUTER_MIN_TOKENS`` (0 top-8 flips), and 1-pass BF16-MMA fused logits at or above it.
 """
 
 from __future__ import annotations
@@ -21,6 +9,7 @@ from __future__ import annotations
 import os
 
 import torch
+import torch.nn.functional as F
 import triton
 import triton.language as tl
 
@@ -74,7 +63,89 @@ def can_use_sm120_fused_router_sort(
             return False
         if bias.device != x.device or bias.dtype not in (torch.bfloat16, torch.float32):
             return False
-    return not (x.is_cuda and n_rows < sm120_fused_router_min_tokens())
+    return True
+
+
+@triton.jit(do_not_specialize=["N", "stride_lm"])
+def _fused_router_logits_topk_hist_fwd_kernel(
+    logits_ptr,
+    bias_ptr,
+    top_idx_ptr,
+    top_w_ptr,
+    s_topk_ptr,
+    denom_ptr,
+    hist_ptr,
+    N,
+    stride_lm,
+    scale,
+    E: tl.constexpr,
+    HAS_BIAS: tl.constexpr,
+    EVEN_E: tl.constexpr,
+    BLOCK_M: tl.constexpr,
+    BLOCK_N: tl.constexpr,
+):
+    """Fused sigmoid + bias + top-8 + renorm*scale + block histogram from exact FP32 router logits (0 flips)."""
+    tile_id = tl.program_id(0).to(tl.int64)
+    offs_m = tile_id * BLOCK_M + tl.arange(0, BLOCK_M).to(tl.int64)
+    m_mask = offs_m < N
+    n_idx = tl.arange(0, BLOCK_N)
+    offs_n = n_idx.to(tl.int64)
+    n_mask = n_idx < E
+    neg_inf = -float("inf")
+    stride_lm_i64 = tl.multiple_of(stride_lm.to(tl.int64), 4) if EVEN_E else stride_lm.to(tl.int64)
+
+    if EVEN_E:
+        logits = tl.load(
+            logits_ptr + offs_m[:, None] * stride_lm_i64 + n_idx[None, :],
+            mask=m_mask[:, None],
+            other=0.0,
+        ).to(tl.float32)
+    else:
+        logits = tl.load(
+            logits_ptr + offs_m[:, None] * stride_lm_i64 + n_idx[None, :],
+            mask=m_mask[:, None] & n_mask[None, :],
+            other=0.0,
+        ).to(tl.float32)
+
+    scores = tl.div_rn(1.0, 1.0 + tl.exp(-logits))
+    if HAS_BIAS:
+        if EVEN_E:
+            bias = tl.load(bias_ptr + n_idx).to(tl.float32)
+        else:
+            bias = tl.load(bias_ptr + n_idx, mask=n_mask, other=0.0).to(tl.float32)
+        biased = scores + bias[None, :]
+    else:
+        biased = scores
+    if not EVEN_E:
+        biased = tl.where(n_mask[None, :], biased, neg_inf)
+
+    w_sum = tl.zeros((BLOCK_M,), dtype=tl.float32)
+    eid_acc = tl.zeros((BLOCK_M, 8), dtype=tl.int32)
+    s_acc = tl.zeros((BLOCK_M, 8), dtype=tl.float32)
+    k_cols = tl.arange(0, 8)
+
+    for k in tl.static_range(8):
+        idx_k = tl.argmax(biased, axis=1)
+        mask_k = n_idx[None, :] == idx_k[:, None]
+        s_k = tl.sum(tl.where(mask_k, scores, 0.0), axis=1)
+        w_sum += s_k
+        biased = tl.where(mask_k, neg_inf, biased)
+        k_eq = k_cols[None, :] == k
+        eid_acc = tl.where(k_eq, idx_k[:, None].to(tl.int32), eid_acc)
+        s_acc = tl.where(k_eq, s_k[:, None], s_acc)
+
+    denom = w_sum + 1e-20
+    tl.store(denom_ptr + offs_m, denom, mask=m_mask)
+    out_ptrs = offs_m[:, None] * 8 + k_cols[None, :]
+    out_mask = m_mask[:, None]
+    tl.store(top_idx_ptr + out_ptrs, eid_acc, mask=out_mask)
+    tl.store(s_topk_ptr + out_ptrs, s_acc, mask=out_mask)
+    tl.store(top_w_ptr + out_ptrs, tl.div_rn(s_acc, denom[:, None]) * scale, mask=out_mask)
+
+    flat_eids = tl.reshape(eid_acc, (BLOCK_M * 8,))
+    flat_mask = tl.reshape(tl.broadcast_to(out_mask, (BLOCK_M, 8)), (BLOCK_M * 8,))
+    counts = tl.histogram(tl.where(flat_mask, flat_eids, 0), BLOCK_N, mask=flat_mask)
+    tl.store(hist_ptr + tile_id * BLOCK_N + offs_n, counts)
 
 
 @triton.jit(do_not_specialize=["N", "n_tiles", "stride_xm", "stride_we"])
@@ -400,6 +471,7 @@ class _FusedSm120RouterSortFn(torch.autograd.Function):
         bias: torch.Tensor | None,
         scale: float,
         out_dtype: torch.dtype,
+        exact_logits: bool | None = None,
     ):
         x_c = x if (x.stride(-1) == 1 and (x.stride(0) % 8) == 0) else x.contiguous()
         w_c = weight.contiguous()
@@ -408,6 +480,7 @@ class _FusedSm120RouterSortFn(torch.autograd.Function):
         e_pad = max(16, triton.next_power_of_2(e_dim))
         device = x_c.device
         interpret = (not x_c.is_cuda) or (os.environ.get("TRITON_INTERPRET") == "1")
+        use_exact_logits = (n_rows < sm120_fused_router_min_tokens()) if exact_logits is None else exact_logits
 
         # Best silicon config across SM120 sweep: bm=16 @ N<=1024, bm=32 @ N>1024, non-persistent, bwd bk=512 nw=2.
         bm = 16 if n_rows <= 1024 else 32
@@ -429,33 +502,57 @@ class _FusedSm120RouterSortFn(torch.autograd.Function):
         inv_map = torch.empty((n_rows, 8), dtype=torch.long, device=device)
 
         bias_arg = bias.contiguous() if bias is not None else x_c
-        _fused_router_topk_hist_fwd_kernel[(n_tiles,)](
-            x_c,
-            w_c,
-            bias_arg,
-            top_idx,
-            top_w,
-            s_topk,
-            denom,
-            hist,
-            n_rows,
-            x_c.stride(0),
-            w_c.stride(0),
-            float(scale),
-            n_tiles,
-            E=e_dim,
-            K=k_dim,
-            HAS_BIAS=(bias is not None),
-            EVEN_E=(e_dim == e_pad),
-            EVEN_K=(k_dim % 64 == 0),
-            BLOCK_M=bm,
-            BLOCK_N=e_pad,
-            BLOCK_K=64,
-            PERSISTENT=False,
-            INTERPRET_MODE=interpret,
-            num_warps=nw_fwd,
-            num_stages=ns_fwd,
-        )
+        if use_exact_logits:
+            with torch.amp.autocast(device.type, enabled=False):
+                logits = F.linear(x_c.float(), w_c.float())
+            _fused_router_logits_topk_hist_fwd_kernel[(n_tiles,)](
+                logits,
+                bias_arg,
+                top_idx,
+                top_w,
+                s_topk,
+                denom,
+                hist,
+                n_rows,
+                logits.stride(0),
+                float(scale),
+                E=e_dim,
+                HAS_BIAS=(bias is not None),
+                EVEN_E=(e_dim == e_pad),
+                BLOCK_M=bm,
+                BLOCK_N=e_pad,
+                num_warps=8,
+                num_stages=2,
+            )
+            del logits
+        else:
+            _fused_router_topk_hist_fwd_kernel[(n_tiles,)](
+                x_c,
+                w_c,
+                bias_arg,
+                top_idx,
+                top_w,
+                s_topk,
+                denom,
+                hist,
+                n_rows,
+                x_c.stride(0),
+                w_c.stride(0),
+                float(scale),
+                n_tiles,
+                E=e_dim,
+                K=k_dim,
+                HAS_BIAS=(bias is not None),
+                EVEN_E=(e_dim == e_pad),
+                EVEN_K=(k_dim % 64 == 0),
+                BLOCK_M=bm,
+                BLOCK_N=e_pad,
+                BLOCK_K=64,
+                PERSISTENT=False,
+                INTERPRET_MODE=interpret,
+                num_warps=nw_fwd,
+                num_stages=ns_fwd,
+            )
 
         _fused_scan_kernel[(1,)](
             hist,
@@ -495,7 +592,7 @@ class _FusedSm120RouterSortFn(torch.autograd.Function):
     @staticmethod
     def backward(ctx, _st_grad, d_sorted_w, _offs_grad, _inv_grad, _top_idx_grad):
         if d_sorted_w is None:
-            return None, None, None, None, None
+            return None, None, None, None, None, None
         dest, top_idx, s_topk, denom, w_c, x_saved = ctx.saved_tensors
         n_rows, e_dim, k_dim, scale, x_dtype, w_dtype = ctx.meta
         d_sw = d_sorted_w.contiguous()
@@ -530,7 +627,7 @@ class _FusedSm120RouterSortFn(torch.autograd.Function):
                 num_warps=bwd_nw,
                 num_stages=2,
             )
-        return dx, dw, None, None, None
+        return dx, dw, None, None, None, None
 
 
 def fused_sm120_router_sort(
@@ -539,9 +636,11 @@ def fused_sm120_router_sort(
     bias: torch.Tensor | None,
     scale: float,
     out_dtype: torch.dtype = torch.bfloat16,
+    *,
+    exact_logits: bool | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
     """Fused SM120 sigmoid top-8 router + expert counting sort -> ``(sorted_token_idx, sorted_weights, offs, inv_map, top_idx)``."""
-    return _FusedSm120RouterSortFn.apply(x, weight, bias, float(scale), out_dtype)
+    return _FusedSm120RouterSortFn.apply(x, weight, bias, float(scale), out_dtype, exact_logits)
 
 
 __all__ = [

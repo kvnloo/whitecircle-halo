@@ -2917,7 +2917,17 @@ class _CompactedChunkedSoftcapCE(torch.autograd.Function):
             h_c = h_w[start:end]
             y_c = active_labels[start:end].contiguous()
 
-            raw = dense_lowp_mm_fwd(h_c, lm_pair) if lm_pair is not None else F.linear(h_c, weight, bias)
+            if lm_pair is not None and getattr(lm_pair, "fwd_fmt", None) != "bf16":
+                raw = dense_lowp_mm_fwd(h_c, lm_pair)
+            elif can_fuse_ce_mxfp8 and vocab_pad > vocab_size and bias is None:
+                # 128-col-aligned ldC unlocks SM120 align8 BF16 GEMM (0.000% fwd drift) AND fused CE->MXFP8 bwd.
+                raw_buf = torch.empty((m_rows, vocab_pad), device=device, dtype=h_c.dtype)
+                torch.mm(h_c, weight.t(), out=raw_buf[:, :vocab_size])
+                raw_buf[:, vocab_size:].zero_()
+                raw = raw_buf[:, :vocab_size]
+                del raw_buf
+            else:
+                raw = F.linear(h_c, weight, bias)
             if raw.stride(-1) != 1:
                 raw = raw.contiguous()
 
@@ -2982,7 +2992,11 @@ class _CompactedChunkedSoftcapCE(torch.autograd.Function):
                 total_hits = total_hits + hit_1d.sum()
 
             if need_dh:
-                dh_c = dense_lowp_mm_bwd(raw, lm_pair) if lm_pair is not None else (raw @ weight)
+                dh_c = (
+                    dense_lowp_mm_bwd(raw, lm_pair)
+                    if (lm_pair is not None and lm_pair.bwd_fmt != "bf16")
+                    else (raw @ weight)
+                )
                 grad_hidden[start:end] = dh_c if dh_c.dtype == grad_hidden.dtype else dh_c.to(grad_hidden.dtype)
             if need_dw:
                 grad_weight.add_(raw.T @ h_c)

@@ -52,11 +52,13 @@ _VALID_MODES = (
     "nvfp4",
     "mxfp8_fwd_nvfp4_bwd",
     "nvfp4_fwd_mxfp8_bwd",
+    "bf16_fwd_mxfp8_bwd",
     "bf16_fwd_nvfp4_bwd",
     "nvfp4_fwd_bf16_bwd",
 )
 _VALID_DENSE_NVFP4_PROJ_MODES = ("off", "o_proj", "qkv", "all", "bwd", "o_proj_qkv_bwd")
 _DENSE_NVFP4_MIN_DIM = 2048
+_LM_HEAD_BWD_ONLY_MIN_TOKENS = 512
 _DENSE_LOWP_MIN_FREE_VRAM_BYTES = 4 * (1024**3)
 _LM_HEAD_CHUNK_ROWS = 1024
 _LM_HEAD_LARGE_CHUNK_ROWS = 2048
@@ -624,6 +626,8 @@ def _split_mode(mode: str) -> tuple[str, str]:
         return "mxfp8", "nvfp4"
     if mode == "nvfp4_fwd_mxfp8_bwd":
         return "nvfp4", "mxfp8"
+    if mode == "bf16_fwd_mxfp8_bwd":
+        return "bf16", "mxfp8"
     if mode == "bf16_fwd_nvfp4_bwd":
         return "bf16", "nvfp4"
     if mode == "nvfp4_fwd_bf16_bwd":
@@ -854,13 +858,24 @@ def get_lm_head_lowp_weight_pair(
     *,
     base_chunk_rows: int = 512,
 ) -> tuple[DenseLowpWeightPair | None, int]:
-    """Return ``(pair, eff_chunk_rows)`` for frozen ``lm_head`` (zero-pads ``V``; ``cr=2048`` when free ``>= 6 GiB``)."""
+    """Return ``(pair, eff_chunk_rows)`` for frozen ``lm_head`` (exact BF16 fwd + lowp bwd for ``min//2 <= n < min``)."""
     mode = lm_head_lowp_mode()
-    if mode == "off" or n_active < lm_head_lowp_min_tokens():
+    if mode == "off":
         return None, base_chunk_rows
+    min_tokens = lm_head_lowp_min_tokens()
+    if n_active >= min_tokens:
+        eff_mode = mode
+    else:
+        bwd_only_min = max(_LM_HEAD_BWD_ONLY_MIN_TOKENS, min_tokens // 2)
+        if n_active < bwd_only_min:
+            return None, base_chunk_rows
+        _, bwd_fmt = _split_mode(mode)
+        if bwd_fmt == "bf16":
+            return None, base_chunk_rows
+        eff_mode = f"bf16_fwd_{bwd_fmt}_bwd"
     pair = get_dense_lowp_weight_pair(
         w,
-        mode=mode,
+        mode=eff_mode,
         min_free_vram_bytes=_DENSE_LOWP_MIN_FREE_VRAM_BYTES,
         pad_out_multiple=_LM_HEAD_PAD_OUT_MULTIPLE,
     )
