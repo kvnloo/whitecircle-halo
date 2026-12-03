@@ -18,19 +18,28 @@ import halo.kernels.sm120_router_linear as rl
 
 
 def test_mxfp8_w8a8_fwd_allows_default_full_and_overrides(monkeypatch: pytest.MonkeyPatch) -> None:
-    """Default HALO_MXFP8_W8A8_FWD='full' enables quack MXF8 on both gate_up and down_proj."""
+    """Default HALO_MXFP8_W8A8_FWD='auto' keeps gate_up in W8A8 at all sizes and gates down_proj to total_m >= 16384."""
     monkeypatch.delenv("HALO_MXFP8_W8A8_FWD", raising=False)
     # gate_up: out=2304, in=2304, has_a_idx=True; down_proj: out=2304, in=1152, has_a_idx=False
     assert gmm._mxfp8_w8a8_fwd_allows(2304, 2304, True)
     assert gmm._mxfp8_w8a8_fwd_allows(2304, 1152, False)
+    assert gmm._mxfp8_w8a8_fwd_allows(2304, 2304, True, total_m=8192)
+    assert not gmm._mxfp8_w8a8_fwd_allows(2304, 1152, False, total_m=8192)
+    assert not gmm._mxfp8_w8a8_fwd_allows(2304, 1152, False, total_m=16383)
+    assert gmm._mxfp8_w8a8_fwd_allows(2304, 1152, False, total_m=16384)
+    assert gmm._mxfp8_w8a8_fwd_allows(2304, 1152, False, total_m=32768)
+
+    monkeypatch.setenv("HALO_MXFP8_W8A8_FWD", "full")
+    assert gmm._mxfp8_w8a8_fwd_allows(2304, 2304, True, total_m=8192)
+    assert gmm._mxfp8_w8a8_fwd_allows(2304, 1152, False, total_m=8192)
 
     monkeypatch.setenv("HALO_MXFP8_W8A8_FWD", "gate_up")
-    assert gmm._mxfp8_w8a8_fwd_allows(2304, 2304, True)
-    assert not gmm._mxfp8_w8a8_fwd_allows(2304, 1152, False)
+    assert gmm._mxfp8_w8a8_fwd_allows(2304, 2304, True, total_m=32768)
+    assert not gmm._mxfp8_w8a8_fwd_allows(2304, 1152, False, total_m=32768)
 
     monkeypatch.setenv("HALO_MXFP8_W8A8_FWD", "off")
-    assert not gmm._mxfp8_w8a8_fwd_allows(2304, 2304, True)
-    assert not gmm._mxfp8_w8a8_fwd_allows(2304, 1152, False)
+    assert not gmm._mxfp8_w8a8_fwd_allows(2304, 2304, True, total_m=32768)
+    assert not gmm._mxfp8_w8a8_fwd_allows(2304, 1152, False, total_m=32768)
     assert rl._SM120_EXACT_ROUTER_MIN_TOKENS == 2048
 
 

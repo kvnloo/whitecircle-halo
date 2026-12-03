@@ -88,6 +88,7 @@ _SONICMOE_FFN_MIN_M = 8192
 _SONICMOE_SERIALIZE_ONCE_MIN_M = 32768
 _ALGEBRAIC_DW_AUTO_MIN_M = 8192
 _SCATTER_EPILOGUE_AUTO_FWD_MIN_M = 131072
+_MXFP8_W8A8_DOWN_AUTO_MIN_M = 16384
 
 # Weakref-finalized per-bank caches keyed by id(bank.data) so frozen dataclasses stay immutable.
 _w4a4_fwd_cache: dict[int, tuple[torch.Tensor, torch.Tensor, torch.Tensor]] = {}
@@ -413,13 +414,19 @@ def moe_mxfp8_bwd_nvfp4_enabled(
     return total_m is None or total_m >= min_m
 
 
-def _mxfp8_w8a8_fwd_allows(out_features: int, in_features: int, has_a_idx: bool) -> bool:
-    """Which native MXFP8 projections run W8A8 forward: ``full`` (default), ``gate_up``, or ``off``."""
-    raw = (env_str("HALO_MXFP8_W8A8_FWD") or "full").strip().lower()
+def _mxfp8_w8a8_fwd_allows(
+    out_features: int, in_features: int, has_a_idx: bool, total_m: int | None = None
+) -> bool:
+    """Which native MXFP8 projections run W8A8 forward: ``auto`` (default), ``full``, ``gate_up``, or ``off``."""
+    raw = (env_str("HALO_MXFP8_W8A8_FWD") or "auto").strip().lower()
     if raw in ("0", "false", "off", "no", "none"):
         return False
     if raw in ("1", "true", "full", "both"):
         return True
+    if raw == "auto":
+        if _is_gate_up_proj(out_features, in_features, has_a_idx):
+            return True
+        return total_m is None or total_m >= _MXFP8_W8A8_DOWN_AUTO_MIN_M
     return _is_gate_up_proj(out_features, in_features, has_a_idx)
 
 
@@ -5660,7 +5667,7 @@ def sm120_frozen_grouped_mm_fwd(
                 mat_a, w_data, sfb_blocked, g_max, g_ratio, offs, a_idx, False
             )
     elif (
-        _mxfp8_w8a8_fwd_allows(w_data.shape[1], w_data.shape[2], has_a_idx)
+        _mxfp8_w8a8_fwd_allows(w_data.shape[1], w_data.shape[2], has_a_idx, total_m=total_m)
         and supports_sm120_mxfp8_w8a8(mat_a, offs, quant_format, w_data.shape[1], w_data.shape[2])
     ):
         sfb_blocked = get_or_build_w8a8_fwd_cache(w_data, w_scales)
