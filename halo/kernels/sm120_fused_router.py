@@ -28,13 +28,13 @@ from halo.env import env_flag, env_int
 from halo.hardware import is_sm120_gpu
 
 _SM120_NUM_SMS = 188
-_SM120_FUSED_ROUTER_DEFAULT_MIN_TOKENS = 1024
+_SM120_FUSED_ROUTER_DEFAULT_MIN_TOKENS = 2048
 _SM120_FUSED_ROUTER_MAX_EXPERTS = 128
 _SM120_FUSED_ROUTER_TOP_K = 8
 
 
 def sm120_fused_router_min_tokens() -> int:
-    """Minimum token count for the fused SM120 router+sort fast path (default 1024)."""
+    """Minimum token count for the fused SM120 router+sort fast path (default 2048)."""
     return max(1, env_int("HALO_SM120_FUSED_ROUTER_MIN_TOKENS", _SM120_FUSED_ROUTER_DEFAULT_MIN_TOKENS))
 
 

@@ -143,7 +143,7 @@ def lm_head_lowp_mode() -> str:
 
 
 def lm_head_lowp_min_tokens() -> int:
-    return env_int("HALO_LM_HEAD_LOWP_MIN_TOKENS", 512)
+    return env_int("HALO_LM_HEAD_LOWP_MIN_TOKENS", 1024)
 
 
 @dataclass(frozen=True)

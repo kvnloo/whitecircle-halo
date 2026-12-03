@@ -312,5 +312,13 @@ def test_ep_inkling2_fused_router_dispatch_and_fallbacks(monkeypatch):
     assert layer._try_fused_sm120_route_and_compute(x) is None
 
 
+def test_sm120_fused_router_min_tokens_default(monkeypatch):
+    """Default min-token threshold is 2048 (protects 1024x1 BF16-MMA tie parity) and respects env override."""
+    monkeypatch.delenv("HALO_SM120_FUSED_ROUTER_MIN_TOKENS", raising=False)
+    assert fr.sm120_fused_router_min_tokens() == 2048
+    monkeypatch.setenv("HALO_SM120_FUSED_ROUTER_MIN_TOKENS", "1024")
+    assert fr.sm120_fused_router_min_tokens() == 1024
+
+
 if __name__ == "__main__":
     raise SystemExit(pytest.main([__file__, "-v"]))
