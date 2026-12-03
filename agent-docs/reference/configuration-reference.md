@@ -194,6 +194,7 @@ Read from the environment (not the YAML); set in the launch command / `.env`. To
 | `HALO_FUSED_TF32_ROUTER` | on | `0` disables the fused TF32 Tensor-Core MoE router linear kernel for large token counts (`halo/trainers/cuda_graph_decoder.py`). |
 | `HALO_INKLING2_FACTORED_BIAS` | `auto` | Controls Inkling2 relative-attention bias storage (`auto`, `on`, `off`): `auto` activates causal-panel factored bias for `B * S >= 1024` (`halo/models/attention/inkling2_relative_triton.py`). |
 | `HALO_INKLING2_FACTORED_RECOMPUTE_BWD` | on | `0` disables transient-bias recomputation in Inkling2 factored relative-attention backward. |
+| `HALO_INKLING2_RING_BIAS` | `off` | Opt-in circular-slot relative-bias layout (`slot = (q - d) & (E - 1)`) for power-of-2 extent in Inkling2 Triton attention (`off`, `slot`/`on`, `asc`, or `scatter`; `halo/models/attention/inkling2_relative_triton.py`). |
 | `HALO_INKLING2_TRITON_ATTN` | on | `0` disables the fused Triton relative-bias attention kernel on Inkling2 and falls back to FlexAttention. |
 | `HALO_LM_HEAD_LOWP_MIN_TOKENS` | `1024` | Minimum active token count at which frozen SM120 MXFP8/NVFP4 `lm_head` projection helpers activate (`halo/kernels/sm120_nvfp4_dense.py`). |
 | `HALO_LM_HEAD_LOWP_MODE` | `mxfp8` | Selects frozen `lm_head` low-precision mode (`mxfp8`, `nvfp4_fwd_mxfp8_bwd`, `nvfp4`, `mxfp8_fwd_nvfp4_bwd`, or `off`) in `halo/kernels/sm120_nvfp4_dense.py`. |

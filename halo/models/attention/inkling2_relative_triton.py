@@ -53,6 +53,24 @@ def _factored_bias_mode() -> str:
     return (env_str("HALO_INKLING2_FACTORED_BIAS", "auto") or "auto").strip().lower()
 
 
+_VALID_RING_BIAS_MODES = frozenset({"off", "slot", "asc", "scatter"})
+
+
+def ring_bias_mode() -> str:
+    """Circular-slot relative-bias layout mode (``off`` default; opt-in ``slot``/``asc``/``scatter``)."""
+    raw = (env_str("HALO_INKLING2_RING_BIAS") or "off").strip().lower()
+    if raw in ("0", "false", "no", "none", "off"):
+        return "off"
+    if raw in ("1", "true", "on", "yes"):
+        return "slot"
+    return raw if raw in _VALID_RING_BIAS_MODES else "off"
+
+
+def can_use_ring_bias_layout(extent: int, block_n: int) -> bool:
+    """True iff ``extent`` is a power of 2 >= ``block_n`` so tile ``(k_start + offs_n) & (E-1)`` never wraps."""
+    return extent > 0 and (extent & (extent - 1)) == 0 and extent >= block_n
+
+
 def can_use_factored_position_bias(rel_states: torch.Tensor, proj: torch.Tensor) -> bool:
     """Whether ``(rel_states, proj)`` can bypass ``[B, H, S, EXTENT]`` materialization on SM120.
 
@@ -277,6 +295,7 @@ def _inkling2_attn_fwd_kernel(
     BIAS_CONTIG_E: tl.constexpr,
     BLOCK_M: tl.constexpr,
     BLOCK_N: tl.constexpr,
+    RING_BIAS: tl.constexpr = False,
 ):
     # Reverse-CTA causal scheduling: launch longest query blocks first for balanced SM waves.
     pid_m = (tl.num_programs(0) - 1) - tl.program_id(0)
@@ -332,21 +351,41 @@ def _inkling2_attn_fwd_kernel(
 
         if WINDOW_FITS_EXTENT:
             bias_mask = valid_qk & mask_m[:, None]
-            safe_dist = tl.where(bias_mask, dist, 0)
-            if BIAS_CONTIG_E:
-                bias_off = bias_row_off[:, None] + safe_dist
+            if RING_BIAS:
+                slot_start = tl.multiple_of(start_n & (EXTENT - 1), BLOCK_N)
+                offs_slot = slot_start + tl.arange(0, BLOCK_N)
+                rel = tl.load(
+                    bias_base + bias_row_off[:, None] + offs_slot[None, :],
+                    mask=mask_m[:, None],
+                    other=0.0,
+                ).to(tl.float32)
+                rel = tl.where(bias_mask, rel, 0.0)
             else:
-                bias_off = bias_row_off[:, None] + safe_dist * stride_be
-            rel = tl.load(bias_base + bias_off, mask=bias_mask, other=0.0).to(tl.float32)
+                safe_dist = tl.where(bias_mask, dist, 0)
+                if BIAS_CONTIG_E:
+                    bias_off = bias_row_off[:, None] + safe_dist
+                else:
+                    bias_off = bias_row_off[:, None] + safe_dist * stride_be
+                rel = tl.load(bias_base + bias_off, mask=bias_mask, other=0.0).to(tl.float32)
             qk = qk + rel * LOG2E
         elif (q_start - (start_n + BLOCK_N - 1)) < EXTENT:
             bias_mask = valid_qk & mask_m[:, None] & (dist < EXTENT)
-            safe_dist = tl.where(bias_mask, dist, 0)
-            if BIAS_CONTIG_E:
-                bias_off = bias_row_off[:, None] + safe_dist
+            if RING_BIAS:
+                slot_start = tl.multiple_of(start_n & (EXTENT - 1), BLOCK_N)
+                offs_slot = slot_start + tl.arange(0, BLOCK_N)
+                rel = tl.load(
+                    bias_base + bias_row_off[:, None] + offs_slot[None, :],
+                    mask=mask_m[:, None],
+                    other=0.0,
+                ).to(tl.float32)
+                rel = tl.where(bias_mask, rel, 0.0)
             else:
-                bias_off = bias_row_off[:, None] + safe_dist * stride_be
-            rel = tl.load(bias_base + bias_off, mask=bias_mask, other=0.0).to(tl.float32)
+                safe_dist = tl.where(bias_mask, dist, 0)
+                if BIAS_CONTIG_E:
+                    bias_off = bias_row_off[:, None] + safe_dist
+                else:
+                    bias_off = bias_row_off[:, None] + safe_dist * stride_be
+                rel = tl.load(bias_base + bias_off, mask=bias_mask, other=0.0).to(tl.float32)
             qk = qk + rel * LOG2E
         qk = tl.where(valid_qk, qk, float("-inf"))
 
@@ -444,6 +483,7 @@ def _inkling2_attn_bwd_dq_kernel(
     BLOCK_M: tl.constexpr,
     BLOCK_N: tl.constexpr,
     INPLACE_ZERO_MASKED: tl.constexpr = False,
+    RING_BIAS: tl.constexpr = False,
 ):
     pid_m = (tl.num_programs(0) - 1) - tl.program_id(0)
     pid_bh = tl.program_id(1)
@@ -475,6 +515,8 @@ def _inkling2_attn_bwd_dq_kernel(
     fk_base = FirstK + b * stride_fb
     first_k = tl.load(fk_base + offs_m * stride_fm, mask=mask_m, other=S)
     lo_k = tl.load(fk_base + q_start * stride_fm)
+    if RING_BIAS and WRITE_DBIAS and INPLACE_ZERO_MASKED:
+        hi_first_k = tl.max(tl.where(mask_m, first_k, 0), axis=0)
 
     dq = tl.zeros([BLOCK_M, HEAD_DIM], dtype=tl.float32)
 
@@ -505,29 +547,51 @@ def _inkling2_attn_bwd_dq_kernel(
             v_mask = tl.load(valid_base + offs_n * stride_mn, mask=mask_n, other=0) > 0
             valid_qk = valid_qk & v_mask[None, :]
 
+        if RING_BIAS:
+            slot_start = tl.multiple_of(start_n & (EXTENT - 1), BLOCK_N)
+            offs_slot = slot_start + tl.arange(0, BLOCK_N)
+
         if WINDOW_FITS_EXTENT:
             bias_mask = valid_qk & mask_m[:, None]
-            safe_dist = tl.where(bias_mask, dist, 0)
-            if BIAS_CONTIG_E:
-                rel = tl.load(bias_base + bias_row_off[:, None] + safe_dist, mask=bias_mask, other=0.0).to(tl.float32)
-            else:
+            if RING_BIAS:
                 rel = tl.load(
-                    bias_base + bias_row_off[:, None] + safe_dist * stride_be,
-                    mask=bias_mask,
+                    bias_base + bias_row_off[:, None] + offs_slot[None, :],
+                    mask=mask_m[:, None],
                     other=0.0,
                 ).to(tl.float32)
+                rel = tl.where(bias_mask, rel, 0.0)
+            else:
+                safe_dist = tl.where(bias_mask, dist, 0)
+                if BIAS_CONTIG_E:
+                    rel = tl.load(bias_base + bias_row_off[:, None] + safe_dist, mask=bias_mask, other=0.0).to(tl.float32)
+                else:
+                    rel = tl.load(
+                        bias_base + bias_row_off[:, None] + safe_dist * stride_be,
+                        mask=bias_mask,
+                        other=0.0,
+                    ).to(tl.float32)
             qk = qk + rel * LOG2E
         elif (q_start - (start_n + BLOCK_N - 1)) < EXTENT:
             bias_mask_ext = valid_qk & mask_m[:, None] & (dist < EXTENT)
-            safe_dist_ext = tl.where(bias_mask_ext, dist, 0)
-            if BIAS_CONTIG_E:
-                rel = tl.load(bias_base + bias_row_off[:, None] + safe_dist_ext, mask=bias_mask_ext, other=0.0).to(tl.float32)
-            else:
+            if RING_BIAS:
                 rel = tl.load(
-                    bias_base + bias_row_off[:, None] + safe_dist_ext * stride_be,
-                    mask=bias_mask_ext,
+                    bias_base + bias_row_off[:, None] + offs_slot[None, :],
+                    mask=mask_m[:, None],
                     other=0.0,
                 ).to(tl.float32)
+                rel = tl.where(bias_mask_ext, rel, 0.0)
+            else:
+                safe_dist_ext = tl.where(bias_mask_ext, dist, 0)
+                if BIAS_CONTIG_E:
+                    rel = tl.load(
+                        bias_base + bias_row_off[:, None] + safe_dist_ext, mask=bias_mask_ext, other=0.0
+                    ).to(tl.float32)
+                else:
+                    rel = tl.load(
+                        bias_base + bias_row_off[:, None] + safe_dist_ext * stride_be,
+                        mask=bias_mask_ext,
+                        other=0.0,
+                    ).to(tl.float32)
             qk = qk + rel * LOG2E
         p = tl.where(valid_qk, tl.math.exp2(qk - lse2[:, None]), 0.0)
 
@@ -539,7 +603,29 @@ def _inkling2_attn_bwd_dq_kernel(
                 # Overwrite EVERY reachable in-extent column (ds is already exact 0.0 where valid_qk is False
                 # because p == 0.0) so aliasing dBias == Bias never leaks stale forward bias values.
                 if WINDOW_FITS_EXTENT:
-                    if HAS_VALID_MASK:
+                    if RING_BIAS:
+                        if (start_n + BLOCK_N - 1 <= q_start) & (start_n >= hi_first_k):
+                            tl.store(
+                                dbias_base + bias_row_off[:, None] + offs_slot[None, :],
+                                ds.to(dBias.dtype.element_ty),
+                                mask=mask_m[:, None],
+                            )
+                        else:
+                            if HAS_VALID_MASK:
+                                store_mask = (
+                                    (offs_n[None, :] <= offs_m[:, None])
+                                    & (offs_n[None, :] >= first_k[:, None])
+                                    & mask_n[None, :]
+                                    & mask_m[:, None]
+                                )
+                            else:
+                                store_mask = bias_mask
+                            tl.store(
+                                dbias_base + bias_row_off[:, None] + offs_slot[None, :],
+                                ds.to(dBias.dtype.element_ty),
+                                mask=store_mask,
+                            )
+                    elif HAS_VALID_MASK:
                         store_mask = (
                             (offs_n[None, :] <= offs_m[:, None])
                             & (offs_n[None, :] >= first_k[:, None])
@@ -559,34 +645,73 @@ def _inkling2_attn_bwd_dq_kernel(
                             mask=bias_mask,
                         )
                 elif (q_start - (start_n + BLOCK_N - 1)) < EXTENT:
-                    store_mask = (
-                        (offs_n[None, :] <= offs_m[:, None])
-                        & (offs_n[None, :] >= first_k[:, None])
-                        & mask_n[None, :]
-                        & mask_m[:, None]
-                        & (dist < EXTENT)
-                    )
-                    safe_store_dist = tl.where(store_mask, dist, 0)
-                    tl.store(
-                        dbias_base + bias_row_off[:, None] + safe_store_dist,
-                        ds.to(dBias.dtype.element_ty),
-                        mask=store_mask,
-                    )
+                    if RING_BIAS:
+                        if (
+                            (start_n + BLOCK_N - 1 <= q_start)
+                            & (start_n >= hi_first_k)
+                            & ((q_start + BLOCK_M - 1 - start_n) < EXTENT)
+                        ):
+                            tl.store(
+                                dbias_base + bias_row_off[:, None] + offs_slot[None, :],
+                                ds.to(dBias.dtype.element_ty),
+                                mask=mask_m[:, None],
+                            )
+                        else:
+                            store_mask = (
+                                (offs_n[None, :] <= offs_m[:, None])
+                                & (offs_n[None, :] >= first_k[:, None])
+                                & mask_n[None, :]
+                                & mask_m[:, None]
+                                & (dist < EXTENT)
+                            )
+                            tl.store(
+                                dbias_base + bias_row_off[:, None] + offs_slot[None, :],
+                                ds.to(dBias.dtype.element_ty),
+                                mask=store_mask,
+                            )
+                    else:
+                        store_mask = (
+                            (offs_n[None, :] <= offs_m[:, None])
+                            & (offs_n[None, :] >= first_k[:, None])
+                            & mask_n[None, :]
+                            & mask_m[:, None]
+                            & (dist < EXTENT)
+                        )
+                        safe_store_dist = tl.where(store_mask, dist, 0)
+                        tl.store(
+                            dbias_base + bias_row_off[:, None] + safe_store_dist,
+                            ds.to(dBias.dtype.element_ty),
+                            mask=store_mask,
+                        )
             else:
                 if WINDOW_FITS_EXTENT:
-                    tl.store(
-                        dbias_base + dbias_row_off[:, None] + safe_dist,
-                        ds.to(dBias.dtype.element_ty),
-                        mask=bias_mask,
-                    )
+                    if RING_BIAS:
+                        tl.store(
+                            dbias_base + dbias_row_off[:, None] + offs_slot[None, :],
+                            ds.to(dBias.dtype.element_ty),
+                            mask=bias_mask,
+                        )
+                    else:
+                        tl.store(
+                            dbias_base + dbias_row_off[:, None] + safe_dist,
+                            ds.to(dBias.dtype.element_ty),
+                            mask=bias_mask,
+                        )
                 elif (q_start - (start_n + BLOCK_N - 1)) < EXTENT:
                     bias_mask_w = valid_qk & mask_m[:, None] & (dist < EXTENT)
-                    safe_dist_w = tl.where(bias_mask_w, dist, 0)
-                    tl.store(
-                        dbias_base + dbias_row_off[:, None] + safe_dist_w,
-                        ds.to(dBias.dtype.element_ty),
-                        mask=bias_mask_w,
-                    )
+                    if RING_BIAS:
+                        tl.store(
+                            dbias_base + dbias_row_off[:, None] + offs_slot[None, :],
+                            ds.to(dBias.dtype.element_ty),
+                            mask=bias_mask_w,
+                        )
+                    else:
+                        safe_dist_w = tl.where(bias_mask_w, dist, 0)
+                        tl.store(
+                            dbias_base + dbias_row_off[:, None] + safe_dist_w,
+                            ds.to(dBias.dtype.element_ty),
+                            mask=bias_mask_w,
+                        )
 
         dq = tl.dot(ds.to(k.dtype), k, dq, out_dtype=tl.float32)
 
@@ -624,6 +749,7 @@ def _inkling2_attn_bwd_dkdv_kernel(
     BIAS_CONTIG_E: tl.constexpr,
     BLOCK_M: tl.constexpr,
     BLOCK_N: tl.constexpr,
+    RING_BIAS: tl.constexpr = False,
 ):
     pid_n = tl.program_id(0)
     pid_bhkv = tl.program_id(1)
@@ -663,6 +789,9 @@ def _inkling2_attn_bwd_dkdv_kernel(
     dv = tl.zeros([BLOCK_N, HEAD_DIM], dtype=tl.float32)
 
     fk_base = FirstK + b * stride_fb
+    if RING_BIAS:
+        slot_start = tl.multiple_of(k_start & (EXTENT - 1), BLOCK_N)
+        offs_slot = slot_start + tl.arange(0, BLOCK_N)
 
     for g in range(0, GQA_GROUPS):
         h = h_kv * GQA_GROUPS + g
@@ -687,29 +816,49 @@ def _inkling2_attn_bwd_dkdv_kernel(
             valid_kq = (offs_n[:, None] <= offs_m[None, :]) & (offs_n[:, None] >= first_k[None, :]) & mask_m[None, :] & v_mask[:, None]
             if WINDOW_FITS_EXTENT:
                 bias_mask = valid_kq & mask_n[:, None]
-                safe_distT = tl.where(bias_mask, distT, 0)
                 bias_col_off = offs_m * stride_bm
-                if BIAS_CONTIG_E:
-                    relT = tl.load(bias_base + bias_col_off[None, :] + safe_distT, mask=bias_mask, other=0.0).to(tl.float32)
-                else:
-                    relT = tl.load(
-                        bias_base + bias_col_off[None, :] + safe_distT * stride_be,
-                        mask=bias_mask,
+                if RING_BIAS:
+                    rel_mn = tl.load(
+                        bias_base + bias_col_off[:, None] + offs_slot[None, :],
+                        mask=mask_m[:, None],
                         other=0.0,
                     ).to(tl.float32)
+                    relT = tl.where(bias_mask, tl.trans(rel_mn), 0.0)
+                else:
+                    safe_distT = tl.where(bias_mask, distT, 0)
+                    if BIAS_CONTIG_E:
+                        relT = tl.load(bias_base + bias_col_off[None, :] + safe_distT, mask=bias_mask, other=0.0).to(
+                            tl.float32
+                        )
+                    else:
+                        relT = tl.load(
+                            bias_base + bias_col_off[None, :] + safe_distT * stride_be,
+                            mask=bias_mask,
+                            other=0.0,
+                        ).to(tl.float32)
                 qkT = qkT + relT * LOG2E
             elif (start_m - (k_start + BLOCK_N - 1)) < EXTENT:
                 bias_mask = valid_kq & mask_n[:, None] & (distT < EXTENT)
-                safe_distT = tl.where(bias_mask, distT, 0)
                 bias_col_off = offs_m * stride_bm
-                if BIAS_CONTIG_E:
-                    relT = tl.load(bias_base + bias_col_off[None, :] + safe_distT, mask=bias_mask, other=0.0).to(tl.float32)
-                else:
-                    relT = tl.load(
-                        bias_base + bias_col_off[None, :] + safe_distT * stride_be,
-                        mask=bias_mask,
+                if RING_BIAS:
+                    rel_mn = tl.load(
+                        bias_base + bias_col_off[:, None] + offs_slot[None, :],
+                        mask=mask_m[:, None],
                         other=0.0,
                     ).to(tl.float32)
+                    relT = tl.where(bias_mask, tl.trans(rel_mn), 0.0)
+                else:
+                    safe_distT = tl.where(bias_mask, distT, 0)
+                    if BIAS_CONTIG_E:
+                        relT = tl.load(bias_base + bias_col_off[None, :] + safe_distT, mask=bias_mask, other=0.0).to(
+                            tl.float32
+                        )
+                    else:
+                        relT = tl.load(
+                            bias_base + bias_col_off[None, :] + safe_distT * stride_be,
+                            mask=bias_mask,
+                            other=0.0,
+                        ).to(tl.float32)
                 qkT = qkT + relT * LOG2E
             pT = tl.where(valid_kq, tl.math.exp2(qkT - lse2[None, :]), 0.0)
 
@@ -1416,15 +1565,248 @@ def _causal_panel_dr_contract_kernel(
     tl.store(dr_ptrs, dr_acc.to(dR.dtype.element_ty), mask=mask_row[:, None])
 
 
+@triton.jit
+def _causal_panel_bias_prod_ring_slot_kernel(
+    R, P, Bias, FirstK,
+    stride_rb, stride_rs, stride_rh, stride_rr,
+    stride_pr, stride_pe,
+    stride_bb, stride_bs, stride_bh, stride_be,
+    stride_fb, stride_fm,
+    S, E,
+    H: tl.constexpr,
+    D_REL: tl.constexpr,
+    BLOCK_H: tl.constexpr,
+    BLOCK_E: tl.constexpr,
+):
+    """Ring-layout bias producer iterating aligned slot tiles ``slot_start = 0, BLOCK_E, ...`` per query ``s``.
+
+    Writes 100% aligned coalesced 128-bit ``Bias[b, s, h, slot]`` for ``d = (s - slot) & (E - 1) <= max_d``
+    while looking up ``P[:, d]`` from 32 KiB L1 cache (power-of-2 ``E >= BLOCK_E``).
+    """
+    s = (tl.num_programs(0) - 1) - tl.program_id(0)
+    b = tl.program_id(1).to(tl.int64)
+    s64 = s.to(tl.int64)
+
+    offs_h = tl.arange(0, BLOCK_H)
+    mask_h = offs_h < H
+    offs_r = tl.arange(0, D_REL)
+    r_ptrs = R + b * stride_rb + s64 * stride_rs + offs_h[:, None].to(tl.int64) * stride_rh + offs_r[None, :] * stride_rr
+    r_tile = tl.load(r_ptrs, mask=mask_h[:, None], other=0.0)
+
+    fk = tl.load(FirstK + b * stride_fb + s64 * stride_fm)
+    e_mask = E - 1
+    max_d = tl.minimum(s - fk, e_mask)
+    s_mod = s & e_mask
+
+    b_base = Bias + b * stride_bb + s64 * stride_bs + offs_h[:, None].to(tl.int64) * stride_bh
+    offs_e_base = tl.arange(0, BLOCK_E)
+
+    for slot_start in range(0, E, BLOCK_E):
+        in_tile = (s_mod >= slot_start) & (s_mod < slot_start + BLOCK_E)
+        min_d = tl.where(in_tile, 0, (s - (slot_start + BLOCK_E - 1)) & e_mask)
+        if min_d <= max_d:
+            offs_slot = tl.multiple_of(slot_start, BLOCK_E) + offs_e_base
+            d_slot = (s - offs_slot) & e_mask
+            p_tile = tl.load(P + offs_r[:, None] * stride_pr + d_slot[None, :] * stride_pe)
+            out = tl.dot(r_tile, p_tile, out_dtype=tl.float32).to(Bias.dtype.element_ty)
+            tl.store(b_base + offs_slot[None, :] * stride_be, out, mask=mask_h[:, None])
+
+
+@triton.jit
+def _causal_panel_dr_contract_ring_slot_kernel(
+    dBias, P, dR, FirstK,
+    stride_dbb, stride_dbs, stride_dbh, stride_dbe,
+    stride_pr, stride_pe,
+    stride_drb, stride_drs, stride_drh, stride_drr,
+    stride_fb, stride_fm,
+    S, E,
+    H: tl.constexpr,
+    D_REL: tl.constexpr,
+    BLOCK_H: tl.constexpr,
+    BLOCK_E: tl.constexpr,
+):
+    """Ring-layout ``dBias -> dR`` contraction iterating aligned slot tiles per query ``s`` (128-bit coalesced)."""
+    s = (tl.num_programs(0) - 1) - tl.program_id(0)
+    b = tl.program_id(1).to(tl.int64)
+    s64 = s.to(tl.int64)
+
+    offs_h = tl.arange(0, BLOCK_H)
+    mask_h = offs_h < H
+    offs_r = tl.arange(0, D_REL)
+
+    fk = tl.load(FirstK + b * stride_fb + s64 * stride_fm)
+    e_mask = E - 1
+    max_d = tl.minimum(s - fk, e_mask)
+    s_mod = s & e_mask
+
+    db_base = dBias + b * stride_dbb + s64 * stride_dbs + offs_h[:, None].to(tl.int64) * stride_dbh
+    offs_e_base = tl.arange(0, BLOCK_E)
+    dr_acc = tl.zeros([BLOCK_H, D_REL], dtype=tl.float32)
+
+    for slot_start in range(0, E, BLOCK_E):
+        in_tile = (s_mod >= slot_start) & (s_mod < slot_start + BLOCK_E)
+        min_d = tl.where(in_tile, 0, (s - (slot_start + BLOCK_E - 1)) & e_mask)
+        if min_d <= max_d:
+            offs_slot = tl.multiple_of(slot_start, BLOCK_E) + offs_e_base
+            d_slot = (s - offs_slot) & e_mask
+            db_tile = tl.load(db_base + offs_slot[None, :] * stride_dbe, mask=mask_h[:, None], other=0.0)
+            db_tile = tl.where(d_slot[None, :] <= max_d, db_tile, 0.0)
+            p_t = tl.load(P + offs_r[None, :] * stride_pr + d_slot[:, None] * stride_pe)
+            dr_acc = tl.dot(db_tile, p_t, dr_acc, out_dtype=tl.float32)
+
+    dr_ptrs = dR + b * stride_drb + s64 * stride_drs + offs_h[:, None].to(tl.int64) * stride_drh + offs_r[None, :] * stride_drr
+    tl.store(dr_ptrs, dr_acc.to(dR.dtype.element_ty), mask=mask_h[:, None])
+
+
+@triton.jit
+def _causal_panel_bias_prod_ring_dtile_kernel(
+    R, P, Bias, FirstK,
+    stride_rb, stride_rh, stride_rr,
+    stride_pr, stride_pe,
+    stride_bb, stride_bh, stride_be,
+    stride_fb, stride_fm,
+    S, E,
+    H: tl.constexpr,
+    D_REL: tl.constexpr,
+    BLOCK_M: tl.constexpr,
+    BLOCK_E: tl.constexpr,
+    ASCENDING_SLOT: tl.constexpr,
+):
+    """Ring-layout ``128x128`` distance-tiled producer scattering to ``slot = (s - d) & (E - 1)``."""
+    pid_m = (tl.num_programs(0) - 1) - tl.program_id(0)
+    b = tl.program_id(1).to(tl.int64)
+
+    total_rows = S * H
+    row_start = pid_m * BLOCK_M
+    offs_row = row_start + tl.arange(0, BLOCK_M)
+    mask_row = offs_row < total_rows
+    offs_s = offs_row // H
+    offs_r = tl.arange(0, D_REL)
+
+    r_ptrs = R + b * stride_rb + offs_row[:, None].to(tl.int64) * stride_rh + offs_r[None, :] * stride_rr
+    r_tile = tl.load(r_ptrs, mask=mask_row[:, None], other=0.0)
+
+    fk = tl.load(FirstK + b * stride_fb + offs_s * stride_fm, mask=mask_row, other=S)
+    e_mask = E - 1
+    row_max_d = tl.where(mask_row, tl.minimum(offs_s - fk, e_mask), -1)
+    panel_e_limit = tl.max(row_max_d, axis=0) + 1
+
+    b_row_ptrs = Bias + b * stride_bb + offs_row[:, None].to(tl.int64) * stride_bh
+    offs_e_base = tl.arange(0, BLOCK_E)
+
+    for e_start in range(0, panel_e_limit, BLOCK_E):
+        offs_e = e_start + (BLOCK_E - 1) - offs_e_base if ASCENDING_SLOT else e_start + offs_e_base
+        mask_e = offs_e < E
+        p_tile = tl.load(
+            P + offs_r[:, None] * stride_pr + offs_e[None, :] * stride_pe,
+            mask=mask_e[None, :],
+            other=0.0,
+        )
+        out = tl.dot(r_tile, p_tile, out_dtype=tl.float32).to(Bias.dtype.element_ty)
+        slots = (offs_s[:, None] - offs_e[None, :]) & e_mask
+        mask_store = mask_row[:, None] & (offs_e[None, :] <= row_max_d[:, None])
+        tl.store(b_row_ptrs + slots * stride_be, out, mask=mask_store)
+
+
+@triton.jit
+def _causal_panel_dr_contract_ring_dtile_kernel(
+    dBias, P, dR, FirstK,
+    stride_dbb, stride_dbh, stride_dbe,
+    stride_pr, stride_pe,
+    stride_drb, stride_drh, stride_drr,
+    stride_fb, stride_fm,
+    S, E,
+    H: tl.constexpr,
+    D_REL: tl.constexpr,
+    BLOCK_M: tl.constexpr,
+    BLOCK_E: tl.constexpr,
+    ASCENDING_SLOT: tl.constexpr,
+):
+    """Ring-layout ``64x128`` distance-tiled ``dBias -> dR`` contraction gathering from ``slot = (s - d) & (E - 1)``."""
+    pid_m = (tl.num_programs(0) - 1) - tl.program_id(0)
+    b = tl.program_id(1).to(tl.int64)
+
+    total_rows = S * H
+    row_start = pid_m * BLOCK_M
+    offs_row = row_start + tl.arange(0, BLOCK_M)
+    mask_row = offs_row < total_rows
+    offs_s = offs_row // H
+    offs_r = tl.arange(0, D_REL)
+
+    fk = tl.load(FirstK + b * stride_fb + offs_s * stride_fm, mask=mask_row, other=S)
+    e_mask = E - 1
+    row_max_d = tl.where(mask_row, tl.minimum(offs_s - fk, e_mask), -1)
+    panel_e_limit = tl.max(row_max_d, axis=0) + 1
+
+    db_row_ptrs = dBias + b * stride_dbb + offs_row[:, None].to(tl.int64) * stride_dbh
+    offs_e_base = tl.arange(0, BLOCK_E)
+    dr_acc = tl.zeros([BLOCK_M, D_REL], dtype=tl.float32)
+
+    for e_start in range(0, panel_e_limit, BLOCK_E):
+        offs_e = e_start + (BLOCK_E - 1) - offs_e_base if ASCENDING_SLOT else e_start + offs_e_base
+        mask_e = offs_e < E
+        mask_db = mask_row[:, None] & (offs_e[None, :] <= row_max_d[:, None])
+        slots = (offs_s[:, None] - offs_e[None, :]) & e_mask
+        db_tile = tl.load(db_row_ptrs + slots * stride_dbe, mask=mask_db, other=0.0)
+        p_t = tl.load(
+            P + offs_r[None, :] * stride_pr + offs_e[:, None] * stride_pe,
+            mask=mask_e[:, None],
+            other=0.0,
+        )
+        dr_acc = tl.dot(db_tile, p_t, dr_acc, out_dtype=tl.float32)
+
+    dr_ptrs = dR + b * stride_drb + offs_row[:, None].to(tl.int64) * stride_drh + offs_r[None, :] * stride_drr
+    tl.store(dr_ptrs, dr_acc.to(dR.dtype.element_ty), mask=mask_row[:, None])
+
+
 def _launch_causal_panel_bias_prod(
     rel_c: torch.Tensor,
     proj_c: torch.Tensor,
     bias_bsh: torch.Tensor,
     first_k: torch.Tensor,
+    *,
+    ring_mode: str = "off",
 ) -> None:
-    """Launch SM120 zero-spill ``panel_fk_128x128_4w2s`` causal-panel bias producer on contiguous ``[B, S, H, ...]``."""
+    """Launch SM120 zero-spill causal-panel bias producer on contiguous ``[B, S, H, ...]`` (distance or ring)."""
     b, s, h, d_rel = rel_c.shape
     e = proj_c.shape[1]
+    if ring_mode == "slot":
+        block_h = max(16, triton.next_power_of_2(h))
+        block_e = min(128, e)
+        _causal_panel_bias_prod_ring_slot_kernel[(s, b)](
+            rel_c, proj_c, bias_bsh, first_k,
+            rel_c.stride(0), rel_c.stride(1), rel_c.stride(2), rel_c.stride(3),
+            proj_c.stride(0), proj_c.stride(1),
+            bias_bsh.stride(0), bias_bsh.stride(1), bias_bsh.stride(2), bias_bsh.stride(3),
+            first_k.stride(0), first_k.stride(1),
+            s, e,
+            H=h,
+            D_REL=d_rel,
+            BLOCK_H=block_h,
+            BLOCK_E=block_e,
+            num_warps=4,
+            num_stages=2,
+        )
+        return
+    if ring_mode in ("asc", "scatter"):
+        bm = 64
+        block_e = min(128, e)
+        _causal_panel_bias_prod_ring_dtile_kernel[(triton.cdiv(s * h, bm), b)](
+            rel_c, proj_c, bias_bsh, first_k,
+            rel_c.stride(0), rel_c.stride(2), rel_c.stride(3),
+            proj_c.stride(0), proj_c.stride(1),
+            bias_bsh.stride(0), bias_bsh.stride(2), bias_bsh.stride(3),
+            first_k.stride(0), first_k.stride(1),
+            s, e,
+            H=h,
+            D_REL=d_rel,
+            BLOCK_M=bm,
+            BLOCK_E=block_e,
+            ASCENDING_SLOT=(ring_mode == "asc"),
+            num_warps=4,
+            num_stages=2,
+        )
+        return
     bm = 128
     _causal_panel_bias_prod_kernel[(triton.cdiv(s * h, bm), b)](
         rel_c, proj_c, bias_bsh, first_k,
@@ -1447,10 +1829,49 @@ def _launch_causal_panel_dr_contract(
     proj_c: torch.Tensor,
     grad_r: torch.Tensor,
     first_k: torch.Tensor,
+    *,
+    ring_mode: str = "off",
 ) -> None:
-    """Launch SM120 zero-spill ``contract_64x128_4w2s`` masked ``dBias -> dR`` contraction on contiguous buffers."""
+    """Launch SM120 zero-spill masked ``dBias -> dR`` contraction on contiguous buffers (distance or ring)."""
     b, s, h, e = dbias_bsh.shape
     d_rel = proj_c.shape[0]
+    if ring_mode == "slot":
+        block_h = max(16, triton.next_power_of_2(h))
+        block_e = min(128, e)
+        _causal_panel_dr_contract_ring_slot_kernel[(s, b)](
+            dbias_bsh, proj_c, grad_r, first_k,
+            dbias_bsh.stride(0), dbias_bsh.stride(1), dbias_bsh.stride(2), dbias_bsh.stride(3),
+            proj_c.stride(0), proj_c.stride(1),
+            grad_r.stride(0), grad_r.stride(1), grad_r.stride(2), grad_r.stride(3),
+            first_k.stride(0), first_k.stride(1),
+            s, e,
+            H=h,
+            D_REL=d_rel,
+            BLOCK_H=block_h,
+            BLOCK_E=block_e,
+            num_warps=4,
+            num_stages=2,
+        )
+        return
+    if ring_mode in ("asc", "scatter"):
+        bm = 64
+        block_e = min(128, e)
+        _causal_panel_dr_contract_ring_dtile_kernel[(triton.cdiv(s * h, bm), b)](
+            dbias_bsh, proj_c, grad_r, first_k,
+            dbias_bsh.stride(0), dbias_bsh.stride(2), dbias_bsh.stride(3),
+            proj_c.stride(0), proj_c.stride(1),
+            grad_r.stride(0), grad_r.stride(2), grad_r.stride(3),
+            first_k.stride(0), first_k.stride(1),
+            s, e,
+            H=h,
+            D_REL=d_rel,
+            BLOCK_M=bm,
+            BLOCK_E=block_e,
+            ASCENDING_SLOT=(ring_mode == "asc"),
+            num_warps=4,
+            num_stages=2,
+        )
+        return
     bm = 64
     _causal_panel_dr_contract_kernel[(triton.cdiv(s * h, bm), b)](
         dbias_bsh, proj_c, grad_r, first_k,
@@ -1517,12 +1938,16 @@ class _Inkling2RelativeTritonFactoredFn(torch.autograd.Function):
             and bias_bytes <= _FACTORED_RECOMPUTE_BWD_MAX_BIAS_BYTES
         )
         saved_bias: torch.Tensor | None = None
+        req_ring = ring_bias_mode()
+        bm, bn, nw, ns = _resolve_sm120_fwd_cfg(DEFAULT_SM120_FWD_CFG, D, window_fits_extent)
+        max_bn = max(bn, DEFAULT_SM120_BWD_DQ_CFG[1], DEFAULT_SM120_BWD_DKDV_CFG[1])
+        active_ring = req_ring if (req_ring != "off" and can_use_ring_bias_layout(E, max_bn)) else "off"
+        use_ring = active_ring != "off"
         if use_recompute:
             rel_c = rel_states if rel_states.is_contiguous() else rel_states.contiguous()
             bias_bsh = torch.empty((B, S, H, E), device=query.device, dtype=rel_states.dtype)
-            _launch_causal_panel_bias_prod(rel_c, proj_c, bias_bsh, first_k)
+            _launch_causal_panel_bias_prod(rel_c, proj_c, bias_bsh, first_k, ring_mode=active_ring)
             bias = bias_bsh.transpose(1, 2)
-            bm, bn, nw, ns = _resolve_sm120_fwd_cfg(DEFAULT_SM120_FWD_CFG, D, window_fits_extent)
             fwd_extra = {"maxnreg": 168} if (bm, bn, nw, ns) == DEFAULT_SM120_FWD_SLIDING_CFG else {}
             _inkling2_attn_fwd_kernel[(triton.cdiv(S, bm), B * H)](
                 query, key, value, bias, sinks_3d, out, lse,
@@ -1546,6 +1971,7 @@ class _Inkling2RelativeTritonFactoredFn(torch.autograd.Function):
                 BIAS_CONTIG_E=True,
                 BLOCK_M=bm,
                 BLOCK_N=bn,
+                RING_BIAS=use_ring,
                 num_warps=nw,
                 num_stages=ns,
                 **fwd_extra,
@@ -1591,6 +2017,7 @@ class _Inkling2RelativeTritonFactoredFn(torch.autograd.Function):
         )
         ctx.has_valid = has_valid
         ctx.has_saved_bias = has_saved_bias
+        ctx.ring_mode = active_ring
         ctx.scaling = scaling
         ctx.window_fits_extent = window_fits_extent
         ctx.bwd_dq_cfg = bwd_dq_cfg
@@ -1659,12 +2086,14 @@ class _Inkling2RelativeTritonFactoredFn(torch.autograd.Function):
         grad_v = None
 
         if use_recompute_bwd:
+            active_ring = ctx.ring_mode
+            use_ring = active_ring != "off"
             if ctx.has_saved_bias:
                 bias_bsh = bias_saved if bias_saved.is_contiguous() else bias_saved.contiguous()
             else:
                 rel_c = rel_states if rel_states.is_contiguous() else rel_states.contiguous()
                 bias_bsh = torch.empty((B, S, H, E), device=query.device, dtype=rel_states.dtype)
-                _launch_causal_panel_bias_prod(rel_c, proj_c, bias_bsh, first_k)
+                _launch_causal_panel_bias_prod(rel_c, proj_c, bias_bsh, first_k, ring_mode=active_ring)
             bias = bias_bsh.transpose(1, 2)
 
             # Run bwd_dkdv FIRST while `bias` still contains forward relative bias!
@@ -1698,6 +2127,7 @@ class _Inkling2RelativeTritonFactoredFn(torch.autograd.Function):
                     BIAS_CONTIG_E=True,
                     BLOCK_M=bm,
                     BLOCK_N=bn,
+                    RING_BIAS=use_ring,
                     num_warps=nw,
                     num_stages=ns,
                     **dkdv_extra,
@@ -1711,6 +2141,8 @@ class _Inkling2RelativeTritonFactoredFn(torch.autograd.Function):
             if needs_dq or needs_dr:
                 grad_q = torch.empty((B, H, S, D), device=query.device, dtype=query.dtype)
                 bm, bn, nw, ns = DEFAULT_SM120_BWD_DQ_CFG
+                # Ring layout drops sliding bwd_dq to <=168 regs (STACK:0) -> 3 CTAs/SM (25% vs 16.7% occ).
+                dq_extra = {"maxnreg": 168} if (use_ring and ctx.window_fits_extent and D <= 128) else {}
                 _inkling2_attn_bwd_dq_kernel[(triton.cdiv(S, bm), B * H)](
                     query, key, value, bias, grad_out, lse, delta, grad_q, bias,
                     first_k, valid_buf,
@@ -1737,12 +2169,14 @@ class _Inkling2RelativeTritonFactoredFn(torch.autograd.Function):
                     BLOCK_M=bm,
                     BLOCK_N=bn,
                     INPLACE_ZERO_MASKED=needs_dr,
+                    RING_BIAS=use_ring,
                     num_warps=nw,
                     num_stages=ns,
+                    **dq_extra,
                 )
                 if needs_dr:
                     grad_r = torch.empty((B, S, H, D_REL), device=query.device, dtype=rel_states.dtype)
-                    _launch_causal_panel_dr_contract(bias_bsh, proj_c, grad_r, first_k)
+                    _launch_causal_panel_dr_contract(bias_bsh, proj_c, grad_r, first_k, ring_mode=active_ring)
                 if not needs_dq:
                     grad_q = None
 
