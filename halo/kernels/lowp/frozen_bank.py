@@ -33,11 +33,14 @@ from halo.kernels.sm120_ht_vjp_moe import (
     sm120_ht_vjp_bwd_glu_gate_up,
 )
 from halo.kernels.sm120_nvfp4_grouped_mm import (
+    can_use_sm120_algebraic_dw,
     register_frozen_banks_order,
     sm120_frozen_grouped_mm_bwd,
     sm120_frozen_grouped_mm_fwd,
     sm120_sonicmoe_bwd_down_gather,
+    sm120_sonicmoe_bwd_down_gather_wabs,
     sm120_sonicmoe_bwd_glu_gate_up,
+    sm120_sonicmoe_bwd_glu_gate_up_dw,
     sm120_sonicmoe_glu_down_fwd,
     sm120_weighted_unpermute_dw,
     sonicmoe_fp8_gu_min_m,
@@ -541,9 +544,16 @@ class _FrozenBankSonicMoEFFN(Function):
         ctx.saved_fp8 = saved_fp8
         ctx.gu_prepacked = gu_prepacked
         ctx.preselected = preselected
+        use_algebraic_dw = (
+            need_tokens_grad
+            and need_weights_grad
+            and ht_cfg is None
+            and can_use_sm120_algebraic_dw(tokens, offs_i32, gate_up_bank, down_bank, gate_up.shape[0])
+        )
+        ctx.algebraic_dw = use_algebraic_dw
         if not (need_tokens_grad or need_weights_grad):
             return out
-        saved_expert_out = expert_out_c if need_weights_grad else None
+        saved_expert_out = expert_out_c if (need_weights_grad and not use_algebraic_dw) else None
         if not need_tokens_grad:
             ctx.save_for_backward(sorted_token_idx_c, sorted_weights_c, saved_expert_out)
             return out
@@ -647,7 +657,7 @@ class _FrozenBankSonicMoEFFN(Function):
                 bwd_fwd_row_idx = None
 
             with torch.no_grad():
-                if needs_weights:
+                if needs_weights and not ctx.algebraic_dw:
                     # Replay exact all-8 forward to preserve exact router d_weights across all 8 routes.
                     gate_up = _run_gate_up_fwd(tokens, sorted_token_idx, offs, gate_up_bank)
                     expert_out_r: torch.Tensor | None = None
@@ -674,11 +684,11 @@ class _FrozenBankSonicMoEFFN(Function):
                     ).to(ctx.weights_dtype)
                     del expert_out_r
                 else:
-                    # Router grad not needed: replay gate_up ONLY on the K_bwd*N selected rows (exact pts_a from tokens!).
+                    # Algebraic dw (or no router grad): replay ONLY gate_up (skipping down_proj replay!).
                     gate_up = _run_gate_up_fwd(tokens, bwd_token_idx, bwd_offs, gate_up_bank)
                     bwd_fwd_row_idx = None
 
-            if not needs_tokens:
+            if not needs_tokens and not (needs_weights and ctx.algebraic_dw):
                 return None, grad_weights, None, None, None, None, None, None, None, None
             gu_f8 = gu_sc = None
         else:
@@ -718,13 +728,13 @@ class _FrozenBankSonicMoEFFN(Function):
                 gu_f8 = gu_sc = None
                 bwd_offs = bwd_token_idx = bwd_inv_map = bwd_weights = bwd_fwd_row_idx = None
 
-            if needs_weights:
+            if needs_weights and not ctx.algebraic_dw:
                 assert expert_out is not None
                 grad_weights = sm120_weighted_unpermute_dw(grad_out, expert_out, sorted_token_idx).to(
                     ctx.weights_dtype
                 )
 
-            if not needs_tokens:
+            if not needs_tokens and not (needs_weights and ctx.algebraic_dw):
                 return None, grad_weights, None, None, None, None, None, None, None, None
 
             if not ctx.preselected:
@@ -750,9 +760,18 @@ class _FrozenBankSonicMoEFFN(Function):
                     bwd_fwd_row_idx = None
 
         assert bwd_offs is not None and bwd_token_idx is not None and bwd_weights is not None and bwd_inv_map is not None
-        d_mid_unscaled = sm120_sonicmoe_bwd_down_gather(
-            grad_out, down_bank.data, bwd_offs, bwd_token_idx, down_bank.quant_format, bank=down_bank
-        )
+        amax_dmid_i32: torch.Tensor | None = None
+        d_mid_unscaled: torch.Tensor | None = None
+        if bwd_fwd_row_idx is None:
+            wabs_res = sm120_sonicmoe_bwd_down_gather_wabs(
+                grad_out, bwd_weights, down_bank.data, bwd_offs, bwd_token_idx, down_bank.quant_format, bank=down_bank
+            )
+            if wabs_res is not None:
+                d_mid_unscaled, amax_dmid_i32 = wabs_res
+        if d_mid_unscaled is None:
+            d_mid_unscaled = sm120_sonicmoe_bwd_down_gather(
+                grad_out, down_bank.data, bwd_offs, bwd_token_idx, down_bank.quant_format, bank=down_bank
+            )
         if d_mid_unscaled is not None:
             d_mid = d_mid_unscaled
             row_weights: torch.Tensor | None = bwd_weights
@@ -792,6 +811,26 @@ class _FrozenBankSonicMoEFFN(Function):
                 bank=gate_up_bank,
                 saved_fp8_gu=ctx.saved_fp8,
             )
+        elif ctx.algebraic_dw and needs_weights and row_weights is not None:
+            dw_res = sm120_sonicmoe_bwd_glu_gate_up_dw(
+                gu_src,
+                gu_sc,
+                d_mid,
+                row_weights,
+                gate_up_bank.data,
+                bwd_offs,
+                ctx.gate_cap,
+                ctx.up_cap,
+                gate_up_bank.quant_format,
+                bank=gate_up_bank,
+                saved_fp8_gu=ctx.saved_fp8,
+                amax_dmid_i32=amax_dmid_i32,
+            )
+            if dw_res is not None:
+                d_tokens_sorted, grad_weights_f32 = dw_res
+                grad_weights = grad_weights_f32.to(ctx.weights_dtype)
+            else:
+                d_tokens_sorted = None
         else:
             d_tokens_sorted = sm120_sonicmoe_bwd_glu_gate_up(
                 gu_src,
@@ -805,6 +844,7 @@ class _FrozenBankSonicMoEFFN(Function):
                 gate_up_bank.quant_format,
                 bank=gate_up_bank,
                 saved_fp8_gu=ctx.saved_fp8,
+                amax_dmid_i32=amax_dmid_i32,
             )
         if d_tokens_sorted is None:
             if ctx.saved_fp8:
@@ -821,23 +861,42 @@ class _FrozenBankSonicMoEFFN(Function):
                     gu_bwd, d_mid, ctx.gate_cap, ctx.up_cap, row_weights=row_weights
                 )
 
-            if supports_sm120_frozen_grouped_mm(
-                d_gate_up, bwd_offs, gate_up_bank.quant_format, gate_up_bank.out_features, gate_up_bank.in_features
-            ):
-                d_tokens_sorted = sm120_frozen_grouped_mm_bwd(
-                    d_gate_up,
-                    gate_up_bank.data,
-                    gate_up_bank.scales,
-                    gate_up_bank.global_scale,
-                    bwd_offs,
-                    gate_up_bank.quant_format,
-                    bank=gate_up_bank,
+            if ctx.algebraic_dw and needs_weights and grad_weights is None:
+                if d_mid_unscaled is None:
+                    raise RuntimeError("Algebraic dw fallback reached without unscaled d_mid")
+                gu_full = (
+                    (gu_f8_bwd.float().view(gu_f8_bwd.shape[0], -1, 64) * gu_sc_bwd.float().unsqueeze(-1)).reshape_as(
+                        gu_f8_bwd
+                    )
+                    if ctx.saved_fp8
+                    else gu_bwd.float()
                 )
-            else:
-                weight = gate_up_bank.dequantize_linear().to(d_gate_up.dtype).transpose(1, 2)
-                d_tokens_sorted, _ = grouped_mm_grads(None, weight, d_gate_up, bwd_offs, needs_a=True, needs_b=False)
+                g_val, u_val = gu_full.chunk(2, dim=-1)
+                a_act = (ctx.gate_cap * torch.tanh(g_val / ctx.gate_cap)) * torch.sigmoid(g_val) * (
+                    ctx.up_cap * torch.tanh(u_val / ctx.up_cap)
+                )
+                grad_weights = (d_mid_unscaled.float() * a_act).sum(dim=-1).to(ctx.weights_dtype)
 
-        grad_tokens = gather_reduce_rows(d_tokens_sorted, bwd_inv_map)
+            if needs_tokens:
+                if supports_sm120_frozen_grouped_mm(
+                    d_gate_up, bwd_offs, gate_up_bank.quant_format, gate_up_bank.out_features, gate_up_bank.in_features
+                ):
+                    d_tokens_sorted = sm120_frozen_grouped_mm_bwd(
+                        d_gate_up,
+                        gate_up_bank.data,
+                        gate_up_bank.scales,
+                        gate_up_bank.global_scale,
+                        bwd_offs,
+                        gate_up_bank.quant_format,
+                        bank=gate_up_bank,
+                    )
+                else:
+                    weight = gate_up_bank.dequantize_linear().to(d_gate_up.dtype).transpose(1, 2)
+                    d_tokens_sorted, _ = grouped_mm_grads(
+                        None, weight, d_gate_up, bwd_offs, needs_a=True, needs_b=False
+                    )
+
+        grad_tokens = gather_reduce_rows(d_tokens_sorted, bwd_inv_map) if needs_tokens else None
         return grad_tokens, grad_weights, None, None, None, None, None, None, None, None
 
 

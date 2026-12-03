@@ -10,6 +10,7 @@ from __future__ import annotations
 import functools
 import math
 import weakref
+from typing import NamedTuple, Optional
 
 import torch
 import torch.nn.functional as F
@@ -37,11 +38,54 @@ except Exception:
     _quack_pack_scale_2d_to_blocked_contig = None
     _HAS_QUACK_BLOCKSCALED = False
 
+try:
+    import cutlass
+    import cutlass.cute as cute
+    import quack.utils as _quack_utils
+    from cutlass import Float32, const_expr
+    from cutlass.cute.runtime import make_ptr
+    from quack.compile_utils import make_fake_tensor as _quack_fake_tensor
+    from quack.cute_dsl_utils import get_max_active_clusters as _quack_get_max_active_clusters
+    from quack.cute_dsl_utils import mlir_namedtuple
+    from quack.epilogue.mixin import ComposableEpiMixin
+    from quack.epilogue.ops import ColVecLoad, ColVecReduce, Scalar
+    from quack.gemm_sm120 import GemmSm120
+    from quack.gemm_tvm_ffi_utils import (
+        compile_gemm_kernel as _quack_compile_gemm_kernel,
+    )
+    from quack.gemm_tvm_ffi_utils import (
+        make_fake_gemm_tensors as _quack_make_fake_gemm_tensors,
+    )
+    from quack.gemm_tvm_ffi_utils import (
+        make_fake_scheduler_args as _quack_make_fake_scheduler_args,
+    )
+    from quack.gemm_tvm_ffi_utils import (
+        make_fake_sf_tensor as _quack_make_fake_sf_tensor,
+    )
+    from quack.gemm_tvm_ffi_utils import (
+        make_fake_varlen_args as _quack_make_fake_varlen_args,
+    )
+    from quack.gemm_tvm_ffi_utils import (
+        make_scheduler_args as _quack_make_scheduler_args,
+    )
+    from quack.gemm_tvm_ffi_utils import (
+        make_varlen_args as _quack_make_varlen_args,
+    )
+    from quack.gemm_tvm_ffi_utils import (
+        scalar_arg as _quack_scalar_arg,
+    )
+    from quack.rounding import RoundingMode
+
+    _HAS_QUACK_SM120_EPI = True
+except Exception:
+    _HAS_QUACK_SM120_EPI = False
+
 _BLOCK_ALIGN = 64
 _W4A4_OUT_ALIGN = 128
 _W4A4_IN_ALIGN = 64
 _W8A8_ALIGN = 128
 _SONICMOE_SERIALIZE_ONCE_MIN_M = 32768
+_ALGEBRAIC_DW_AUTO_MIN_M = 16384
 
 # Weakref-finalized per-bank caches keyed by id(bank.data) so frozen dataclasses stay immutable.
 _w4a4_fwd_cache: dict[int, tuple[torch.Tensor, torch.Tensor, torch.Tensor]] = {}
@@ -50,6 +94,7 @@ _w4a4_bwd_cache: dict[int, tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch
 _nvfp4_to_w8a8_fwd_cache: dict[int, tuple[torch.Tensor, torch.Tensor] | None] = {}
 _w8a8_fwd_cache: dict[int, torch.Tensor] = {}
 _w8a8_bwd_cache: dict[int, tuple[torch.Tensor, torch.Tensor] | None] = {}
+_w4a4_weighted_amax_cache: dict[bool, object] = {}
 _bank_layer_position: dict[int, tuple[int, int]] = {}
 _sr_seed_counters: dict[int, torch.Tensor] = {}
 
@@ -166,6 +211,66 @@ def _sonicmoe_epilogue_enabled() -> bool:
 def sonicmoe_fp8_gu_min_m() -> int:
     """Row threshold ``M`` above which SonicMoE saves block-64 FP8 ``gate_up`` instead of BF16 (0 disables)."""
     return env_non_negative_int("HALO_SONICMOE_FP8_GU_MIN_M", 49152)
+
+
+def moe_algebraic_dw_enabled(total_m: int) -> bool:
+    """Whether algebraic router-weight gradient ``dw = <d_mid_unscaled, A>`` is active for ``total_m`` sorted rows."""
+    raw = (env_str("HALO_MOE_ALGEBRAIC_DW") or "auto").strip().lower()
+    if raw in ("0", "false", "off", "no", "none"):
+        return False
+    if raw in ("1", "true", "on", "yes", "rkloop"):
+        return total_m > 0
+    if raw == "auto":
+        return total_m >= _ALGEBRAIC_DW_AUTO_MIN_M
+    try:
+        min_m = int(raw)
+    except ValueError:
+        return total_m >= _ALGEBRAIC_DW_AUTO_MIN_M
+    return min_m > 0 and total_m >= min_m
+
+
+def moe_fused_wabs_enabled(device: torch.device | int | None = None) -> bool:
+    """Whether ``down^T`` NVFP4 GEMM fuses ``|w * bf16(d_mid)|`` max into its SM120 register epilogue."""
+    if not _HAS_QUACK_SM120_EPI:
+        return False
+    raw = (env_str("HALO_MOE_FUSED_WABS") or "auto").strip().lower()
+    if raw in ("0", "false", "off", "no", "none"):
+        return False
+    if not torch.cuda.is_available():
+        return False
+    if device is None:
+        idx = torch.cuda.current_device()
+    elif isinstance(device, int):
+        idx = device
+    elif device.type == "cuda":
+        idx = device.index if device.index is not None else torch.cuda.current_device()
+    else:
+        return False
+    major, _, _ = _device_sm_info(idx)
+    return major == 12
+
+
+def can_use_sm120_algebraic_dw(
+    tokens: torch.Tensor,
+    offs: torch.Tensor | None,
+    gate_up_bank,
+    down_bank,
+    total_m: int,
+) -> bool:
+    """Whether ``_FrozenBankSonicMoEFFN`` can safely omit saving ``expert_out`` and compute ``dw = <d_mid, A>``."""
+    if not moe_algebraic_dw_enabled(total_m) or not _sonicmoe_epilogue_enabled() or offs is None:
+        return False
+    if gate_up_bank.quant_format != "nvfp4" or down_bank.quant_format != "nvfp4":
+        return False
+    if gate_up_bank.out_features % 128 != 0 or gate_up_bank.out_features != 2 * down_bank.in_features:
+        return False
+    if not supports_sm120_w4a4_bwd(tokens, offs, down_bank.quant_format, down_bank.out_features, down_bank.in_features):
+        return False
+    if not supports_sm120_w4a4_bwd(
+        tokens, offs, gate_up_bank.quant_format, gate_up_bank.out_features, gate_up_bank.in_features
+    ):
+        return False
+    return get_or_build_w4a4_bwd_cache(down_bank) is not None and get_or_build_w4a4_bwd_cache(gate_up_bank) is not None
 
 
 def _rht_mode() -> str:
@@ -1141,6 +1246,274 @@ def _fused_softcapped_glu_bwd_varlen_nvfp4_kernel(
                     next_tile += NUM_PROGS
             tile_cursor = expert_end_tile
         m_start = m_end
+
+
+@triton.jit
+def _fused_softcapped_glu_bwd_dw_rkloop_kernel(
+    gu_ptr,
+    gu_sc_ptr,
+    dmid_ptr,
+    row_weights_ptr,
+    g_ratio_ptr,
+    amax_dmid_i32_ptr,
+    pts_a_out_ptr,
+    qa_ptr,
+    sfa_ptr,
+    dw_ptr,
+    offs_ptr,
+    sr_seed_ptr,
+    gate_cap,
+    up_cap,
+    grad_bound,
+    K: tl.constexpr,
+    NUM_EXPERTS: tl.constexpr,
+    NUM_PROGS: tl.constexpr,
+    SAVED_FP8_GU: tl.constexpr,
+    HAS_ROW_WEIGHT: tl.constexpr,
+    USE_G_RATIO: tl.constexpr,
+    USE_MS_EDEN: tl.constexpr,
+    USE_PTX: tl.constexpr = True,
+):
+    """Deterministic 0-atomic Reverse SonicMoE + algebraic ``dw[r] = <d_mid_unscaled[r], A[r]>``.
+
+    Each persistent tile owns one 32-row strip across all ``RK = K // 64`` column blocks, keeping exact
+    ``(dout_unscaled * rw) * scale_e`` FP32 association for 0-ULP bitwise ``qa``/``sfa`` parity while
+    accumulating ``dw`` in FP32 registers and writing once per 32 rows.
+    """
+    pid = tl.program_id(0)
+    RK: tl.constexpr = K // 64
+    K_HALF: tl.constexpr = K // 2
+    TWO_K: tl.constexpr = K * 2
+    TWO_RK: tl.constexpr = RK * 2
+    tile_cursor = 0
+    next_tile = pid
+
+    PTS_DIV: tl.constexpr = 4.0 if USE_MS_EDEN else 6.0
+    amax_dmid = tl.load(amax_dmid_i32_ptr).to(tl.float32, bitcast=True)
+    pts_a = tl.maximum((grad_bound * amax_dmid) * (1.0 / (448.0 * PTS_DIV)), 1e-12)
+    if pid == 0:
+        tl.store(pts_a_out_ptr, pts_a)
+    inv_pts_a = 1.0 / pts_a
+    inv_gate_cap = 1.0 / gate_cap
+    inv_up_cap = 1.0 / up_cap
+    sr_seed = tl.load(sr_seed_ptr)
+
+    offs_r32 = tl.arange(0, 32)
+    offs_k64 = tl.max_contiguous(tl.multiple_of(tl.arange(0, 64), 64), 64)
+    offs_k32 = tl.max_contiguous(tl.multiple_of(tl.arange(0, 32), 32), 32)
+    offs_k4 = tl.arange(0, 4)
+
+    m_start = 0
+    for e in range(NUM_EXPERTS):
+        m_end = tl.load(offs_ptr + e)
+        m_len = m_end - m_start
+        if m_len > 0:
+            num_m_tiles = tl.cdiv(m_len, 32)
+            expert_end_tile = tile_cursor + num_m_tiles
+            if next_tile < expert_end_tile:
+                g_ratio = tl.load(g_ratio_ptr + e).to(tl.float32) if USE_G_RATIO else 1.0
+                scale_e = g_ratio * inv_pts_a
+                base_rm = (m_start // 128) + e
+
+                while next_tile < expert_end_tile:
+                    pid_m = next_tile - tile_cursor
+                    r_local = pid_m * 32 + offs_r32
+                    m_mask = r_local < m_len
+                    row_i32 = m_start + r_local
+                    out_row = row_i32.to(tl.int64)
+
+                    if HAS_ROW_WEIGHT:
+                        rw = tl.load(row_weights_ptr + out_row, mask=m_mask, other=0.0).to(tl.float32)
+
+                    rm_idx = (base_rm + (pid_m // 4)).to(tl.int64)
+                    r4 = (pid_m % 4).to(tl.int64)
+                    dw_acc = tl.zeros((32,), dtype=tl.float32)
+
+                    for rk_half in tl.range(0, RK, num_stages=1, loop_unroll_factor=1):
+                        cols = rk_half * 64 + offs_k64.to(tl.int64)
+                        row_k = out_row[:, None] * K
+                        row_2k = out_row[:, None] * TWO_K
+
+                        dout_unscaled = tl.load(
+                            dmid_ptr + row_k + cols[None, :], mask=m_mask[:, None], other=0.0
+                        ).to(tl.float32)
+                        if HAS_ROW_WEIGHT:
+                            dout_scaled = (dout_unscaled * rw[:, None]) * scale_e
+                        else:
+                            dout_scaled = dout_unscaled * scale_e
+
+                        gate = tl.load(gu_ptr + row_2k + cols[None, :], mask=m_mask[:, None], other=0.0).to(tl.float32)
+                        if SAVED_FP8_GU:
+                            g_sc = tl.load(gu_sc_ptr + out_row * TWO_RK + rk_half, mask=m_mask, other=0.0).to(
+                                tl.float32
+                            )
+                            gate = gate * g_sc[:, None]
+
+                        up = tl.load(gu_ptr + row_2k + K + cols[None, :], mask=m_mask[:, None], other=0.0).to(
+                            tl.float32
+                        )
+                        if SAVED_FP8_GU:
+                            u_sc = tl.load(gu_sc_ptr + out_row * TWO_RK + RK + rk_half, mask=m_mask, other=0.0).to(
+                                tl.float32
+                            )
+                            up = up * u_sc[:, None]
+
+                        tg = _hw_tanh_f32(gate * inv_gate_cap, USE_PTX)
+                        tu = _hw_tanh_f32(up * inv_up_cap, USE_PTX)
+                        s = 0.5 + 0.5 * _hw_tanh_f32(gate * 0.5, USE_PTX)
+                        act = (gate_cap * tg) * s
+                        up_val = up_cap * tu
+                        dw_acc += tl.sum(dout_unscaled * (act * up_val), axis=1)
+                        dact_dg = (1.0 - tg * tg) * s + act * (1.0 - s)
+
+                        yg_blk = tl.reshape(dout_scaled * up_val * dact_dg, [32, 4, 16])
+                        qg_u8, scg_fp8 = _quantize_bwd_nvfp4_tile(
+                            yg_blk, row_i32, rk_half * 64, TWO_K, sr_seed, USE_MS_EDEN, USE_PTX
+                        )
+                        qg_ptrs = qa_ptr + row_k + (rk_half * 32 + offs_k32.to(tl.int64))[None, :]
+                        tl.store(qg_ptrs, qg_u8, mask=m_mask[:, None])
+                        sfg_base = (rm_idx * TWO_RK + rk_half) * 512 + r4 * 4
+                        sfg_ptrs = (
+                            sfa_ptr + sfg_base + offs_r32[:, None].to(tl.int64) * 16 + offs_k4[None, :].to(tl.int64)
+                        )
+                        tl.store(sfg_ptrs, tl.where(m_mask[:, None], scg_fp8, tl.zeros((32, 4), dtype=tl.float8e4nv)))
+
+                        yu_blk = tl.reshape(dout_scaled * act * (1.0 - tu * tu), [32, 4, 16])
+                        qu_u8, scu_fp8 = _quantize_bwd_nvfp4_tile(
+                            yu_blk, row_i32, K + rk_half * 64, TWO_K, sr_seed, USE_MS_EDEN, USE_PTX
+                        )
+                        qu_ptrs = qa_ptr + row_k + (K_HALF + rk_half * 32 + offs_k32.to(tl.int64))[None, :]
+                        tl.store(qu_ptrs, qu_u8, mask=m_mask[:, None])
+                        sfu_base = (rm_idx * TWO_RK + RK + rk_half) * 512 + r4 * 4
+                        sfu_ptrs = (
+                            sfa_ptr + sfu_base + offs_r32[:, None].to(tl.int64) * 16 + offs_k4[None, :].to(tl.int64)
+                        )
+                        tl.store(sfu_ptrs, tl.where(m_mask[:, None], scu_fp8, tl.zeros((32, 4), dtype=tl.float8e4nv)))
+
+                    tl.store(dw_ptr + out_row, dw_acc, mask=m_mask)
+                    next_tile += NUM_PROGS
+            tile_cursor = expert_end_tile
+        m_start = m_end
+
+
+@triton.jit(do_not_specialize=["n_elements"])
+def _reduce_f32_amax_to_i32_kernel(
+    x_ptr,
+    out_i32_ptr,
+    n_elements,
+    BLOCK_SIZE: tl.constexpr,
+):
+    """Reduce non-negative FP32 ``mRowAmax [N_tiles, M]`` into a 1-element int32 bitcast slot."""
+    pid = tl.program_id(0).to(tl.int64)
+    stride = tl.num_programs(0).to(tl.int64) * BLOCK_SIZE
+    n_el = n_elements.to(tl.int64)
+    local_max = tl.zeros((), dtype=tl.float32)
+    base = pid * BLOCK_SIZE
+    offs_blk = tl.arange(0, BLOCK_SIZE).to(tl.int64)
+    while base < n_el:
+        offs = base + offs_blk
+        vals = tl.load(x_ptr + offs, mask=offs < n_el, other=0.0)
+        local_max = tl.maximum(local_max, tl.max(vals, axis=0))
+        base += stride
+    tl.atomic_max(out_i32_ptr, local_max.to(tl.int32, bitcast=True))
+
+
+if _HAS_QUACK_SM120_EPI:
+
+    class _WeightedAmaxEpiMixin(ComposableEpiMixin):
+        """Fuses bit-exact ``max_c |w[r] * bf16(d_mid[r, c])|`` per ``(row, n_tile)`` in SM120 register epilogue."""
+
+        _epi_ops = (
+            Scalar("alpha"),
+            ColVecLoad("mRowWeights"),
+            ColVecReduce("mRowAmax", combine="max_abs"),
+        )
+
+        @mlir_namedtuple
+        class EpilogueArguments(NamedTuple):
+            alpha: Optional[Float32 | cute.Tensor] = None
+            mRowWeights: Optional[cute.Tensor] = None
+            mRowAmax: Optional[cute.Tensor] = None
+            rounding_mode: cutlass.Constexpr[int] = RoundingMode.RN
+
+        def epi_to_underlying_arguments(self, args, *, loc=None, ip=None):
+            self.rounding_mode = args.rounding_mode
+            return self.EpilogueParams(**self._epi_ops_to_params_dict(args))
+
+        @cute.jit
+        def epi_visit_subtile(self, params, epi_loop_tensors, tRS_rD, tRS_rC=None):
+            if const_expr(hasattr(params, "alpha") and params.alpha is not None):
+                a = _quack_utils.load_scalar_or_pointer(params.alpha)
+                tRS_rD.store(tRS_rD.load() * a)
+            tDrW = epi_loop_tensors["mRowWeights"]
+            tDrAmax = epi_loop_tensors["mRowAmax"]
+            for i in cutlass.range(cute.size(tRS_rD), unroll_full=True):
+                d_bf16_f32 = tRS_rD[i].to(cutlass.BFloat16).to(Float32)
+                v = d_bf16_f32 * tDrW[i]
+                tDrAmax[i] = cute.arch.fmax(tDrAmax[i], v, abs=True)
+            return ()
+
+    class _GemmWeightedAmaxSm120(_WeightedAmaxEpiMixin, GemmSm120):
+        pass
+
+
+def _get_or_compile_weighted_amax_nvfp4_sm120(is_dynamic_persistent: bool = True):
+    """Compile and cache ``_GemmWeightedAmaxSm120`` once with symbolic dims (safe against stream capture)."""
+    if not _HAS_QUACK_SM120_EPI:
+        return None
+    cached = _w4a4_weighted_amax_cache.get(is_dynamic_persistent)
+    if cached is not None:
+        return cached
+    if torch.cuda.is_available() and torch.cuda.is_current_stream_capturing():
+        return None
+    mA, mB, mD, mC, m, _n, _k, l_dim = _quack_make_fake_gemm_tensors(
+        cutlass.Float4E2M1FN,
+        cutlass.Float4E2M1FN,
+        cutlass.BFloat16,
+        None,
+        "k",
+        "k",
+        "n",
+        None,
+        varlen_m=True,
+        varlen_k=False,
+        gather_A=False,
+        batched=True,
+        b_kn=False,
+    )
+    n_tiles = cute.sym_int()
+    epi_args = _GemmWeightedAmaxSm120.EpilogueArguments(
+        alpha=make_ptr(Float32, 0, cute.AddressSpace.gmem, assumed_align=4),
+        mRowWeights=_quack_fake_tensor(Float32, (m,), 1),
+        mRowAmax=_quack_fake_tensor(Float32, (m, n_tiles), 1, leading_dim=0),
+    )
+    sched_args = _quack_make_fake_scheduler_args(False, False, l_dim, has_ag=False)
+    varlen_args = _quack_make_fake_varlen_args(True, False, False, m)
+    mSFA = _quack_make_fake_sf_tensor(cutlass.Float8E4M3FN, 1)
+    mSFB = _quack_make_fake_sf_tensor(cutlass.Float8E4M3FN, l_dim)
+    compiled = _quack_compile_gemm_kernel(
+        _GemmWeightedAmaxSm120,
+        cutlass.Float4E2M1FN,
+        (128, 128),
+        (1, 1, 1),
+        True,
+        True,
+        False,
+        is_dynamic_persistent,
+        (12, 0),
+        mA,
+        mB,
+        mD,
+        mC,
+        epi_args,
+        sched_args,
+        varlen_args,
+        mSFA=mSFA,
+        mSFB=mSFB,
+        sf_vec_size=16,
+    )
+    _w4a4_weighted_amax_cache[is_dynamic_persistent] = compiled
+    return compiled
 
 
 @triton.jit
@@ -3033,6 +3406,149 @@ def _launch_weighted_absmax_i32(x: torch.Tensor, row_weights: torch.Tensor | Non
     return amax_i32
 
 
+@torch.library.custom_op("halo::sm120_w4a4_grouped_mm_bwd_gather_wabs", mutates_args=())
+def _sm120_w4a4_grouped_mm_bwd_gather_wabs_op(
+    grad_tokens: torch.Tensor,
+    row_weights: torch.Tensor,
+    wt_data: torch.Tensor,
+    sfb_t_blocked: torch.Tensor,
+    wt_g_max: torch.Tensor,
+    wt_g_ratio: torch.Tensor,
+    offs: torch.Tensor,
+    a_idx: torch.Tensor,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Serialize-Once backward W4A4 ``down^T`` dgrad with fused SM120 epilogue ``|w * bf16(d_mid)|`` max."""
+    assert _QUACK_NVFP4 is not None
+    NVFP4 = _QUACK_NVFP4
+
+    num_experts, in_features, half_n = wt_data.shape
+    out_features = half_n * 2
+    total_m = a_idx.shape[0]
+    if total_m == 0:
+        return (
+            torch.empty((0, in_features), dtype=grad_tokens.dtype, device=grad_tokens.device),
+            torch.zeros((1,), dtype=torch.int32, device=grad_tokens.device),
+        )
+
+    dy_c = grad_tokens.contiguous()
+    rw_f32 = row_weights.float().contiguous()
+    wt_data_c = wt_data.contiguous()
+    offs_c = offs.to(torch.int32).contiguous()
+    a_idx_c = a_idx.contiguous()
+    cu_seqlens_m = F.pad(offs_c, (1, 0))
+
+    dev_idx = grad_tokens.device.index if grad_tokens.device.index is not None else torch.cuda.current_device()
+    _, _, num_sms = _device_sm_info(dev_idx)
+    num_progs = num_sms * 4
+    use_ms_eden = _bwd_use_ms_eden()
+
+    seed_counter = _get_sr_seed_counter(grad_tokens.device)
+    seed_counter.add_(1)
+
+    n_tokens = dy_c.shape[0]
+    amax_i32 = _launch_absmax_i32(dy_c, num_sms)
+    pts_dy = torch.empty((1,), dtype=torch.float32, device=grad_tokens.device)
+    q_tok = torch.empty((n_tokens, half_n), dtype=torch.uint8, device=grad_tokens.device)
+    sc_tok = torch.empty((n_tokens, out_features // 16), dtype=torch.float32, device=grad_tokens.device)
+    _quantize_tokens_nvfp4_bwd_sr_kernel[(triton.cdiv(n_tokens, 32), out_features // 64)](
+        dy_c,
+        amax_i32,
+        pts_dy,
+        q_tok,
+        sc_tok,
+        seed_counter,
+        n_tokens,
+        K=out_features,
+        USE_MS_EDEN=use_ms_eden,
+        num_warps=4,
+        num_stages=2,
+    )
+
+    qdy_u8 = torch.empty((total_m, half_n), dtype=torch.uint8, device=grad_tokens.device)
+    total_padded_rm = (total_m + num_experts * 128) // 128
+    sfa_blocked = torch.zeros(
+        (1, total_padded_rm, out_features // 64, 32, 4, 4),
+        dtype=torch.float8_e4m3fn,
+        device=grad_tokens.device,
+    )
+    _gather_nvfp4_varlen_blocked_kernel[(num_progs,)](
+        q_tok,
+        sc_tok,
+        a_idx_c,
+        wt_g_ratio,
+        qdy_u8,
+        sfa_blocked,
+        offs_c,
+        seed_counter,
+        K=out_features,
+        NUM_EXPERTS=num_experts,
+        NUM_PROGS=num_progs,
+        RK_PER_TILE=_pick_rk_per_tile(out_features),
+        USE_G_RATIO=True,
+        USE_SF_SR=True,
+        num_warps=4,
+        num_stages=2,
+    )
+
+    swizzle = env_int("HALO_SM120_NVFP4_SWIZZLE", 1)
+    is_dynamic = env_flag("HALO_SM120_NVFP4_DYNAMIC_PERSISTENT", True)
+    compiled = _get_or_compile_weighted_amax_nvfp4_sm120(is_dynamic)
+    assert compiled is not None
+
+    n_tiles = (in_features + 127) // 128
+    out = torch.empty((total_m, in_features), device=dy_c.device, dtype=torch.bfloat16)
+    row_amax_contig = torch.empty((n_tiles, total_m), device=dy_c.device, dtype=torch.float32)
+    row_amax = row_amax_contig.t()
+
+    max_active_clusters = _quack_get_max_active_clusters(1)
+    scheduler_args = _quack_make_scheduler_args(max_active_clusters, swizzle, None, None, None)
+    varlen_args = _quack_make_varlen_args(cu_seqlens_m, None, None)
+    alpha_t = (pts_dy * wt_g_max).reshape(1)
+    epi_args = _GemmWeightedAmaxSm120.EpilogueArguments(
+        alpha=_quack_scalar_arg(alpha_t, 2, Float32),
+        mRowWeights=rw_f32,
+        mRowAmax=row_amax,
+        rounding_mode=None,
+    )
+    compiled(
+        qdy_u8.view(NVFP4.qdata_dtype),
+        wt_data_c.view(NVFP4.qdata_dtype),
+        out,
+        None,
+        epi_args,
+        scheduler_args,
+        varlen_args,
+        sfa_blocked,
+        sfb_t_blocked,
+    )
+
+    amax_dmid_i32 = torch.zeros((1,), dtype=torch.int32, device=dy_c.device)
+    n_el = row_amax_contig.numel()
+    block_size = 2048
+    red_progs = min(num_sms * 2, triton.cdiv(n_el, block_size))
+    _reduce_f32_amax_to_i32_kernel[(red_progs,)](
+        row_amax_contig, amax_dmid_i32, n_el, BLOCK_SIZE=block_size, num_warps=4
+    )
+    return out, amax_dmid_i32
+
+
+@_sm120_w4a4_grouped_mm_bwd_gather_wabs_op.register_fake
+def _sm120_w4a4_grouped_mm_bwd_gather_wabs_fake(
+    grad_tokens: torch.Tensor,
+    row_weights: torch.Tensor,
+    wt_data: torch.Tensor,
+    sfb_t_blocked: torch.Tensor,
+    wt_g_max: torch.Tensor,
+    wt_g_ratio: torch.Tensor,
+    offs: torch.Tensor,
+    a_idx: torch.Tensor,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    return (
+        torch.empty((a_idx.shape[0], wt_data.shape[1]), dtype=grad_tokens.dtype, device=grad_tokens.device),
+        torch.empty((1,), dtype=torch.int32, device=grad_tokens.device),
+    )
+
+
 def sm120_sonicmoe_bwd_down_gather(
     grad_tokens: torch.Tensor,
     w_data: torch.Tensor,
@@ -3056,6 +3572,36 @@ def sm120_sonicmoe_bwd_down_gather(
     )
 
 
+def sm120_sonicmoe_bwd_down_gather_wabs(
+    grad_tokens: torch.Tensor,
+    row_weights: torch.Tensor,
+    w_data: torch.Tensor,
+    offs: torch.Tensor,
+    a_idx: torch.Tensor,
+    quant_format: str,
+    *,
+    bank=None,
+) -> tuple[torch.Tensor, torch.Tensor] | None:
+    """Serialize-Once W4A4 ``down_proj`` dgrad + bit-exact fused epilogue ``max |w * bf16(d_mid)|``."""
+    if (
+        bank is None
+        or grad_tokens.dtype != torch.bfloat16
+        or not moe_fused_wabs_enabled(grad_tokens.device)
+        or not supports_sm120_w4a4_bwd(grad_tokens, offs, quant_format, w_data.shape[1], w_data.shape[2] * 2)
+    ):
+        return None
+    is_dynamic = env_flag("HALO_SM120_NVFP4_DYNAMIC_PERSISTENT", True)
+    if _get_or_compile_weighted_amax_nvfp4_sm120(is_dynamic) is None:
+        return None
+    cached = get_or_build_w4a4_bwd_cache(bank)
+    if cached is None:
+        return None
+    wt_data, sfb_t_blocked, wt_g_max, wt_g_ratio = cached
+    return torch.ops.halo.sm120_w4a4_grouped_mm_bwd_gather_wabs(
+        grad_tokens, row_weights, wt_data, sfb_t_blocked, wt_g_max, wt_g_ratio, offs, a_idx
+    )
+
+
 @torch.library.custom_op("halo::sm120_w4a4_softcapped_glu_bwd_gate_up", mutates_args=())
 def _sm120_w4a4_softcapped_glu_bwd_gate_up_op(
     gu_tensor: torch.Tensor,
@@ -3070,8 +3616,9 @@ def _sm120_w4a4_softcapped_glu_bwd_gate_up_op(
     gate_cap: float,
     up_cap: float,
     saved_fp8_gu: bool,
+    amax_dmid_i32: torch.Tensor | None = None,
 ) -> torch.Tensor:
-    """Reverse SonicMoE: fused ``glu_bwd -> Philox-SR NVFP4`` (Theorem 5A bound + FMA tanh) -> ``gate_up`` W4A4 bwd."""
+    """Reverse SonicMoE: fused ``glu_bwd -> Philox-SR NVFP4`` (Theorem 5A bound + MUFU tanh) -> ``gate_up`` W4A4 bwd."""
     assert _quack_gemm is not None and _QUACK_NVFP4 is not None
     NVFP4 = _QUACK_NVFP4
 
@@ -3100,7 +3647,8 @@ def _sm120_w4a4_softcapped_glu_bwd_gate_up_op(
     seed_counter = _get_sr_seed_counter(d_mid.device)
     seed_counter.add_(1)
 
-    amax_dmid_i32 = _launch_weighted_absmax_i32(d_mid_c, row_weights if has_rw else None, num_sms)
+    if amax_dmid_i32 is None:
+        amax_dmid_i32 = _launch_weighted_absmax_i32(d_mid_c, row_weights if has_rw else None, num_sms)
     pts_dgu = torch.empty((1,), dtype=torch.float32, device=d_mid.device)
     qdgu_u8 = torch.empty((total_m, half_out), dtype=torch.uint8, device=d_mid.device)
     total_padded_rm = (total_m + num_experts * 128) // 128
@@ -3161,8 +3709,130 @@ def _sm120_w4a4_softcapped_glu_bwd_gate_up_fake(
     gate_cap: float,
     up_cap: float,
     saved_fp8_gu: bool,
+    amax_dmid_i32: torch.Tensor | None = None,
 ) -> torch.Tensor:
     return torch.empty((d_mid.shape[0], wt_data.shape[1]), dtype=d_mid.dtype, device=d_mid.device)
+
+
+@torch.library.custom_op("halo::sm120_w4a4_softcapped_glu_bwd_gate_up_dw", mutates_args=())
+def _sm120_w4a4_softcapped_glu_bwd_gate_up_dw_op(
+    gu_tensor: torch.Tensor,
+    gu_sc: torch.Tensor | None,
+    d_mid: torch.Tensor,
+    row_weights: torch.Tensor | None,
+    wt_data: torch.Tensor,
+    sfb_t_blocked: torch.Tensor,
+    wt_g_max: torch.Tensor,
+    wt_g_ratio: torch.Tensor,
+    offs: torch.Tensor,
+    gate_cap: float,
+    up_cap: float,
+    saved_fp8_gu: bool,
+    amax_dmid_i32: torch.Tensor | None = None,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Reverse SonicMoE + deterministic 0-atomic algebraic ``dw = <d_mid_unscaled, A>`` -> ``gate_up`` W4A4 bwd."""
+    assert _quack_gemm is not None and _QUACK_NVFP4 is not None
+    NVFP4 = _QUACK_NVFP4
+
+    num_experts, in_features, half_out = wt_data.shape
+    out_features = half_out * 2
+    k_mid = out_features // 2
+    total_m = d_mid.shape[0]
+    if total_m == 0:
+        return (
+            torch.empty((0, in_features), dtype=d_mid.dtype, device=d_mid.device),
+            torch.empty((0,), dtype=torch.float32, device=d_mid.device),
+        )
+
+    gu_c = gu_tensor.contiguous()
+    gu_sc_c = gu_sc.contiguous() if (saved_fp8_gu and gu_sc is not None) else offs
+    d_mid_c = d_mid.contiguous()
+    has_rw = row_weights is not None
+    rw_c = row_weights.contiguous() if has_rw else d_mid_c
+    wt_data_c = wt_data.contiguous()
+    offs_c = offs.to(torch.int32).contiguous()
+    cu_seqlens_m = F.pad(offs_c, (1, 0))
+
+    dev_idx = d_mid.device.index if d_mid.device.index is not None else torch.cuda.current_device()
+    _, _, num_sms = _device_sm_info(dev_idx)
+    num_progs = num_sms * 4
+    use_ms_eden = _bwd_use_ms_eden()
+    grad_bound = _softcapped_glu_grad_bound(gate_cap, up_cap)
+
+    seed_counter = _get_sr_seed_counter(d_mid.device)
+    seed_counter.add_(1)
+
+    if amax_dmid_i32 is None:
+        amax_dmid_i32 = _launch_weighted_absmax_i32(d_mid_c, row_weights if has_rw else None, num_sms)
+    pts_dgu = torch.empty((1,), dtype=torch.float32, device=d_mid.device)
+    qdgu_u8 = torch.empty((total_m, half_out), dtype=torch.uint8, device=d_mid.device)
+    dw_out = torch.empty((total_m,), dtype=torch.float32, device=d_mid.device)
+    total_padded_rm = (total_m + num_experts * 128) // 128
+    sfa_blocked = torch.zeros(
+        (1, total_padded_rm, out_features // 64, 32, 4, 4),
+        dtype=torch.float8_e4m3fn,
+        device=d_mid.device,
+    )
+    _fused_softcapped_glu_bwd_dw_rkloop_kernel[(num_progs,)](
+        gu_c,
+        gu_sc_c,
+        d_mid_c,
+        rw_c,
+        wt_g_ratio,
+        amax_dmid_i32,
+        pts_dgu,
+        qdgu_u8,
+        sfa_blocked,
+        dw_out,
+        offs_c,
+        seed_counter,
+        float(gate_cap),
+        float(up_cap),
+        float(grad_bound),
+        K=k_mid,
+        NUM_EXPERTS=num_experts,
+        NUM_PROGS=num_progs,
+        SAVED_FP8_GU=saved_fp8_gu,
+        HAS_ROW_WEIGHT=has_rw,
+        USE_G_RATIO=True,
+        USE_MS_EDEN=use_ms_eden,
+        num_warps=8,
+        num_stages=2,
+    )
+
+    d_tokens_sorted = _quack_sm120_varlen_blockscaled_gemm(
+        qdgu_u8.view(NVFP4.qdata_dtype),
+        wt_data_c.view(NVFP4.qdata_dtype),
+        sfa_blocked,
+        sfb_t_blocked,
+        cu_seqlens_m,
+        bs_format=NVFP4.name,
+        out_dtype=d_mid_c.dtype,
+        alpha=(pts_dgu * wt_g_max).reshape(1),
+    )
+    return d_tokens_sorted, dw_out
+
+
+@_sm120_w4a4_softcapped_glu_bwd_gate_up_dw_op.register_fake
+def _sm120_w4a4_softcapped_glu_bwd_gate_up_dw_fake(
+    gu_tensor: torch.Tensor,
+    gu_sc: torch.Tensor | None,
+    d_mid: torch.Tensor,
+    row_weights: torch.Tensor | None,
+    wt_data: torch.Tensor,
+    sfb_t_blocked: torch.Tensor,
+    wt_g_max: torch.Tensor,
+    wt_g_ratio: torch.Tensor,
+    offs: torch.Tensor,
+    gate_cap: float,
+    up_cap: float,
+    saved_fp8_gu: bool,
+    amax_dmid_i32: torch.Tensor | None = None,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    return (
+        torch.empty((d_mid.shape[0], wt_data.shape[1]), dtype=d_mid.dtype, device=d_mid.device),
+        torch.empty((d_mid.shape[0],), dtype=torch.float32, device=d_mid.device),
+    )
 
 
 def sm120_sonicmoe_bwd_glu_gate_up(
@@ -3178,6 +3848,7 @@ def sm120_sonicmoe_bwd_glu_gate_up(
     *,
     bank=None,
     saved_fp8_gu: bool = False,
+    amax_dmid_i32: torch.Tensor | None = None,
 ) -> torch.Tensor | None:
     """Reverse SonicMoE fused ``glu_bwd -> Philox-SR NVFP4`` + ``gate_up_proj`` W4A4 dgrad; None if unavailable."""
     if bank is None or not _sonicmoe_epilogue_enabled():
@@ -3205,6 +3876,52 @@ def sm120_sonicmoe_bwd_glu_gate_up(
         float(gate_cap),
         float(up_cap),
         saved_fp8_gu,
+        amax_dmid_i32,
+    )
+
+
+def sm120_sonicmoe_bwd_glu_gate_up_dw(
+    gu_tensor: torch.Tensor,
+    gu_sc: torch.Tensor | None,
+    d_mid: torch.Tensor,
+    row_weights: torch.Tensor | None,
+    w_data: torch.Tensor,
+    offs: torch.Tensor,
+    gate_cap: float,
+    up_cap: float,
+    quant_format: str,
+    *,
+    bank=None,
+    saved_fp8_gu: bool = False,
+    amax_dmid_i32: torch.Tensor | None = None,
+) -> tuple[torch.Tensor, torch.Tensor] | None:
+    """Reverse SonicMoE + deterministic 0-atomic algebraic ``dw = <d_mid_unscaled, A>`` + ``gate_up_proj`` dgrad."""
+    if bank is None or not _sonicmoe_epilogue_enabled():
+        return None
+    out_features = w_data.shape[1]
+    in_features = w_data.shape[2] * 2
+    if out_features % 128 != 0 or d_mid.shape[1] * 2 != out_features:
+        return None
+    if not supports_sm120_w4a4_bwd(d_mid, offs, quant_format, out_features, in_features):
+        return None
+    cached = get_or_build_w4a4_bwd_cache(bank)
+    if cached is None:
+        return None
+    wt_data, sfb_t_blocked, wt_g_max, wt_g_ratio = cached
+    return torch.ops.halo.sm120_w4a4_softcapped_glu_bwd_gate_up_dw(
+        gu_tensor,
+        gu_sc,
+        d_mid,
+        row_weights,
+        wt_data,
+        sfb_t_blocked,
+        wt_g_max,
+        wt_g_ratio,
+        offs,
+        float(gate_cap),
+        float(up_cap),
+        saved_fp8_gu,
+        amax_dmid_i32,
     )
 
 
