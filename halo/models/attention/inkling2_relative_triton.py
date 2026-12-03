@@ -71,6 +71,18 @@ def _reuse_ds_enabled() -> bool:
     return raw in ("auto", "1", "true", "on", "yes")
 
 
+def _factored_dkdv_ds_enabled() -> bool:
+    """On-the-fly rank-16 ``R @ P`` inside ring ``bwd_dkdv(WRITE_DS=True)`` (``auto`` default).
+
+    When active (transient backward bias with ``use_ds_reuse=True``), skips backward ``bias_prod``
+    entirely and writes ring BF16 ``dS`` directly via coalesced ``STG.E.128``; ``0``/``off`` disables.
+    """
+    raw = (env_str("HALO_INKLING2_FACTORED_DKDV_DS", "auto") or "auto").strip().lower()
+    if raw in ("0", "false", "no", "none", "off"):
+        return False
+    return raw in ("auto", "1", "true", "on", "yes")
+
+
 _RING_BIAS_AUTO_MIN_TOKENS = 2048
 _VALID_RING_BIAS_MODES = frozenset({"auto", "off", "slot", "asc", "scatter"})
 
@@ -186,10 +198,14 @@ DEFAULT_SM120_FWD_RING_32X32_CFG = (32, 32, 4, 2)
 DEFAULT_SM120_FWD_RING_32X64_CFG = (32, 64, 4, 2)
 _SM120_RING_LONG_SEQ_THRESHOLD = 4096
 DEFAULT_SM120_BWD_DQ_CFG = (32, 32, 4, 2)
+# Larger 64x64_8w2s ring bwd_dq tile (REG=248, STACK:0, bit-exact) for S > E full attention (+8..12% on 2k5/4k/8k/16k/32k).
+DEFAULT_SM120_BWD_DQ_FULL_RING_CFG = (64, 64, 8, 2)
 # 2x occupancy (16 warps/SM, REG=98, STACK:0, 100% LDGSTS.E.BYPASS.128 dS+K) pure ring dQ = scale * dS @ K kernel.
 DEFAULT_SM120_BWD_DQ_FROM_DS_CFG = (32, 64, 4, 2)
 DEFAULT_SM120_BWD_DQ_FROM_DS_SMALL_E_CFG = (32, 32, 4, 2)
 DEFAULT_SM120_BWD_DQ_FROM_DS_D256_CFG = (32, 32, 8, 2)
+# Zero-spill on-the-fly rank-16 R @ P ring bwd_dkdv(WRITE_DS=True) tile (REG=255, STACK:0, LDG.E.U16=0).
+DEFAULT_SM120_FACTORED_BWD_DKDV_DS_CFG = (32, 32, 4, 2)
 DEFAULT_SM120_BWD_DKDV_CFG = (32, 32, 4, 2)
 # 1.5x occupancy (12 warps/SM, REG<=146, STACK:0, bit-exact) when 32x32 grid underfills 188 SMs (e.g. 1024x1: 128->256).
 DEFAULT_SM120_BWD_DKDV_SMALL_GRID_CFG = (32, 16, 4, 2)
@@ -230,6 +246,31 @@ def _resolve_sm120_fwd_cfg(
         if window_fits_extent:
             return DEFAULT_SM120_FWD_SLIDING_CFG
     return fwd_cfg
+
+
+def _resolve_sm120_dq_cfg(
+    bwd_dq_cfg: tuple[int, int, int, int],
+    batch: int,
+    heads: int,
+    seq_len: int,
+    head_dim: int,
+    *,
+    ring_bias: bool = False,
+    window_fits_extent: bool = True,
+    extent: int = 0,
+) -> tuple[int, int, int, int]:
+    """Select optimal SM120 zero-spill ``bwd_dq`` tile config (64x64_8w2s on ``S > E`` full ring attention)."""
+    if (
+        bwd_dq_cfg == DEFAULT_SM120_BWD_DQ_CFG
+        and ring_bias
+        and (not window_fits_extent)
+        and head_dim <= 128
+        and extent >= DEFAULT_SM120_BWD_DQ_FULL_RING_CFG[1]
+        and triton.cdiv(seq_len, DEFAULT_SM120_BWD_DQ_FULL_RING_CFG[0]) * batch * heads
+        >= _SM120_DKDV_SMALL_GRID_SM_THRESHOLD
+    ):
+        return DEFAULT_SM120_BWD_DQ_FULL_RING_CFG
+    return bwd_dq_cfg
 
 
 def _resolve_sm120_dkdv_cfg(
@@ -1652,6 +1693,191 @@ def _inkling2_attn_factored_bwd_dkdv_kernel(
 
 
 @triton.jit
+def _inkling2_attn_factored_bwd_dkdv_write_ds_kernel(
+    Q, K, V, R, P, dO, LSE, Delta, dK, dV, dS,
+    FirstK, LastQ, Valid,
+    stride_qb, stride_qh, stride_qm,
+    stride_kb, stride_kh, stride_kn,
+    stride_vb, stride_vh, stride_vn,
+    stride_rb, stride_rm, stride_rh,
+    stride_pr,
+    stride_dob, stride_dom, stride_doh,
+    stride_lb, stride_lh,
+    stride_delb, stride_delh,
+    stride_dkb, stride_dkh, stride_dkn,
+    stride_dvb, stride_dvh, stride_dvn,
+    stride_dsb, stride_dsh, stride_dsm,
+    stride_fb, stride_lqb, stride_mb,
+    S, EXTENT, SM_SCALE,
+    H_KV: tl.constexpr,
+    GQA_GROUPS: tl.constexpr,
+    HEAD_DIM: tl.constexpr,
+    D_REL: tl.constexpr,
+    SLICE: tl.constexpr,
+    HAS_VALID_MASK: tl.constexpr,
+    WINDOW_FITS_EXTENT: tl.constexpr,
+    WRITE_DS: tl.constexpr,
+    BLOCK_M: tl.constexpr,
+    BLOCK_N: tl.constexpr,
+):
+    """On-the-fly rank-16 ``R @ P`` ring ``bwd_dkdv(WRITE_DS=True)`` (ZERO Bias HBM reads, ``STACK:0``, ``LDG.E.U16:0``).
+
+    Uses 16-byte-aligned ``d_base = start_m - k_start - BLOCK_N`` (with ``SLICE = BLOCK_M + BLOCK_N``) so ``P``
+    loads via 128-bit ``LDGSTS``, and computes BF16-rounded relative bias before loading ``Q``/``lse2``/``first_k``
+    for zero-spill register recycling while writing ring BF16 ``dS`` via coalesced ``STG.E.128``.
+    """
+    pid_n = tl.program_id(0)
+    pid_bhkv = tl.program_id(1)
+    b = (pid_bhkv // H_KV).to(tl.int64)
+    h_kv = (pid_bhkv % H_KV).to(tl.int64)
+
+    k_start = pid_n * BLOCK_N
+    local_n = tl.arange(0, BLOCK_N)
+    offs_n = k_start + local_n
+    local_m = tl.arange(0, BLOCK_M)
+    offs_d = tl.arange(0, HEAD_DIM)
+    offs_r = tl.arange(0, D_REL)
+    offs_s = tl.arange(0, SLICE)
+    mask_n = offs_n < S
+
+    LOG2E: tl.constexpr = 1.4426950408889634
+    qk_scale = SM_SCALE * LOG2E
+
+    k = tl.load(
+        K + b * stride_kb + h_kv * stride_kh + offs_n[:, None] * stride_kn + offs_d[None, :],
+        mask=mask_n[:, None],
+        other=0.0,
+    )
+    v = tl.load(
+        V + b * stride_vb + h_kv * stride_vh + offs_n[:, None] * stride_vn + offs_d[None, :],
+        mask=mask_n[:, None],
+        other=0.0,
+    )
+
+    if HAS_VALID_MASK:  # noqa: SIM108
+        v_mask = tl.load(Valid + b * stride_mb + offs_n, mask=mask_n, other=0) > 0
+    else:
+        v_mask = mask_n
+
+    last_n = tl.minimum(k_start + BLOCK_N - 1, S - 1)
+    hi_q = tl.load(LastQ + b * stride_lqb + last_n)
+    q_begin = (k_start // BLOCK_M) * BLOCK_M
+    q_end = tl.minimum(hi_q + 1, S)
+
+    dk = tl.zeros([BLOCK_N, HEAD_DIM], dtype=tl.float32)
+    dv = tl.zeros([BLOCK_N, HEAD_DIM], dtype=tl.float32)
+
+    fk_base = FirstK + b * stride_fb
+    if WRITE_DS and WINDOW_FITS_EXTENT:
+        slot_start = tl.multiple_of(k_start & (EXTENT - 1), BLOCK_N)
+        offs_slot = tl.max_contiguous(slot_start + local_n, BLOCK_N)
+
+    for g in range(0, GQA_GROUPS):
+        h = h_kv * GQA_GROUPS + g
+        q_base = Q + b * stride_qb + h * stride_qh
+        r_base = R + b * stride_rb + h * stride_rh
+        do_base = dO + b * stride_dob + h * stride_doh
+        ds_base = dS + b * stride_dsb + h * stride_dsh
+        lse_base = LSE + b * stride_lb + h * stride_lh
+        del_base = Delta + b * stride_delb + h * stride_delh
+
+        for start_m in range(q_begin, q_end, BLOCK_M):
+            offs_m = start_m + local_m
+            mask_m = offs_m < S
+
+            # Compute BF16 relative bias BEFORE loading Q/lse2/first_k so peak live regs stay <= 255 (STACK:0).
+            if WINDOW_FITS_EXTENT:
+                r_tile = tl.load(
+                    r_base + offs_m[:, None] * tl.multiple_of(stride_rm, D_REL) + offs_r[None, :],
+                    mask=mask_m[:, None],
+                    other=0.0,
+                )
+                d_base = start_m - k_start - BLOCK_N
+                d_offs = tl.max_contiguous(tl.multiple_of(d_base, 32) + offs_s, SLICE)
+                d_mask = (d_offs >= 0) & (d_offs < EXTENT)
+                p_slice = tl.load(
+                    P + offs_r[:, None] * tl.multiple_of(stride_pr, 32) + d_offs[None, :],
+                    mask=d_mask[None, :],
+                    other=0.0,
+                )
+                b_toep = tl.dot(r_tile, p_slice, out_dtype=tl.float32).to(r_tile.dtype)
+                gather_idx = (local_m[:, None] + BLOCK_N - local_n[None, :]).to(tl.int16)
+                rel_mn = tl.gather(b_toep, gather_idx, axis=1)
+
+            q = tl.load(q_base + offs_m[:, None] * stride_qm + offs_d[None, :], mask=mask_m[:, None], other=0.0)
+            lse2 = tl.load(lse_base + offs_m, mask=mask_m, other=0.0)
+            first_k = tl.load(fk_base + offs_m, mask=mask_m, other=S)
+
+            qkT = tl.dot(k, tl.trans(q), out_dtype=tl.float32) * qk_scale
+            valid_kq = (
+                (offs_n[:, None] <= offs_m[None, :])
+                & (offs_n[:, None] >= first_k[None, :])
+                & mask_m[None, :]
+                & v_mask[:, None]
+            )
+
+            if WINDOW_FITS_EXTENT:
+                qkT = qkT + tl.trans(rel_mn.to(tl.float32)) * LOG2E
+            elif (start_m - (k_start + BLOCK_N - 1)) < EXTENT:
+                r_tile = tl.load(
+                    r_base + offs_m[:, None] * tl.multiple_of(stride_rm, D_REL) + offs_r[None, :],
+                    mask=mask_m[:, None],
+                    other=0.0,
+                )
+                d_base = start_m - k_start - BLOCK_N
+                d_offs = tl.max_contiguous(tl.multiple_of(d_base, 32) + offs_s, SLICE)
+                d_mask = (d_offs >= 0) & (d_offs < EXTENT)
+                p_slice = tl.load(
+                    P + offs_r[:, None] * tl.multiple_of(stride_pr, 32) + d_offs[None, :],
+                    mask=d_mask[None, :],
+                    other=0.0,
+                )
+                b_toep = tl.dot(r_tile, p_slice, out_dtype=tl.float32).to(r_tile.dtype)
+                gather_idx = (local_m[:, None] + BLOCK_N - local_n[None, :]).to(tl.int16)
+                rel_mn = tl.gather(b_toep, gather_idx, axis=1)
+                qkT = qkT + tl.trans(rel_mn.to(tl.float32)) * LOG2E
+
+            pT = tl.where(valid_kq, tl.math.exp2(qkT - lse2[None, :]), 0.0)
+
+            do = tl.load(do_base + offs_m[:, None] * stride_dom + offs_d[None, :], mask=mask_m[:, None], other=0.0)
+            Di = tl.load(del_base + offs_m, mask=mask_m, other=0.0)
+
+            dv = tl.dot(pT.to(do.dtype), do, dv, out_dtype=tl.float32)
+            dpT = tl.dot(v, tl.trans(do), out_dtype=tl.float32)
+            dsT = pT * (dpT - Di[None, :])
+            dsT_low = dsT.to(q.dtype)
+            dk = tl.dot(dsT_low, q, dk, out_dtype=tl.float32)
+
+            if WRITE_DS and WINDOW_FITS_EXTENT:
+                ds_mn = tl.trans(dsT_low).to(dS.dtype.element_ty)
+                hi_fk = tl.load(fk_base + tl.minimum(start_m + BLOCK_M - 1, S - 1))
+                st_row_off = offs_m * stride_dsm
+                if (k_start + BLOCK_N <= S) & (k_start + BLOCK_N - 1 <= start_m) & (k_start >= hi_fk):
+                    tl.store(ds_base + st_row_off[:, None] + offs_slot[None, :], ds_mn, mask=mask_m[:, None])
+                else:
+                    store_mask = (
+                        (offs_n[None, :] <= offs_m[:, None])
+                        & (offs_n[None, :] >= first_k[:, None])
+                        & mask_n[None, :]
+                        & mask_m[:, None]
+                    )
+                    tl.store(ds_base + st_row_off[:, None] + offs_slot[None, :], ds_mn, mask=store_mask)
+
+    dk = (dk * SM_SCALE).to(dK.dtype.element_ty)
+    dv = dv.to(dV.dtype.element_ty)
+    tl.store(
+        dK + b * stride_dkb + h_kv * stride_dkh + offs_n[:, None] * stride_dkn + offs_d[None, :],
+        dk,
+        mask=mask_n[:, None],
+    )
+    tl.store(
+        dV + b * stride_dvb + h_kv * stride_dvh + offs_n[:, None] * stride_dvn + offs_d[None, :],
+        dv,
+        mask=mask_n[:, None],
+    )
+
+
+@triton.jit
 def _causal_panel_bias_prod_kernel(
     R, P, Bias, FirstK,
     stride_rb, stride_rh, stride_rr,
@@ -2137,8 +2363,11 @@ class _Inkling2RelativeTritonFactoredFn(torch.autograd.Function):
         dkdv_ring_bn = _resolve_sm120_dkdv_cfg(
             DEFAULT_SM120_BWD_DKDV_CFG, B, H_KV, S, D, ring_bias=True, extent=E
         )[1]
+        dq_ring_bn = _resolve_sm120_dq_cfg(
+            DEFAULT_SM120_BWD_DQ_CFG, B, H, S, D, ring_bias=True, window_fits_extent=window_fits_extent, extent=E
+        )[1]
         dq_ds_bn = _resolve_sm120_dq_from_ds_cfg(D, E)[1] if _reuse_ds_enabled() else 0
-        max_bn = max(fwd_ring_bn, DEFAULT_SM120_BWD_DQ_CFG[1], dkdv_ring_bn, dq_ds_bn)
+        max_bn = max(fwd_ring_bn, dq_ring_bn, dkdv_ring_bn, dq_ds_bn)
         active_ring = resolve_ring_bias_mode(B * S, E, max_bn)
         use_ring = active_ring != "off"
         bm, bn, nw, ns = _resolve_sm120_fwd_cfg(
@@ -2317,17 +2546,10 @@ class _Inkling2RelativeTritonFactoredFn(torch.autograd.Function):
         if use_recompute_bwd:
             active_ring = ctx.ring_mode
             use_ring = active_ring != "off"
-            if ctx.has_saved_bias:
-                bias_bsh = bias_saved if bias_saved.is_contiguous() else bias_saved.contiguous()
-            else:
-                rel_c = rel_states if rel_states.is_contiguous() else rel_states.contiguous()
-                bias_bsh = torch.empty((B, S, H, E), device=query.device, dtype=rel_states.dtype)
-                _launch_causal_panel_bias_prod(rel_c, proj_c, bias_bsh, first_k, ring_mode=active_ring)
-            bias = bias_bsh.transpose(1, 2)
 
             # Opt-in ring dS-reuse path (RING_BIAS + WINDOW_FITS_EXTENT only):
-            # bwd_dkdv overwrites ring `bias` in-place with BF16 dS via coalesced STG.E.128 (+ explicit 0.0 on
-            # invalid/padded keys), and pure dQ = scale * dS @ K consumes it via 100% LDGSTS.E.BYPASS.128!
+            # bwd_dkdv writes ring BF16 dS via coalesced STG.E.128 (+ explicit 0.0 on invalid/padded keys),
+            # and pure dQ = scale * dS @ K consumes it via 100% LDGSTS.E.BYPASS.128!
             use_ds_reuse = (
                 _reuse_ds_enabled()
                 and use_ring
@@ -2335,46 +2557,115 @@ class _Inkling2RelativeTritonFactoredFn(torch.autograd.Function):
                 and (needs_dk or needs_dv)
                 and (needs_dq or needs_dr)
             )
+            # On-the-fly rank-16 R @ P inside bwd_dkdv(WRITE_DS=True): when bias was not saved from forward,
+            # skip backward bias_prod entirely (zero Bias HBM write+read!) and write only ring BF16 dS!
+            use_factored_dkdv_ds = (
+                use_ds_reuse
+                and (not ctx.has_saved_bias)
+                and _factored_dkdv_ds_enabled()
+                and D <= 128
+                and D_REL == 16
+                and E >= 32
+                and (E & 31) == 0
+                and rel_states.dtype == query.dtype
+                and proj_c.dtype == query.dtype
+                and query.stride(-1) == 1
+                and key.stride(-1) == 1
+                and value.stride(-1) == 1
+                and proj_c.stride(-1) == 1
+                and first_k.stride(-1) == 1
+                and last_q.stride(-1) == 1
+                and valid_buf.stride(-1) == 1
+            )
 
-            # Run bwd_dkdv FIRST while `bias` still contains forward relative bias!
+            if ctx.has_saved_bias:
+                bias_bsh = bias_saved if bias_saved.is_contiguous() else bias_saved.contiguous()
+            elif use_factored_dkdv_ds:
+                bias_bsh = torch.empty((B, S, H, E), device=query.device, dtype=rel_states.dtype)
+            else:
+                rel_c = rel_states if rel_states.is_contiguous() else rel_states.contiguous()
+                bias_bsh = torch.empty((B, S, H, E), device=query.device, dtype=rel_states.dtype)
+                _launch_causal_panel_bias_prod(rel_c, proj_c, bias_bsh, first_k, ring_mode=active_ring)
+            bias = bias_bsh.transpose(1, 2)
+
+            # Run bwd_dkdv FIRST (on-the-fly R @ P -> write-only ring dS when use_factored_dkdv_ds, else read Bias)!
             if needs_dk or needs_dv:
                 grad_k = torch.empty((B, H_KV, S, D), device=query.device, dtype=key.dtype)
                 grad_v = torch.empty((B, H_KV, S, D), device=query.device, dtype=value.dtype)
-                bm, bn, nw, ns = _resolve_sm120_dkdv_cfg(
-                    DEFAULT_SM120_BWD_DKDV_CFG, B, H_KV, S, D, ring_bias=use_ring, extent=E
-                )
-                dkdv_extra = {"maxnreg": 168} if (bm, bn, nw, ns) == DEFAULT_SM120_BWD_DKDV_SMALL_GRID_CFG else {}
-                _inkling2_attn_bwd_dkdv_kernel[(triton.cdiv(S, bn), B * H_KV)](
-                    query, key, value, bias, grad_out, lse, delta, grad_k, grad_v,
-                    first_k, last_q, valid_buf,
-                    query.stride(0), query.stride(1), query.stride(2), query.stride(3),
-                    key.stride(0), key.stride(1), key.stride(2), key.stride(3),
-                    value.stride(0), value.stride(1), value.stride(2), value.stride(3),
-                    bias.stride(0), bias.stride(1), bias.stride(2), bias.stride(3),
-                    grad_out.stride(0), grad_out.stride(1), grad_out.stride(2), grad_out.stride(3),
-                    lse.stride(0), lse.stride(1), lse.stride(2),
-                    delta.stride(0), delta.stride(1), delta.stride(2),
-                    grad_k.stride(0), grad_k.stride(1), grad_k.stride(2), grad_k.stride(3),
-                    grad_v.stride(0), grad_v.stride(1), grad_v.stride(2), grad_v.stride(3),
-                    first_k.stride(0), first_k.stride(1),
-                    last_q.stride(0), last_q.stride(1),
-                    valid_buf.stride(0), valid_buf.stride(1),
-                    S, E,
-                    ctx.scaling,
-                    H_KV=H_KV,
-                    GQA_GROUPS=gqa_groups,
-                    HEAD_DIM=D,
-                    HAS_VALID_MASK=has_valid,
-                    WINDOW_FITS_EXTENT=ctx.window_fits_extent,
-                    BIAS_CONTIG_E=True,
-                    BLOCK_M=bm,
-                    BLOCK_N=bn,
-                    RING_BIAS=use_ring,
-                    WRITE_DS=use_ds_reuse,
-                    num_warps=nw,
-                    num_stages=ns,
-                    **dkdv_extra,
-                )
+                if use_factored_dkdv_ds:
+                    rel_c = (
+                        rel_states
+                        if (rel_states.stride(-1) == 1 and (rel_states.stride(1) % D_REL) == 0)
+                        else rel_states.contiguous()
+                    )
+                    bm, bn, nw, ns = DEFAULT_SM120_FACTORED_BWD_DKDV_DS_CFG
+                    slice_w = triton.next_power_of_2(bm + bn)
+                    _inkling2_attn_factored_bwd_dkdv_write_ds_kernel[(triton.cdiv(S, bn), B * H_KV)](
+                        query, key, value, rel_c, proj_c, grad_out, lse, delta, grad_k, grad_v, bias,
+                        first_k, last_q, valid_buf,
+                        query.stride(0), query.stride(1), query.stride(2),
+                        key.stride(0), key.stride(1), key.stride(2),
+                        value.stride(0), value.stride(1), value.stride(2),
+                        rel_c.stride(0), rel_c.stride(1), rel_c.stride(2),
+                        proj_c.stride(0),
+                        grad_out.stride(0), grad_out.stride(1), grad_out.stride(2),
+                        lse.stride(0), lse.stride(1),
+                        delta.stride(0), delta.stride(1),
+                        grad_k.stride(0), grad_k.stride(1), grad_k.stride(2),
+                        grad_v.stride(0), grad_v.stride(1), grad_v.stride(2),
+                        bias.stride(0), bias.stride(1), bias.stride(2),
+                        first_k.stride(0), last_q.stride(0), valid_buf.stride(0),
+                        S, E,
+                        ctx.scaling,
+                        H_KV=H_KV,
+                        GQA_GROUPS=gqa_groups,
+                        HEAD_DIM=D,
+                        D_REL=D_REL,
+                        SLICE=slice_w,
+                        HAS_VALID_MASK=has_valid,
+                        WINDOW_FITS_EXTENT=True,
+                        WRITE_DS=True,
+                        BLOCK_M=bm,
+                        BLOCK_N=bn,
+                        num_warps=nw,
+                        num_stages=ns,
+                    )
+                else:
+                    bm, bn, nw, ns = _resolve_sm120_dkdv_cfg(
+                        DEFAULT_SM120_BWD_DKDV_CFG, B, H_KV, S, D, ring_bias=use_ring, extent=E
+                    )
+                    dkdv_extra = {"maxnreg": 168} if (bm, bn, nw, ns) == DEFAULT_SM120_BWD_DKDV_SMALL_GRID_CFG else {}
+                    _inkling2_attn_bwd_dkdv_kernel[(triton.cdiv(S, bn), B * H_KV)](
+                        query, key, value, bias, grad_out, lse, delta, grad_k, grad_v,
+                        first_k, last_q, valid_buf,
+                        query.stride(0), query.stride(1), query.stride(2), query.stride(3),
+                        key.stride(0), key.stride(1), key.stride(2), key.stride(3),
+                        value.stride(0), value.stride(1), value.stride(2), value.stride(3),
+                        bias.stride(0), bias.stride(1), bias.stride(2), bias.stride(3),
+                        grad_out.stride(0), grad_out.stride(1), grad_out.stride(2), grad_out.stride(3),
+                        lse.stride(0), lse.stride(1), lse.stride(2),
+                        delta.stride(0), delta.stride(1), delta.stride(2),
+                        grad_k.stride(0), grad_k.stride(1), grad_k.stride(2), grad_k.stride(3),
+                        grad_v.stride(0), grad_v.stride(1), grad_v.stride(2), grad_v.stride(3),
+                        first_k.stride(0), first_k.stride(1),
+                        last_q.stride(0), last_q.stride(1),
+                        valid_buf.stride(0), valid_buf.stride(1),
+                        S, E,
+                        ctx.scaling,
+                        H_KV=H_KV,
+                        GQA_GROUPS=gqa_groups,
+                        HEAD_DIM=D,
+                        HAS_VALID_MASK=has_valid,
+                        WINDOW_FITS_EXTENT=ctx.window_fits_extent,
+                        BIAS_CONTIG_E=True,
+                        BLOCK_M=bm,
+                        BLOCK_N=bn,
+                        RING_BIAS=use_ring,
+                        WRITE_DS=use_ds_reuse,
+                        num_warps=nw,
+                        num_stages=ns,
+                        **dkdv_extra,
+                    )
                 if not needs_dk:
                     grad_k = None
                 if not needs_dv:
@@ -2406,7 +2697,16 @@ class _Inkling2RelativeTritonFactoredFn(torch.autograd.Function):
                     _launch_causal_panel_dr_contract(bias_bsh, proj_c, grad_r, first_k, ring_mode=active_ring)
             elif needs_dq or needs_dr:
                 grad_q = torch.empty((B, H, S, D), device=query.device, dtype=query.dtype)
-                bm, bn, nw, ns = DEFAULT_SM120_BWD_DQ_CFG
+                bm, bn, nw, ns = _resolve_sm120_dq_cfg(
+                    DEFAULT_SM120_BWD_DQ_CFG,
+                    B,
+                    H,
+                    S,
+                    D,
+                    ring_bias=use_ring,
+                    window_fits_extent=ctx.window_fits_extent,
+                    extent=E,
+                )
                 _inkling2_attn_bwd_dq_kernel[(triton.cdiv(S, bm), B * H)](
                     query, key, value, bias, grad_out, lse, delta, grad_q, bias,
                     first_k, valid_buf,
