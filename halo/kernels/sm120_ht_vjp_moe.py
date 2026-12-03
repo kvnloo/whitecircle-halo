@@ -37,13 +37,20 @@ _OFFS_BLOCK_E = 256
 _MAX_TOP_K = 16
 _AUTO_MIN_TOKENS = 2048
 _AUTO_K4_MIN_TOKENS = 10240
+_AUTO_EXPERT_REPLAY_MIN_TOKENS = 16384
 
 # Per-device 1-element int32 step counters incremented once per forward step on-device (zero D2H sync, CUDA-Graph safe).
 _ht_seed_counters: dict[int, torch.Tensor] = {}
 _ht_unregistered_bank_ids: dict[int, int] = {}
 _ht_next_unregistered_id: list[int] = [0]
 _ht_recompute_scope_provider: list[Callable[[], Any]] = []
+_moe_memory_probe_active: list[int] = [0]
 _ht_step_local = threading.local()
+_warned_invalid_head: set[tuple[int, int, int]] = set()
+_warned_invalid_k_bwd: set[str] = set()
+_warned_invalid_sampler: set[str] = set()
+_warned_invalid_replay: set[str] = set()
+_VALID_SAMPLERS = frozenset({"pps", "pps_h2", "pps_h3", "uniform"})
 
 
 def register_recompute_scope_provider(fn: Callable[[], Any]) -> None:
@@ -54,15 +61,51 @@ def register_recompute_scope_provider(fn: Callable[[], Any]) -> None:
 def active_ht_recompute_scope() -> Any:
     """Return the thread-local ``RecomputeScope`` if registered and active, else ``None``."""
     return _ht_recompute_scope_provider[0]() if _ht_recompute_scope_provider else None
-_warned_invalid_head: set[tuple[int, int, int]] = set()
-_warned_invalid_k_bwd: set[str] = set()
-_warned_invalid_sampler: set[str] = set()
-_VALID_SAMPLERS = frozenset({"pps", "pps_h2", "pps_h3", "uniform"})
+
+
+def set_moe_memory_probe_active(active: bool) -> None:
+    """Mark Step-2 ``StepMemoryProbe`` active so MoE expert-only replay exposes its true saved footprint."""
+    _moe_memory_probe_active[0] = 1 if active else 0
+
+
+def is_moe_memory_probe_active() -> bool:
+    """Whether Step-2 ``StepMemoryProbe`` is currently measuring per-layer saved activation footprints."""
+    return _moe_memory_probe_active[0] != 0
 
 
 def ht_vjp_prepack_enabled() -> bool:
     """Whether HT-VJP runs selection in forward and directly pre-packs only ``K_bwd`` FP8 ``gate_up`` rows."""
     return env_flag("HALO_MOE_HT_VJP_PREPACK", True)
+
+
+def moe_expert_replay_min_tokens() -> int:
+    """Minimum token count ``N`` for sub-layer MoE expert-only replay (``0`` disables; ``auto`` = ``16384``)."""
+    raw = (env_str("HALO_MOE_EXPERT_REPLAY") or "auto").strip().lower()
+    if raw in ("0", "off", "false", "no", "none"):
+        return 0
+    if raw == "auto":
+        return _AUTO_EXPERT_REPLAY_MIN_TOKENS
+    if raw in ("1", "on", "true", "yes"):
+        return 1
+    try:
+        val = int(raw)
+    except ValueError:
+        warn_once(
+            logger,
+            _warned_invalid_replay,
+            raw,
+            "Ignoring invalid HALO_MOE_EXPERT_REPLAY=%r (expected 'auto', 'off', 'on', or non-negative int); "
+            "using 'auto'.",
+            raw,
+        )
+        return _AUTO_EXPERT_REPLAY_MIN_TOKENS
+    return max(val, 0)
+
+
+def should_use_moe_expert_replay(n_tokens: int) -> bool:
+    """Whether sub-layer MoE expert-only replay should activate at ``n_tokens`` (never on ``0/48`` ckpt shapes)."""
+    min_tokens = moe_expert_replay_min_tokens()
+    return min_tokens > 0 and n_tokens >= min_tokens
 
 
 def ht_vjp_sampler() -> str:

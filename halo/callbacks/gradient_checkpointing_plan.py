@@ -22,6 +22,7 @@ from halo.checkpoint.format import RUN_PLAN_FILE
 from halo.distributed.parallelism_config import ParallelismConfig
 from halo.env import env_flag
 from halo.hardware import detect_gpu_model
+from halo.kernels.sm120_ht_vjp_moe import set_moe_memory_probe_active
 from halo.models.activation_compression import (
     estimate_compressed_bytes,
     invalidate_static_storage_ptrs,
@@ -132,6 +133,7 @@ class StepMemoryProbe:
         self._early_stop = torch.utils.checkpoint.set_checkpoint_early_stop(False)
         self._early_stop.__enter__()
         start_coat_savings_probe()
+        set_moe_memory_probe_active(True)
         reader.reset_peak()
 
     def _flush_micro_recompute(self, *, stop_coat: bool = False) -> None:
@@ -165,6 +167,7 @@ class StepMemoryProbe:
         for layer, checkpoint in self._checkpoint_funcs.items():
             layer._gradient_checkpointing_func = checkpoint
         self._early_stop.__exit__(None, None, None)
+        set_moe_memory_probe_active(False)
         self._flush_micro_recompute(stop_coat=True)
         if not self._recompute:
             return None
