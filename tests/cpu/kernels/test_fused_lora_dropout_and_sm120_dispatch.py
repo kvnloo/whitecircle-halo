@@ -828,6 +828,79 @@ def test_packed_lora_b_equal_width_runs_parity_state_dict_and_cached_weights(mon
     assert lora_ptrs_after == lora_ptrs_before
 
 
+def test_noncontiguous_single_branch_wa_packed_and_dx_parity(monkeypatch):
+    """Non-contiguous/transposed-stride single-branch ``W_A`` must be materialized contiguous before
+    caching and before entering fused 2D ``dX`` on CUDA, matching exact unfused reference on CPU and GPU."""
+    torch.manual_seed(2027)
+    m_rows, k_dim, rank = 19, 256, 16
+    wa_base = torch.randn((k_dim, rank), dtype=torch.bfloat16)
+    wa_nc_bf16 = wa_base.t()  # shape [rank, k_dim], strides (1, rank) — non-contiguous!
+    assert not wa_nc_bf16.is_contiguous()
+    wa_nc_fp32 = wa_base.float().t()
+    assert not wa_nc_fp32.is_contiguous()
+
+    for w_nc in (wa_nc_bf16, wa_nc_fp32):
+        packed = lora_triton._pack_and_cast_weights((w_nc,), torch.bfloat16)
+        assert packed.is_contiguous()
+        assert packed.dtype == torch.bfloat16
+        assert torch.equal(packed, w_nc.to(torch.bfloat16))
+
+    # CPU end-to-end fused_lora_linear parity with transposed-stride single-branch W_A.
+    x = torch.randn((1, m_rows, k_dim), dtype=torch.float32)
+    w_frozen = torch.randn((64, k_dim), dtype=torch.float32)
+    wb = torch.randn((64, rank), dtype=torch.float32) * 0.2
+    g_out = torch.randn((1, m_rows, 64), dtype=torch.float32)
+    wa_nc_f32 = (torch.randn((k_dim, rank), dtype=torch.float32) * 0.2).t()
+    assert not wa_nc_f32.is_contiguous()
+
+    with monkeypatch.context() as mp:
+        mp.setattr(
+            fused_lora,
+            "resolve_lora_dropout_seed",
+            lambda dev, *, use_dropout: (torch.tensor([404], dtype=torch.int32, device=dev), False),
+        )
+        x_f = x.clone().requires_grad_(True)
+        wa_f = wa_nc_f32.clone().detach().t().contiguous().t().requires_grad_(True)
+        assert not wa_f.is_contiguous()
+        wb_f = wb.clone().requires_grad_(True)
+        y_f = fused_lora_linear(x_f, w_frozen, None, wa_f, wb_f, None, 2.0, 0.05)
+        y_f.backward(g_out)
+
+    x_r = x.clone().requires_grad_(True)
+    wa_r = wa_nc_f32.contiguous().clone().requires_grad_(True)
+    wb_r = wb.clone().requires_grad_(True)
+    mask = _cpu_philox_mask(404 * 3, m_rows, k_dim, 0.05, x_r.device).view_as(x_r)
+    y_r = F.linear(x_r, w_frozen) + F.linear(F.linear(x_r * mask, wa_r), wb_r) * 2.0
+    y_r.backward(g_out)
+    torch.testing.assert_close(y_f.detach(), y_r.detach(), rtol=1e-5, atol=1e-5)
+    torch.testing.assert_close(x_f.grad, x_r.grad, rtol=1e-5, atol=1e-5)
+    torch.testing.assert_close(wa_f.grad, wa_r.grad, rtol=1e-5, atol=1e-5)
+    torch.testing.assert_close(wb_f.grad, wb_r.grad, rtol=1e-5, atol=1e-5)
+
+    # CUDA-gated fused 2D dX parity on transposed-stride single-branch W_A (both cached and direct).
+    if torch.cuda.is_available():
+        device = torch.device("cuda")
+        dx_init = torch.randn((m_rows, k_dim), dtype=torch.bfloat16)
+        dh = torch.randn((m_rows, rank), dtype=torch.bfloat16)
+        seed_gpu = torch.tensor([404], dtype=torch.int32, device=device)
+        wa_gpu_nc = wa_base.to(device=device).t()
+        assert not wa_gpu_nc.is_contiguous()
+        dx_ref = dx_init.float() + torch.mm(dh.float(), wa_nc_bf16.float()) * _cpu_philox_mask(
+            404 * 3, m_rows, k_dim, 0.05, torch.device("cpu")
+        )
+        packed_gpu = lora_triton._pack_and_cast_weights((wa_gpu_nc,), torch.bfloat16)
+        assert packed_gpu.is_contiguous()
+        for pass_packed in (None, packed_gpu, wa_gpu_nc):
+            dx_gpu = dx_init.to(device=device)
+            lora_triton.fused_grouped_lora_bwd_dx_add(
+                dx_gpu, dh.to(device=device), (wa_gpu_nc,), (0.05,), seed_snap=seed_gpu, packed_wa=pass_packed
+            )
+            dx_gpu_f32 = dx_gpu.cpu().float()
+            torch.testing.assert_close(dx_gpu_f32, dx_ref, rtol=2e-2, atol=2e-2)
+            rel_l2 = (dx_gpu_f32 - dx_ref).norm() / dx_ref.norm().clamp(min=1e-8)
+            assert float(rel_l2) < 5e-3
+
+
 def test_warm_sm120_dense_lora_model_warms_bf16_triton_for_fp32_stored_weights(monkeypatch):
     """When both stored base and LoRA weights are fp32, ``warm_sm120_dense_lora_model`` must
     precompile both native ``(fp32, fp32)`` and bf16-autocast ``(bf16, bf16)`` Triton LoRA kernels."""

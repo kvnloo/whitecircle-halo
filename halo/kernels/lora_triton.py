@@ -712,11 +712,12 @@ def _as_batched_h(h_all: torch.Tensor, n_branches: int) -> torch.Tensor:
 
 
 def _pack_and_cast_weights(weights: Sequence[torch.Tensor], out_dtype: torch.dtype) -> torch.Tensor:
-    """Pack and cast 2..3 equal-shape 2D weights into one contiguous ``[C, rows, cols]`` tensor in 1 kernel."""
+    """Pack and cast 1..3 equal-shape 2D weights into a contiguous ``out_dtype`` buffer."""
     count = len(weights)
     if count == 1:
         w = weights[0]
-        return w if w.dtype == out_dtype else w.to(out_dtype)
+        w_cast = w if w.dtype == out_dtype else w.to(out_dtype)
+        return w_cast if w_cast.is_contiguous() else w_cast.contiguous()
     if weights[0].is_cuda and _HAS_TRITON and count <= _MAX_GROUP_BRANCHES:
         ws = [w if w.is_contiguous() else w.contiguous() for w in weights]
         rows, cols = ws[0].shape
@@ -1133,7 +1134,14 @@ def fused_grouped_lora_bwd_dx_add(
     ):
         dx_c = grad_x_2d if grad_x_2d.is_contiguous() else grad_x_2d.contiguous()
         if packed_wa is not None:
-            wa_c = [packed_wa] if n_branches == 1 else [packed_wa[i] for i in range(n_branches)]
+            wa_c = (
+                [packed_wa if packed_wa.is_contiguous() else packed_wa.contiguous()]
+                if n_branches == 1
+                else [
+                    packed_wa[i] if packed_wa[i].is_contiguous() else packed_wa[i].contiguous()
+                    for i in range(n_branches)
+                ]
+            )
         else:
             wa_c = [w if w.is_contiguous() else w.contiguous() for w in lora_a_weights]
         p_ik = [_dropout_inv_keep(dropout_ps[i]) if i < n_branches else (0.0, 1.0) for i in range(_MAX_GROUP_BRANCHES)]
