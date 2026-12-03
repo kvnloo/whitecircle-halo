@@ -16,7 +16,9 @@ import torch.nn.functional as F
 
 from halo.env import (
     sm120_dense_lowp_bwd_sr,
+    sm120_dense_lowp_down_min_tokens,
     sm120_dense_lowp_four_six,
+    sm120_dense_lowp_fwd_exclude_projs,
     sm120_dense_lowp_min_free_gb,
     sm120_dense_lowp_min_rows,
     sm120_dense_lowp_mode,
@@ -68,6 +70,8 @@ _MODE_FORMATS: dict[str, tuple[str, str]] = {
 
 # Weakref-finalized frozen weight caches keyed by id(weight) -> (fingerprint, entry_or_none); never alters state_dict.
 _dense_weight_cache: dict[int, tuple[tuple, _CachedDenseWeight | None]] = {}
+# Weakref-finalized canonical projection names per frozen base weight: id(weight) -> tuple[str, ...].
+_weight_proj_names: dict[int, tuple[str, ...]] = {}
 # CPU BF16 backups for exclusive offloaded weights: id(owner_weight) -> (weakref(owner_weight), cpu_bf16_backup).
 _offloaded_bf16_backups: dict[int, tuple[weakref.ReferenceType[torch.Tensor], torch.Tensor]] = {}
 # Packed member slice mapping: id(member_weight) -> (weakref(packed_owner_weight), row_start, row_end).
@@ -99,15 +103,16 @@ class _QuantizedMatrix:
 
 @dataclass(frozen=True)
 class _CachedDenseWeight:
-    """Pre-quantized forward ``W [N, K]`` and transposed backward ``W^T [K, N]`` for one frozen base weight."""
+    """Pre-quantized forward ``W [N, K]`` (``None`` when forward-excluded) and transposed backward ``W^T [K, N]``."""
 
     fingerprint: tuple
-    fwd: _QuantizedMatrix
+    fwd: _QuantizedMatrix | None
     bwd_t: _QuantizedMatrix
 
     @property
     def nbytes(self) -> int:
-        return self.fwd.nbytes + self.bwd_t.nbytes
+        fwd_bytes = 0 if self.fwd is None else self.fwd.nbytes
+        return fwd_bytes + self.bwd_t.nbytes
 
 
 @dataclass(frozen=True)
@@ -239,7 +244,14 @@ def _min_k_align(quant_format: str) -> int:
     return _MXFP8_K_ALIGN if quant_format == "mxfp8" else _NVFP4_K_ALIGN
 
 
-def _weight_fingerprint(weight: torch.Tensor, fwd_fmt: str, bwd_fmt: str, use_four_six: bool) -> tuple:
+def _weight_fingerprint(
+    weight: torch.Tensor,
+    fwd_fmt: str,
+    bwd_fmt: str,
+    use_four_six: bool,
+    *,
+    exclude_fwd: bool = False,
+) -> tuple:
     four_six_key = use_four_six if ("nvfp4" in (fwd_fmt, bwd_fmt)) else False
     return (
         weight.data_ptr(),
@@ -250,7 +262,59 @@ def _weight_fingerprint(weight: torch.Tensor, fwd_fmt: str, bwd_fmt: str, use_fo
         fwd_fmt,
         bwd_fmt,
         four_six_key,
+        exclude_fwd,
     )
+
+
+def register_sm120_weight_proj_names(weight: torch.Tensor, proj_names: str | Sequence[str]) -> None:
+    """Bind canonical projection names (e.g. ``"down_proj"``, ``"o_proj"``, ``("qkv", "q_proj", ...)``) to frozen
+    ``weight`` via weakref finalization so SM120 forward precision gates apply across all call paths."""
+    wid = id(weight)
+    if isinstance(proj_names, str):
+        norm = proj_names.strip().lower()
+        if not norm:
+            return
+        existing = _weight_proj_names.get(wid)
+        if existing == (norm,):
+            return
+        normalized = (norm,)
+    else:
+        normalized = tuple(dict.fromkeys(p.strip().lower() for p in proj_names if p.strip()))
+        if not normalized:
+            return
+        existing = _weight_proj_names.get(wid)
+        if existing == normalized:
+            return
+    _weight_proj_names[wid] = normalized
+    if existing is None:
+        weakref.finalize(weight, _weight_proj_names.pop, wid, None)
+
+
+def get_sm120_weight_proj_names(weight: torch.Tensor) -> tuple[str, ...]:
+    """Return registered canonical projection names for ``weight``, or an empty tuple if unregistered."""
+    return _weight_proj_names.get(id(weight), ())
+
+
+def _is_weight_fwd_excluded(weight: torch.Tensor) -> bool:
+    excluded = sm120_dense_lowp_fwd_exclude_projs()
+    if not excluded:
+        return False
+    names = _weight_proj_names.get(id(weight))
+    return bool(names and any(name in excluded for name in names))
+
+
+def _is_fwd_gated_to_bf16(x_2d: torch.Tensor, weight: torch.Tensor) -> bool:
+    names = _weight_proj_names.get(id(weight))
+    if not names:
+        return False
+    excluded = sm120_dense_lowp_fwd_exclude_projs()
+    if excluded and any(name in excluded for name in names):
+        return True
+    if "down_proj" in names:
+        down_min = sm120_dense_lowp_down_min_tokens()
+        if down_min > 0 and x_2d.shape[0] < down_min:
+            return True
+    return False
 
 
 def supports_sm120_dense_lowp_weight(weight: torch.Tensor, *, mode: str | None = None) -> bool:
@@ -303,6 +367,20 @@ def supports_sm120_dense_lowp(
     ):
         return False
     return supports_sm120_dense_lowp_weight(weight, mode=mode)
+
+
+def supports_sm120_dense_lowp_fwd(
+    x_2d: torch.Tensor,
+    weight: torch.Tensor,
+    bias: torch.Tensor | None = None,
+    *,
+    mode: str | None = None,
+) -> bool:
+    """Whether ``x_2d @ weight.T [+ bias]`` forward should run on native ``sm_120`` block-scaled Tensor Cores,
+    honoring ``HALO_SM120_DENSE_LOWP_FWD_EXCLUDE_PROJS`` and ``HALO_SM120_DENSE_LOWP_DOWN_MIN_TOKENS``."""
+    if mode is None and _is_fwd_gated_to_bf16(x_2d, weight):
+        return False
+    return supports_sm120_dense_lowp(x_2d, weight, bias, mode=mode)
 
 
 # ---------------------------------------------------------------------------
@@ -1201,8 +1279,8 @@ def _rekey_cached_weight_entry(owner_weight: torch.Tensor) -> None:
     if record is None or record[1] is None:
         return
     entry = record[1]
-    four_six = record[0][7]
-    new_fp = _weight_fingerprint(owner_weight, entry.fwd.quant_format, entry.bwd_t.quant_format, four_six)
+    fwd_fmt, bwd_fmt, four_six, exclude_fwd = record[0][5], record[0][6], record[0][7], record[0][8]
+    new_fp = _weight_fingerprint(owner_weight, fwd_fmt, bwd_fmt, four_six, exclude_fwd=exclude_fwd)
     _dense_weight_cache[key] = (
         new_fp,
         _CachedDenseWeight(fingerprint=new_fp, fwd=entry.fwd, bwd_t=entry.bwd_t),
@@ -1215,6 +1293,11 @@ def restore_offloaded_sm120_weight(weight: torch.Tensor) -> bool:
     if resolved is None:
         return False
     owner, cpu_backup, _, _ = resolved
+    if owner.device.type == "cuda" and torch.cuda.is_current_stream_capturing():
+        raise RuntimeError(
+            "Cannot restore an offloaded SM120 frozen BF16 weight during CUDA Graph capture; "
+            "run at least one eager warmup step at the capture shape before capturing."
+        )
     with torch.no_grad():
         storage = owner.untyped_storage()
         expected_bytes = cpu_backup.numel() * cpu_backup.element_size()
@@ -1331,13 +1414,16 @@ def offloaded_bf16_weight_stats() -> tuple[int, int]:
     return len(live), sum(buf.numel() * buf.element_size() for buf in live)
 
 
-def _estimated_cache_bytes(out_features: int, in_features: int, fwd_fmt: str, bwd_fmt: str) -> int:
+def _estimated_cache_bytes(
+    out_features: int, in_features: int, fwd_fmt: str, bwd_fmt: str, *, exclude_fwd: bool = False
+) -> int:
     def _matrix_bytes(rows: int, cols: int, fmt: str) -> int:
         if fmt == "mxfp8":
             return rows * cols + ((rows + 127) // 128) * (cols // 128) * 512
         return rows * (cols // 2) + ((rows + 127) // 128) * (cols // 64) * 512 + 4
 
-    return _matrix_bytes(out_features, in_features, fwd_fmt) + _matrix_bytes(in_features, out_features, bwd_fmt)
+    fwd_bytes = 0 if exclude_fwd else _matrix_bytes(out_features, in_features, fwd_fmt)
+    return fwd_bytes + _matrix_bytes(in_features, out_features, bwd_fmt)
 
 
 def get_or_build_sm120_dense_weight_cache(
@@ -1354,8 +1440,9 @@ def get_or_build_sm120_dense_weight_cache(
         return None
     fwd_fmt, bwd_fmt = formats
     four_six = sm120_dense_lowp_four_six()
+    exclude_fwd = mode is None and _is_weight_fwd_excluded(weight)
     key = id(weight)
-    fp = _weight_fingerprint(weight, fwd_fmt, bwd_fmt, four_six)
+    fp = _weight_fingerprint(weight, fwd_fmt, bwd_fmt, four_six, exclude_fwd=exclude_fwd)
     record = _dense_weight_cache.get(key)
     if record is not None and record[0] == fp:
         return record[1]
@@ -1366,9 +1453,9 @@ def get_or_build_sm120_dense_weight_cache(
     if weight.untyped_storage().nbytes() == 0:
         if not restore_offloaded_sm120_weight(weight):
             return None
-        fp = _weight_fingerprint(weight, fwd_fmt, bwd_fmt, four_six)
+        fp = _weight_fingerprint(weight, fwd_fmt, bwd_fmt, four_six, exclude_fwd=exclude_fwd)
 
-    needed = _estimated_cache_bytes(weight.shape[0], weight.shape[1], fwd_fmt, bwd_fmt)
+    needed = _estimated_cache_bytes(weight.shape[0], weight.shape[1], fwd_fmt, bwd_fmt, exclude_fwd=exclude_fwd)
     min_free = int(sm120_dense_lowp_min_free_gb() * _DECIMAL_GB)
     driver_free, _ = torch.cuda.mem_get_info(weight.device)
     allocator_free = max(0, torch.cuda.memory_reserved(weight.device) - torch.cuda.memory_allocated(weight.device))
@@ -1378,7 +1465,11 @@ def get_or_build_sm120_dense_weight_cache(
         return None
 
     with torch.no_grad():
-        w_fwd = _quantize_2d_cuda(weight.detach(), fwd_fmt, use_sr=False, use_four_six=four_six)
+        w_fwd = (
+            None
+            if exclude_fwd
+            else _quantize_2d_cuda(weight.detach(), fwd_fmt, use_sr=False, use_four_six=four_six)
+        )
         wt_bf16 = weight.detach().t().contiguous()
         w_bwd_t = _quantize_2d_cuda(wt_bf16, bwd_fmt, use_sr=False, use_four_six=four_six)
         del wt_bf16
@@ -1458,9 +1549,9 @@ def sm120_dense_linear_fwd(
     bias: torch.Tensor | None = None,
 ) -> torch.Tensor:
     """Compute ``x_2d @ weight.T [+ bias]`` on ``sm_120`` MXFP8/NVFP4 Tensor Cores when eligible, else BF16."""
-    if supports_sm120_dense_lowp(x_2d, weight, bias):
+    if supports_sm120_dense_lowp_fwd(x_2d, weight, bias):
         cached = get_or_build_sm120_dense_weight_cache(weight)
-        if cached is not None:
+        if cached is not None and cached.fwd is not None:
             a_q = _quantize_2d_cuda(
                 x_2d, cached.fwd.quant_format, use_sr=False, use_four_six=sm120_dense_lowp_four_six()
             )
@@ -1642,7 +1733,8 @@ def warm_sm120_dense_lowp_weights(
             continue
         if wid in skip_bf16_ids:
             # Record an O(1) negative cache entry so edge layers stay on resident GPU BF16 cuBLAS with zero capture alloc.
-            fp = _weight_fingerprint(weight, fwd_fmt, bwd_fmt, four_six)
+            exclude_fwd = mode is None and _is_weight_fwd_excluded(weight)
+            fp = _weight_fingerprint(weight, fwd_fmt, bwd_fmt, four_six, exclude_fwd=exclude_fwd)
             _dense_weight_cache[wid] = (fp, None)
             weakref.finalize(weight, _dense_weight_cache.pop, wid, None)
             continue
@@ -1652,7 +1744,8 @@ def warm_sm120_dense_lowp_weights(
             cached_bytes += entry.nbytes
             devices_with_bias.setdefault(weight.device, set()).add(has_bias)
             if (
-                offload_members is not None
+                entry.fwd is not None
+                and offload_members is not None
                 and storage_refcounts is not None
                 and wid in offload_members
                 and offload_frozen_bf16_weight(weight, offload_members[wid], storage_refcounts)

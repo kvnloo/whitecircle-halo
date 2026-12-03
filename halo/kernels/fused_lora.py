@@ -37,6 +37,8 @@ from halo.kernels.sm120_dense_lowp import (
     RESTORE_HOOK_ATTR,
     compute_storage_refcounts,
     find_verified_amax_partials,
+    get_sm120_weight_proj_names,
+    register_sm120_weight_proj_names,
     sm120_dense_linear_bwd_dx,
     sm120_dense_linear_fwd,
     sm120_frozen_linear,
@@ -45,6 +47,10 @@ from halo.kernels.sm120_dense_lowp import (
 )
 
 _PATCHED_ATTR = "_halo_fused_lora_forward"
+_GROUP_PROJ_NAMES: dict[str, tuple[str, ...]] = {
+    "qkv": ("qkv", "q_proj", "k_proj", "v_proj"),
+    "gate_up": ("gate_up", "gate_proj", "up_proj"),
+}
 # Cached concatenated frozen base weights keyed by parent module -> group name; never touches nn.Module state_dict.
 _packed_weight_cache: weakref.WeakKeyDictionary[
     nn.Module, dict[str, tuple[tuple, torch.Tensor, torch.Tensor | None]]
@@ -104,6 +110,10 @@ class _FusedLoraLinearFunction(torch.autograd.Function):
 
         x_base = x_2d if x_2d.dtype == base_dtype else x_2d.to(base_dtype)
         w_base = base_weight if base_weight.dtype == base_dtype else base_weight.to(base_dtype)
+        if w_base is not base_weight:
+            proj_names = get_sm120_weight_proj_names(base_weight)
+            if proj_names:
+                register_sm120_weight_proj_names(w_base, proj_names)
         b_base = (
             None if base_bias is None else (base_bias if base_bias.dtype == base_dtype else base_bias.to(base_dtype))
         )
@@ -424,6 +434,10 @@ def _fused_single_lora_dropout_projection(layer: PeftLoraLinear, x: torch.Tensor
     base_dtype = autocast_dtype if autocast_enabled else base.weight.dtype
     x_base = x_2d if x_2d.dtype == base_dtype else x_2d.to(base_dtype)
     w_base = base.weight if base.weight.dtype == base_dtype else base.weight.to(base_dtype)
+    if w_base is not base.weight:
+        proj_names = get_sm120_weight_proj_names(base.weight)
+        if proj_names:
+            register_sm120_weight_proj_names(w_base, proj_names)
     b_base = None if base.bias is None else (base.bias if base.bias.dtype == base_dtype else base.bias.to(base_dtype))
     if not supports_sm120_dense_lowp(x_base, w_base, b_base):
         return None
@@ -646,6 +660,7 @@ def _cached_packed_weights(
     with torch.no_grad():
         packed_w = torch.cat([w.detach() for w in weights], dim=0).contiguous()
         packed_b = torch.cat([b.detach() for b in biases], dim=0).contiguous() if biases[0] is not None else None
+        register_sm120_weight_proj_names(packed_w, _GROUP_PROJ_NAMES.get(group_key, (group_key,)))
         # Rebind frozen originals into packed row-slices so the duplicate un-grouped storages are freed.
         if _can_rebind_into_packed(weights):
             _rebind_into_packed(packed_w, weights)
@@ -747,6 +762,10 @@ class _FusedGroupedLoraLinearFunction(torch.autograd.Function):
 
         x_base = x_2d if x_2d.dtype == base_dtype else x_2d.to(base_dtype)
         w_base = packed_base_weight if packed_base_weight.dtype == base_dtype else packed_base_weight.to(base_dtype)
+        if w_base is not packed_base_weight:
+            proj_names = get_sm120_weight_proj_names(packed_base_weight)
+            if proj_names:
+                register_sm120_weight_proj_names(w_base, proj_names)
         b_base = (
             None
             if packed_base_bias is None
@@ -1094,6 +1113,10 @@ def _fused_grouped_lora_dropout_projection(
 
     x_base = x_2d if x_2d.dtype == base_dtype else x_2d.to(base_dtype)
     w_base = packed_base_weight if packed_base_weight.dtype == base_dtype else packed_base_weight.to(base_dtype)
+    if w_base is not packed_base_weight:
+        proj_names = get_sm120_weight_proj_names(packed_base_weight)
+        if proj_names:
+            register_sm120_weight_proj_names(w_base, proj_names)
     b_base = (
         None
         if packed_base_bias is None
@@ -1380,6 +1403,7 @@ def warm_sm120_dense_lora_model(model: nn.Module) -> tuple[int, int]:
                     continue
                 _record_lora_geom(children)
                 packed_w, packed_b = _cached_packed_weights(owner, group_key, weights, biases)
+                register_sm120_weight_proj_names(packed_w, (group_key, *attr_names))
                 to_warm.append((packed_w, packed_b is not None))
                 owner_layer_idx = module_layer_idx.get(id(owner))
                 if owner_layer_idx is not None:
@@ -1396,10 +1420,13 @@ def warm_sm120_dense_lora_model(model: nn.Module) -> tuple[int, int]:
                     _refresh_packed_cache_key, owner, group_key, weights, biases, packed_w, packed_b
                 )
 
-    for module in model.modules():
+    for mod_name, module in model.named_modules():
         base = _frozen_base_layer(module)
         if base is None or id(base.weight) in grouped_weight_ids:
             continue
+        leaf_name = mod_name.rsplit(".", 1)[-1]
+        if leaf_name:
+            register_sm120_weight_proj_names(base.weight, leaf_name)
         if isinstance(module, PeftLoraLinear):
             _record_lora_geom((module,))
         to_warm.append((base.weight, base.bias is not None))

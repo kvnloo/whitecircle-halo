@@ -23,6 +23,8 @@ from halo.kernels.lora_triton import (
 )
 from halo.kernels.sm120_dense_lowp import (
     attach_amax_partials,
+    get_sm120_weight_proj_names,
+    register_sm120_weight_proj_names,
     sm120_dense_linear_bwd_dx,
     sm120_dense_linear_fwd,
     supports_swiglu_bwd_amax,
@@ -1515,6 +1517,8 @@ def _down_proj_forward_and_meta(
     base_dtype = autocast_dtype if autocast_enabled else down_weight.dtype
     act_base = act if act.dtype == base_dtype else act.to(base_dtype)
     w_base = down_weight if down_weight.dtype == base_dtype else down_weight.to(base_dtype)
+    down_names = get_sm120_weight_proj_names(down_weight) or ("down_proj",)
+    register_sm120_weight_proj_names(w_base, down_names)
     b_base = None if down_bias is None else (down_bias if down_bias.dtype == base_dtype else down_bias.to(base_dtype))
     base_is_frozen = not down_weight.requires_grad and (down_bias is None or not down_bias.requires_grad)
     if lora_a_weight is None or lora_b_weight is None:

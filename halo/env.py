@@ -13,6 +13,7 @@ logger = logging.getLogger(__name__)
 
 _TRUE_VALUES = {"1", "true", "yes", "on"}
 _FALSE_VALUES = {"0", "false", "no", "off"}
+_EMPTY_PROJ_LIST_VALUES = frozenset({"0", "false", "no", "none", "off"})
 
 DEFAULT_NCCL_TIMEOUT_MINUTES = 30
 # Past this fraction of the NCCL watchdog, a rollout straggler leaves the cancelled rank too little margin to unwind.
@@ -261,6 +262,24 @@ def sm120_dense_lowp_skip_edge_layers() -> int:
     """Leading and trailing decoder layer count kept on exact BF16 cuBLAS instead of SM120 low-precision
     (``0`` quantizes all layers by default; ``1`` keeps layer 0 and the final layer in BF16 when interior layers exist)."""
     return env_non_negative_int("HALO_SM120_DENSE_LOWP_SKIP_EDGE_LAYERS", 0)
+
+
+def sm120_dense_lowp_down_min_tokens() -> int:
+    """Minimum flattened token row count ``M`` for ``down_proj`` forward GEMMs on SM120 low-precision Tensor Cores
+    (``2048`` keeps ``1024x1`` exact BF16 on heavy-tailed SwiGLU outputs while larger batches stay MXFP8; ``0`` disables)."""
+    return env_non_negative_int("HALO_SM120_DENSE_LOWP_DOWN_MIN_TOKENS", 2048)
+
+
+def sm120_dense_lowp_fwd_exclude_projs() -> frozenset[str]:
+    """Comma-separated canonical projection names (e.g. ``down_proj,o_proj``) excluded from SM120 low-precision forward
+    GEMMs while keeping unbiased SR backward ``dX`` on SM120 Tensor Cores; unset or ``none``/``off``/``0`` excludes none."""
+    raw = env_str("HALO_SM120_DENSE_LOWP_FWD_EXCLUDE_PROJS")
+    if not _is_set(raw):
+        return frozenset()
+    tokens = [part.strip().lower() for part in raw.split(",") if part.strip()]
+    if not tokens or (len(tokens) == 1 and tokens[0] in _EMPTY_PROJ_LIST_VALUES):
+        return frozenset()
+    return frozenset(tokens)
 
 
 def coat_actcomp_mode() -> str:

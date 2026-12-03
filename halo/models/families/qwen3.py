@@ -36,7 +36,7 @@ from halo.kernels.fused_transformer import (
     warm_fused_transformer_kernels,
 )
 from halo.kernels.lora_triton import lora_dropout_checkpoint_rng_context
-from halo.kernels.sm120_dense_lowp import RESTORE_HOOK_ATTR
+from halo.kernels.sm120_dense_lowp import RESTORE_HOOK_ATTR, register_sm120_weight_proj_names
 from halo.kernels.zero_sync_ce import warm_zero_sync_ce_kernels
 from halo.models.gradient_checkpointing import active_recompute_scope, patch_layer_forward
 from halo.models.kernel_warmups import register_kernel_warmup
@@ -61,6 +61,14 @@ def _has_hooks(module: nn.Module) -> bool:
 
 def _is_plain_tensor(param: torch.Tensor | None) -> bool:
     return param is None or type(param.data) is torch.Tensor
+
+
+def _register_projection_weight_name(proj: nn.Module, proj_name: str) -> None:
+    """Bind ``proj_name`` to ``proj``'s base weight so SM120 forward precision gates apply even before warmup."""
+    base = getattr(proj, "base_layer", proj)
+    weight = getattr(base, "weight", None)
+    if isinstance(weight, torch.Tensor):
+        register_sm120_weight_proj_names(weight, proj_name)
 
 
 def _is_fusable_rms_norm(norm: nn.Module) -> bool:
@@ -162,9 +170,12 @@ def _fused_qwen3_mlp_forward(mlp: nn.Module, hidden_states: torch.Tensor) -> tor
         else None
     )
     down_parts = _extract_down_proj_parts(mlp.down_proj, hidden_states)
+    _register_projection_weight_name(mlp.down_proj, "down_proj")
     if down_parts is not None:
         if gate_up is not None:
             return fused_packed_swiglu_down_proj(gate_up, *down_parts)
+        _register_projection_weight_name(mlp.gate_proj, "gate_proj")
+        _register_projection_weight_name(mlp.up_proj, "up_proj")
         gate = mlp.gate_proj(hidden_states)
         up = mlp.up_proj(hidden_states)
         return fused_swiglu_down_proj(gate, up, *down_parts)
@@ -297,6 +308,9 @@ def patch_qwen3_fused_forwards() -> None:
                 qkv, self.q_norm.weight, self.k_norm.weight, cos, sin, eps, num_q_heads, num_kv_heads
             )
         else:
+            _register_projection_weight_name(self.q_proj, "q_proj")
+            _register_projection_weight_name(self.k_proj, "k_proj")
+            _register_projection_weight_name(self.v_proj, "v_proj")
             q_raw = self.q_proj(hidden_states).view(hidden_shape)
             k_raw = self.k_proj(hidden_states).view(hidden_shape)
             value_states = self.v_proj(hidden_states).view(hidden_shape).transpose(1, 2)
@@ -322,6 +336,7 @@ def patch_qwen3_fused_forwards() -> None:
             **kwargs,
         )
         attn_output = attn_output.reshape(*input_shape, -1).contiguous()
+        _register_projection_weight_name(self.o_proj, "o_proj")
         attn_output = self.o_proj(attn_output)
         return attn_output, attn_weights
 

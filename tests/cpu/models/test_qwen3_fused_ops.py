@@ -816,7 +816,18 @@ def test_cuda_triton_kernels_qwen3_4b_geometry_parity(dtype):
     torch.testing.assert_close(upd_opt, upd_ref, **tol)
     torch.testing.assert_close(r_opt.grad, r_ref.grad, **tol)
     torch.testing.assert_close(h_opt.grad, h_ref.grad, **tol)
-    torch.testing.assert_close(w_opt.grad, norm.weight.grad, **tol)
+    if dtype == torch.bfloat16:
+        # Stock Qwen3RMSNorm rounds each per-token bf16 product (dy * x_norm) before summing across 128 tokens,
+        # whereas the fused Triton kernel accumulates dy * (x * rstd) in fp32 (Kahan). Verify tight parity against
+        # exact fp64 ground truth, plus bf16 reduction tolerance against stock eager autograd.
+        x64 = upd_ref.detach().reshape(-1, hidden).double()
+        dy64 = gy.detach().reshape(-1, hidden).double()
+        rstd64 = torch.rsqrt((x64 * x64).mean(dim=-1, keepdim=True) + 1e-6)
+        dw_fp64 = (dy64 * (x64 * rstd64)).sum(dim=0)
+        torch.testing.assert_close(w_opt.grad.double(), dw_fp64, rtol=2e-2, atol=2e-2)
+        torch.testing.assert_close(w_opt.grad, norm.weight.grad, rtol=2e-2, atol=1.5e-1)
+    else:
+        torch.testing.assert_close(w_opt.grad, norm.weight.grad, **tol)
 
     # 2. QKV-Norm+RoPE+Transpose
     qn = Qwen3RMSNorm(head_dim, eps=1e-6).to(device=device, dtype=dtype)
