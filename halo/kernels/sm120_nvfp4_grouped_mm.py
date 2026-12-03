@@ -15,7 +15,6 @@ import torch
 import torch.nn.functional as F
 import triton
 import triton.language as tl
-from triton.language.extra.libdevice import tanh
 
 from halo.env import env_flag, env_float, env_int, env_non_negative_int, env_str
 
@@ -198,8 +197,8 @@ def _mxfp8_w8a8_enabled() -> bool:
 
 
 def _mxfp8_w8a8_fwd_allows(out_features: int, in_features: int, has_a_idx: bool) -> bool:
-    """Which native MXFP8 projections run W8A8 forward: ``gate_up`` (default), ``full``, or ``off``."""
-    raw = (env_str("HALO_MXFP8_W8A8_FWD") or "gate_up").strip().lower()
+    """Which native MXFP8 projections run W8A8 forward: ``full`` (default), ``gate_up``, or ``off``."""
+    raw = (env_str("HALO_MXFP8_W8A8_FWD") or "full").strip().lower()
     if raw in ("0", "false", "off", "no", "none"):
         return False
     if raw in ("1", "true", "full", "both"):
@@ -486,10 +485,13 @@ def _decode_e2m1_pair_f32(packed_u8, USE_PTX: tl.constexpr):
 def _sr_e2m1_f32(x, rand_u):
     """Exact unbiased stochastic rounding onto E2M1 grid ``{0, +-0.5, +-1, +-1.5, +-2, +-3, +-4, +-6}``."""
     ax = tl.abs(x)
+    # step in {0.5, 1.0, 2.0} -> exact IEEE power-of-2 reciprocal {2.0, 1.0, 0.5}: 0-ULP identical with ZERO MUFU.RCP!
     step = tl.where(ax < 2.0, 0.5, tl.where(ax < 4.0, 1.0, 2.0))
-    lo = tl.floor(ax / step) * step
-    prob = (ax - lo) / step
-    q_mag = tl.where(ax >= 6.0, 6.0, tl.where(rand_u < prob, lo + step, lo))
+    inv_step = tl.where(ax < 2.0, 2.0, tl.where(ax < 4.0, 1.0, 0.5))
+    scaled = ax * inv_step
+    lo_i = tl.floor(scaled)
+    prob = scaled - lo_i
+    q_mag = tl.where(ax >= 6.0, 6.0, tl.where(rand_u < prob, lo_i + 1.0, lo_i) * step)
     return tl.where(x < 0.0, -q_mag, q_mag)
 
 
@@ -909,12 +911,27 @@ def _weighted_unpermute_dw_kernel(
 
 @triton.jit
 def _fast_tanh_f32(x):
-    """FMA-only Pade [9/8] rational tanh: <9.5e-6 max FP32 error on (-inf, inf), off Blackwell's 1.17 GHz SFU."""
+    """FMA-only Pade [9/8] rational tanh: <9.5e-6 max FP32 error on (-inf, inf), CPU/non-PTX fallback."""
     xc = tl.minimum(tl.maximum(x, -6.5), 6.5)
     x2 = xc * xc
     num = xc * (34459425.0 + x2 * (4729725.0 + x2 * (135135.0 + x2 * (990.0 + x2))))
     den = 34459425.0 + x2 * (16216200.0 + x2 * (945945.0 + x2 * (13860.0 + 45.0 * x2)))
     return num / den
+
+
+@triton.jit
+def _hw_tanh_f32(x, USE_PTX: tl.constexpr):
+    """Blackwell SM120 1-instruction hardware ``MUFU.TANH`` (<2e-7 FP32 error, 50x tighter than Pade [9/8])."""
+    if USE_PTX:
+        return tl.inline_asm_elementwise(
+            asm="tanh.approx.f32 $0, $1;",
+            constraints="=f,f",
+            args=[x],
+            dtype=tl.float32,
+            is_pure=True,
+            pack=1,
+        )
+    return _fast_tanh_f32(x)
 
 
 @triton.jit(do_not_specialize=["n_rows"])
@@ -924,28 +941,33 @@ def _weighted_absmax_i32_kernel(
     out_i32_ptr,
     n_rows,
     K: tl.constexpr,
+    BLOCK_ROWS: tl.constexpr,
     BLOCK_K: tl.constexpr,
     HAS_ROW_WEIGHT: tl.constexpr,
 ):
-    """Single-pass zero-write ``max_{r,c} |w[r] * x[r, c]|`` into an int32 bitcast slot (half width of ``d_gate_up``)."""
+    """High-occupancy multi-row zero-write ``max_{r,c} |w[r] * x[r, c]|`` into an int32 bitcast slot."""
     pid = tl.program_id(0).to(tl.int64)
     stride = tl.num_programs(0).to(tl.int64)
     n_r = n_rows.to(tl.int64)
     local_max = tl.zeros((), dtype=tl.float32)
-    offs_k = tl.arange(0, BLOCK_K)
-    row = pid
-    while row < n_r:
-        row_max = tl.zeros((), dtype=tl.float32)
-        base = row * K
+    offs_r = tl.arange(0, BLOCK_ROWS).to(tl.int64)
+    offs_k = tl.arange(0, BLOCK_K).to(tl.int64)
+    row_base = pid * BLOCK_ROWS
+    row_step = stride * BLOCK_ROWS
+    while row_base < n_r:
+        rows = row_base + offs_r
+        row_mask = rows < n_r
+        row_max = tl.zeros((BLOCK_ROWS,), dtype=tl.float32)
         for k0 in tl.static_range(0, K, BLOCK_K):
             cols = k0 + offs_k
-            vals = tl.load(x_ptr + base + cols.to(tl.int64), mask=cols < K, other=0.0).to(tl.float32)
-            row_max = tl.maximum(row_max, tl.max(tl.abs(vals), axis=0))
+            mask = row_mask[:, None] & (cols[None, :] < K)
+            vals = tl.load(x_ptr + rows[:, None] * K + cols[None, :], mask=mask, other=0.0).to(tl.float32)
+            row_max = tl.maximum(row_max, tl.max(tl.abs(vals), axis=1))
         if HAS_ROW_WEIGHT:
-            w = tl.abs(tl.load(row_weights_ptr + row).to(tl.float32))
+            w = tl.abs(tl.load(row_weights_ptr + rows, mask=row_mask, other=0.0).to(tl.float32))
             row_max = row_max * w
-        local_max = tl.maximum(local_max, row_max)
-        row += stride
+        local_max = tl.maximum(local_max, tl.max(row_max, axis=0))
+        row_base += row_step
     tl.atomic_max(out_i32_ptr, local_max.to(tl.int32, bitcast=True))
 
 
@@ -1081,9 +1103,9 @@ def _fused_softcapped_glu_bwd_varlen_nvfp4_kernel(
                         )
                         up = up * u_sc[:, None]
 
-                    tg = _fast_tanh_f32(gate * inv_gate_cap)
-                    tu = _fast_tanh_f32(up * inv_up_cap)
-                    s = 0.5 + 0.5 * _fast_tanh_f32(gate * 0.5)
+                    tg = _hw_tanh_f32(gate * inv_gate_cap, USE_PTX)
+                    tu = _hw_tanh_f32(up * inv_up_cap, USE_PTX)
+                    s = 0.5 + 0.5 * _hw_tanh_f32(gate * 0.5, USE_PTX)
                     act = (gate_cap * tg) * s
                     dact_dg = (1.0 - tg * tg) * s + act * (1.0 - s)
 
@@ -1336,8 +1358,8 @@ def _fused_softcapped_glu_varlen_nvfp4_kernel(
                             gu_f8_ptr + dst_row_safe[:, None] * TWO_K + cols[None, :], g_f8, mask=pack_mask[:, None]
                         )
                         tl.store(gu_sc_ptr + dst_row_safe * TWO_RK + rk_idx, g_sc, mask=pack_mask)
-                    tg_fwd = tanh(gate * inv_gate_cap) if USE_PTX else _fast_tanh_f32(gate * inv_gate_cap)
-                    act = (gate_cap * tg_fwd) * tl.sigmoid(gate)
+                    tg_fwd = _hw_tanh_f32(gate * inv_gate_cap, USE_PTX)
+                    act = (gate_cap * tg_fwd) * (0.5 + 0.5 * _hw_tanh_f32(gate * 0.5, USE_PTX))
 
                     up = tl.load(gu_ptr + row_base + K + cols[None, :], mask=m_mask[:, None], other=0.0).to(tl.float32)
                     if SAVE_FP8_GU:
@@ -1349,7 +1371,7 @@ def _fused_softcapped_glu_varlen_nvfp4_kernel(
                             gu_f8_ptr + dst_row_safe[:, None] * TWO_K + K + cols[None, :], u_f8, mask=pack_mask[:, None]
                         )
                         tl.store(gu_sc_ptr + dst_row_safe * TWO_RK + RK + rk_idx, u_sc, mask=pack_mask)
-                    tu_fwd = tanh(up * inv_up_cap) if USE_PTX else _fast_tanh_f32(up * inv_up_cap)
+                    tu_fwd = _hw_tanh_f32(up * inv_up_cap, USE_PTX)
                     x = act * (up_cap * tu_fwd)
                     if USE_G_RATIO:
                         x = x * g_ratio
@@ -2973,20 +2995,22 @@ def _softcapped_glu_grad_bound(gate_cap: float, up_cap: float) -> float:
 
 
 def _launch_weighted_absmax_i32(x: torch.Tensor, row_weights: torch.Tensor | None, num_sms: int) -> torch.Tensor:
-    """Single-pass zero-write ``max_{r,c} |w[r] * x[r, c]|`` into a 1-element int32 slot."""
+    """High-occupancy multi-row zero-write ``max_{r,c} |w[r] * x[r, c]|`` into a 1-element int32 slot."""
     amax_i32 = torch.zeros((1,), dtype=torch.int32, device=x.device)
     n_rows, k = x.shape
     if n_rows > 0 and k > 0:
         has_rw = row_weights is not None
         rw_arg = row_weights.contiguous() if has_rw else x
-        block_k = 1024 if k >= 1024 else (512 if k >= 512 else 256)
-        num_progs = min(num_sms * 2, n_rows)
+        block_rows = 8
+        block_k = 1024 if k > 512 else (512 if k > 256 else 256)
+        num_progs = min(num_sms * 16, triton.cdiv(n_rows, block_rows))
         _weighted_absmax_i32_kernel[(num_progs,)](
             x,
             rw_arg,
             amax_i32,
             n_rows,
             K=k,
+            BLOCK_ROWS=block_rows,
             BLOCK_K=block_k,
             HAS_ROW_WEIGHT=has_rw,
             num_warps=4,

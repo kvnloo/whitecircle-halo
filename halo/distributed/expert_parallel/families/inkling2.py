@@ -14,6 +14,7 @@ from halo.distributed.expert_parallel.moe_layer.expert_lora import ExpertLoraTar
 from halo.distributed.expert_parallel.moe_layer.shared_experts_layer import EPGroupLimitedMoELayerBase
 from halo.kernels.fused_glu import GluCombine
 from halo.kernels.lowp.frozen_bank import FrozenExpertBank, build_frozen_banks, frozen_bank_grouped_mm
+from halo.kernels.sm120_router_linear import can_use_sm120_exact_router_linear, sm120_exact_router_linear
 from halo.models.moe.family_specs import INKLING2, INKLING2_LOOP
 
 # This layer's buffers per frozen projection: packed data, block scales, NVFP4's per-expert global scale.
@@ -36,8 +37,12 @@ class EPInkling2MoELayer(EPGroupLimitedMoELayerBase):
     def _router_logits(self, flat: torch.Tensor) -> torch.Tensor:
         """In fp32, as the upstream router; the weight is upcast too, since a loader may have cast it to the run
         dtype."""
+        x = self._router_input(flat)
+        w = self.gate.weight
+        if can_use_sm120_exact_router_linear(x, w):
+            return sm120_exact_router_linear(x, w)
         with torch.amp.autocast("cuda", enabled=False):
-            return F.linear(self._router_input(flat).float(), self.gate.weight.float())
+            return F.linear(x.float(), w.float())
 
     def _adopt_expert_compute(self, original_layer: nn.Module, experts: nn.Module) -> None:
         """``Inkling2SoftcappedSwiGLU(gate, up)`` is the whole combine. Latch the packed Triton softcapped-SwiGLU

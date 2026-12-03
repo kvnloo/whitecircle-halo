@@ -204,7 +204,7 @@ Read from the environment (not the YAML); set in the launch command / `.env`. To
 | `HALO_MOE_HT_VJP_PREPACK` | on | Runs HT-VJP routing selection in forward and directly pre-packs only the `K_bwd` selected FP8 `gate_up` rows in backward consumption order (`0` falls back to post-pack selection in backward with identical deterministic draws, `halo/kernels/sm120_ht_vjp_moe.py`). |
 | `HALO_MOE_HT_VJP_SAMPLER` | `pps` | Unbiased HT-VJP sampling design: `pps` (Cauchy-Schwarz water-filling Hartley-Rao systematic PPS, default), `pps_h2` (water-filling with `h >= 2`), `pps_h3` (`h >= 3`, `t=1` CDF PPS at `K_bwd=4`), or `uniform` (uniform WOR tail). |
 | `HALO_MXFP8_W8A8` | on | `0` disables native SM120 MXFP8 W8A8 grouped GEMMs on MXFP8 frozen expert banks (`halo/kernels/sm120_nvfp4_grouped_mm.py`). |
-| `HALO_MXFP8_W8A8_FWD` | `gate_up` | Selects which MXFP8 expert projections run native W8A8 forward: `gate_up` (default), `full`, or `off`. |
+| `HALO_MXFP8_W8A8_FWD` | `full` | Selects which MXFP8 expert projections run native W8A8 forward: `full` (default), `gate_up`, or `off`. |
 | `HALO_NVFP4_BWD_MODE` | `philox_sr` | Backward activation quantization mode for SM120 NVFP4 W4A4 grouped GEMMs: `philox_sr` (exact E4M3-ceil stochastic rounding) or `ms_eden`. |
 | `HALO_NVFP4_EXACT_BOUNDARY_LAYERS` | `0` | Number of entry and exit MoE layers kept on exact W4A16 forward while interior layers run Quartet II NVFP4 W4A4 (`0` disables boundary protection). |
 | `HALO_NVFP4_FOUR_OVER_SIX` | on | `0` disables Four-over-Six adaptive MSE block scaling in SM120 NVFP4 W4A4 quantization. |
@@ -216,6 +216,7 @@ Read from the environment (not the YAML); set in the launch command / `.env`. To
 | `HALO_PACKED_ATTN_PROJS` | on | `0` disables packed attention projection fusion on Inkling2 (`halo/models/families/inkling2.py`). |
 | `HALO_PASS_AWARE_CKPT` | on | `0` disables per-`(phys_layer, pass)` selective checkpointing on looped decoders (`halo/callbacks/gradient_checkpointing_plan.py`). |
 | `HALO_REGIONAL_COMPILE` | on | `0` disables stateless regional `torch.compile` wrappers installed on Inkling2 blocks (`halo/trainers/cuda_graph_decoder.py`). |
+| `HALO_SM120_EXACT_ROUTER` | on | `0` disables SM120 Tensor Core exact-FP32 MoE router projection in `halo/kernels/sm120_router_linear.py` and falls back to FP32 `F.linear`. |
 | `HALO_SM120_FUSED_NVFP4` | on | `0` disables fused on-the-fly Blackwell W4A16/W8A16 grouped GEMMs for frozen expert banks (`halo/kernels/sm120_nvfp4_grouped_mm.py`). |
 | `HALO_SM120_GROUPED_MM` | on | `0` disables persistent SM120 `quack` BF16 grouped GEMMs (`halo/kernels/sm120_grouped_mm.py`) and falls back to `F.grouped_mm`. |
 | `HALO_SM120_NVFP4_DYNAMIC_PERSISTENT` | on | `0` switches SM120 `quack` varlen blockscaled MoE GEMMs from CLC dynamic persistent to static 188-CTA persistent (`halo/kernels/sm120_nvfp4_grouped_mm.py`). |
