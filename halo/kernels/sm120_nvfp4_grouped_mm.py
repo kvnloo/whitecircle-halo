@@ -1297,6 +1297,29 @@ def _fused_softcapped_glu_bwd_varlen_nvfp4_kernel(
 
 
 @triton.jit
+def _pack_4xfp8_to_u32(sc_fp8):
+    """Pack ``[32, 4]`` float8e4nv into ``[32]`` uint32 for coalesced 32-bit ``STG.E``."""
+    u8 = sc_fp8.to(tl.uint8, bitcast=True).to(tl.uint32)
+    u02, u13 = tl.split(tl.reshape(u8, [32, 2, 2]))
+    p0, p2 = tl.split(u02)
+    p1, p3 = tl.split(u13)
+    return p0 | (p1 << 8) | (p2 << 16) | (p3 << 24)
+
+
+@triton.jit
+def _quantize_bwd_nvfp4_tile_fast(y_blk, u_rand, USE_PTX: tl.constexpr):
+    """Quantize ``[32, 4, 16]`` backward gradient tile using precomputed ``[32, 64]`` uniform floats."""
+    amax_y = tl.max(tl.abs(y_blk), axis=2)
+    sc_fp8 = _e4m3_ceil_positive(amax_y * (1.0 / 6.0))
+    inv_sc = 1.0 / sc_fp8.to(tl.float32)
+    x_scaled = tl.reshape(y_blk * inv_sc[:, :, None], [32, 64])
+    x_sr = _sr_e2m1_f32(x_scaled, u_rand)
+    lo, hi = tl.split(tl.reshape(x_sr, [32, 32, 2]))
+    q_u8 = _pack_e2m1x2(lo, hi, USE_PTX)
+    return q_u8, sc_fp8
+
+
+@triton.jit
 def _fused_softcapped_glu_bwd_dw_rkloop_kernel(
     gu_ptr,
     gu_sc_ptr,
@@ -1321,12 +1344,12 @@ def _fused_softcapped_glu_bwd_dw_rkloop_kernel(
     USE_G_RATIO: tl.constexpr,
     USE_MS_EDEN: tl.constexpr,
     USE_PTX: tl.constexpr = True,
+    RK_NUM_STAGES: tl.constexpr = 2,
 ):
     """Deterministic 0-atomic Reverse SonicMoE + algebraic ``dw[r] = <d_mid_unscaled[r], A[r]>``.
 
-    Each persistent tile owns one 32-row strip across all ``RK = K // 64`` column blocks, keeping exact
-    ``(dout_unscaled * rw) * scale_e`` FP32 association for 0-ULP bitwise ``qa``/``sfa`` parity while
-    accumulating ``dw`` in FP32 registers and writing once per 32 rows.
+    Uses a single ``tl.rand4x(..., n_rounds=7)`` Philox4_32_7 call for both gate and up halves,
+    coalesced ``uint32`` ``STG.E`` scale-factor writes, and ``cp.async`` ``RK_NUM_STAGES`` pipelining.
     """
     pid = tl.program_id(0)
     RK: tl.constexpr = K // 64
@@ -1349,7 +1372,7 @@ def _fused_softcapped_glu_bwd_dw_rkloop_kernel(
     offs_r32 = tl.arange(0, 32)
     offs_k64 = tl.max_contiguous(tl.multiple_of(tl.arange(0, 64), 64), 64)
     offs_k32 = tl.max_contiguous(tl.multiple_of(tl.arange(0, 32), 32), 32)
-    offs_k4 = tl.arange(0, 4)
+    sfa_u32_ptr = sfa_ptr.to(tl.pointer_type(tl.uint32))
 
     m_start = 0
     for e in range(NUM_EXPERTS):
@@ -1376,11 +1399,11 @@ def _fused_softcapped_glu_bwd_dw_rkloop_kernel(
                     rm_idx = (base_rm + (pid_m // 4)).to(tl.int64)
                     r4 = (pid_m % 4).to(tl.int64)
                     dw_acc = tl.zeros((32,), dtype=tl.float32)
+                    row_k = out_row[:, None] * K
+                    row_2k = out_row[:, None] * TWO_K
 
-                    for rk_half in tl.range(0, RK, num_stages=1, loop_unroll_factor=1):
+                    for rk_half in tl.range(0, RK, num_stages=RK_NUM_STAGES, loop_unroll_factor=1):
                         cols = rk_half * 64 + offs_k64.to(tl.int64)
-                        row_k = out_row[:, None] * K
-                        row_2k = out_row[:, None] * TWO_K
 
                         dout_unscaled = tl.load(
                             dmid_ptr + row_k + cols[None, :], mask=m_mask[:, None], other=0.0
@@ -1414,34 +1437,328 @@ def _fused_softcapped_glu_bwd_dw_rkloop_kernel(
                         dw_acc += tl.sum(dout_unscaled * (act * up_val), axis=1)
                         dact_dg = (1.0 - tg * tg) * s + act * (1.0 - s)
 
-                        yg_blk = tl.reshape(dout_scaled * up_val * dact_dg, [32, 4, 16])
-                        qg_u8, scg_fp8 = _quantize_bwd_nvfp4_tile(
-                            yg_blk, row_i32, rk_half * 64, TWO_K, sr_seed, USE_MS_EDEN, USE_PTX
-                        )
-                        qg_ptrs = qa_ptr + row_k + (rk_half * 32 + offs_k32.to(tl.int64))[None, :]
-                        tl.store(qg_ptrs, qg_u8, mask=m_mask[:, None])
-                        sfg_base = (rm_idx * TWO_RK + rk_half) * 512 + r4 * 4
-                        sfg_ptrs = (
-                            sfa_ptr + sfg_base + offs_r32[:, None].to(tl.int64) * 16 + offs_k4[None, :].to(tl.int64)
-                        )
-                        tl.store(sfg_ptrs, tl.where(m_mask[:, None], scg_fp8, tl.zeros((32, 4), dtype=tl.float8e4nv)))
+                        if USE_MS_EDEN:
+                            yg_blk = tl.reshape(dout_scaled * up_val * dact_dg, [32, 4, 16])
+                            qg_u8, scg_fp8 = _quantize_bwd_nvfp4_tile(
+                                yg_blk, row_i32, rk_half * 64, TWO_K, sr_seed, True, USE_PTX
+                            )
+                            tl.store(
+                                qa_ptr + row_k + (rk_half * 32 + offs_k32.to(tl.int64))[None, :],
+                                qg_u8,
+                                mask=m_mask[:, None],
+                            )
+                            sfg_u32 = tl.where(m_mask, _pack_4xfp8_to_u32(scg_fp8), 0)
+                            tl.store(
+                                sfa_u32_ptr + (rm_idx * TWO_RK + rk_half) * 128 + r4 + offs_r32.to(tl.int64) * 4,
+                                sfg_u32,
+                            )
 
-                        yu_blk = tl.reshape(dout_scaled * act * (1.0 - tu * tu), [32, 4, 16])
-                        qu_u8, scu_fp8 = _quantize_bwd_nvfp4_tile(
-                            yu_blk, row_i32, K + rk_half * 64, TWO_K, sr_seed, USE_MS_EDEN, USE_PTX
-                        )
-                        qu_ptrs = qa_ptr + row_k + (K_HALF + rk_half * 32 + offs_k32.to(tl.int64))[None, :]
-                        tl.store(qu_ptrs, qu_u8, mask=m_mask[:, None])
-                        sfu_base = (rm_idx * TWO_RK + RK + rk_half) * 512 + r4 * 4
-                        sfu_ptrs = (
-                            sfa_ptr + sfu_base + offs_r32[:, None].to(tl.int64) * 16 + offs_k4[None, :].to(tl.int64)
-                        )
-                        tl.store(sfu_ptrs, tl.where(m_mask[:, None], scu_fp8, tl.zeros((32, 4), dtype=tl.float8e4nv)))
+                            yu_blk = tl.reshape(dout_scaled * act * (1.0 - tu * tu), [32, 4, 16])
+                            qu_u8, scu_fp8 = _quantize_bwd_nvfp4_tile(
+                                yu_blk, row_i32, K + rk_half * 64, TWO_K, sr_seed, True, USE_PTX
+                            )
+                            tl.store(
+                                qa_ptr + row_k + (K_HALF + rk_half * 32 + offs_k32.to(tl.int64))[None, :],
+                                qu_u8,
+                                mask=m_mask[:, None],
+                            )
+                            sfu_u32 = tl.where(m_mask, _pack_4xfp8_to_u32(scu_fp8), 0)
+                            tl.store(
+                                sfa_u32_ptr + (rm_idx * TWO_RK + RK + rk_half) * 128 + r4 + offs_r32.to(tl.int64) * 4,
+                                sfu_u32,
+                            )
+                        else:
+                            rand_id = (row_i32[:, None] * K_HALF + (rk_half * 32 + offs_k32)[None, :]).to(tl.int32)
+                            u0, u1, u2, u3 = tl.rand4x(sr_seed, rand_id, n_rounds=7)
+                            ug = tl.reshape(tl.join(u0, u1), [32, 64])
+                            uu = tl.reshape(tl.join(u2, u3), [32, 64])
+
+                            yg_blk = tl.reshape(dout_scaled * up_val * dact_dg, [32, 4, 16])
+                            qg_u8, scg_fp8 = _quantize_bwd_nvfp4_tile_fast(yg_blk, ug, USE_PTX)
+                            tl.store(
+                                qa_ptr + row_k + (rk_half * 32 + offs_k32.to(tl.int64))[None, :],
+                                qg_u8,
+                                mask=m_mask[:, None],
+                            )
+                            sfg_u32 = tl.where(m_mask, _pack_4xfp8_to_u32(scg_fp8), 0)
+                            tl.store(
+                                sfa_u32_ptr + (rm_idx * TWO_RK + rk_half) * 128 + r4 + offs_r32.to(tl.int64) * 4,
+                                sfg_u32,
+                            )
+
+                            yu_blk = tl.reshape(dout_scaled * act * (1.0 - tu * tu), [32, 4, 16])
+                            qu_u8, scu_fp8 = _quantize_bwd_nvfp4_tile_fast(yu_blk, uu, USE_PTX)
+                            tl.store(
+                                qa_ptr + row_k + (K_HALF + rk_half * 32 + offs_k32.to(tl.int64))[None, :],
+                                qu_u8,
+                                mask=m_mask[:, None],
+                            )
+                            sfu_u32 = tl.where(m_mask, _pack_4xfp8_to_u32(scu_fp8), 0)
+                            tl.store(
+                                sfa_u32_ptr + (rm_idx * TWO_RK + RK + rk_half) * 128 + r4 + offs_r32.to(tl.int64) * 4,
+                                sfu_u32,
+                            )
 
                     tl.store(dw_ptr + out_row, dw_acc, mask=m_mask)
                     next_tile += NUM_PROGS
             tile_cursor = expert_end_tile
         m_start = m_end
+
+
+@triton.jit
+def _fused_softcapped_glu_bwd_dw_rkloop_1tile_kernel(
+    gu_ptr,
+    gu_sc_ptr,
+    dmid_ptr,
+    row_weights_ptr,
+    g_ratio_ptr,
+    amax_dmid_i32_ptr,
+    pts_a_out_ptr,
+    qa_ptr,
+    sfa_ptr,
+    dw_ptr,
+    offs_ptr,
+    sr_seed_ptr,
+    gate_cap,
+    up_cap,
+    grad_bound,
+    K: tl.constexpr,
+    NUM_EXPERTS: tl.constexpr,
+    SAVED_FP8_GU: tl.constexpr,
+    HAS_ROW_WEIGHT: tl.constexpr,
+    USE_G_RATIO: tl.constexpr,
+    USE_MS_EDEN: tl.constexpr,
+    USE_PTX: tl.constexpr = True,
+    RK_NUM_STAGES: tl.constexpr = 2,
+):
+    """1-tile-per-CTA algebraic-``dw`` glu_bwd (REG=61, 32/48 occ, zero persistent tail imbalance)."""
+    pid = tl.program_id(0)
+    RK: tl.constexpr = K // 64
+    K_HALF: tl.constexpr = K // 2
+    TWO_K: tl.constexpr = K * 2
+    TWO_RK: tl.constexpr = RK * 2
+
+    PTS_DIV: tl.constexpr = 4.0 if USE_MS_EDEN else 6.0
+    amax_dmid = tl.load(amax_dmid_i32_ptr).to(tl.float32, bitcast=True)
+    pts_a = tl.maximum((grad_bound * amax_dmid) * (1.0 / (448.0 * PTS_DIV)), 1e-12)
+    if pid == 0:
+        tl.store(pts_a_out_ptr, pts_a)
+    inv_pts_a = 1.0 / pts_a
+    inv_gate_cap = 1.0 / gate_cap
+    inv_up_cap = 1.0 / up_cap
+    sr_seed = tl.load(sr_seed_ptr)
+
+    tile_cursor = 0
+    m_start = 0
+    found = False
+    target_e = 0
+    target_m_start = 0
+    target_m_len = 0
+    target_pid_m = 0
+    for e in range(NUM_EXPERTS):
+        m_end = tl.load(offs_ptr + e)
+        m_len = m_end - m_start
+        if m_len > 0:
+            num_m_tiles = tl.cdiv(m_len, 32)
+            expert_end_tile = tile_cursor + num_m_tiles
+            if (not found) and (pid < expert_end_tile):
+                found = True
+                target_e = e
+                target_m_start = m_start
+                target_m_len = m_len
+                target_pid_m = pid - tile_cursor
+            tile_cursor = expert_end_tile
+        m_start = m_end
+
+    if not found:
+        return
+
+    g_ratio = tl.load(g_ratio_ptr + target_e).to(tl.float32) if USE_G_RATIO else 1.0
+    scale_e = g_ratio * inv_pts_a
+    base_rm = (target_m_start // 128) + target_e
+
+    offs_r32 = tl.arange(0, 32)
+    offs_k64 = tl.max_contiguous(tl.multiple_of(tl.arange(0, 64), 64), 64)
+    offs_k32 = tl.max_contiguous(tl.multiple_of(tl.arange(0, 32), 32), 32)
+    sfa_u32_ptr = sfa_ptr.to(tl.pointer_type(tl.uint32))
+
+    r_local = target_pid_m * 32 + offs_r32
+    m_mask = r_local < target_m_len
+    row_i32 = target_m_start + r_local
+    out_row = row_i32.to(tl.int64)
+
+    if HAS_ROW_WEIGHT:
+        rw = tl.load(row_weights_ptr + out_row, mask=m_mask, other=0.0).to(tl.float32)
+
+    rm_idx = (base_rm + (target_pid_m // 4)).to(tl.int64)
+    r4 = (target_pid_m % 4).to(tl.int64)
+    dw_acc = tl.zeros((32,), dtype=tl.float32)
+    row_k = out_row[:, None] * K
+    row_2k = out_row[:, None] * TWO_K
+
+    for rk_half in tl.range(0, RK, num_stages=RK_NUM_STAGES, loop_unroll_factor=1):
+        cols = rk_half * 64 + offs_k64.to(tl.int64)
+        dout_unscaled = tl.load(dmid_ptr + row_k + cols[None, :], mask=m_mask[:, None], other=0.0).to(tl.float32)
+        if HAS_ROW_WEIGHT:  # noqa: SIM108
+            dout_scaled = (dout_unscaled * rw[:, None]) * scale_e
+        else:
+            dout_scaled = dout_unscaled * scale_e
+
+        gate = tl.load(gu_ptr + row_2k + cols[None, :], mask=m_mask[:, None], other=0.0).to(tl.float32)
+        if SAVED_FP8_GU:
+            g_sc = tl.load(gu_sc_ptr + out_row * TWO_RK + rk_half, mask=m_mask, other=0.0).to(tl.float32)
+            gate = gate * g_sc[:, None]
+
+        up = tl.load(gu_ptr + row_2k + K + cols[None, :], mask=m_mask[:, None], other=0.0).to(tl.float32)
+        if SAVED_FP8_GU:
+            u_sc = tl.load(gu_sc_ptr + out_row * TWO_RK + RK + rk_half, mask=m_mask, other=0.0).to(tl.float32)
+            up = up * u_sc[:, None]
+
+        tg = _hw_tanh_f32(gate * inv_gate_cap, USE_PTX)
+        tu = _hw_tanh_f32(up * inv_up_cap, USE_PTX)
+        s = 0.5 + 0.5 * _hw_tanh_f32(gate * 0.5, USE_PTX)
+        act = (gate_cap * tg) * s
+        up_val = up_cap * tu
+        dw_acc += tl.sum(dout_unscaled * (act * up_val), axis=1)
+        dact_dg = (1.0 - tg * tg) * s + act * (1.0 - s)
+
+        if USE_MS_EDEN:
+            yg_blk = tl.reshape(dout_scaled * up_val * dact_dg, [32, 4, 16])
+            qg_u8, scg_fp8 = _quantize_bwd_nvfp4_tile(yg_blk, row_i32, rk_half * 64, TWO_K, sr_seed, True, USE_PTX)
+            tl.store(qa_ptr + row_k + (rk_half * 32 + offs_k32.to(tl.int64))[None, :], qg_u8, mask=m_mask[:, None])
+            sfg_u32 = tl.where(m_mask, _pack_4xfp8_to_u32(scg_fp8), 0)
+            tl.store(sfa_u32_ptr + (rm_idx * TWO_RK + rk_half) * 128 + r4 + offs_r32.to(tl.int64) * 4, sfg_u32)
+
+            yu_blk = tl.reshape(dout_scaled * act * (1.0 - tu * tu), [32, 4, 16])
+            qu_u8, scu_fp8 = _quantize_bwd_nvfp4_tile(yu_blk, row_i32, K + rk_half * 64, TWO_K, sr_seed, True, USE_PTX)
+            tl.store(
+                qa_ptr + row_k + (K_HALF + rk_half * 32 + offs_k32.to(tl.int64))[None, :],
+                qu_u8,
+                mask=m_mask[:, None],
+            )
+            sfu_u32 = tl.where(m_mask, _pack_4xfp8_to_u32(scu_fp8), 0)
+            tl.store(sfa_u32_ptr + (rm_idx * TWO_RK + RK + rk_half) * 128 + r4 + offs_r32.to(tl.int64) * 4, sfu_u32)
+        else:
+            rand_id = (row_i32[:, None] * K_HALF + (rk_half * 32 + offs_k32)[None, :]).to(tl.int32)
+            u0, u1, u2, u3 = tl.rand4x(sr_seed, rand_id, n_rounds=7)
+            ug = tl.reshape(tl.join(u0, u1), [32, 64])
+            uu = tl.reshape(tl.join(u2, u3), [32, 64])
+
+            yg_blk = tl.reshape(dout_scaled * up_val * dact_dg, [32, 4, 16])
+            qg_u8, scg_fp8 = _quantize_bwd_nvfp4_tile_fast(yg_blk, ug, USE_PTX)
+            tl.store(qa_ptr + row_k + (rk_half * 32 + offs_k32.to(tl.int64))[None, :], qg_u8, mask=m_mask[:, None])
+            sfg_u32 = tl.where(m_mask, _pack_4xfp8_to_u32(scg_fp8), 0)
+            tl.store(sfa_u32_ptr + (rm_idx * TWO_RK + rk_half) * 128 + r4 + offs_r32.to(tl.int64) * 4, sfg_u32)
+
+            yu_blk = tl.reshape(dout_scaled * act * (1.0 - tu * tu), [32, 4, 16])
+            qu_u8, scu_fp8 = _quantize_bwd_nvfp4_tile_fast(yu_blk, uu, USE_PTX)
+            tl.store(
+                qa_ptr + row_k + (K_HALF + rk_half * 32 + offs_k32.to(tl.int64))[None, :],
+                qu_u8,
+                mask=m_mask[:, None],
+            )
+            sfu_u32 = tl.where(m_mask, _pack_4xfp8_to_u32(scu_fp8), 0)
+            tl.store(sfa_u32_ptr + (rm_idx * TWO_RK + RK + rk_half) * 128 + r4 + offs_r32.to(tl.int64) * 4, sfu_u32)
+
+    tl.store(dw_ptr + out_row, dw_acc, mask=m_mask)
+
+
+def _resolve_glu_bwd_dw_rkloop_schedule(total_m: int, num_experts: int, num_sms: int) -> tuple[str, int, int]:
+    """Select ``(mode, grid_x, rk_num_stages)`` for algebraic-``dw`` glu_bwd.
+
+    Matches RTX PRO 6000 Blackwell silicon winners:
+    - ``total_m <= 16384`` (``1024x1``/``2048x1``): 1-tile-per-CTA, ``RK_NUM_STAGES=3``
+    - ``16384 < total_m < 49152`` (``4096x1``): 1-tile-per-CTA, ``RK_NUM_STAGES=2``
+    - ``total_m >= 49152`` (``1024x8``/``2048x5``/``16k``/``32k``): persistent ``min(564, 3 * num_sms)``, ``RK_NUM_STAGES=2``
+    """
+    if total_m <= 16384:
+        return ("1tile", triton.cdiv(total_m, 32) + num_experts, 3)
+    if total_m < 49152:
+        return ("1tile", triton.cdiv(total_m, 32) + num_experts, 2)
+    return ("persistent", max(1, min(564, 3 * num_sms)), 2)
+
+
+def _launch_fused_softcapped_glu_bwd_dw_rkloop(
+    gu_c: torch.Tensor,
+    gu_sc_c: torch.Tensor,
+    d_mid_c: torch.Tensor,
+    rw_c: torch.Tensor,
+    wt_g_ratio: torch.Tensor,
+    amax_dmid_i32: torch.Tensor,
+    pts_dgu: torch.Tensor,
+    qdgu_u8: torch.Tensor,
+    sfa_blocked: torch.Tensor,
+    dw_out: torch.Tensor,
+    offs_c: torch.Tensor,
+    seed_counter: torch.Tensor,
+    *,
+    gate_cap: float,
+    up_cap: float,
+    grad_bound: float,
+    total_m: int,
+    k_mid: int,
+    num_experts: int,
+    num_sms: int,
+    saved_fp8_gu: bool,
+    has_rw: bool,
+    use_ms_eden: bool,
+) -> None:
+    mode, grid_x, rk_stages = _resolve_glu_bwd_dw_rkloop_schedule(total_m, num_experts, num_sms)
+    if mode == "1tile":
+        _fused_softcapped_glu_bwd_dw_rkloop_1tile_kernel[(grid_x,)](
+            gu_c,
+            gu_sc_c,
+            d_mid_c,
+            rw_c,
+            wt_g_ratio,
+            amax_dmid_i32,
+            pts_dgu,
+            qdgu_u8,
+            sfa_blocked,
+            dw_out,
+            offs_c,
+            seed_counter,
+            float(gate_cap),
+            float(up_cap),
+            float(grad_bound),
+            K=k_mid,
+            NUM_EXPERTS=num_experts,
+            SAVED_FP8_GU=saved_fp8_gu,
+            HAS_ROW_WEIGHT=has_rw,
+            USE_G_RATIO=True,
+            USE_MS_EDEN=use_ms_eden,
+            RK_NUM_STAGES=rk_stages,
+            num_warps=8,
+            num_stages=2,
+        )
+    else:
+        _fused_softcapped_glu_bwd_dw_rkloop_kernel[(grid_x,)](
+            gu_c,
+            gu_sc_c,
+            d_mid_c,
+            rw_c,
+            wt_g_ratio,
+            amax_dmid_i32,
+            pts_dgu,
+            qdgu_u8,
+            sfa_blocked,
+            dw_out,
+            offs_c,
+            seed_counter,
+            float(gate_cap),
+            float(up_cap),
+            float(grad_bound),
+            K=k_mid,
+            NUM_EXPERTS=num_experts,
+            NUM_PROGS=grid_x,
+            SAVED_FP8_GU=saved_fp8_gu,
+            HAS_ROW_WEIGHT=has_rw,
+            USE_G_RATIO=True,
+            USE_MS_EDEN=use_ms_eden,
+            RK_NUM_STAGES=rk_stages,
+            num_warps=8,
+            num_stages=2,
+        )
 
 
 @triton.jit(do_not_specialize=["n_elements"])
@@ -4258,7 +4575,6 @@ def _sm120_w4a4_softcapped_glu_bwd_gate_up_dw_op(
 
     dev_idx = d_mid.device.index if d_mid.device.index is not None else torch.cuda.current_device()
     _, _, num_sms = _device_sm_info(dev_idx)
-    num_progs = num_sms * 4
     use_ms_eden = _bwd_use_ms_eden()
     grad_bound = _softcapped_glu_grad_bound(gate_cap, up_cap)
 
@@ -4276,7 +4592,7 @@ def _sm120_w4a4_softcapped_glu_bwd_gate_up_dw_op(
         dtype=torch.float8_e4m3fn,
         device=d_mid.device,
     )
-    _fused_softcapped_glu_bwd_dw_rkloop_kernel[(num_progs,)](
+    _launch_fused_softcapped_glu_bwd_dw_rkloop(
         gu_c,
         gu_sc_c,
         d_mid_c,
@@ -4289,18 +4605,16 @@ def _sm120_w4a4_softcapped_glu_bwd_gate_up_dw_op(
         dw_out,
         offs_c,
         seed_counter,
-        float(gate_cap),
-        float(up_cap),
-        float(grad_bound),
-        K=k_mid,
-        NUM_EXPERTS=num_experts,
-        NUM_PROGS=num_progs,
-        SAVED_FP8_GU=saved_fp8_gu,
-        HAS_ROW_WEIGHT=has_rw,
-        USE_G_RATIO=True,
-        USE_MS_EDEN=use_ms_eden,
-        num_warps=8,
-        num_stages=2,
+        gate_cap=float(gate_cap),
+        up_cap=float(up_cap),
+        grad_bound=float(grad_bound),
+        total_m=total_m,
+        k_mid=k_mid,
+        num_experts=num_experts,
+        num_sms=num_sms,
+        saved_fp8_gu=saved_fp8_gu,
+        has_rw=has_rw,
+        use_ms_eden=use_ms_eden,
     )
 
     d_tokens_sorted = _quack_sm120_varlen_blockscaled_gemm(
@@ -4582,7 +4896,6 @@ def _sm120_w4a4_softcapped_glu_bwd_gate_up_dw_scatter_op(
 
     dev_idx = d_mid.device.index if d_mid.device.index is not None else torch.cuda.current_device()
     _, _, num_sms = _device_sm_info(dev_idx)
-    num_progs = num_sms * 4
     use_ms_eden = _bwd_use_ms_eden()
     grad_bound = _softcapped_glu_grad_bound(gate_cap, up_cap)
 
@@ -4600,7 +4913,7 @@ def _sm120_w4a4_softcapped_glu_bwd_gate_up_dw_scatter_op(
         dtype=torch.float8_e4m3fn,
         device=d_mid.device,
     )
-    _fused_softcapped_glu_bwd_dw_rkloop_kernel[(num_progs,)](
+    _launch_fused_softcapped_glu_bwd_dw_rkloop(
         gu_c,
         gu_sc_c,
         d_mid_c,
@@ -4613,18 +4926,16 @@ def _sm120_w4a4_softcapped_glu_bwd_gate_up_dw_scatter_op(
         dw_out,
         offs_c,
         seed_counter,
-        float(gate_cap),
-        float(up_cap),
-        float(grad_bound),
-        K=k_mid,
-        NUM_EXPERTS=num_experts,
-        NUM_PROGS=num_progs,
-        SAVED_FP8_GU=saved_fp8_gu,
-        HAS_ROW_WEIGHT=has_rw,
-        USE_G_RATIO=True,
-        USE_MS_EDEN=use_ms_eden,
-        num_warps=8,
-        num_stages=2,
+        gate_cap=float(gate_cap),
+        up_cap=float(up_cap),
+        grad_bound=float(grad_bound),
+        total_m=total_m,
+        k_mid=k_mid,
+        num_experts=num_experts,
+        num_sms=num_sms,
+        saved_fp8_gu=saved_fp8_gu,
+        has_rw=has_rw,
+        use_ms_eden=use_ms_eden,
     )
     grad_tokens = _run_quack_sm120_nvfp4_scatter_bf16(
         qdgu_u8,

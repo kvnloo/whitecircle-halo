@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import os
+import re
 import shutil
 import subprocess
 import sys
@@ -17,8 +18,10 @@ from triton.backends.compiler import GPUTarget
 from halo.kernels.sm120_nvfp4_grouped_mm import (
     _SONICMOE_FFN_MIN_M,
     _SONICMOE_SERIALIZE_ONCE_MIN_M,
+    _fused_softcapped_glu_bwd_dw_rkloop_1tile_kernel,
     _fused_softcapped_glu_bwd_dw_rkloop_kernel,
     _reduce_f32_amax_to_i32_kernel,
+    _resolve_glu_bwd_dw_rkloop_schedule,
     can_use_sm120_algebraic_dw,
     moe_algebraic_dw_enabled,
     moe_fused_wabs_enabled,
@@ -64,120 +67,171 @@ def test_env_gating_algebraic_dw_and_fused_wabs(monkeypatch: pytest.MonkeyPatch)
     assert not supports_sm120_sonicmoe_ffn(toks, offs, gu_nv, dn_nv, total_m=4096)
 
 
+def test_glu_bwd_dw_rkloop_schedule_selection() -> None:
+    assert _resolve_glu_bwd_dw_rkloop_schedule(8192, 128, 188) == ("1tile", 256 + 128, 3)
+    assert _resolve_glu_bwd_dw_rkloop_schedule(16384, 128, 188) == ("1tile", 512 + 128, 3)
+    assert _resolve_glu_bwd_dw_rkloop_schedule(32768, 128, 188) == ("1tile", 1024 + 128, 2)
+    assert _resolve_glu_bwd_dw_rkloop_schedule(49151, 128, 188) == ("1tile", 1536 + 128, 2)
+    assert _resolve_glu_bwd_dw_rkloop_schedule(49152, 128, 188) == ("persistent", 564, 2)
+    assert _resolve_glu_bwd_dw_rkloop_schedule(65536, 128, 188) == ("persistent", 564, 2)
+    assert _resolve_glu_bwd_dw_rkloop_schedule(81920, 128, 80) == ("persistent", 240, 2)
+    assert _resolve_glu_bwd_dw_rkloop_schedule(81920, 128, 256) == ("persistent", 564, 2)
+
+
 def test_glu_bwd_dw_rkloop_and_reduce_triton_interpret_parity() -> None:
-    """Subprocess TRITON_INTERPRET=1 bit-exact qa/sfa/pts parity + exact algebraic dw and amax reducer."""
+    """Subprocess TRITON_INTERPRET=1 bit-exact pts/sfa/dw parity, 1-tile==persistent qa, and unbiased rand4x SR."""
     script = r"""
 import torch
+import triton
 from halo.kernels.sm120_nvfp4_grouped_mm import (
+    _fused_softcapped_glu_bwd_dw_rkloop_1tile_kernel,
     _fused_softcapped_glu_bwd_dw_rkloop_kernel,
     _fused_softcapped_glu_bwd_varlen_nvfp4_kernel,
     _reduce_f32_amax_to_i32_kernel,
     _softcapped_glu_grad_bound,
 )
 
+E2M1_LUT = torch.tensor(
+    [0.0, 0.5, 1.0, 1.5, 2.0, 3.0, 4.0, 6.0, -0.0, -0.5, -1.0, -1.5, -2.0, -3.0, -4.0, -6.0],
+    dtype=torch.float32,
+)
+
+
+def dequant_varlen_nvfp4(qa_u8, sfa_blocked, offs, pts_val, g_ratio, cols):
+    total_m = qa_u8.shape[0]
+    lo = E2M1_LUT[(qa_u8 & 0x0F).long()]
+    hi = E2M1_LUT[((qa_u8 >> 4) & 0x0F).long()]
+    vals = torch.stack([lo, hi], dim=-1).reshape(total_m, cols)
+    out = torch.empty((total_m, cols), dtype=torch.float32)
+    m_start = 0
+    for e, m_end in enumerate(offs.tolist()):
+        m_len = m_end - m_start
+        if m_len > 0:
+            base_rm = (m_start // 128) + e
+            rm_e = (m_len + 127) // 128
+            sf_blk = sfa_blocked[0, base_rm : base_rm + rm_e].permute(0, 3, 2, 1, 4).reshape(rm_e * 128, cols // 16)
+            sf_e = sf_blk[:m_len].float()
+            v_e = vals[m_start:m_end].reshape(m_len, cols // 16, 16) * sf_e[:, :, None]
+            out[m_start:m_end] = v_e.reshape(m_len, cols) * (pts_val / float(g_ratio[e].item()))
+        m_start = m_end
+    return out
+
+
 for saved_fp8_gu in (True, False):
-    torch.manual_seed(77 + int(saved_fp8_gu))
-    num_experts, k_mid = 4, 128
-    counts = [37, 0, 65, 29]
-    offs = torch.tensor(counts, dtype=torch.int32).cumsum(0)
-    total_m = int(offs[-1].item())
-    gate_cap, up_cap = 4.0, 25.0
-    grad_bound = _softcapped_glu_grad_bound(gate_cap, up_cap)
+    for use_ms_eden in (False, True):
+        torch.manual_seed(77 + int(saved_fp8_gu) * 10 + int(use_ms_eden))
+        num_experts, k_mid = 4, 128
+        counts = [37, 0, 65, 29]
+        offs = torch.tensor(counts, dtype=torch.int32).cumsum(0)
+        total_m = int(offs[-1].item())
+        gate_cap, up_cap = 4.0, 25.0
+        grad_bound = _softcapped_glu_grad_bound(gate_cap, up_cap)
 
-    gu_bf16 = torch.randn(total_m, 2 * k_mid, dtype=torch.bfloat16) * 2.0
-    rk = k_mid // 64
-    if saved_fp8_gu:
-        gu_src = torch.empty((total_m, 2 * k_mid), dtype=torch.float8_e4m3fn)
-        gu_sc = torch.empty((total_m, 2 * rk), dtype=torch.float16)
-        gu_deq = torch.empty((total_m, 2 * k_mid), dtype=torch.float32)
-        for half in range(2):
-            for c_blk in range(rk):
-                sl = gu_bf16[:, half * k_mid + c_blk * 64 : half * k_mid + (c_blk + 1) * 64].float()
-                sc = (sl.abs().amax(dim=1) / 448.0).clamp(min=6.103515625e-5).to(torch.float16)
-                gu_sc[:, half * rk + c_blk] = sc
-                q8 = (sl / sc.float()[:, None]).clamp(-448.0, 448.0).to(torch.float8_e4m3fn)
-                gu_src[:, half * k_mid + c_blk * 64 : half * k_mid + (c_blk + 1) * 64] = q8
-                gu_deq[:, half * k_mid + c_blk * 64 : half * k_mid + (c_blk + 1) * 64] = q8.float() * sc.float()[:, None]
-    else:
-        gu_src = gu_bf16
-        gu_sc = offs
-        gu_deq = gu_bf16.float()
+        gu_bf16 = torch.randn(total_m, 2 * k_mid, dtype=torch.bfloat16) * 2.0
+        rk = k_mid // 64
+        if saved_fp8_gu:
+            gu_src = torch.empty((total_m, 2 * k_mid), dtype=torch.float8_e4m3fn)
+            gu_sc = torch.empty((total_m, 2 * rk), dtype=torch.float16)
+            gu_deq = torch.empty((total_m, 2 * k_mid), dtype=torch.float32)
+            for half in range(2):
+                for c_blk in range(rk):
+                    sl = gu_bf16[:, half * k_mid + c_blk * 64 : half * k_mid + (c_blk + 1) * 64].float()
+                    sc = (sl.abs().amax(dim=1) / 448.0).clamp(min=6.103515625e-5).to(torch.float16)
+                    gu_sc[:, half * rk + c_blk] = sc
+                    q8 = (sl / sc.float()[:, None]).clamp(-448.0, 448.0).to(torch.float8_e4m3fn)
+                    gu_src[:, half * k_mid + c_blk * 64 : half * k_mid + (c_blk + 1) * 64] = q8
+                    gu_deq[:, half * k_mid + c_blk * 64 : half * k_mid + (c_blk + 1) * 64] = q8.float() * sc.float()[:, None]
+        else:
+            gu_src = gu_bf16
+            gu_sc = offs
+            gu_deq = gu_bf16.float()
 
-    d_mid = torch.randn(total_m, k_mid, dtype=torch.bfloat16) * 0.5
-    rw = torch.rand(total_m, dtype=torch.float32) * 0.3 + 0.05
-    g_ratio = torch.rand(num_experts, dtype=torch.float32) * 0.5 + 0.5
-    amax_val = (d_mid.float().abs() * rw[:, None].abs()).amax().to(torch.float32)
-    amax_i32 = amax_val.view(torch.int32).reshape(1)
-    sr_seed = torch.tensor([12345], dtype=torch.int32)
-    total_padded_rm = (total_m + num_experts * 128) // 128
+        d_mid = torch.randn(total_m, k_mid, dtype=torch.bfloat16) * 0.5
+        rw = torch.rand(total_m, dtype=torch.float32) * 0.3 + 0.05
+        g_ratio = torch.rand(num_experts, dtype=torch.float32) * 0.5 + 0.5
+        amax_val = (d_mid.float().abs() * rw[:, None].abs()).amax().to(torch.float32)
+        amax_i32 = amax_val.view(torch.int32).reshape(1)
+        sr_seed = torch.tensor([12345], dtype=torch.int32)
+        total_padded_rm = (total_m + num_experts * 128) // 128
 
-    pts_ref = torch.empty((1,), dtype=torch.float32)
-    qa_ref = torch.empty((total_m, k_mid), dtype=torch.uint8)
-    sfa_ref = torch.zeros((1, total_padded_rm, (2 * k_mid) // 64, 32, 4, 4), dtype=torch.float8_e4m3fn)
-    _fused_softcapped_glu_bwd_varlen_nvfp4_kernel[(4,)](
-        gu_src,
-        gu_sc,
-        d_mid,
-        rw,
-        g_ratio,
-        amax_i32,
-        pts_ref,
-        qa_ref,
-        sfa_ref,
-        offs,
-        sr_seed,
-        gate_cap,
-        up_cap,
-        grad_bound,
-        K=k_mid,
-        NUM_EXPERTS=num_experts,
-        NUM_PROGS=4,
-        SAVED_FP8_GU=saved_fp8_gu,
-        HAS_ROW_WEIGHT=True,
-        USE_G_RATIO=True,
-        USE_MS_EDEN=False,
-        USE_PTX=False,
-    )
+        pts_ref = torch.empty((1,), dtype=torch.float32)
+        qa_ref = torch.empty((total_m, k_mid), dtype=torch.uint8)
+        sfa_ref = torch.zeros((1, total_padded_rm, (2 * k_mid) // 64, 32, 4, 4), dtype=torch.float8_e4m3fn)
+        _fused_softcapped_glu_bwd_varlen_nvfp4_kernel[(4,)](
+            gu_src, gu_sc, d_mid, rw, g_ratio, amax_i32, pts_ref, qa_ref, sfa_ref, offs, sr_seed,
+            gate_cap, up_cap, grad_bound,
+            K=k_mid, NUM_EXPERTS=num_experts, NUM_PROGS=4, SAVED_FP8_GU=saved_fp8_gu,
+            HAS_ROW_WEIGHT=True, USE_G_RATIO=True, USE_MS_EDEN=use_ms_eden, USE_PTX=False,
+        )
 
-    pts_dw = torch.empty((1,), dtype=torch.float32)
-    qa_dw = torch.empty((total_m, k_mid), dtype=torch.uint8)
-    sfa_dw = torch.zeros((1, total_padded_rm, (2 * k_mid) // 64, 32, 4, 4), dtype=torch.float8_e4m3fn)
-    dw_out = torch.empty((total_m,), dtype=torch.float32)
-    _fused_softcapped_glu_bwd_dw_rkloop_kernel[(4,)](
-        gu_src,
-        gu_sc,
-        d_mid,
-        rw,
-        g_ratio,
-        amax_i32,
-        pts_dw,
-        qa_dw,
-        sfa_dw,
-        dw_out,
-        offs,
-        sr_seed,
-        gate_cap,
-        up_cap,
-        grad_bound,
-        K=k_mid,
-        NUM_EXPERTS=num_experts,
-        NUM_PROGS=4,
-        SAVED_FP8_GU=saved_fp8_gu,
-        HAS_ROW_WEIGHT=True,
-        USE_G_RATIO=True,
-        USE_MS_EDEN=False,
-        USE_PTX=False,
-    )
+        pts_dw = torch.empty((1,), dtype=torch.float32)
+        qa_dw = torch.empty((total_m, k_mid), dtype=torch.uint8)
+        sfa_dw = torch.zeros((1, total_padded_rm, (2 * k_mid) // 64, 32, 4, 4), dtype=torch.float8_e4m3fn)
+        dw_out = torch.empty((total_m,), dtype=torch.float32)
+        _fused_softcapped_glu_bwd_dw_rkloop_kernel[(4,)](
+            gu_src, gu_sc, d_mid, rw, g_ratio, amax_i32, pts_dw, qa_dw, sfa_dw, dw_out, offs, sr_seed,
+            gate_cap, up_cap, grad_bound,
+            K=k_mid, NUM_EXPERTS=num_experts, NUM_PROGS=4, SAVED_FP8_GU=saved_fp8_gu,
+            HAS_ROW_WEIGHT=True, USE_G_RATIO=True, USE_MS_EDEN=use_ms_eden, USE_PTX=False, RK_NUM_STAGES=1,
+        )
 
-    assert torch.equal(qa_dw, qa_ref), f"qa mismatch (saved_fp8={saved_fp8_gu})"
-    assert torch.equal(sfa_dw.view(torch.uint8), sfa_ref.view(torch.uint8)), f"sfa mismatch (saved_fp8={saved_fp8_gu})"
-    assert torch.equal(pts_dw, pts_ref), f"pts mismatch (saved_fp8={saved_fp8_gu})"
+        pts_1t = torch.empty((1,), dtype=torch.float32)
+        qa_1t = torch.empty((total_m, k_mid), dtype=torch.uint8)
+        sfa_1t = torch.zeros((1, total_padded_rm, (2 * k_mid) // 64, 32, 4, 4), dtype=torch.float8_e4m3fn)
+        dw_1t = torch.empty((total_m,), dtype=torch.float32)
+        grid_1t = triton.cdiv(total_m, 32) + num_experts
+        _fused_softcapped_glu_bwd_dw_rkloop_1tile_kernel[(grid_1t,)](
+            gu_src, gu_sc, d_mid, rw, g_ratio, amax_i32, pts_1t, qa_1t, sfa_1t, dw_1t, offs, sr_seed,
+            gate_cap, up_cap, grad_bound,
+            K=k_mid, NUM_EXPERTS=num_experts, SAVED_FP8_GU=saved_fp8_gu,
+            HAS_ROW_WEIGHT=True, USE_G_RATIO=True, USE_MS_EDEN=use_ms_eden, USE_PTX=False, RK_NUM_STAGES=1,
+        )
 
-    gate_f, up_f = gu_deq[:, :k_mid], gu_deq[:, k_mid:]
-    a_ref = (gate_cap * torch.tanh(gate_f / gate_cap)) * torch.sigmoid(gate_f) * (up_cap * torch.tanh(up_f / up_cap))
-    dw_ref = (d_mid.float() * a_ref).sum(dim=1)
-    assert torch.nn.functional.cosine_similarity(dw_out, dw_ref, dim=0).item() > 0.999999
-    assert (dw_out - dw_ref).abs().max().item() < 5e-5
+        # Persistent and 1-tile must be 0-ULP bit-identical on ALL outputs (qa, sfa, pts, dw).
+        assert torch.equal(qa_1t, qa_dw), f"1tile vs pers qa mismatch (fp8={saved_fp8_gu}, eden={use_ms_eden})"
+        assert torch.equal(sfa_1t.view(torch.uint8), sfa_dw.view(torch.uint8))
+        assert torch.equal(pts_1t, pts_dw)
+        assert torch.equal(dw_1t, dw_out)
+
+        # Scale factors and global pts must remain 0-ULP bit-exact vs varlen reference.
+        assert torch.equal(sfa_dw.view(torch.uint8), sfa_ref.view(torch.uint8))
+        assert torch.equal(pts_dw, pts_ref)
+        if use_ms_eden:
+            assert torch.equal(qa_dw, qa_ref), f"ms_eden qa mismatch (fp8={saved_fp8_gu})"
+
+        gate_f, up_f = gu_deq[:, :k_mid], gu_deq[:, k_mid:]
+        tg = torch.tanh(gate_f / gate_cap)
+        tu = torch.tanh(up_f / up_cap)
+        sg = torch.sigmoid(gate_f)
+        act = (gate_cap * tg) * sg
+        a_ref = act * (up_cap * tu)
+        dw_ref = (d_mid.float() * a_ref).sum(dim=1)
+        assert torch.nn.functional.cosine_similarity(dw_out, dw_ref, dim=0).item() > 0.999999
+        assert (dw_out - dw_ref).abs().max().item() < 5e-5
+
+        if not use_ms_eden and saved_fp8_gu:
+            # Verify 32-draw unbiasedness of tl.rand4x (Philox4_32_7) SR against FP32 d_gate_up.
+            dout = d_mid.float() * rw[:, None]
+            dgu_ref = torch.cat(
+                [dout * (up_cap * tu) * ((1.0 - tg * tg) * sg + act * (1.0 - sg)), dout * act * (1.0 - tu * tu)],
+                dim=1,
+            )
+            acc = torch.zeros_like(dgu_ref)
+            n_draws = 32
+            for s in range(n_draws):
+                seed_t = torch.tensor([1000 + s], dtype=torch.int32)
+                _fused_softcapped_glu_bwd_dw_rkloop_1tile_kernel[(grid_1t,)](
+                    gu_src, gu_sc, d_mid, rw, g_ratio, amax_i32, pts_1t, qa_1t, sfa_1t, dw_1t, offs, seed_t,
+                    gate_cap, up_cap, grad_bound,
+                    K=k_mid, NUM_EXPERTS=num_experts, SAVED_FP8_GU=True,
+                    HAS_ROW_WEIGHT=True, USE_G_RATIO=True, USE_MS_EDEN=False, USE_PTX=False, RK_NUM_STAGES=1,
+                )
+                acc += dequant_varlen_nvfp4(qa_1t, sfa_1t, offs, float(pts_1t.item()), g_ratio, 2 * k_mid)
+            mean_dq = acc / n_draws
+            cos_mc = torch.nn.functional.cosine_similarity(mean_dq.reshape(-1), dgu_ref.reshape(-1), dim=0).item()
+            rel_bias = abs((mean_dq - dgu_ref).mean().item()) / (dgu_ref.abs().mean().item() + 1e-12)
+            assert cos_mc > 0.998, f"rand4x SR MC cosine too low: {cos_mc}"
+            assert rel_bias < 2e-3, f"rand4x SR MC bias too high: {rel_bias}"
 
 torch.manual_seed(9)
 x = torch.rand((9, 513), dtype=torch.float32) * 3.5
@@ -223,7 +277,15 @@ def test_sm120_cubin_zero_stack_spills() -> None:
         "up_cap": "fp32",
         "grad_bound": "fp32",
     }
-    for saved_fp8 in (True, False):
+    attrs_div16 = {(i,): [["tt.divisibility", 16]] for i in range(12)}
+
+    compile_cases = [
+        ("pers_fp8", _fused_softcapped_glu_bwd_dw_rkloop_kernel, True, {"NUM_PROGS": 564, "RK_NUM_STAGES": 2}, 72),
+        ("pers_bf16", _fused_softcapped_glu_bwd_dw_rkloop_kernel, False, {"NUM_PROGS": 564, "RK_NUM_STAGES": 2}, 96),
+        ("1tile_fp8_ns2", _fused_softcapped_glu_bwd_dw_rkloop_1tile_kernel, True, {"RK_NUM_STAGES": 2}, 64),
+        ("1tile_bf16_ns3", _fused_softcapped_glu_bwd_dw_rkloop_1tile_kernel, False, {"RK_NUM_STAGES": 3}, 64),
+    ]
+    for name, fn, saved_fp8, extra_ce, max_regs in compile_cases:
         sig = dict(sig_dw)
         if not saved_fp8:
             sig["gu_ptr"] = "*bf16"
@@ -231,14 +293,14 @@ def test_sm120_cubin_zero_stack_spills() -> None:
         ce = {
             "K": 1152,
             "NUM_EXPERTS": 128,
-            "NUM_PROGS": 752,
             "SAVED_FP8_GU": saved_fp8,
             "HAS_ROW_WEIGHT": True,
             "USE_G_RATIO": True,
             "USE_MS_EDEN": False,
             "USE_PTX": True,
+            **extra_ce,
         }
-        src = triton.compiler.ASTSource(fn=_fused_softcapped_glu_bwd_dw_rkloop_kernel, signature=sig, constexprs=ce)
+        src = triton.compiler.ASTSource(fn=fn, signature=sig, constexprs=ce, attrs=attrs_div16)
         res = triton.compile(src, target=GPUTarget("cuda", 120, 32), options={"num_warps": 8, "num_stages": 2})
         with tempfile.NamedTemporaryFile(suffix=".cubin", delete=False) as f:
             f.write(res.asm["cubin"])
@@ -246,8 +308,11 @@ def test_sm120_cubin_zero_stack_spills() -> None:
         try:
             out_res = subprocess.run([cuobjdump, "-res-usage", cubin], capture_output=True, text=True, check=True).stdout
             out_sass = subprocess.run([cuobjdump, "-sass", cubin], capture_output=True, text=True, check=True).stdout
-            assert "STACK:0" in out_res and "LOCAL:0" in out_res, out_res
-            assert "STL" not in out_sass and "LDL" not in out_sass
+            assert "STACK:0" in out_res and "LOCAL:0" in out_res, f"{name}:\n{out_res}"
+            assert "STL" not in out_sass and "LDL" not in out_sass, f"{name} emitted local spill"
+            assert "STG.E.U8" not in out_sass, f"{name} emitted uncoalesced STG.E.U8"
+            m_reg = re.search(r"REG:(\d+)", out_res)
+            assert m_reg is not None and int(m_reg.group(1)) <= max_regs, f"{name} REG too high:\n{out_res}"
         finally:
             os.unlink(cubin)
 
