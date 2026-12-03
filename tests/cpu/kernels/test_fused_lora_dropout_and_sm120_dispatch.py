@@ -424,7 +424,7 @@ def test_cpu_philox_u01_matches_triton_rand_spec():
         seed_u64 = seed_i32 & 0xFFFFFFFFFFFFFFFF
         k0, k1 = seed_u64 & mask32, (seed_u64 >> 32) & mask32
         c0, c1, c2, c3 = q_id & mask32, 0, 0, 0
-        for _ in range(10):
+        for _ in range(lora_triton._PHILOX_ROUNDS):
             p0 = c0 * 0xD2511F53
             p1 = c2 * 0xCD9E8D57
             c0 = (((p1 >> 32) & mask32) ^ c1 ^ k0) & mask32
@@ -461,11 +461,11 @@ def test_cpu_philox_u01_matches_triton_rand_spec():
     if torch.cuda.is_available() and triton is not None and tl is not None:
 
         @triton.jit
-        def _ref_rand4x_kernel(out_ptr, seed_i32, n_elems, CHUNK: tl.constexpr):
+        def _ref_rand4x_kernel(out_ptr, seed_i32, n_elems, CHUNK: tl.constexpr, ROUNDS: tl.constexpr):
             g_id = tl.program_id(0).to(tl.int64)
             c_offs = tl.arange(0, CHUNK).to(tl.int64)
             q_id = g_id * CHUNK + c_offs
-            u0, u1, u2, u3 = tl.rand4x(seed_i32, (q_id & 0xFFFFFFFF).to(tl.int32))
+            u0, u1, u2, u3 = tl.rand4x(seed_i32, (q_id & 0xFFFFFFFF).to(tl.int32), n_rounds=ROUNDS)
             base = g_id * (4 * CHUNK) + c_offs
             tl.store(out_ptr + base, u0, mask=base < n_elems)
             tl.store(out_ptr + base + CHUNK, u1, mask=(base + CHUNK) < n_elems)
@@ -476,7 +476,7 @@ def test_cpu_philox_u01_matches_triton_rand_spec():
             for seed in (0, 1337, -42):
                 gpu_out = torch.empty((n_elems,), dtype=torch.float32, device="cuda")
                 grid = ((n_elems + group - 1) // group,)
-                _ref_rand4x_kernel[grid](gpu_out, seed, n_elems, CHUNK=chunk)
+                _ref_rand4x_kernel[grid](gpu_out, seed, n_elems, CHUNK=chunk, ROUNDS=lora_triton._PHILOX_ROUNDS)
                 cpu_out = _cpu_philox_u01(seed, n_elems, torch.device("cpu"))
                 assert torch.equal(cpu_out, gpu_out.cpu()), f"CPU vs Triton tl.rand4x mismatch for seed={seed}"
 
@@ -553,6 +553,33 @@ def test_saved_x_drops_skips_backward_recompute_and_respects_row_budget(monkeypa
         assert torch.equal(a_c, a_r)
     for b_c, b_r in zip(gwb_cached, gwb_recomp, strict=True):
         assert torch.equal(b_c, b_r)
+
+    # Also verify 2D packed-sequence [T, H] inputs (no batch dim) work cleanly for both p=0.0 and p=0.05.
+    for p_2d in (0.0, 0.05):
+        x2d = x_base.reshape(m_rows, k_dim).clone().requires_grad_(True)
+        wa2d = [w.clone().requires_grad_(True) for w in wa_base]
+        wb2d = [w.clone().requires_grad_(True) for w in wb_base]
+        y2d = _FusedGroupedLoraLinearFunction.apply(
+            x2d,
+            packed_w,
+            None,
+            out_splits,
+            (rank, rank, rank),
+            (2.0, 2.0, 2.0),
+            (False, False, False),
+            (p_2d, p_2d, p_2d),
+            *wa2d,
+            *wb2d,
+            None,
+            None,
+            None,
+        )
+        assert y2d.shape == (m_rows, sum(out_splits))
+        y2d.backward(g_out.reshape(m_rows, sum(out_splits)))
+        assert x2d.grad is not None and x2d.grad.shape == (m_rows, k_dim)
+        if p_2d == 0.05:
+            assert torch.equal(y2d, y_cached.reshape(m_rows, sum(out_splits)))
+            assert torch.equal(x2d.grad, gx_cached.reshape(m_rows, k_dim))
 
 
 def test_warm_sm120_dense_lora_model_warms_bf16_triton_for_fp32_stored_weights(monkeypatch):

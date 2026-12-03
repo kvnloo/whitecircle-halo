@@ -25,7 +25,9 @@ except ImportError:  # pragma: no cover - CPU-only hosts without Triton
 
 _MAX_GROUP_BRANCHES = 3
 # 4-chunk rand4x tiling: each 256-element group consists of 4 contiguous 64-element (128B bf16 cache-line) chunks
-# sharing one tl.rand4x call. Every Qwen3 hidden/intermediate dim (2560, 4096, 9728) is an exact multiple of 256.
+# sharing one 7-round tl.rand4x call (Philox4x32-7 passes BigCrush and cuts Philox ALU 5.7x vs 10-round tl.rand).
+# Every Qwen3 hidden/intermediate dim (2560, 4096, 9728) is an exact multiple of 256.
+_PHILOX_ROUNDS = 7
 _PHILOX_CHUNK = 64
 _PHILOX_GROUP = _PHILOX_CHUNK * 4
 _PHILOX_GROUPS_PER_CTA = 16
@@ -133,7 +135,7 @@ def should_save_lora_x_drops(m_rows: int) -> bool:
 
 
 def _cpu_philox_u01(seed: int, n_elems: int, device: torch.device) -> torch.Tensor:
-    """Pure-PyTorch 10-round Philox4x32-10 matching the 4-chunk ``tl.rand4x`` kernel bit-for-bit."""
+    """Pure-PyTorch Philox4x32-7 matching the 4-chunk ``tl.rand4x(..., n_rounds=7)`` kernel bit-for-bit."""
     if n_elems == 0:
         return torch.empty((0,), dtype=torch.float32, device=device)
     mask32 = 0xFFFFFFFF
@@ -152,7 +154,7 @@ def _cpu_philox_u01(seed: int, n_elems: int, device: torch.device) -> torch.Tens
     mul1 = 0xCD9E8D57
     bump0 = 0x9E3779B9
     bump1 = 0xBB67AE85
-    for _ in range(10):
+    for _ in range(_PHILOX_ROUNDS):
         p0 = c0 * mul0
         p1 = c2 * mul1
         lo0 = p0 & mask32
@@ -188,12 +190,12 @@ if _HAS_TRITON:
 
     @triton.jit
     def _philox_dropout_keep4x(seed_i32, q_id64, p):
-        """Stateless 4-way Philox keep predicates from one ``tl.rand4x`` call (4x less ALU than scalar ``tl.rand``)."""
+        """Stateless 4-way Philox keep predicates from one 7-round ``tl.rand4x`` call."""
         # Low-32 quad offset is exact up to 17.18B elements; high-32 mixes into seed for larger tensors.
         off32 = (q_id64 & 0xFFFFFFFF).to(tl.int32)
         hi32 = ((q_id64 >> 32) & 0xFFFFFFFF).to(tl.int32)
         # Signed int32 form of 0x9E3779B9 (-1640531527) avoids Triton 3.6 int32 literal range overflow.
-        u0, u1, u2, u3 = tl.rand4x(seed_i32 ^ (hi32 * -1640531527), off32)
+        u0, u1, u2, u3 = tl.rand4x(seed_i32 ^ (hi32 * -1640531527), off32, n_rounds=7)
         return u0 >= p, u1 >= p, u2 >= p, u3 >= p
 
     @triton.jit(do_not_specialize=["numel"])
@@ -954,6 +956,7 @@ def fused_grouped_lora_bwd_dx_add(
                 CHUNK=_PHILOX_CHUNK,
                 BLOCK_R=_DX_FUSED_BLOCK_R,
                 num_warps=8,
+                num_stages=2,
             )
         if dx_c is not grad_x_2d:
             grad_x_2d.copy_(dx_c)
