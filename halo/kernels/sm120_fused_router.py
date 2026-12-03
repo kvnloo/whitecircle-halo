@@ -1,0 +1,551 @@
+"""Fused SM120 Persistent MoE Router + Sigmoid + Bias + Top-8 + Norm + Scale + Histogram + Sparse Backward.
+
+Eliminates the ``[N, E]`` FP32 router logits/scores HBM materialization, ``gatherTopK``, separate
+``sort_routing_by_expert`` counting-sort histogram/large-bitonic-sort passes, ``sorted_weights.to(bf16)``
+cast, and dense ``[N, E] @ [E, K]`` backward GEMM for single-rank (``ep_size == 1``) sigmoid top-8 MoE
+layers with ``E <= 128``:
+  - Forward (3 kernels):
+      1. ``_fused_router_topk_hist_fwd_kernel``: exact BF16xBF16 -> FP32 Tensor Core MMA (``BLOCK_K=64``,
+         single HBM pass over ``X``), in-register ``sigmoid + bias`` + 8-pass exact argmax top-8 + unbiased
+         renormalization (``sum + 1e-20``) * ``scale`` + per-tile 128-bin expert histogram.
+      2. ``_fused_scan_kernel``: single-CTA prefix scan over ``hist[n_tiles, E_PAD]`` -> ``offs[E]``, ``shift``.
+      3. ``_fused_place_bf16_kernel``: ``ROWS=16/32`` high-occupancy expert placement writing ``sorted_weights``
+         directly in ``out_dtype`` (BF16).
+  - Backward (1 kernel when router weight is frozen; exact sparse scatter + matmul when trainable):
+      4. ``_fused_router_sparse_bwd_dx_kernel``: fuses ``_CountingSort.backward`` gather + scale/norm/sigmoid
+         VJP + 8-sparse vectorized ``dX = d_logits @ W`` (16x fewer FLOPs than dense ``[N, 128] @ [128, K]``).
+"""
+
+from __future__ import annotations
+
+import os
+
+import torch
+import triton
+import triton.language as tl
+
+from halo.env import env_flag, env_int
+from halo.hardware import is_sm120_gpu
+
+_SM120_NUM_SMS = 188
+_SM120_FUSED_ROUTER_DEFAULT_MIN_TOKENS = 1024
+_SM120_FUSED_ROUTER_MAX_EXPERTS = 128
+_SM120_FUSED_ROUTER_TOP_K = 8
+
+
+def sm120_fused_router_min_tokens() -> int:
+    """Minimum token count for the fused SM120 router+sort fast path (default 1024)."""
+    return max(1, env_int("HALO_SM120_FUSED_ROUTER_MIN_TOKENS", _SM120_FUSED_ROUTER_DEFAULT_MIN_TOKENS))
+
+
+def can_use_sm120_fused_router_sort(
+    x: torch.Tensor,
+    weight: torch.Tensor,
+    bias: torch.Tensor | None,
+    *,
+    top_k: int,
+) -> bool:
+    """Whether ``fused_sm120_router_sort`` applies to ``(x, weight, bias, top_k)``."""
+    if not env_flag("HALO_SM120_EXACT_ROUTER", True):
+        return False
+    interpret = os.environ.get("TRITON_INTERPRET") == "1"
+    if not (x.is_cuda and weight.is_cuda) and not interpret:
+        return False
+    if x.is_cuda and not is_sm120_gpu(x.device):
+        return False
+    if torch.compiler.is_compiling():
+        return False
+    if hasattr(x, "_local_tensor") or hasattr(weight, "_local_tensor"):
+        return False
+    if x.ndim != 2 or weight.ndim != 2 or x.shape[1] != weight.shape[1]:
+        return False
+    if top_k != _SM120_FUSED_ROUTER_TOP_K:
+        return False
+    n_rows, k_dim = x.shape
+    e_dim = weight.shape[0]
+    if n_rows <= 0 or e_dim < top_k or e_dim > _SM120_FUSED_ROUTER_MAX_EXPERTS:
+        return False
+    if k_dim < 16 or (k_dim % 16) != 0:
+        return False
+    if x.dtype != torch.bfloat16 or weight.dtype != torch.bfloat16:
+        return False
+    if bias is not None:
+        if hasattr(bias, "_local_tensor") or bias.ndim != 1 or bias.shape[0] != e_dim:
+            return False
+        if bias.device != x.device or bias.dtype not in (torch.bfloat16, torch.float32):
+            return False
+    return not (x.is_cuda and n_rows < sm120_fused_router_min_tokens())
+
+
+@triton.jit(do_not_specialize=["N", "n_tiles", "stride_xm", "stride_we"])
+def _fused_router_topk_hist_fwd_kernel(
+    x_ptr,
+    w_ptr,
+    bias_ptr,
+    top_idx_ptr,
+    top_w_ptr,
+    s_topk_ptr,
+    denom_ptr,
+    hist_ptr,
+    N,
+    stride_xm,
+    stride_we,
+    scale,
+    n_tiles,
+    E: tl.constexpr,
+    K: tl.constexpr,
+    HAS_BIAS: tl.constexpr,
+    EVEN_E: tl.constexpr,
+    EVEN_K: tl.constexpr,
+    BLOCK_M: tl.constexpr,
+    BLOCK_N: tl.constexpr,
+    BLOCK_K: tl.constexpr,
+    PERSISTENT: tl.constexpr,
+    INTERPRET_MODE: tl.constexpr = False,
+):
+    """Fused BF16->FP32 TC router matmul + sigmoid + bias + top-8 + renorm*scale + block histogram."""
+    pid_cta = tl.program_id(0).to(tl.int64)
+    num_ctas = tl.num_programs(0).to(tl.int64)
+    offs_n = tl.arange(0, BLOCK_N).to(tl.int64)
+    n_idx = tl.arange(0, BLOCK_N)
+    n_mask = n_idx < E
+    offs_k_base = tl.arange(0, BLOCK_K).to(tl.int64)
+    neg_inf = -float("inf")
+    stride_xm_i64 = tl.multiple_of(stride_xm, 8).to(tl.int64)
+    stride_we_i64 = tl.multiple_of(stride_we, 8).to(tl.int64)
+
+    tile_start = pid_cta
+    tile_step = num_ctas if PERSISTENT else n_tiles
+
+    for tile_id in range(tile_start, n_tiles, tile_step):
+        offs_m = tile_id * BLOCK_M + tl.arange(0, BLOCK_M).to(tl.int64)
+        m_mask = offs_m < N
+
+        acc = tl.zeros((BLOCK_M, BLOCK_N), dtype=tl.float32)
+        for k0 in range(0, K, BLOCK_K):
+            offs_k = k0 + offs_k_base
+            if EVEN_K:
+                x_tile = tl.load(
+                    x_ptr + offs_m[:, None] * stride_xm_i64 + offs_k[None, :],
+                    mask=m_mask[:, None],
+                    other=0.0,
+                )
+                if EVEN_E:
+                    w_tile = tl.load(w_ptr + offs_n[None, :] * stride_we_i64 + offs_k[:, None])
+                else:
+                    w_tile = tl.load(
+                        w_ptr + offs_n[None, :] * stride_we_i64 + offs_k[:, None],
+                        mask=n_mask[None, :],
+                        other=0.0,
+                    )
+            else:
+                k_mask = offs_k < K
+                x_tile = tl.load(
+                    x_ptr + offs_m[:, None] * stride_xm_i64 + offs_k[None, :],
+                    mask=m_mask[:, None] & k_mask[None, :],
+                    other=0.0,
+                )
+                if EVEN_E:
+                    w_tile = tl.load(
+                        w_ptr + offs_n[None, :] * stride_we_i64 + offs_k[:, None],
+                        mask=k_mask[:, None],
+                        other=0.0,
+                    )
+                else:
+                    w_tile = tl.load(
+                        w_ptr + offs_n[None, :] * stride_we_i64 + offs_k[:, None],
+                        mask=k_mask[:, None] & n_mask[None, :],
+                        other=0.0,
+                    )
+            if INTERPRET_MODE:
+                acc = tl.dot(x_tile.to(tl.float32), w_tile.to(tl.float32), acc, out_dtype=tl.float32)
+            else:
+                acc = tl.dot(x_tile, w_tile, acc, out_dtype=tl.float32)
+
+        scores = tl.sigmoid(acc)
+        if HAS_BIAS:
+            if EVEN_E:
+                bias = tl.load(bias_ptr + offs_n).to(tl.float32)
+            else:
+                bias = tl.load(bias_ptr + offs_n, mask=n_mask, other=0.0).to(tl.float32)
+            biased = scores + bias[None, :]
+        else:
+            biased = scores
+        if not EVEN_E:
+            biased = tl.where(n_mask[None, :], biased, neg_inf)
+
+        w_sum = tl.zeros((BLOCK_M,), dtype=tl.float32)
+        eid_acc = tl.zeros((BLOCK_M, 8), dtype=tl.int32)
+        k_cols = tl.arange(0, 8)
+
+        for k in tl.static_range(8):
+            idx_k = tl.argmax(biased, axis=1)
+            mask_k = n_idx[None, :] == idx_k[:, None]
+            s_k = tl.sum(tl.where(mask_k, scores, 0.0), axis=1)
+            w_sum += s_k
+            biased = tl.where(mask_k, neg_inf, biased)
+            tl.store(top_idx_ptr + offs_m * 8 + k, idx_k.to(tl.int32), mask=m_mask)
+            tl.store(s_topk_ptr + offs_m * 8 + k, s_k, mask=m_mask)
+            eid_acc = tl.where(k_cols[None, :] == k, idx_k[:, None].to(tl.int32), eid_acc)
+
+        denom = w_sum + 1e-20
+        tl.store(denom_ptr + offs_m, denom, mask=m_mask)
+        for k in tl.static_range(8):
+            s_k = tl.load(s_topk_ptr + offs_m * 8 + k, mask=m_mask, other=0.0)
+            tl.store(top_w_ptr + offs_m * 8 + k, (s_k / denom) * scale, mask=m_mask)
+
+        out_mask = m_mask[:, None]
+        flat_eids = tl.reshape(eid_acc, (BLOCK_M * 8,))
+        flat_mask = tl.reshape(tl.broadcast_to(out_mask, (BLOCK_M, 8)), (BLOCK_M * 8,))
+        counts = tl.histogram(tl.where(flat_mask, flat_eids, 0), BLOCK_N, mask=flat_mask)
+        tl.store(hist_ptr + tile_id * BLOCK_N + offs_n, counts)
+
+
+@triton.jit(do_not_specialize=["n_blocks"])
+def _fused_scan_kernel(
+    hist_ptr,
+    offs_ptr,
+    shift_ptr,
+    n_blocks,
+    E: tl.constexpr,
+    E_PAD: tl.constexpr,
+    CHUNK: tl.constexpr,
+):
+    """Single-CTA prefix scan over per-tile expert histograms producing ``offs[E]`` and ``shift[n_blocks, E_PAD]``."""
+    e = tl.arange(0, E_PAD)
+    totals = tl.zeros((E_PAD,), dtype=tl.int32)
+    for b0 in range(0, n_blocks, CHUNK):
+        b = b0 + tl.arange(0, CHUNK)
+        h = tl.load(hist_ptr + b[:, None] * E_PAD + e[None, :], mask=(b < n_blocks)[:, None], other=0)
+        totals += tl.sum(h, axis=0)
+    end = tl.cumsum(totals, axis=0)
+    tl.store(offs_ptr + e, end, mask=e < E)
+    running = end - totals
+    for b0 in range(0, n_blocks, CHUNK):
+        b = b0 + tl.arange(0, CHUNK)
+        tile = b[:, None] * E_PAD + e[None, :]
+        in_range = (b < n_blocks)[:, None]
+        h = tl.load(hist_ptr + tile, mask=in_range, other=0)
+        block_start = running[None, :] + tl.cumsum(h, axis=0) - h
+        first_in_block = tl.cumsum(h, axis=1) - h
+        tl.store(shift_ptr + tile, block_start - first_in_block, mask=in_range)
+        running += tl.sum(h, axis=0)
+
+
+@triton.jit(do_not_specialize=["n_rows"])
+def _fused_place_bf16_kernel(
+    experts_ptr,
+    weights_ptr,
+    shift_ptr,
+    dest_ptr,
+    sorted_token_ptr,
+    sorted_weight_ptr,
+    inv_map_ptr,
+    n_rows,
+    TOP_K: tl.constexpr,
+    K_PAD: tl.constexpr,
+    ROWS: tl.constexpr,
+    E_PAD: tl.constexpr,
+    LANE_BITS: tl.constexpr,
+):
+    """High-occupancy expert-sorted placement writing ``sorted_weights`` directly in ``out_dtype``."""
+    lane = tl.arange(0, ROWS * K_PAD)
+    pid = tl.program_id(0).to(tl.int64)
+    row = pid * ROWS + lane // K_PAD
+    k = lane % K_PAD
+    exists = (row < n_rows) & (k < TOP_K)
+    slot = row * TOP_K + k
+    expert = tl.load(experts_ptr + slot, mask=exists, other=E_PAD).to(tl.int64)
+    key = tl.where(exists, expert, E_PAD)
+    packed = tl.sort((key << LANE_BITS) | lane.to(tl.int64))
+    s_key = packed >> LANE_BITS
+    s_lane = packed - (s_key << LANE_BITS)
+    s_local = s_key < E_PAD
+    shift = tl.load(shift_ptr + pid * E_PAD + s_key, mask=s_local, other=0).to(tl.int64)
+    s_dest = tl.where(s_local, shift + lane, n_rows * TOP_K)
+    s_row = pid * ROWS + s_lane // K_PAD
+    s_slot = s_row * TOP_K + s_lane % K_PAD
+    tl.store(sorted_token_ptr + s_dest, s_row, mask=s_local)
+    w_val = tl.load(weights_ptr + s_slot, mask=s_local, other=0.0)
+    tl.store(sorted_weight_ptr + s_dest, w_val.to(sorted_weight_ptr.dtype.element_ty), mask=s_local)
+    dest = tl.sort((s_lane << 32) | s_dest) - (lane.to(tl.int64) << 32)
+    tl.store(dest_ptr + slot, dest.to(tl.int32), mask=exists)
+    row_dest = tl.sort(tl.reshape(dest, ROWS, K_PAD), dim=1)
+    tl.store(inv_map_ptr + tl.reshape(slot, ROWS, K_PAD), row_dest, mask=tl.reshape(exists, ROWS, K_PAD))
+
+
+@triton.jit(do_not_specialize=["N"])
+def _fused_router_sparse_bwd_dx_kernel(
+    d_sorted_w_ptr,
+    dest_ptr,
+    top_idx_ptr,
+    s_topk_ptr,
+    denom_ptr,
+    w_ptr,
+    dx_ptr,
+    N,
+    scale,
+    K: tl.constexpr,
+    BLOCK_K: tl.constexpr,
+    PERSISTENT: tl.constexpr,
+):
+    """Fused counting-sort gather + scale/norm/sigmoid VJP + 8-sparse vectorized ``dX = d_logits @ W``."""
+    pid = tl.program_id(0).to(tl.int64)
+    num_ctas = tl.num_programs(0).to(tl.int64)
+    k8 = tl.arange(0, 8)
+    offs_k_base = tl.arange(0, BLOCK_K)
+    row_step = num_ctas if PERSISTENT else N
+
+    for row in range(pid, N, row_step):
+        dest = tl.load(dest_ptr + row * 8 + k8).to(tl.int64)
+        dw_sorted = tl.load(d_sorted_w_ptr + dest).to(tl.float32)
+        s_topk = tl.load(s_topk_ptr + row * 8 + k8).to(tl.float32)
+        eids = tl.load(top_idx_ptr + row * 8 + k8).to(tl.int64)
+        denom = tl.load(denom_ptr + row).to(tl.float32)
+
+        dot_ds = tl.sum(dw_sorted * s_topk, axis=0)
+        inv_denom = 1.0 / denom
+        d_wraw = (scale * inv_denom) * (dw_sorted - dot_ds * inv_denom)
+        d_logits_8 = d_wraw * s_topk * (1.0 - s_topk)
+
+        e0 = tl.sum(tl.where(k8 == 0, eids, 0), axis=0)
+        e1 = tl.sum(tl.where(k8 == 1, eids, 0), axis=0)
+        e2 = tl.sum(tl.where(k8 == 2, eids, 0), axis=0)
+        e3 = tl.sum(tl.where(k8 == 3, eids, 0), axis=0)
+        e4 = tl.sum(tl.where(k8 == 4, eids, 0), axis=0)
+        e5 = tl.sum(tl.where(k8 == 5, eids, 0), axis=0)
+        e6 = tl.sum(tl.where(k8 == 6, eids, 0), axis=0)
+        e7 = tl.sum(tl.where(k8 == 7, eids, 0), axis=0)
+
+        g0 = tl.sum(tl.where(k8 == 0, d_logits_8, 0.0), axis=0)
+        g1 = tl.sum(tl.where(k8 == 1, d_logits_8, 0.0), axis=0)
+        g2 = tl.sum(tl.where(k8 == 2, d_logits_8, 0.0), axis=0)
+        g3 = tl.sum(tl.where(k8 == 3, d_logits_8, 0.0), axis=0)
+        g4 = tl.sum(tl.where(k8 == 4, d_logits_8, 0.0), axis=0)
+        g5 = tl.sum(tl.where(k8 == 5, d_logits_8, 0.0), axis=0)
+        g6 = tl.sum(tl.where(k8 == 6, d_logits_8, 0.0), axis=0)
+        g7 = tl.sum(tl.where(k8 == 7, d_logits_8, 0.0), axis=0)
+
+        w_b0 = w_ptr + e0 * K
+        w_b1 = w_ptr + e1 * K
+        w_b2 = w_ptr + e2 * K
+        w_b3 = w_ptr + e3 * K
+        w_b4 = w_ptr + e4 * K
+        w_b5 = w_ptr + e5 * K
+        w_b6 = w_ptr + e6 * K
+        w_b7 = w_ptr + e7 * K
+        dx_base = dx_ptr + row * K
+
+        for k0 in tl.static_range(0, K, BLOCK_K):
+            offs_k = k0 + offs_k_base
+            if k0 + BLOCK_K <= K:
+                acc = g0 * tl.load(w_b0 + offs_k).to(tl.float32)
+                acc += g1 * tl.load(w_b1 + offs_k).to(tl.float32)
+                acc += g2 * tl.load(w_b2 + offs_k).to(tl.float32)
+                acc += g3 * tl.load(w_b3 + offs_k).to(tl.float32)
+                acc += g4 * tl.load(w_b4 + offs_k).to(tl.float32)
+                acc += g5 * tl.load(w_b5 + offs_k).to(tl.float32)
+                acc += g6 * tl.load(w_b6 + offs_k).to(tl.float32)
+                acc += g7 * tl.load(w_b7 + offs_k).to(tl.float32)
+                tl.store(dx_base + offs_k, acc.to(dx_ptr.dtype.element_ty))
+            else:
+                k_mask = offs_k < K
+                acc = g0 * tl.load(w_b0 + offs_k, mask=k_mask, other=0.0).to(tl.float32)
+                acc += g1 * tl.load(w_b1 + offs_k, mask=k_mask, other=0.0).to(tl.float32)
+                acc += g2 * tl.load(w_b2 + offs_k, mask=k_mask, other=0.0).to(tl.float32)
+                acc += g3 * tl.load(w_b3 + offs_k, mask=k_mask, other=0.0).to(tl.float32)
+                acc += g4 * tl.load(w_b4 + offs_k, mask=k_mask, other=0.0).to(tl.float32)
+                acc += g5 * tl.load(w_b5 + offs_k, mask=k_mask, other=0.0).to(tl.float32)
+                acc += g6 * tl.load(w_b6 + offs_k, mask=k_mask, other=0.0).to(tl.float32)
+                acc += g7 * tl.load(w_b7 + offs_k, mask=k_mask, other=0.0).to(tl.float32)
+                tl.store(dx_base + offs_k, acc.to(dx_ptr.dtype.element_ty), mask=k_mask)
+
+
+@triton.jit(do_not_specialize=["N"])
+def _fused_router_sparse_dlogits_kernel(
+    d_sorted_w_ptr,
+    dest_ptr,
+    top_idx_ptr,
+    s_topk_ptr,
+    denom_ptr,
+    d_logits_ptr,
+    N,
+    E,
+    scale,
+):
+    """Scatter 8-sparse ``d_logits[N, E]`` for the trainable-router-weight backward path."""
+    row = tl.program_id(0).to(tl.int64)
+    if row >= N:
+        return
+    k8 = tl.arange(0, 8).to(tl.int64)
+    dest = tl.load(dest_ptr + row * 8 + k8).to(tl.int64)
+    dw_sorted = tl.load(d_sorted_w_ptr + dest).to(tl.float32)
+    s_topk = tl.load(s_topk_ptr + row * 8 + k8).to(tl.float32)
+    eids = tl.load(top_idx_ptr + row * 8 + k8).to(tl.int64)
+    denom = tl.load(denom_ptr + row).to(tl.float32)
+
+    dot_ds = tl.sum(dw_sorted * s_topk, axis=0)
+    inv_denom = 1.0 / denom
+    d_wraw = (scale * inv_denom) * (dw_sorted - dot_ds * inv_denom)
+    d_logits_8 = d_wraw * s_topk * (1.0 - s_topk)
+    tl.store(d_logits_ptr + row * E + eids, d_logits_8)
+
+
+class _FusedSm120RouterSortFn(torch.autograd.Function):
+    @staticmethod
+    def forward(
+        ctx,
+        x: torch.Tensor,
+        weight: torch.Tensor,
+        bias: torch.Tensor | None,
+        scale: float,
+        out_dtype: torch.dtype,
+    ):
+        x_c = x if (x.stride(-1) == 1 and (x.stride(0) % 8) == 0) else x.contiguous()
+        w_c = weight.contiguous()
+        n_rows, k_dim = x_c.shape
+        e_dim = w_c.shape[0]
+        e_pad = max(16, triton.next_power_of_2(e_dim))
+        device = x_c.device
+        interpret = (not x_c.is_cuda) or (os.environ.get("TRITON_INTERPRET") == "1")
+
+        # Best silicon config across SM120 sweep: bm=16 @ N<=1024, bm=32 @ N>1024, non-persistent, bwd bk=512 nw=2.
+        bm = 16 if n_rows <= 1024 else 32
+        nw_fwd = 8
+        ns_fwd = 2 if bm == 16 else 3
+        n_tiles = triton.cdiv(n_rows, bm)
+        n_valid = n_rows * 8
+
+        top_idx = torch.empty((n_rows, 8), dtype=torch.int32, device=device)
+        top_w = torch.empty((n_rows, 8), dtype=torch.float32, device=device)
+        s_topk = torch.empty((n_rows, 8), dtype=torch.float32, device=device)
+        denom = torch.empty((n_rows,), dtype=torch.float32, device=device)
+        hist = torch.empty((n_tiles, e_pad), dtype=torch.int32, device=device)
+        shift = torch.empty_like(hist)
+        offs = torch.empty((e_dim,), dtype=torch.int32, device=device)
+        dest = torch.empty((n_valid,), dtype=torch.int32, device=device)
+        sorted_token_idx = torch.empty((n_valid,), dtype=torch.long, device=device)
+        sorted_weights = torch.empty((n_valid,), dtype=out_dtype, device=device)
+        inv_map = torch.empty((n_rows, 8), dtype=torch.long, device=device)
+
+        bias_arg = bias.contiguous() if bias is not None else x_c
+        _fused_router_topk_hist_fwd_kernel[(n_tiles,)](
+            x_c,
+            w_c,
+            bias_arg,
+            top_idx,
+            top_w,
+            s_topk,
+            denom,
+            hist,
+            n_rows,
+            x_c.stride(0),
+            w_c.stride(0),
+            float(scale),
+            n_tiles,
+            E=e_dim,
+            K=k_dim,
+            HAS_BIAS=(bias is not None),
+            EVEN_E=(e_dim == e_pad),
+            EVEN_K=(k_dim % 64 == 0),
+            BLOCK_M=bm,
+            BLOCK_N=e_pad,
+            BLOCK_K=64,
+            PERSISTENT=False,
+            INTERPRET_MODE=interpret,
+            num_warps=nw_fwd,
+            num_stages=ns_fwd,
+        )
+
+        _fused_scan_kernel[(1,)](
+            hist,
+            offs,
+            shift,
+            n_tiles,
+            E=e_dim,
+            E_PAD=e_pad,
+            CHUNK=max(1, min(32, 4096 // e_pad)),
+        )
+
+        lane_bits = (bm * 8 - 1).bit_length()
+        _fused_place_bf16_kernel[(n_tiles,)](
+            top_idx,
+            top_w,
+            shift,
+            dest,
+            sorted_token_idx,
+            sorted_weights,
+            inv_map,
+            n_rows,
+            TOP_K=8,
+            K_PAD=8,
+            ROWS=bm,
+            E_PAD=e_pad,
+            LANE_BITS=lane_bits,
+            num_warps=4,
+        )
+
+        save_x = x_c if weight.requires_grad else torch.empty(0, device=device, dtype=x_c.dtype)
+        ctx.save_for_backward(dest, top_idx, s_topk, denom, w_c, save_x)
+        ctx.meta = (n_rows, e_dim, k_dim, float(scale), x_c.dtype, weight.dtype)
+        ctx.mark_non_differentiable(top_idx, sorted_token_idx, offs, inv_map)
+        ctx.set_materialize_grads(False)
+        return sorted_token_idx, sorted_weights, offs, inv_map, top_idx
+
+    @staticmethod
+    def backward(ctx, _st_grad, d_sorted_w, _offs_grad, _inv_grad, _top_idx_grad):
+        if d_sorted_w is None:
+            return None, None, None, None, None
+        dest, top_idx, s_topk, denom, w_c, x_saved = ctx.saved_tensors
+        n_rows, e_dim, k_dim, scale, x_dtype, w_dtype = ctx.meta
+        d_sw = d_sorted_w.contiguous()
+
+        dx = None
+        dw = None
+        if ctx.needs_input_grad[1]:
+            d_logits = torch.zeros((n_rows, e_dim), dtype=torch.float32, device=d_sw.device)
+            _fused_router_sparse_dlogits_kernel[(n_rows,)](
+                d_sw, dest, top_idx, s_topk, denom, d_logits, n_rows, e_dim, scale
+            )
+            if ctx.needs_input_grad[0]:
+                dx = torch.matmul(d_logits.to(w_c.dtype), w_c).to(x_dtype)
+            dw = torch.matmul(d_logits.t(), x_saved.float()).to(w_dtype)
+        elif ctx.needs_input_grad[0]:
+            dx = torch.empty((n_rows, k_dim), dtype=x_dtype, device=d_sw.device)
+            bwd_bk = min(512, max(64, triton.next_power_of_2(k_dim)))
+            bwd_nw = 2 if bwd_bk >= 512 else 1
+            _fused_router_sparse_bwd_dx_kernel[(n_rows,)](
+                d_sw,
+                dest,
+                top_idx,
+                s_topk,
+                denom,
+                w_c,
+                dx,
+                n_rows,
+                scale,
+                K=k_dim,
+                BLOCK_K=bwd_bk,
+                PERSISTENT=False,
+                num_warps=bwd_nw,
+                num_stages=2,
+            )
+        return dx, dw, None, None, None
+
+
+def fused_sm120_router_sort(
+    x: torch.Tensor,
+    weight: torch.Tensor,
+    bias: torch.Tensor | None,
+    scale: float,
+    out_dtype: torch.dtype = torch.bfloat16,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+    """Fused SM120 sigmoid top-8 router + expert counting sort -> ``(sorted_token_idx, sorted_weights, offs, inv_map, top_idx)``."""
+    return _FusedSm120RouterSortFn.apply(x, weight, bias, float(scale), out_dtype)
+
+
+__all__ = [
+    "can_use_sm120_fused_router_sort",
+    "fused_sm120_router_sort",
+    "sm120_fused_router_min_tokens",
+]

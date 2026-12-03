@@ -14,7 +14,10 @@ from halo.distributed.expert_parallel.moe_layer.expert_lora import ExpertLoraTar
 from halo.distributed.expert_parallel.moe_layer.shared_experts_layer import EPGroupLimitedMoELayerBase
 from halo.kernels.fused_glu import GluCombine
 from halo.kernels.lowp.frozen_bank import FrozenExpertBank, build_frozen_banks, frozen_bank_grouped_mm
+from halo.kernels.sm120_fused_router import can_use_sm120_fused_router_sort, fused_sm120_router_sort
+from halo.kernels.sm120_ht_vjp_moe import resolve_ht_vjp_config
 from halo.kernels.sm120_router_linear import can_use_sm120_exact_router_linear, sm120_exact_router_linear
+from halo.models.moe.balancing import BALANCING_BIASES_ATTR
 from halo.models.moe.family_specs import INKLING2, INKLING2_LOOP
 
 # This layer's buffers per frozen projection: packed data, block scales, NVFP4's per-expert global scale.
@@ -33,6 +36,78 @@ class EPInkling2MoELayer(EPGroupLimitedMoELayerBase):
     _SHARED_EXPERT_REQUIRED = False
     # The router has no group limiting and always renormalizes; ``routed_scaling_factor`` stays required.
     _OPTIONAL_ROUTING_KNOBS = ("n_group", "num_group", "topk_group", "norm_topk_prob")
+
+    def forward(self, hidden_states: torch.Tensor, **kwargs) -> torch.Tensor:
+        if not kwargs:
+            fused = self._try_fused_sm120_route_and_compute(hidden_states)
+            if fused is not None:
+                return fused
+        return super().forward(hidden_states, **kwargs)
+
+    def _try_fused_sm120_route_and_compute(self, hidden_states: torch.Tensor) -> torch.Tensor | None:
+        """Single-rank SM120 fused router+sort -> frozen-bank expert compute fast path."""
+        if self.ep_size != 1 or self.expert_tp_size != 1 or not getattr(self.dispatcher, "_noop", False):
+            return None
+        if not self._use_grouped_mm or getattr(self, self._shared_expert_attr, None) is not None:
+            return None
+        if self._capture_routing or self._forced_topk_indices is not None:
+            return None
+        if self.n_group != 1 or not self.norm_topk_prob or self.top_k != 8 or self._TOPK_WEIGHT_NORM_EPS != 1e-20:
+            return None
+        if self._fp32_router_input:
+            return None
+        gate = self.gate
+        if (
+            getattr(gate, "bias", None) is not None
+            or hasattr(gate, "lora_A")
+            or hasattr(gate, "modules_to_save")
+            or not hasattr(gate, "weight")
+        ):
+            return None
+        orig_shape = hidden_states.shape
+        flat = hidden_states.view(-1, orig_shape[-1])
+        input_dtype = hidden_states.dtype
+        if flat.shape[0] <= 0 or not self._can_fuse_frozen_bank_gather(flat, input_dtype):
+            return None
+        if resolve_ht_vjp_config(flat.shape[0], self.top_k) is not None:
+            return None
+
+        native_target = self._native_balancing_target()
+        if native_target is None and self._native_balancing_attr and not self._native_slot_absence_is_legal():
+            return None
+        native_bias = getattr(*native_target) if native_target is not None else None
+        trans_bias = self._transient_balancing_bias(flat)
+        if native_bias is not None and trans_bias is not None:
+            sel_bias = native_bias.float() + trans_bias.float()
+        else:
+            sel_bias = native_bias if native_bias is not None else trans_bias
+
+        w = gate.weight
+        if not can_use_sm120_fused_router_sort(flat, w, sel_bias, top_k=self.top_k):
+            return None
+
+        self._warm_expert_kernels(flat.device, input_dtype, flat.shape[-1], self.top_k)
+        sorted_token_idx, sorted_weights, offs, inv_map, top_idx = fused_sm120_router_sort(
+            flat,
+            w,
+            sel_bias,
+            self.routed_scaling_factor,
+            out_dtype=input_dtype,
+        )
+        if getattr(self, BALANCING_BIASES_ATTR, None) is not None and self.training:
+            self._record_expert_load(top_idx.long())
+        with self._perf("ep.expert_compute"):
+            output = self._compute_frozen_bank_experts_sorted(
+                flat,
+                sorted_token_idx,
+                sorted_weights,
+                offs,
+                inv_map,
+                input_dtype,
+                counts=None,
+                top_k=self.top_k,
+            )
+        return output.view(*orig_shape)
 
     def _router_logits(self, flat: torch.Tensor) -> torch.Tensor:
         """In fp32, as the upstream router; the weight is upcast too, since a loader may have cast it to the run

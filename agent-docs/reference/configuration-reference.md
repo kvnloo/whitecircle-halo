@@ -224,8 +224,9 @@ Read from the environment (not the YAML); set in the launch command / `.env`. To
 | `HALO_PACKED_ATTN_PROJS` | on | `0` disables packed attention projection fusion on Inkling2 (`halo/models/families/inkling2.py`). |
 | `HALO_PASS_AWARE_CKPT` | on | `0` disables per-`(phys_layer, pass)` selective checkpointing on looped decoders (`halo/callbacks/gradient_checkpointing_plan.py`). |
 | `HALO_REGIONAL_COMPILE` | on | `0` disables stateless regional `torch.compile` wrappers installed on Inkling2 blocks (`halo/trainers/cuda_graph_decoder.py`). |
-| `HALO_SM120_EXACT_ROUTER` | on | `0` disables SM120 Tensor Core exact-FP32 MoE router projection in `halo/kernels/sm120_router_linear.py` and falls back to FP32 `F.linear`. |
+| `HALO_SM120_EXACT_ROUTER` | on | `0` disables SM120 Tensor Core exact-FP32 MoE router projection in `halo/kernels/sm120_router_linear.py` and fused router+sort in `halo/kernels/sm120_fused_router.py`, falling back to FP32 `F.linear`. |
 | `HALO_SM120_FUSED_NVFP4` | on | `0` disables fused on-the-fly Blackwell W4A16/W8A16 grouped GEMMs for frozen expert banks (`halo/kernels/sm120_nvfp4_grouped_mm.py`). |
+| `HALO_SM120_FUSED_ROUTER_MIN_TOKENS` | `1024` | Minimum token count on SM120 to enable fused router linear + sigmoid + bias + top-8 + counting sort + sparse backward (`halo/kernels/sm120_fused_router.py`). |
 | `HALO_SM120_GROUPED_MM` | on | `0` disables persistent SM120 `quack` BF16 grouped GEMMs (`halo/kernels/sm120_grouped_mm.py`) and falls back to `F.grouped_mm`. |
 | `HALO_SM120_NVFP4_DYNAMIC_PERSISTENT` | on | `0` switches SM120 `quack` varlen blockscaled MoE GEMMs from CLC dynamic persistent to static 188-CTA persistent (`halo/kernels/sm120_nvfp4_grouped_mm.py`). |
 | `HALO_SM120_NVFP4_SWIZZLE` | `1` | L2 CTA swizzle size (`1`, `2`, `4`, or `8`) for SM120 `quack` varlen blockscaled MoE GEMMs (`halo/kernels/sm120_nvfp4_grouped_mm.py`). |

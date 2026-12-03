@@ -397,51 +397,15 @@ class EPExpertComputeMixin:
             sorted_token_idx, sorted_weights, _sorted_expert_ids, offs, inv_map = sort_routing_by_expert(
                 experts, weights, self.experts_per_rank, counts
             )
-            gate_up_bank = self.build_frozen_bank("gate_up_proj")
-            down_bank = self.build_frozen_bank("down_proj")
-            tokens_cast = tokens.to(output_dtype)
-            use_ht_vjp = counts is None and resolve_ht_vjp_config(tokens_cast.shape[0], experts.shape[1]) is not None
-            if self._can_fuse_sonicmoe_ffn(
-                tokens_cast,
+            return self._compute_frozen_bank_experts_sorted(
+                tokens,
+                sorted_token_idx,
+                sorted_weights,
                 offs,
-                gate_up_bank,
-                down_bank,
-                total_m=None if use_ht_vjp else sorted_token_idx.shape[0],
-            ) and isinstance(self._fused_glu_mul, GluCombine):
-                with torch.amp.autocast("cuda", dtype=output_dtype):
-                    return frozen_bank_sonicmoe_ffn(
-                        tokens_cast,
-                        sorted_weights.to(output_dtype),
-                        sorted_token_idx,
-                        inv_map,
-                        offs,
-                        gate_up_bank,
-                        down_bank,
-                        gate_cap=self._fused_glu_mul.alpha,
-                        up_cap=self._fused_glu_mul.limit,
-                    )
-            with torch.amp.autocast("cuda", dtype=output_dtype):
-                gate_up = frozen_bank_gather_grouped_mm(
-                    tokens_cast,
-                    gate_up_bank,
-                    offs=offs,
-                    a_idx=sorted_token_idx,
-                    inv_map=inv_map,
-                )
-                if self._can_fuse_sonicmoe_glu_down(gate_up, offs, down_bank) and isinstance(
-                    self._fused_glu_mul, GluCombine
-                ):
-                    expert_out = frozen_bank_softcapped_glu_down_mm(
-                        gate_up,
-                        down_bank,
-                        offs=offs,
-                        gate_cap=self._fused_glu_mul.alpha,
-                        up_cap=self._fused_glu_mul.limit,
-                    )
-                else:
-                    expert_out = self._expert_proj(self._glu_combine_packed(gate_up), "down_proj", offs, output_dtype)
-            return MoEWeightedUnpermute.apply(
-                expert_out.to(output_dtype).contiguous(), sorted_weights.to(output_dtype), sorted_token_idx, inv_map
+                inv_map,
+                output_dtype,
+                counts=counts,
+                top_k=experts.shape[1],
             )
 
         sorted_tokens, offs, sorted_token_idx, sorted_weights, sorted_expert_ids, inv_map = (
@@ -453,6 +417,67 @@ class EPExpertComputeMixin:
 
         return MoEWeightedUnpermute.apply(
             expert_out.to(output_dtype).contiguous(), sorted_weights.to(output_dtype), sorted_token_idx, inv_map
+        )
+
+    def _compute_frozen_bank_experts_sorted(
+        self,
+        tokens: torch.Tensor,
+        sorted_token_idx: torch.Tensor,
+        sorted_weights: torch.Tensor,
+        offs: torch.Tensor,
+        inv_map: torch.Tensor,
+        output_dtype: torch.dtype,
+        *,
+        counts: tuple[int, ...] | None,
+        top_k: int,
+    ) -> torch.Tensor:
+        """Frozen-bank grouped expert FFN over pre-sorted routing indices and weights."""
+        gate_up_bank = self.build_frozen_bank("gate_up_proj")
+        down_bank = self.build_frozen_bank("down_proj")
+        tokens_cast = tokens if tokens.dtype == output_dtype else tokens.to(output_dtype)
+        sorted_weights_out = sorted_weights if sorted_weights.dtype == output_dtype else sorted_weights.to(output_dtype)
+        use_ht_vjp = counts is None and resolve_ht_vjp_config(tokens_cast.shape[0], top_k) is not None
+        if self._can_fuse_sonicmoe_ffn(
+            tokens_cast,
+            offs,
+            gate_up_bank,
+            down_bank,
+            total_m=None if use_ht_vjp else sorted_token_idx.shape[0],
+        ) and isinstance(self._fused_glu_mul, GluCombine):
+            with torch.amp.autocast("cuda", dtype=output_dtype):
+                return frozen_bank_sonicmoe_ffn(
+                    tokens_cast,
+                    sorted_weights_out,
+                    sorted_token_idx,
+                    inv_map,
+                    offs,
+                    gate_up_bank,
+                    down_bank,
+                    gate_cap=self._fused_glu_mul.alpha,
+                    up_cap=self._fused_glu_mul.limit,
+                )
+        with torch.amp.autocast("cuda", dtype=output_dtype):
+            gate_up = frozen_bank_gather_grouped_mm(
+                tokens_cast,
+                gate_up_bank,
+                offs=offs,
+                a_idx=sorted_token_idx,
+                inv_map=inv_map,
+            )
+            if self._can_fuse_sonicmoe_glu_down(gate_up, offs, down_bank) and isinstance(
+                self._fused_glu_mul, GluCombine
+            ):
+                expert_out = frozen_bank_softcapped_glu_down_mm(
+                    gate_up,
+                    down_bank,
+                    offs=offs,
+                    gate_cap=self._fused_glu_mul.alpha,
+                    up_cap=self._fused_glu_mul.limit,
+                )
+            else:
+                expert_out = self._expert_proj(self._glu_combine_packed(gate_up), "down_proj", offs, output_dtype)
+        return MoEWeightedUnpermute.apply(
+            expert_out.to(output_dtype).contiguous(), sorted_weights_out, sorted_token_idx, inv_map
         )
 
     def _grouped_expert_ffn(
