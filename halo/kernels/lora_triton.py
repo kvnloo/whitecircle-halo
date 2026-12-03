@@ -41,10 +41,12 @@ _DX_FUSED_BLOCK_R = 32
 _PACK_CAST_BLOCK = 2048
 _LORAFUSION_MAX_RANK = 64
 _LORAFUSION_BLOCK_M = 64
+_LORAFUSION_DY_BLOCK_M_WIDE_RANK = 32
 _LORAFUSION_BLOCK_N = 128
 _LORAFUSION_REDUCE_BLOCK_ROW = 64
 _LORAFUSION_REDUCE_BLOCK_C = 32
 _LORAFUSION_MAX_DH_PART_BYTES = 512 * 10**6
+_LORAFUSION_MAX_EQUAL_WIDTH_DH_PART_BYTES = 64 * 10**6
 _CONSERVATIVE_RETAINED_X_DROPS_ROWS = 2048
 _MAX_RETAINED_X_DROPS_ROWS = 8192
 _MIN_X_DROPS_VRAM_HEADROOM_BYTES = 16 * 10**9
@@ -709,14 +711,17 @@ if _HAS_TRITON:
         sdb_n = stride_db_n.to(tl.int64)
 
         n_base0 = pid_g * (G_N * BLOCK_N)
-        offs_n0 = n_base0 + tl.arange(0, BLOCK_N).to(tl.int64)
-        n_mask0 = offs_n0 < n_out_lim
+        col_len = n_out_lim - n_base0
+        dy_slice_ptr = dy_ptr + n_base0
+        b_slice_ptr = b_ptr + n_base0 * sbn
+        local_n0 = tl.arange(0, BLOCK_N).to(tl.int64)
+        n_mask0 = local_n0 < col_len
         offs_r = tl.arange(0, R_PAD).to(tl.int64)
         r_mask = offs_r < r_lim
 
         if COMPUTE_DH:
             b0 = tl.load(
-                b_ptr + offs_n0[:, None] * sbn + offs_r[None, :],
+                b_slice_ptr + local_n0[:, None] * sbn + offs_r[None, :],
                 mask=n_mask0[:, None] & r_mask[None, :],
                 other=0.0,
             )
@@ -724,11 +729,11 @@ if _HAS_TRITON:
             db0 = tl.zeros((BLOCK_N, R_PAD), dtype=tl.float32)
 
         if G_N == 2:
-            offs_n1 = n_base0 + BLOCK_N + tl.arange(0, BLOCK_N).to(tl.int64)
-            n_mask1 = offs_n1 < n_out_lim
+            local_n1 = BLOCK_N + local_n0
+            n_mask1 = local_n1 < col_len
             if COMPUTE_DH:
                 b1 = tl.load(
-                    b_ptr + offs_n1[:, None] * sbn + offs_r[None, :],
+                    b_slice_ptr + local_n1[:, None] * sbn + offs_r[None, :],
                     mask=n_mask1[:, None] & r_mask[None, :],
                     other=0.0,
                 )
@@ -749,7 +754,7 @@ if _HAS_TRITON:
                 )
 
             dy0 = tl.load(
-                dy_ptr + offs_m[:, None] * sdym + offs_n0[None, :],
+                dy_slice_ptr + offs_m[:, None] * sdym + local_n0[None, :],
                 mask=m_mask[:, None] & n_mask0[None, :],
                 other=0.0,
             )
@@ -760,7 +765,7 @@ if _HAS_TRITON:
 
             if G_N == 2:
                 dy1 = tl.load(
-                    dy_ptr + offs_m[:, None] * sdym + offs_n1[None, :],
+                    dy_slice_ptr + offs_m[:, None] * sdym + local_n1[None, :],
                     mask=m_mask[:, None] & n_mask1[None, :],
                     other=0.0,
                 )
@@ -778,11 +783,11 @@ if _HAS_TRITON:
                 )
 
         if COMPUTE_DB:
-            db_base = db_out_ptr if DIRECT_DB else (db_out_ptr + pid_s * sdb_s)
+            db_base = (db_out_ptr if DIRECT_DB else (db_out_ptr + pid_s * sdb_s)) + n_base0 * sdb_n
             db0_scaled = db0 * scaling
             db0_out = db0_scaled.to(db_out_ptr.dtype.element_ty) if DIRECT_DB else db0_scaled
             tl.store(
-                db_base + offs_n0[:, None] * sdb_n + offs_r[None, :],
+                db_base + local_n0[:, None] * sdb_n + offs_r[None, :],
                 db0_out,
                 mask=n_mask0[:, None] & r_mask[None, :],
             )
@@ -790,7 +795,7 @@ if _HAS_TRITON:
                 db1_scaled = db1 * scaling
                 db1_out = db1_scaled.to(db_out_ptr.dtype.element_ty) if DIRECT_DB else db1_scaled
                 tl.store(
-                    db_base + offs_n1[:, None] * sdb_n + offs_r[None, :],
+                    db_base + local_n1[:, None] * sdb_n + offs_r[None, :],
                     db1_out,
                     mask=n_mask1[:, None] & r_mask[None, :],
                 )
@@ -1330,6 +1335,11 @@ def _resolve_dy_group_n(r_pad: int, widths: Sequence[int]) -> tuple[int, int]:
     return g_n, g_n * _LORAFUSION_BLOCK_N
 
 
+def _resolve_dy_block_m(r_pad: int, g_n: int) -> int:
+    """Select ``BLOCK_M`` for wide-dY ``dH/dB`` fusion so ``G_N=2, R_PAD>=64`` stays register-spill-free (``STACK:0``)."""
+    return _LORAFUSION_DY_BLOCK_M_WIDE_RANK if (g_n == 2 and r_pad >= 64) else _LORAFUSION_BLOCK_M
+
+
 def _get_packed_bwd_tile_meta(
     out_splits: tuple[int, ...],
     group_n: int,
@@ -1370,7 +1380,7 @@ def _reachable_lorafusion_bwd_specs(
     *,
     use_dropout: bool,
 ) -> tuple[
-    tuple[int, int, bool, bool, bool, tuple[int, ...]],
+    tuple[int, int, bool, bool, bool, tuple[int, ...], int],
     tuple[tuple[int, int, int, int], ...],
 ]:
     """Compute every compile-time wide-dY ``(dH, dW_B)`` and dropout-free ``(dA, dX)`` specialization reachable
@@ -1380,6 +1390,7 @@ def _reachable_lorafusion_bwd_specs(
     r_single = min(max(rank, 1), _LORAFUSION_MAX_RANK)
     r_pad_dy = max(16, _next_power_of_2(r_single))
     g_n, group_n = _resolve_dy_group_n(r_pad_dy, splits_t)
+    dy_block_m = _resolve_dy_block_m(r_pad_dy, g_n)
     total_g = sum(math.ceil(w / group_n) for w in splits_t)
     direct_dh = n_branches == 1 and total_g == 1
     aligned_cols = all((w % 8) == 0 for w in splits_t) and (sum(splits_t) < (1 << 31))
@@ -1389,7 +1400,7 @@ def _reachable_lorafusion_bwd_specs(
     max_splits_dy = 32 if n_branches == 1 else 24
     max_dy_splits = _max_reachable_split_m(total_g, target_ctas=target_dy, max_splits=max_splits_dy)
     dy_split_ms = tuple(range(1, max_dy_splits + 1))
-    dy_spec = (r_pad_dy, g_n, direct_dh, aligned_cols, aligned_r8, dy_split_ms)
+    dy_spec = (r_pad_dy, g_n, direct_dh, aligned_cols, aligned_r8, dy_split_ms, dy_block_m)
 
     if use_dropout:
         return dy_spec, ()
@@ -1714,7 +1725,18 @@ def supports_lorafusion_bwd_dy_dh_db(
     r_pad = max(16, _next_power_of_2(rank))
     _, group_n = _resolve_dy_group_n(r_pad, out_splits)
     total_g = sum(math.ceil(w / group_n) for w in out_splits)
-    if total_g > 1 and total_g * grad_out_2d.shape[0] * rank * 4 > _LORAFUSION_MAX_DH_PART_BYTES:
+    dh_part_bytes = total_g * grad_out_2d.shape[0] * rank * 4
+    if total_g > 1 and dh_part_bytes > _LORAFUSION_MAX_DH_PART_BYTES:
+        return False
+    # Equal-width multi-branch projections (e.g. gate_up=(9728, 9728)) already pack into 2 batched cuBLAS bmm
+    # calls; once FP32 dh_part exceeds L2 budget (>64 MB), fused B2's dh_part write+read traffic exceeds cuBLAS's
+    # second dY read, so route those large-M shapes cleanly to packed batched cuBLAS.
+    if (
+        n_branches >= 2
+        and len(set(out_splits)) == 1
+        and total_g > 1
+        and dh_part_bytes > _LORAFUSION_MAX_EQUAL_WIDTH_DH_PART_BYTES
+    ):
         return False
     return not (
         n_branches >= 2
@@ -1790,9 +1812,9 @@ def fused_grouped_lora_bwd_dy_dh_db(
     scaling = float(scalings[0])
     db_dtype = lora_b_dtypes[0]
     r_pad = max(16, _next_power_of_2(rank))
-    block_m = _LORAFUSION_BLOCK_M
     block_n = _LORAFUSION_BLOCK_N
     g_n, group_n = _resolve_dy_group_n(r_pad, out_splits)
+    block_m = _resolve_dy_block_m(r_pad, g_n)
     splits_t = tuple(int(w) for w in out_splits)
 
     if n_branches == 1:
@@ -2688,7 +2710,7 @@ def warm_fused_lora_triton_kernels(
         # singleton, batched pack-cast + baddbmm_/bmm, and fused wide-dY / dA-dX paths compile before capture.
         probe_splits_list: list[int] = []
         if lorafusion_bwd:
-            _, dy_gn, dy_direct_dh, dy_aligned_cols, _, dy_split_ms = dy_spec
+            _, dy_gn, dy_direct_dh, dy_aligned_cols, _, dy_split_ms, dy_block_m = dy_spec
             small_widths = (64, 96, 128)
             for run_idx, run_count in enumerate(run_sig):
                 if n_branches == 1:
@@ -2701,6 +2723,7 @@ def warm_fused_lora_triton_kernels(
                 probe_splits_list.extend([w_probe] * run_count)
         else:
             dy_split_ms = ()
+            dy_block_m = _LORAFUSION_BLOCK_M
             for run_idx, run_count in enumerate(run_sig):
                 probe_splits_list.extend([64 * (run_idx + 1)] * run_count)
         probe_splits = tuple(probe_splits_list)
@@ -2725,7 +2748,7 @@ def warm_fused_lora_triton_kernels(
         ) -> torch.Tensor:
             last_dh: torch.Tensor | None = None
             for sm in dy_split_ms:
-                m_sm = max(_LORAFUSION_BLOCK_M, sm * _LORAFUSION_BLOCK_M)
+                m_sm = max(dy_block_m, sm * dy_block_m)
                 dy_sm = torch.zeros((m_sm, total_out_probe), dtype=base_dtype, device=device)
                 h_sm = (
                     torch.zeros((n_branches, m_sm, r_probe), dtype=lora_dtype, device=device)
@@ -2776,6 +2799,11 @@ def warm_fused_lora_triton_kernels(
                 if lorafusion_bwd:
                     if save_snap:
                         _ = _warm_dy_splits(packed_wb_runs_out, batched_h=True, return_batched_dh=True)
+                        # Pre-warm batched cuBLAS dH/dB fallback (used by wide equal-width gate_up above 64 MB dh_part).
+                        _ = fused_grouped_lora_bwd_dh(
+                            out, wb_list, probe_splits, scalings, lora_dtype=lora_dtype, packed_wb_runs=packed_wb_runs_out
+                        )
+                        _ = fused_grouped_lora_bwd_db(out, h_all, probe_splits, scalings, wb_dtypes, all_true)
                     dh_all, _ = fused_grouped_lora_bwd_dy_dh_db(
                         out,
                         h_all,
@@ -2816,6 +2844,8 @@ def warm_fused_lora_triton_kernels(
             fused_grouped_lora_b_add(out, h_all, wb_list, bb_list, probe_splits, scalings)
             if lorafusion_bwd:
                 _ = _warm_dy_splits(None, batched_h=False, return_batched_dh=False)
+                _ = fused_grouped_lora_bwd_dh(out, wb_list, probe_splits, scalings, lora_dtype=lora_dtype)
+                _ = fused_grouped_lora_bwd_db(out, h_all, probe_splits, scalings, wb_dtypes, all_true)
                 if base_dtype == lora_dtype:
                     for block_k, r_chunk, _, split_m in da_variants:
                         m_da = max(_LORAFUSION_BLOCK_M, split_m * _LORAFUSION_BLOCK_M)

@@ -1953,7 +1953,7 @@ def test_lorafusion_bwd_mock_cuda_dispatch_ldg128_block_c32_and_capture_safety(m
     skw = single_b2_calls[-1]["kwargs"]
     assert skw["ALIGNED_DYM"] is True and skw["ALIGNED_BN"] is True
     assert skw["ALIGNED_N8"] is True and skw["ALIGNED_R8"] is True
-    assert skw["G_N"] == 2 and skw["R_PAD"] == 64
+    assert skw["G_N"] == 2 and skw["R_PAD"] == 64 and skw["BLOCK_M"] == 32
     assert dh_s is not None and dh_s.shape == (1024, 64)
     assert db_s[0] is not None and db_s[0].shape == (2560, 64) and db_s[0].dtype == torch.float32
 
@@ -1978,7 +1978,7 @@ def test_lorafusion_bwd_mock_cuda_dispatch_ldg128_block_c32_and_capture_safety(m
         )
     assert len(packed_b2_calls) == 1
     pkw = packed_b2_calls[-1]["kwargs"]
-    assert pkw["N_LORA"] == 3 and pkw["H_BATCHED"] is True and pkw["G_N"] == 2
+    assert pkw["N_LORA"] == 3 and pkw["H_BATCHED"] is True and pkw["G_N"] == 2 and pkw["BLOCK_M"] == 32
     assert pkw["ALIGNED_COLS"] is True and pkw["ALIGNED_DYM"] is True
     assert pkw["ALIGNED_BN"] is True and pkw["ALIGNED_R8"] is True
     assert packed_b2_calls[-1]["args"][2] is wb_q
@@ -2024,21 +2024,72 @@ def test_lorafusion_bwd_mock_cuda_dispatch_ldg128_block_c32_and_capture_safety(m
         )
     capturing["active"] = False
 
+    dy_1k = _FakeCudaTensor(torch.empty((1024, 1), dtype=torch.bfloat16), ptr=4096)
+    dy_2k = _FakeCudaTensor(torch.empty((2048, 1), dtype=torch.bfloat16), ptr=4096)
+    dy_4k = _FakeCudaTensor(torch.empty((4096, 1), dtype=torch.bfloat16), ptr=4096)
+    dy_8k = _FakeCudaTensor(torch.empty((8192, 1), dtype=torch.bfloat16), ptr=4096)
+    dy_16k = _FakeCudaTensor(torch.empty((16384, 1), dtype=torch.bfloat16), ptr=4096)
     dy_32k = _FakeCudaTensor(torch.empty((32768, 1), dtype=torch.bfloat16), ptr=4096)
     wb_gu = _FakeCudaTensor(torch.empty((9728, 64), dtype=torch.bfloat16), ptr=16384)
+    wb_gu_r16 = _FakeCudaTensor(torch.empty((9728, 16), dtype=torch.bfloat16), ptr=16384)
     with env_pinned("HALO_QWEN3_LORAFUSION_BWD", "1"):
+        # Equal-width gate_up=(9728, 9728) at r=64 stays on fused B2 at 1k/2k (dh_part <= 64 MB) and routes cleanly
+        # to batched cuBLAS at 4k/8k/16k/32k (dh_part >= 79.7 MB > 64 MB L2 budget).
+        for dy_ok in (dy_1k, dy_2k):
+            assert (
+                lora_triton.supports_lorafusion_bwd_dy_dh_db(
+                    dy_ok,
+                    h_qkv,
+                    (wb_gu, wb_gu),
+                    (9728, 9728),
+                    (2.0, 2.0),
+                    (torch.float32, torch.float32),
+                    (True, True),
+                    lora_dtype=torch.bfloat16,
+                )
+                is True
+            )
+        for dy_wide in (dy_4k, dy_8k, dy_16k, dy_32k):
+            assert (
+                lora_triton.supports_lorafusion_bwd_dy_dh_db(
+                    dy_wide,
+                    h_qkv,
+                    (wb_gu, wb_gu),
+                    (9728, 9728),
+                    (2.0, 2.0),
+                    (torch.float32, torch.float32),
+                    (True, True),
+                    lora_dtype=torch.bfloat16,
+                )
+                is False
+            )
+        # Low-rank gate_up (r=16, 8k -> dh_part=39.8 MB <= 64 MB) and unequal-width QKV (r=64, 16k -> 100.7 MB <= 512 MB)
+        # stay on fused B2 cleanly.
         assert (
             lora_triton.supports_lorafusion_bwd_dy_dh_db(
-                dy_32k,
+                dy_8k,
                 h_qkv,
-                (wb_gu, wb_gu),
+                (wb_gu_r16, wb_gu_r16),
                 (9728, 9728),
                 (2.0, 2.0),
                 (torch.float32, torch.float32),
                 (True, True),
                 lora_dtype=torch.bfloat16,
             )
-            is False
+            is True
+        )
+        assert (
+            lora_triton.supports_lorafusion_bwd_dy_dh_db(
+                dy_16k,
+                h_qkv,
+                (wb_q, wb_kv[0], wb_kv[1]),
+                (4096, 1024, 1024),
+                (2.0, 2.0, 2.0),
+                (torch.float32, torch.float32, torch.float32),
+                (True, True, True),
+                lora_dtype=torch.bfloat16,
+            )
+            is True
         )
     with env_pinned("HALO_QWEN3_LORAFUSION_BWD", "0"):
         assert (
@@ -2283,6 +2334,8 @@ def test_warm_fused_lora_triton_kernels_covers_reachable_block_k_split_m_and_ran
     _FakeCudaTensor.addmm_ = lambda self, m1, m2, *, beta=1.0, alpha=1.0: self  # type: ignore[attr-defined]
     _FakeCudaTensor.baddbmm_ = lambda self, m1, m2, *, beta=1.0, alpha=1.0: self  # type: ignore[attr-defined]
     _FakeCudaTensor.add_ = lambda self, other, *, alpha=1.0: self  # type: ignore[attr-defined]
+    _FakeCudaTensor.mul_ = lambda self, other: self  # type: ignore[attr-defined]
+    _FakeCudaTensor.__mul__ = lambda self, other: _FakeCudaTensor(self._t * other, ptr=self._ptr)  # type: ignore[attr-defined]
     _FakeCudaTensor.copy_ = lambda self, other: self  # type: ignore[attr-defined]
 
     saved_sigs = set(lora_triton._warmed_lora_triton_sigs)
@@ -2336,11 +2389,13 @@ def test_warm_fused_lora_triton_kernels_covers_reachable_block_k_split_m_and_ran
             assert expected_dy_splits.issubset(warmed_dy_splits), (
                 f"Missing wide-dY SPLIT_M warmup: expected {expected_dy_splits}, got {warmed_dy_splits}"
             )
-            # Intermediate M=1920 produces split_m=10 for QKV (total_g=24); verify it is warmed at load time.
+            # Intermediate M=1920 produces split_m=12 for QKV (total_g=24, BLOCK_M=32); verify it is warmed at load time.
+            assert dy_spec_64[6] == 32
+            assert all(c["kwargs"]["BLOCK_M"] == 32 for c in dy_packed_calls)
             sm_1920, _ = lora_triton._choose_split_m(
-                1920, lora_triton._LORAFUSION_BLOCK_M, 24, target_ctas=288, max_splits=24
+                1920, dy_spec_64[6], 24, target_ctas=288, max_splits=24
             )
-            assert sm_1920 == 10 and sm_1920 in warmed_dy_splits
+            assert sm_1920 == 12 and sm_1920 in warmed_dy_splits
             warmed_da_specs = {
                 (c["kwargs"]["BLOCK_K"], c["args"][9], c["kwargs"]["R_PAD"], c["grid"][0]) for c in da_dx_calls
             }
@@ -2382,7 +2437,7 @@ def test_warm_fused_lora_triton_kernels_covers_reachable_block_k_split_m_and_ran
                 use_dropout=False,
             )
             assert len(dy_packed_calls) > n_dy_before
-            assert any(c["kwargs"]["R_PAD"] == 16 for c in dy_packed_calls[n_dy_before:])
+            assert any(c["kwargs"]["R_PAD"] == 16 and c["kwargs"]["BLOCK_M"] == 64 for c in dy_packed_calls[n_dy_before:])
             assert any(c["args"][9] == 48 and c["kwargs"]["BLOCK_K"] == 128 for c in da_dx_calls[n_da_before:])
 
             # 4. Different in_features (down_proj K=9728 vs o_proj K=2560) changes reachable SPLIT_M and warms both!
@@ -2454,7 +2509,37 @@ def test_warm_fused_lora_triton_kernels_covers_reachable_block_k_split_m_and_ran
             )
             calls_192 = dy_single_calls[n_single_before_192:]
             assert calls_192
-            assert all(c["kwargs"]["G_N"] == 2 and c["kwargs"]["DIRECT_DH"] is True for c in calls_192)
+            assert all(
+                c["kwargs"]["G_N"] == 2 and c["kwargs"]["DIRECT_DH"] is True and c["kwargs"]["BLOCK_M"] == 32
+                for c in calls_192
+            )
+
+            # 7. Equal-width gate_up=(9728, 9728), rank=64 warms both BLOCK_M=32 fused B2 and batched cuBLAS fallback.
+            n_dy_before_gu = len(dy_packed_calls)
+            bmm_calls: list[tuple[tuple[int, ...], tuple[int, ...]]] = []
+
+            def _tracking_bmm(a, b, *, out=None):
+                bmm_calls.append((tuple(a.shape), tuple(b.shape)))
+                return _fake_bmm(a, b, out=out)
+
+            monkeypatch.setattr(torch, "bmm", _tracking_bmm)
+            assert lora_triton.warm_fused_lora_triton_kernels(
+                device=dev,
+                base_dtype=torch.bfloat16,
+                lora_dtype=torch.bfloat16,
+                weight_dtype=torch.float32,
+                rank=64,
+                n_branches=2,
+                in_features=2560,
+                out_splits=(9728, 9728),
+                has_b_biases=(False, False),
+                use_dropout=True,
+            )
+            calls_gu = dy_packed_calls[n_dy_before_gu:]
+            assert calls_gu and all(c["kwargs"]["BLOCK_M"] == 32 and c["kwargs"]["G_N"] == 2 for c in calls_gu)
+            # Both dH ([2, M, W] @ [2, W, R]) and dB ([2, W, M] @ [2, M, R]) batched cuBLAS fallbacks are pre-warmed.
+            assert any(lhs[0] == 2 and lhs[1] == 128 and rhs[2] == 64 for lhs, rhs in bmm_calls)
+            assert any(lhs[0] == 2 and lhs[2] == 128 and rhs[2] == 64 for lhs, rhs in bmm_calls)
     finally:
         lora_triton._warmed_lora_triton_sigs.clear()
         lora_triton._warmed_lora_triton_sigs.update(saved_sigs)
@@ -2483,7 +2568,9 @@ def test_reachable_lorafusion_bwd_specs_covers_every_m_1_to_32768():
 
         r_single = min(max(rank, 1), lora_triton._LORAFUSION_MAX_RANK)
         r_pad_dy = max(16, lora_triton._next_power_of_2(r_single))
-        _, group_n = lora_triton._resolve_dy_group_n(r_pad_dy, out_splits)
+        g_n_dy, group_n = lora_triton._resolve_dy_group_n(r_pad_dy, out_splits)
+        dy_block_m = lora_triton._resolve_dy_block_m(r_pad_dy, g_n_dy)
+        assert dy_spec[6] == dy_block_m
         total_g = sum(math.ceil(w / group_n) for w in out_splits)
         n_branches = len(out_splits)
         target_dy = 256 if n_branches == 1 else 288
@@ -2504,7 +2591,7 @@ def test_reachable_lorafusion_bwd_specs_covers_every_m_1_to_32768():
         observed_da_specs: set[tuple[int, int, int, int]] = set()
         for m in range(1, 32769):
             sm_dy, _ = lora_triton._choose_split_m(
-                m, block_m, total_g, target_ctas=target_dy, max_splits=max_splits_dy
+                m, dy_block_m, total_g, target_ctas=target_dy, max_splits=max_splits_dy
             )
             observed_dy_splits.add(sm_dy)
 
