@@ -75,6 +75,8 @@ _MODE_FORMATS: dict[str, tuple[str, str]] = {
 _dense_weight_cache: dict[int, tuple[tuple, _CachedDenseWeight | None]] = {}
 # Weakref-finalized canonical projection names per frozen base weight: id(weight) -> tuple[str, ...].
 _weight_proj_names: dict[int, tuple[str, ...]] = {}
+# Weakref-finalized frozen weights whose storage aliases a trainable parameter: id(weight) -> (device, data_ptr).
+_mutable_storage_aliases: dict[int, tuple[torch.device, int]] = {}
 # CPU BF16 backups for exclusive offloaded weights: id(owner_weight) -> (weakref(owner_weight), cpu_bf16_backup).
 _offloaded_bf16_backups: dict[int, tuple[weakref.ReferenceType[torch.Tensor], torch.Tensor]] = {}
 # Packed member slice mapping: id(member_weight) -> (weakref(packed_owner_weight), row_start, row_end).
@@ -320,6 +322,77 @@ def _is_fwd_gated_to_bf16(x_2d: torch.Tensor, weight: torch.Tensor) -> bool:
     return False
 
 
+def compute_trainable_storage_keys(model: nn.Module) -> set[tuple[torch.device, int]]:
+    """Return ``(device, storage_data_ptr)`` keys for all non-empty, non-meta trainable parameters on ``model``."""
+    keys: set[tuple[torch.device, int]] = set()
+    for _, param in model.named_parameters(remove_duplicate=False):
+        if not param.requires_grad or param.device.type == "meta":
+            continue
+        storage = param.untyped_storage()
+        if storage.nbytes() > 0:
+            keys.add((param.device, storage.data_ptr()))
+    return keys
+
+
+def has_trainable_storage_alias(
+    model: nn.Module | None,
+    weight: torch.Tensor,
+    *,
+    trainable_storage_keys: set[tuple[torch.device, int]] | None = None,
+) -> bool:
+    """Whether any ``requires_grad=True`` parameter on ``model`` shares ``weight``'s storage on the same device."""
+    if weight.device.type == "meta":
+        return False
+    storage = weight.untyped_storage()
+    if storage.nbytes() == 0:
+        return False
+    key = (weight.device, storage.data_ptr())
+    if trainable_storage_keys is not None:
+        return key in trainable_storage_keys
+    if not isinstance(model, nn.Module):
+        return False
+    for _, param in model.named_parameters(remove_duplicate=False):
+        if param is weight or not param.requires_grad or param.device.type == "meta":
+            continue
+        p_storage = param.untyped_storage()
+        if p_storage.nbytes() > 0 and p_storage.data_ptr() == key[1] and param.device == key[0]:
+            return True
+    return False
+
+
+def register_sm120_mutable_storage_alias(weight: torch.Tensor) -> None:
+    """Mark frozen ``weight`` as sharing storage with a trainable parameter and evict any stale quantized cache."""
+    wid = id(weight)
+    _dense_weight_cache.pop(wid, None)
+    if weight.device.type == "meta":
+        return
+    storage = weight.untyped_storage()
+    if storage.nbytes() == 0:
+        return
+    key = (weight.device, storage.data_ptr())
+    existed = wid in _mutable_storage_aliases
+    _mutable_storage_aliases[wid] = key
+    if not existed:
+        weakref.finalize(weight, _mutable_storage_aliases.pop, wid, None)
+
+
+def clear_sm120_mutable_storage_alias(weight: torch.Tensor | None = None) -> None:
+    """Clear mutable-storage alias markers (one tensor, or all when ``weight`` is ``None``)."""
+    if weight is None:
+        _mutable_storage_aliases.clear()
+    else:
+        _mutable_storage_aliases.pop(id(weight), None)
+
+
+def is_sm120_weight_mutable_alias(weight: torch.Tensor) -> bool:
+    """Whether ``weight`` is currently marked as aliasing a trainable parameter's storage on the same device."""
+    marked = _mutable_storage_aliases.get(id(weight))
+    if marked is None or weight.device.type == "meta":
+        return False
+    storage = weight.untyped_storage()
+    return storage.nbytes() > 0 and marked == (weight.device, storage.data_ptr())
+
+
 def resolve_lm_head_mxfp8_vocab_pad(vocab_size: int) -> int:
     """Round ``vocab_size`` up to the 128-column ``sm_120`` MXFP8 K-tile alignment."""
     return ((int(vocab_size) + _MXFP8_K_ALIGN - 1) // _MXFP8_K_ALIGN) * _MXFP8_K_ALIGN
@@ -333,6 +406,7 @@ def supports_sm120_dense_lowp_weight(weight: torch.Tensor, *, mode: str | None =
     if (
         weight.ndim != 2
         or weight.requires_grad
+        or is_sm120_weight_mutable_alias(weight)
         or not weight.is_cuda
         or weight.dtype != torch.bfloat16
         or type(weight.data) is not torch.Tensor
@@ -1467,7 +1541,7 @@ def get_or_build_sm120_dense_weight_cache(
     on garbage collection via weakref finalizer.
     """
     formats = _resolve_formats(mode)
-    if formats is None:
+    if formats is None or weight.requires_grad or is_sm120_weight_mutable_alias(weight):
         return None
     fwd_fmt, bwd_fmt = formats
     four_six = sm120_dense_lowp_four_six()

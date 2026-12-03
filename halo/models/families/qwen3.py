@@ -38,7 +38,13 @@ from halo.kernels.fused_transformer import (
     warm_fused_transformer_kernels,
 )
 from halo.kernels.lora_triton import lora_dropout_checkpoint_rng_context
-from halo.kernels.sm120_dense_lowp import RESTORE_HOOK_ATTR, register_sm120_weight_proj_names
+from halo.kernels.sm120_dense_lowp import (
+    RESTORE_HOOK_ATTR,
+    clear_sm120_mutable_storage_alias,
+    has_trainable_storage_alias,
+    register_sm120_mutable_storage_alias,
+    register_sm120_weight_proj_names,
+)
 from halo.kernels.zero_sync_ce import warm_zero_sync_ce_kernels
 from halo.models.gradient_checkpointing import active_recompute_scope, patch_layer_forward
 from halo.models.kernel_warmups import register_kernel_warmup
@@ -231,8 +237,19 @@ def warm_qwen3_kernels(model: nn.Module) -> None:
     if not isinstance(lm_head, nn.Linear) and hasattr(model, "get_output_embeddings"):
         lm_head = model.get_output_embeddings()
     if isinstance(lm_head, nn.Linear) and lm_head.weight.is_cuda:
-        head_trainable = lm_head.weight.requires_grad or (lm_head.bias is not None and lm_head.bias.requires_grad)
-        use_full_mxfp8 = not lm_head.weight.requires_grad and zero_sync_ce_mxfp8_lm_head_enabled()
+        head_aliased = has_trainable_storage_alias(model, lm_head.weight)
+        if head_aliased:
+            register_sm120_mutable_storage_alias(lm_head.weight)
+        else:
+            clear_sm120_mutable_storage_alias(lm_head.weight)
+        head_trainable = (
+            lm_head.weight.requires_grad
+            or head_aliased
+            or (lm_head.bias is not None and lm_head.bias.requires_grad)
+        )
+        use_full_mxfp8 = (
+            not lm_head.weight.requires_grad and not head_aliased and zero_sync_ce_mxfp8_lm_head_enabled()
+        )
         use_bwd_mxfp8 = (
             not use_full_mxfp8
             and not head_trainable

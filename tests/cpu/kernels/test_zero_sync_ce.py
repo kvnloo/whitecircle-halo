@@ -3,6 +3,7 @@
 
 from __future__ import annotations
 
+import contextlib
 import importlib.machinery
 import importlib.util
 import inspect
@@ -920,6 +921,118 @@ def test_compacted_and_zero_sync_bf16_fwd_mxfp8_bwd_dispatch_exact_fwd_and_prequ
     assert warmed_fmts == [("bf16", "mxfp8")]
     assert offload_called["n"] == 0
     lowp_mod.clear_sm120_dense_weight_cache()
+
+
+def test_lm_head_distinct_parameter_shared_storage_with_trainable_embed_skips_prepack_and_stays_exact(monkeypatch):
+    """If frozen ``lm_head.weight`` is a distinct ``nn.Parameter(requires_grad=False)`` sharing storage with a
+    trainable ``embed_tokens.weight`` (``requires_grad=True``), pre-packing MUST be skipped, any stale cache MUST be
+    evicted, and both eager and zero-sync loss/gradients MUST stay exact after in-place embedding updates."""
+    import halo.kernels.fused_lora as fused_lora  # noqa: PLC0415
+    import halo.kernels.sm120_dense_lowp as lowp_mod  # noqa: PLC0415
+    from halo.env import env_pinned  # noqa: PLC0415
+
+    torch.manual_seed(73)
+    vocab_size, hidden_size = 256, 128
+
+    class _TiedSharedStorageModel(nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.embed_tokens = nn.Embedding(vocab_size, hidden_size, dtype=torch.bfloat16)
+            self.lm_head = nn.Linear(hidden_size, vocab_size, bias=False, dtype=torch.bfloat16)
+            # Distinct nn.Parameter sharing exact underlying storage with trainable embed_tokens.weight.
+            self.lm_head.weight = nn.Parameter(self.embed_tokens.weight.detach(), requires_grad=False)
+
+    model = _TiedSharedStorageModel()
+    assert model.lm_head.weight is not model.embed_tokens.weight
+    assert model.lm_head.weight.requires_grad is False
+    assert model.embed_tokens.weight.requires_grad is True
+    assert (
+        model.lm_head.weight.untyped_storage().data_ptr() == model.embed_tokens.weight.untyped_storage().data_ptr()
+    )
+
+    lowp_mod.clear_sm120_dense_weight_cache()
+    lowp_mod.clear_sm120_mutable_storage_alias()
+
+    warmed_modes: list[str | None] = []
+
+    def fake_warm_weights(weights, *, mode=None, **_kw):
+        warmed_modes.extend(mode for _w, _b in weights)
+        return len(weights), 0
+
+    monkeypatch.setattr(fused_lora, "warm_sm120_dense_lowp_weights", fake_warm_weights)
+    for full_mxfp8 in ("0", "1"):
+        warmed_modes.clear()
+        with (
+            env_pinned("HALO_ZERO_SYNC_CE_MXFP8_LM_HEAD", full_mxfp8),
+            env_pinned("HALO_LM_HEAD_BF16_FWD_MXFP8_BWD", "1"),
+            env_pinned("HALO_SM120_DENSE_LOWP", "hybrid"),
+        ):
+            fused_lora.warm_sm120_dense_lora_model(model)
+        assert warmed_modes == [], f"Aliased frozen lm_head must never be pre-packed (full_mxfp8={full_mxfp8})"
+        assert lowp_mod.is_sm120_weight_mutable_alias(model.lm_head.weight) is True
+
+    # Even if SM120 CUDA hardware predicates are satisfied, cache build and support predicate refuse the aliased weight.
+    monkeypatch.setattr(lowp_mod, "_HAS_TRITON", True)
+    monkeypatch.setattr(lowp_mod, "_has_quack_blockscaled", lambda: True)
+    monkeypatch.setattr(lowp_mod, "is_sm120_cuda_device", lambda _dev=None: True)
+    with env_pinned("HALO_LM_HEAD_BF16_FWD_MXFP8_BWD", "1"), env_pinned("HALO_SM120_DENSE_LOWP", "hybrid"):
+        assert lowp_mod.supports_sm120_lm_head_bf16_fwd_mxfp8_bwd_weight(model.lm_head.weight) is False
+        assert lowp_mod.get_or_build_sm120_lm_head_bwd_mxfp8_weight(model.lm_head.weight) is None
+
+    # Inject a pre-existing stale cache entry (simulating embed_tokens unfrozen after warmup) and verify
+    # compacted_fused_causal_lm_loss evicts it and matches exact updated weights in both eager and zero-sync paths.
+    stale_q, stale_sf = lowp_mod.quantize_mxfp8_blocked_ref(model.lm_head.weight.detach().t().contiguous())
+    stale_fp = lowp_mod._weight_fingerprint(model.lm_head.weight, "bf16", "mxfp8", True, exclude_fwd=True)
+    lowp_mod._dense_weight_cache[id(model.lm_head.weight)] = (
+        stale_fp,
+        lowp_mod._CachedDenseWeight(
+            fingerprint=stale_fp,
+            fwd=None,
+            bwd_t=lowp_mod._QuantizedMatrix(qdata=stale_q, scale=stale_sf, quant_format="mxfp8"),
+        ),
+    )
+    lowp_mod.clear_sm120_mutable_storage_alias(model.lm_head.weight)
+
+    # Simulate an optimizer update on trainable embed_tokens.weight (mutates shared storage in-place).
+    with torch.no_grad():
+        model.embed_tokens.weight.add_(0.75)
+
+    hidden_base = torch.randn((1, 17, hidden_size), dtype=torch.bfloat16)
+    labels = torch.randint(0, vocab_size, (1, 17), dtype=torch.long)
+    labels[:, :4] = LABEL_IGNORE_INDEX
+
+    for use_zero_sync in (False, True):
+        h_opt = hidden_base.clone().requires_grad_(True)
+        h_ref = hidden_base.clone().requires_grad_(True)
+
+        w_live = model.embed_tokens.weight.detach()
+        logits_ref = F.linear(h_ref[:, :-1, :].reshape(-1, hidden_size), w_live).float()
+        loss_ref = F.cross_entropy(logits_ref, labels[:, 1:].reshape(-1), ignore_index=LABEL_IGNORE_INDEX)
+        loss_ref.backward()
+
+        ctx = zero_sync_ce_scope() if use_zero_sync else contextlib.nullcontext()
+        with ctx:
+            loss_opt, _ = compacted_fused_causal_lm_loss(model, IDENTITY_HEAD_TRANSFORM, h_opt, labels, None, {})
+            loss_opt.backward()
+
+        assert id(model.lm_head.weight) not in lowp_mod._dense_weight_cache
+        assert lowp_mod.is_sm120_weight_mutable_alias(model.lm_head.weight) is True
+        torch.testing.assert_close(loss_opt.float(), loss_ref.float(), rtol=1e-5, atol=1e-5)
+        torch.testing.assert_close(h_opt.grad, h_ref.grad, rtol=1e-2, atol=1e-2)
+
+    # Freezing embed_tokens clears the mutable alias marker so lm_head becomes eligible again.
+    model.embed_tokens.weight.requires_grad_(False)
+    warmed_modes.clear()
+    with (
+        env_pinned("HALO_ZERO_SYNC_CE_MXFP8_LM_HEAD", "0"),
+        env_pinned("HALO_LM_HEAD_BF16_FWD_MXFP8_BWD", "1"),
+        env_pinned("HALO_SM120_DENSE_LOWP", "hybrid"),
+    ):
+        fused_lora.warm_sm120_dense_lora_model(model)
+    assert lowp_mod.is_sm120_weight_mutable_alias(model.lm_head.weight) is False
+    assert warmed_modes == ["bf16_fwd_mxfp8_bwd"]
+    lowp_mod.clear_sm120_dense_weight_cache()
+    lowp_mod.clear_sm120_mutable_storage_alias()
 
 
 if __name__ == "__main__":

@@ -14,8 +14,11 @@ from torch.utils.checkpoint import checkpoint
 from halo.env import lm_head_bf16_fwd_mxfp8_bwd_min_tokens
 from halo.kernels.logprobs import LABEL_IGNORE_INDEX
 from halo.kernels.sm120_dense_lowp import (
+    clear_sm120_mutable_storage_alias,
     get_or_build_sm120_lm_head_bwd_mxfp8_weight,
     get_or_build_sm120_mxfp8_weight,
+    has_trainable_storage_alias,
+    register_sm120_mutable_storage_alias,
     resolve_lm_head_mxfp8_vocab_pad,
     restore_offloaded_sm120_weight,
     sm120_mxfp8_bwd_dx,
@@ -586,6 +589,20 @@ def _normalize_loss_zero_sync(
     return torch.where(denom > 0.0, loss_sum_fp32 / denom.clamp_min(1.0), loss_sum_fp32 * 0.0)
 
 
+def _sync_lm_head_mutable_alias_state(model: nn.Module, head: nn.Module, weight: torch.Tensor) -> None:
+    """Mark or clear ``weight``'s SM120 mutable-storage alias bit against trainable parameters on ``model``."""
+    if not isinstance(model, nn.Module) or weight.requires_grad:
+        return
+    if has_trainable_storage_alias(model, weight):
+        register_sm120_mutable_storage_alias(weight)
+        if weight is not head.weight:
+            register_sm120_mutable_storage_alias(head.weight)
+    else:
+        clear_sm120_mutable_storage_alias(weight)
+        if weight is not head.weight:
+            clear_sm120_mutable_storage_alias(head.weight)
+
+
 def compacted_fused_causal_lm_loss(
     model: nn.Module,
     transform: HeadTransform,
@@ -622,6 +639,7 @@ def compacted_fused_causal_lm_loss(
         )
         if can_fold_direct_zs:
             weight, bias = transform.kept_rows(head.weight, head.bias)
+            _sync_lm_head_mutable_alias_state(model, head, weight)
             fused_hidden = transform.scale_hidden(flat_hidden)
             if transform.logit_scale is not None:
                 fused_hidden = fused_hidden * transform.logit_scale
@@ -680,6 +698,7 @@ def compacted_fused_causal_lm_loss(
     )
     if can_fold_direct:
         weight, bias = transform.kept_rows(head.weight, head.bias)
+        _sync_lm_head_mutable_alias_state(model, head, weight)
         fused_hidden = transform.scale_hidden(active_hidden)
         if transform.logit_scale is not None:
             fused_hidden = fused_hidden * transform.logit_scale
