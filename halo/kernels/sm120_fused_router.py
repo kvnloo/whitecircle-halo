@@ -247,6 +247,7 @@ def _fused_router_topk_hist_fwd_kernel(
 
         w_sum = tl.zeros((BLOCK_M,), dtype=tl.float32)
         eid_acc = tl.zeros((BLOCK_M, 8), dtype=tl.int32)
+        s_acc = tl.zeros((BLOCK_M, 8), dtype=tl.float32)
         k_cols = tl.arange(0, 8)
 
         for k in tl.static_range(8):
@@ -255,17 +256,18 @@ def _fused_router_topk_hist_fwd_kernel(
             s_k = tl.sum(tl.where(mask_k, scores, 0.0), axis=1)
             w_sum += s_k
             biased = tl.where(mask_k, neg_inf, biased)
-            tl.store(top_idx_ptr + offs_m * 8 + k, idx_k.to(tl.int32), mask=m_mask)
-            tl.store(s_topk_ptr + offs_m * 8 + k, s_k, mask=m_mask)
-            eid_acc = tl.where(k_cols[None, :] == k, idx_k[:, None].to(tl.int32), eid_acc)
+            k_eq = k_cols[None, :] == k
+            eid_acc = tl.where(k_eq, idx_k[:, None].to(tl.int32), eid_acc)
+            s_acc = tl.where(k_eq, s_k[:, None], s_acc)
 
         denom = w_sum + 1e-20
         tl.store(denom_ptr + offs_m, denom, mask=m_mask)
-        for k in tl.static_range(8):
-            s_k = tl.load(s_topk_ptr + offs_m * 8 + k, mask=m_mask, other=0.0)
-            tl.store(top_w_ptr + offs_m * 8 + k, (s_k / denom) * scale, mask=m_mask)
-
+        out_ptrs = offs_m[:, None] * 8 + k_cols[None, :]
         out_mask = m_mask[:, None]
+        tl.store(top_idx_ptr + out_ptrs, eid_acc, mask=out_mask)
+        tl.store(s_topk_ptr + out_ptrs, s_acc, mask=out_mask)
+        tl.store(top_w_ptr + out_ptrs, (s_acc / denom[:, None]) * scale, mask=out_mask)
+
         flat_eids = tl.reshape(eid_acc, (BLOCK_M * 8,))
         flat_mask = tl.reshape(tl.broadcast_to(out_mask, (BLOCK_M, 8)), (BLOCK_M * 8,))
         counts = tl.histogram(tl.where(flat_mask, flat_eids, 0), BLOCK_N, mask=flat_mask)
@@ -482,10 +484,13 @@ class _FusedSm120RouterSortFn(torch.autograd.Function):
         interpret = (not x_c.is_cuda) or (os.environ.get("TRITON_INTERPRET") == "1")
         use_exact_logits = (n_rows < sm120_fused_router_min_tokens()) if exact_logits is None else exact_logits
 
-        # Best silicon config across SM120 sweep: bm=16 @ N<=1024, bm=32 @ N>1024, non-persistent, bwd bk=512 nw=2.
-        bm = 16 if n_rows <= 1024 else 32
-        nw_fwd = 8
-        ns_fwd = 2 if bm == 16 else 3
+        # Best silicon config across SM120 sweep: bm=16 @ N<=1024, bm=32 nw=4 ns=3 @ 1024<N<4096, bm=64 nw=8 ns=3 @ N>=4096.
+        if n_rows <= 1024:
+            bm, nw_fwd, ns_fwd = 16, 8, 2
+        elif n_rows < 4096:
+            bm, nw_fwd, ns_fwd = 32, 4, 3
+        else:
+            bm, nw_fwd, ns_fwd = 64, 8, 3
         n_tiles = triton.cdiv(n_rows, bm)
         n_valid = n_rows * 8
 

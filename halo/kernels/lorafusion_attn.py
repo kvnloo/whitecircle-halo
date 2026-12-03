@@ -10,6 +10,7 @@ import triton.language as tl
 
 # Static cached packed-LoRA tile metadata keyed by (col_offsets, widths, group_n, device).
 _packed_tile_meta_cache: dict[tuple, tuple[torch.Tensor, torch.Tensor, int]] = {}
+_packed_tile_ptrs_meta_cache: dict[tuple, tuple[torch.Tensor, torch.Tensor, int]] = {}
 _fwd_tile_meta_cache: dict[tuple, tuple[torch.Tensor, int]] = {}
 
 
@@ -62,6 +63,42 @@ def _get_packed_tile_meta(
     if len(_packed_tile_meta_cache) >= 32:
         _packed_tile_meta_cache.clear()
     _packed_tile_meta_cache[key] = (group_meta, lora_slot_t, total_g)
+    return group_meta, lora_slot_t, total_g
+
+
+def _get_packed_tile_meta_ptrs(
+    col_offsets: tuple[int, ...],
+    widths: tuple[int, ...],
+    group_n: int,
+    device: torch.device,
+) -> tuple[torch.Tensor, torch.Tensor, int] | None:
+    """Return cached ``(group_meta [TOTAL_G, 5], lora_slots [L, 2], total_g)`` with local ``b_row`` (capture-safe)."""
+    key = (col_offsets, widths, group_n, device)
+    cached = _packed_tile_ptrs_meta_cache.get(key)
+    if cached is not None:
+        return cached
+    if device.type == "cuda" and torch.cuda.is_current_stream_capturing():
+        return None
+
+    group_rows: list[list[int]] = []
+    lora_slots: list[list[int]] = []
+    b_row_cursor = 0
+    for lora_idx, (col_off, width) in enumerate(zip(col_offsets, widths, strict=True)):
+        slot_start = len(group_rows)
+        n_groups = triton.cdiv(width, group_n)
+        for g in range(n_groups):
+            g_off = g * group_n
+            col_len = min(group_n, width - g_off)
+            group_rows.append([col_off + g_off, col_len, b_row_cursor + g_off, lora_idx, g_off])
+        lora_slots.append([slot_start, n_groups])
+        b_row_cursor += width
+
+    group_meta = torch.tensor(group_rows, dtype=torch.int32, device=device)
+    lora_slot_t = torch.tensor(lora_slots, dtype=torch.int32, device=device)
+    total_g = len(group_rows)
+    if len(_packed_tile_ptrs_meta_cache) >= 32:
+        _packed_tile_ptrs_meta_cache.clear()
+    _packed_tile_ptrs_meta_cache[key] = (group_meta, lora_slot_t, total_g)
     return group_meta, lora_slot_t, total_g
 
 
@@ -466,6 +503,144 @@ def _lora_bwd_dy_dh_db_single_kernel(
             )
 
 
+@triton.jit
+def _lora_bwd_dy_dh_db_tile_loop(
+    dy_slice_ptr,
+    h_slice_ptr,
+    dh_base,
+    db_out_ptr,
+    b0,
+    b1,
+    db_row_start,
+    scaling,
+    N,
+    R,
+    M_CHUNK,
+    col_len,
+    sdym,
+    stride_hm,
+    stride_dhp_m,
+    stride_db_s,
+    stride_db_n,
+    pid_s,
+    BLOCK_M: tl.constexpr,
+    BLOCK_N: tl.constexpr,
+    G_N: tl.constexpr,
+    R_PAD: tl.constexpr,
+    DIRECT_DB: tl.constexpr,
+    COMPUTE_DH: tl.constexpr,
+    COMPUTE_DB: tl.constexpr,
+):
+    """Shared wide-dY inner M-loop + dB epilogue for packed LoRA backward kernels."""
+    m_start = pid_s * M_CHUNK
+    m_end = tl.minimum(m_start + M_CHUNK, N)
+    m_iters = tl.cdiv(tl.maximum(m_end - m_start, 0), BLOCK_M)
+
+    local_n0 = tl.arange(0, BLOCK_N)
+    n_mask0 = local_n0 < col_len
+    offs_r = tl.arange(0, R_PAD)
+    r_mask = offs_r < R
+
+    if COMPUTE_DB:
+        db0 = tl.zeros((BLOCK_N, R_PAD), dtype=tl.float32)
+    if G_N == 2:
+        local_n1 = BLOCK_N + tl.arange(0, BLOCK_N)
+        n_mask1 = local_n1 < col_len
+        if COMPUTE_DB:
+            db1 = tl.zeros((BLOCK_N, R_PAD), dtype=tl.float32)
+
+    for it in range(m_iters):
+        offs_m = m_start + it * BLOCK_M + tl.arange(0, BLOCK_M)
+        m_mask = offs_m < m_end
+        offs_m64 = offs_m.to(tl.int64)
+
+        if COMPUTE_DB:
+            h_tile = tl.load(
+                h_slice_ptr + offs_m64[:, None] * stride_hm + offs_r[None, :],
+                mask=m_mask[:, None] & r_mask[None, :],
+                other=0.0,
+            )
+
+        dy0 = tl.load(
+            dy_slice_ptr + offs_m64[:, None] * sdym + local_n0[None, :],
+            mask=m_mask[:, None] & n_mask0[None, :],
+            other=0.0,
+        )
+        if COMPUTE_DB:
+            db0 = tl.dot(tl.trans(dy0), h_tile, db0, input_precision="ieee", out_dtype=tl.float32)
+        if COMPUTE_DH:
+            dh_acc = tl.dot(dy0, b0, input_precision="ieee", out_dtype=tl.float32)
+
+        if G_N == 2:
+            dy1 = tl.load(
+                dy_slice_ptr + offs_m64[:, None] * sdym + local_n1[None, :],
+                mask=m_mask[:, None] & n_mask1[None, :],
+                other=0.0,
+            )
+            if COMPUTE_DB:
+                db1 = tl.dot(tl.trans(dy1), h_tile, db1, input_precision="ieee", out_dtype=tl.float32)
+            if COMPUTE_DH:
+                dh_acc = tl.dot(dy1, b1, dh_acc, input_precision="ieee", out_dtype=tl.float32)
+
+        if COMPUTE_DH:
+            tl.store(
+                dh_base + offs_m64[:, None] * stride_dhp_m + offs_r[None, :],
+                dh_acc,
+                mask=m_mask[:, None] & r_mask[None, :],
+            )
+
+    if COMPUTE_DB:
+        db_base = (db_out_ptr if DIRECT_DB else (db_out_ptr + pid_s.to(tl.int64) * stride_db_s)) + (
+            db_row_start.to(tl.int64) * stride_db_n
+        )
+        db0_scaled = db0 * scaling
+        db0_out = db0_scaled.to(db_out_ptr.dtype.element_ty) if DIRECT_DB else db0_scaled
+        tl.store(
+            db_base + local_n0[:, None].to(tl.int64) * stride_db_n + offs_r[None, :],
+            db0_out,
+            mask=n_mask0[:, None] & r_mask[None, :],
+        )
+        if G_N == 2:
+            db1_scaled = db1 * scaling
+            db1_out = db1_scaled.to(db_out_ptr.dtype.element_ty) if DIRECT_DB else db1_scaled
+            tl.store(
+                db_base + local_n1[:, None].to(tl.int64) * stride_db_n + offs_r[None, :],
+                db1_out,
+                mask=n_mask1[:, None] & r_mask[None, :],
+            )
+
+
+@triton.jit
+def _load_b_pair_from_ptr(
+    b_ptr,
+    b_row_start64,
+    sbn,
+    local_n0,
+    n_mask0,
+    offs_r,
+    r_mask,
+    BLOCK_N: tl.constexpr,
+    G_N: tl.constexpr,
+    col_len,
+):
+    b_slice_ptr = b_ptr + b_row_start64 * sbn
+    b0 = tl.load(
+        b_slice_ptr + local_n0[:, None].to(tl.int64) * sbn + offs_r[None, :],
+        mask=n_mask0[:, None] & r_mask[None, :],
+        other=0.0,
+    )
+    b1 = b0
+    if G_N == 2:
+        local_n1 = BLOCK_N + tl.arange(0, BLOCK_N)
+        n_mask1 = local_n1 < col_len
+        b1 = tl.load(
+            b_slice_ptr + local_n1[:, None].to(tl.int64) * sbn + offs_r[None, :],
+            mask=n_mask1[:, None] & r_mask[None, :],
+            other=0.0,
+        )
+    return b0, b1
+
+
 @triton.jit(do_not_specialize=["N", "M_CHUNK"])
 def _lora_bwd_dy_dh_db_packed_kernel(
     dy_ptr,
@@ -514,13 +689,8 @@ def _lora_bwd_dy_dh_db_packed_kernel(
     sbn = tl.multiple_of(stride_bn.to(tl.int64), 8) if ALIGNED_BN else stride_bn.to(tl.int64)
 
     dy_slice_ptr = dy_ptr + dy_col_start.to(tl.int64)
-    b_slice_ptr = b_ptr + b_row_start.to(tl.int64) * sbn
     h_slice_ptr = h_ptr + (lora_idx * R).to(tl.int64)
     dh_base = dh_part_ptr + pid_g.to(tl.int64) * stride_dhp_g
-
-    m_start = pid_s * M_CHUNK
-    m_end = tl.minimum(m_start + M_CHUNK, N)
-    m_iters = tl.cdiv(tl.maximum(m_end - m_start, 0), BLOCK_M)
 
     local_n0 = tl.arange(0, BLOCK_N)
     n_mask0 = local_n0 < col_len
@@ -528,85 +698,158 @@ def _lora_bwd_dy_dh_db_packed_kernel(
     r_mask = offs_r < R
 
     if COMPUTE_DH:
-        b0 = tl.load(
-            b_slice_ptr + local_n0[:, None].to(tl.int64) * sbn + offs_r[None, :],
-            mask=n_mask0[:, None] & r_mask[None, :],
-            other=0.0,
+        b0, b1 = _load_b_pair_from_ptr(
+            b_ptr, b_row_start.to(tl.int64), sbn, local_n0, n_mask0, offs_r, r_mask, BLOCK_N, G_N, col_len
         )
-    if COMPUTE_DB:
-        db0 = tl.zeros((BLOCK_N, R_PAD), dtype=tl.float32)
+    else:
+        b0 = tl.zeros((BLOCK_N, R_PAD), dtype=dy_ptr.dtype.element_ty)
+        b1 = b0
 
-    if G_N == 2:
-        local_n1 = BLOCK_N + tl.arange(0, BLOCK_N)
-        n_mask1 = local_n1 < col_len
-        if COMPUTE_DH:
-            b1 = tl.load(
-                b_slice_ptr + local_n1[:, None].to(tl.int64) * sbn + offs_r[None, :],
-                mask=n_mask1[:, None] & r_mask[None, :],
-                other=0.0,
-            )
-        if COMPUTE_DB:
-            db1 = tl.zeros((BLOCK_N, R_PAD), dtype=tl.float32)
+    _lora_bwd_dy_dh_db_tile_loop(
+        dy_slice_ptr,
+        h_slice_ptr,
+        dh_base,
+        db_out_ptr,
+        b0,
+        b1,
+        b_row_start,
+        scaling,
+        N,
+        R,
+        M_CHUNK,
+        col_len,
+        sdym,
+        stride_hm,
+        stride_dhp_m,
+        stride_db_s,
+        stride_db_n,
+        pid_s,
+        BLOCK_M=BLOCK_M,
+        BLOCK_N=BLOCK_N,
+        G_N=G_N,
+        R_PAD=R_PAD,
+        DIRECT_DB=DIRECT_DB,
+        COMPUTE_DH=COMPUTE_DH,
+        COMPUTE_DB=COMPUTE_DB,
+    )
 
-    for it in range(m_iters):
-        offs_m = m_start + it * BLOCK_M + tl.arange(0, BLOCK_M)
-        m_mask = offs_m < m_end
-        offs_m64 = offs_m.to(tl.int64)
 
-        if COMPUTE_DB:
-            h_tile = tl.load(
-                h_slice_ptr + offs_m64[:, None] * stride_hm + offs_r[None, :],
-                mask=m_mask[:, None] & r_mask[None, :],
-                other=0.0,
-            )
+@triton.jit(do_not_specialize=["N", "M_CHUNK"])
+def _lora_bwd_dy_dh_db_packed_ptrs_kernel(
+    dy_ptr,
+    h_ptr,
+    b0_ptr,
+    b1_ptr,
+    b2_ptr,
+    b3_ptr,
+    meta_ptr,
+    dh_part_ptr,
+    db_out_ptr,
+    scaling,
+    N,
+    R,
+    M_CHUNK,
+    stride_dym,
+    stride_hm,
+    stride_b0n,
+    stride_b1n,
+    stride_b2n,
+    stride_b3n,
+    stride_dhp_g,
+    stride_dhp_m,
+    stride_db_s,
+    stride_db_n,
+    N_LORA: tl.constexpr,
+    BLOCK_M: tl.constexpr,
+    BLOCK_N: tl.constexpr,
+    G_N: tl.constexpr,
+    R_PAD: tl.constexpr,
+    ALIGNED_COLS: tl.constexpr,
+    DIRECT_DB: tl.constexpr,
+    COMPUTE_DH: tl.constexpr,
+    COMPUTE_DB: tl.constexpr,
+    ALIGNED_DYM: tl.constexpr = False,
+    ALIGNED_BN: tl.constexpr = False,
+):
+    """Zero-cat packed multi-LoRA wide-dY kernel reading directly from up to 4 separate ``B_i`` tensors."""
+    pid_s = tl.program_id(0)
+    pid_g = tl.program_id(1)
 
-        dy0 = tl.load(
-            dy_slice_ptr + offs_m64[:, None] * sdym + local_n0[None, :],
-            mask=m_mask[:, None] & n_mask0[None, :],
-            other=0.0,
-        )
-        if COMPUTE_DB:
-            db0 = tl.dot(tl.trans(dy0), h_tile, db0, input_precision="ieee", out_dtype=tl.float32)
-        if COMPUTE_DH:
-            dh_acc = tl.dot(dy0, b0, input_precision="ieee", out_dtype=tl.float32)
+    dy_col_start = tl.load(meta_ptr + pid_g * 5 + 0)
+    col_len = tl.load(meta_ptr + pid_g * 5 + 1)
+    db_row_start = tl.load(meta_ptr + pid_g * 5 + 2)
+    lora_idx = tl.load(meta_ptr + pid_g * 5 + 3)
+    b_local_row = tl.load(meta_ptr + pid_g * 5 + 4)
 
-        if G_N == 2:
-            dy1 = tl.load(
-                dy_slice_ptr + offs_m64[:, None] * sdym + local_n1[None, :],
-                mask=m_mask[:, None] & n_mask1[None, :],
-                other=0.0,
-            )
-            if COMPUTE_DB:
-                db1 = tl.dot(tl.trans(dy1), h_tile, db1, input_precision="ieee", out_dtype=tl.float32)
-            if COMPUTE_DH:
-                dh_acc = tl.dot(dy1, b1, dh_acc, input_precision="ieee", out_dtype=tl.float32)
+    if ALIGNED_COLS:
+        dy_col_start = tl.multiple_of(dy_col_start, 8)
+        col_len = tl.multiple_of(col_len, 8)
+        db_row_start = tl.multiple_of(db_row_start, 8)
+        b_local_row = tl.multiple_of(b_local_row, 8)
 
-        if COMPUTE_DH:
-            tl.store(
-                dh_base + offs_m64[:, None] * stride_dhp_m + offs_r[None, :],
-                dh_acc,
-                mask=m_mask[:, None] & r_mask[None, :],
-            )
+    sdym = tl.multiple_of(stride_dym.to(tl.int64), 8) if ALIGNED_DYM else stride_dym.to(tl.int64)
+    dy_slice_ptr = dy_ptr + dy_col_start.to(tl.int64)
+    h_slice_ptr = h_ptr + (lora_idx * R).to(tl.int64)
+    dh_base = dh_part_ptr + pid_g.to(tl.int64) * stride_dhp_g
 
-    if COMPUTE_DB:
-        db_base = (db_out_ptr if DIRECT_DB else (db_out_ptr + pid_s.to(tl.int64) * stride_db_s)) + (
-            b_row_start.to(tl.int64) * stride_db_n
-        )
-        db0_scaled = db0 * scaling
-        db0_out = db0_scaled.to(db_out_ptr.dtype.element_ty) if DIRECT_DB else db0_scaled
-        tl.store(
-            db_base + local_n0[:, None].to(tl.int64) * stride_db_n + offs_r[None, :],
-            db0_out,
-            mask=n_mask0[:, None] & r_mask[None, :],
-        )
-        if G_N == 2:
-            db1_scaled = db1 * scaling
-            db1_out = db1_scaled.to(db_out_ptr.dtype.element_ty) if DIRECT_DB else db1_scaled
-            tl.store(
-                db_base + local_n1[:, None].to(tl.int64) * stride_db_n + offs_r[None, :],
-                db1_out,
-                mask=n_mask1[:, None] & r_mask[None, :],
-            )
+    local_n0 = tl.arange(0, BLOCK_N)
+    n_mask0 = local_n0 < col_len
+    offs_r = tl.arange(0, R_PAD)
+    r_mask = offs_r < R
+    b_row64 = b_local_row.to(tl.int64)
+
+    if COMPUTE_DH:
+        if N_LORA == 2:
+            if lora_idx == 0:
+                sbn = tl.multiple_of(stride_b0n.to(tl.int64), 8) if ALIGNED_BN else stride_b0n.to(tl.int64)
+                b0, b1 = _load_b_pair_from_ptr(b0_ptr, b_row64, sbn, local_n0, n_mask0, offs_r, r_mask, BLOCK_N, G_N, col_len)
+            else:
+                sbn = tl.multiple_of(stride_b1n.to(tl.int64), 8) if ALIGNED_BN else stride_b1n.to(tl.int64)
+                b0, b1 = _load_b_pair_from_ptr(b1_ptr, b_row64, sbn, local_n0, n_mask0, offs_r, r_mask, BLOCK_N, G_N, col_len)
+        else:
+            if lora_idx == 0:
+                sbn = tl.multiple_of(stride_b0n.to(tl.int64), 8) if ALIGNED_BN else stride_b0n.to(tl.int64)
+                b0, b1 = _load_b_pair_from_ptr(b0_ptr, b_row64, sbn, local_n0, n_mask0, offs_r, r_mask, BLOCK_N, G_N, col_len)
+            elif lora_idx == 1:
+                sbn = tl.multiple_of(stride_b1n.to(tl.int64), 8) if ALIGNED_BN else stride_b1n.to(tl.int64)
+                b0, b1 = _load_b_pair_from_ptr(b1_ptr, b_row64, sbn, local_n0, n_mask0, offs_r, r_mask, BLOCK_N, G_N, col_len)
+            elif lora_idx == 2:
+                sbn = tl.multiple_of(stride_b2n.to(tl.int64), 8) if ALIGNED_BN else stride_b2n.to(tl.int64)
+                b0, b1 = _load_b_pair_from_ptr(b2_ptr, b_row64, sbn, local_n0, n_mask0, offs_r, r_mask, BLOCK_N, G_N, col_len)
+            else:
+                sbn = tl.multiple_of(stride_b3n.to(tl.int64), 8) if ALIGNED_BN else stride_b3n.to(tl.int64)
+                b0, b1 = _load_b_pair_from_ptr(b3_ptr, b_row64, sbn, local_n0, n_mask0, offs_r, r_mask, BLOCK_N, G_N, col_len)
+    else:
+        b0 = tl.zeros((BLOCK_N, R_PAD), dtype=dy_ptr.dtype.element_ty)
+        b1 = b0
+
+    _lora_bwd_dy_dh_db_tile_loop(
+        dy_slice_ptr,
+        h_slice_ptr,
+        dh_base,
+        db_out_ptr,
+        b0,
+        b1,
+        db_row_start,
+        scaling,
+        N,
+        R,
+        M_CHUNK,
+        col_len,
+        sdym,
+        stride_hm,
+        stride_dhp_m,
+        stride_db_s,
+        stride_db_n,
+        pid_s,
+        BLOCK_M=BLOCK_M,
+        BLOCK_N=BLOCK_N,
+        G_N=G_N,
+        R_PAD=R_PAD,
+        DIRECT_DB=DIRECT_DB,
+        COMPUTE_DH=COMPUTE_DH,
+        COMPUTE_DB=COMPUTE_DB,
+    )
 
 
 @triton.jit(do_not_specialize=["N", "N_DB", "N_DH_BLOCKS", "SPLIT_M"])
@@ -870,15 +1113,19 @@ def fused_lora_bwd_dy_dh_db_packed(
     g_n = 2 if r_pad <= 32 else 1
     group_n = g_n * block_n
 
-    group_meta, lora_slots, total_g = _get_packed_tile_meta(col_offsets, widths, group_n, dy_c.device)
-    split_m, m_chunk = _choose_split_m(n_rows, block_m, total_g, target_ctas=288, max_splits=24)
+    b_cs = [b if b.stride(-1) == 1 else b.contiguous() for b in b_weights]
+    n_db_total = sum(b.shape[0] for b in b_cs)
 
-    b_cat = torch.cat([b if b.stride(-1) == 1 else b.contiguous() for b in b_weights], dim=0)
-    n_db_total = b_cat.shape[0]
+    ptrs_meta = _get_packed_tile_meta_ptrs(col_offsets, widths, group_n, dy_c.device) if n_lora <= 4 else None
+    if ptrs_meta is not None:
+        group_meta, lora_slots, total_g = ptrs_meta
+    else:
+        group_meta, lora_slots, total_g = _get_packed_tile_meta(col_offsets, widths, group_n, dy_c.device)
+    split_m, m_chunk = _choose_split_m(n_rows, block_m, total_g, target_ctas=288, max_splits=24)
     direct_db = split_m == 1
 
     dh_all = torch.empty((n_rows, n_lora * r), device=dy_c.device, dtype=dy_c.dtype) if compute_dh else None
-    db_cat = torch.empty((n_db_total, r), device=dy_c.device, dtype=b_cat.dtype) if compute_db else None
+    db_cat = torch.empty((n_db_total, r), device=dy_c.device, dtype=b_cs[0].dtype) if compute_db else None
 
     dh_part = torch.empty((total_g, n_rows, r), device=dy_c.device, dtype=torch.float32) if compute_dh else dy_c
     if compute_db:
@@ -888,39 +1135,86 @@ def fused_lora_bwd_dy_dh_db_packed(
 
     aligned_cols = all((off % 8) == 0 for off in col_offsets) and all((w % 8) == 0 for w in widths)
     aligned_dym = (dy_c.data_ptr() % 16 == 0) and (dy_c.stride(0) % 8 == 0)
-    aligned_bn = (b_cat.data_ptr() % 16 == 0) and (b_cat.stride(0) % 8 == 0)
     num_warps = 8
-    _lora_bwd_dy_dh_db_packed_kernel[(split_m, total_g)](
-        dy_c,
-        h_c,
-        b_cat,
-        group_meta,
-        dh_part,
-        db_buf,
-        float(scaling),
-        n_rows,
-        r,
-        m_chunk,
-        dy_c.stride(0),
-        h_c.stride(0),
-        b_cat.stride(0),
-        dh_part.stride(0) if compute_dh else 0,
-        dh_part.stride(1) if compute_dh else 0,
-        db_buf.stride(0) if (compute_db and not direct_db) else 0,
-        db_buf.stride(1) if (compute_db and not direct_db) else (db_buf.stride(0) if compute_db else 0),
-        BLOCK_M=block_m,
-        BLOCK_N=block_n,
-        G_N=g_n,
-        R_PAD=r_pad,
-        ALIGNED_COLS=aligned_cols,
-        DIRECT_DB=direct_db,
-        COMPUTE_DH=compute_dh,
-        COMPUTE_DB=compute_db,
-        ALIGNED_DYM=aligned_dym,
-        ALIGNED_BN=aligned_bn,
-        num_warps=num_warps,
-        num_stages=2,
-    )
+
+    if ptrs_meta is not None:
+        b0 = b_cs[0]
+        b1 = b_cs[1]
+        b2 = b_cs[2] if n_lora > 2 else b0
+        b3 = b_cs[3] if n_lora > 3 else b0
+        aligned_bn = all((b.data_ptr() % 16 == 0) and (b.stride(0) % 8 == 0) for b in b_cs)
+        _lora_bwd_dy_dh_db_packed_ptrs_kernel[(split_m, total_g)](
+            dy_c,
+            h_c,
+            b0,
+            b1,
+            b2,
+            b3,
+            group_meta,
+            dh_part,
+            db_buf,
+            float(scaling),
+            n_rows,
+            r,
+            m_chunk,
+            dy_c.stride(0),
+            h_c.stride(0),
+            b0.stride(0),
+            b1.stride(0),
+            b2.stride(0),
+            b3.stride(0),
+            dh_part.stride(0) if compute_dh else 0,
+            dh_part.stride(1) if compute_dh else 0,
+            db_buf.stride(0) if (compute_db and not direct_db) else 0,
+            db_buf.stride(1) if (compute_db and not direct_db) else (db_buf.stride(0) if compute_db else 0),
+            N_LORA=n_lora,
+            BLOCK_M=block_m,
+            BLOCK_N=block_n,
+            G_N=g_n,
+            R_PAD=r_pad,
+            ALIGNED_COLS=aligned_cols,
+            DIRECT_DB=direct_db,
+            COMPUTE_DH=compute_dh,
+            COMPUTE_DB=compute_db,
+            ALIGNED_DYM=aligned_dym,
+            ALIGNED_BN=aligned_bn,
+            num_warps=num_warps,
+            num_stages=2,
+        )
+    else:
+        b_cat = torch.cat(b_cs, dim=0)
+        aligned_bn = (b_cat.data_ptr() % 16 == 0) and (b_cat.stride(0) % 8 == 0)
+        _lora_bwd_dy_dh_db_packed_kernel[(split_m, total_g)](
+            dy_c,
+            h_c,
+            b_cat,
+            group_meta,
+            dh_part,
+            db_buf,
+            float(scaling),
+            n_rows,
+            r,
+            m_chunk,
+            dy_c.stride(0),
+            h_c.stride(0),
+            b_cat.stride(0),
+            dh_part.stride(0) if compute_dh else 0,
+            dh_part.stride(1) if compute_dh else 0,
+            db_buf.stride(0) if (compute_db and not direct_db) else 0,
+            db_buf.stride(1) if (compute_db and not direct_db) else (db_buf.stride(0) if compute_db else 0),
+            BLOCK_M=block_m,
+            BLOCK_N=block_n,
+            G_N=g_n,
+            R_PAD=r_pad,
+            ALIGNED_COLS=aligned_cols,
+            DIRECT_DB=direct_db,
+            COMPUTE_DH=compute_dh,
+            COMPUTE_DB=compute_db,
+            ALIGNED_DYM=aligned_dym,
+            ALIGNED_BN=aligned_bn,
+            num_warps=num_warps,
+            num_stages=2,
+        )
 
     reduce_dh = compute_dh
     reduce_db = compute_db and not direct_db
@@ -2049,8 +2343,8 @@ def fused_lora_da_dx_sigmoid_bwd(
         ALIGNED_8=aligned_8,
         K_DIV_BK=(k_dim % block_k == 0),
         R_ALIGNED_8=r_aligned_8,
-        num_warps=8,
-        num_stages=1 if r_pad <= 16 else 2,
+        num_warps=4 if r_pad <= 32 else 8,
+        num_stages=2,
     )
 
     if compute_da and not direct_da and da_out is not None:

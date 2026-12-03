@@ -155,5 +155,39 @@ def test_world_sums_single_rank_fast_path_matches_column():
     assert math.isnan(nan_vals[0]) and math.isinf(nan_vals[1]) and nan_vals[2] == -2.0
 
 
+def test_cuda_graph_embed_and_dual_stream_guards(monkeypatch):
+    from halo.trainers import cuda_graph_decoder as cgd  # noqa: PLC0415
+
+    monkeypatch.delenv("HALO_IN_GRAPH_DUAL_STREAM", raising=False)
+    monkeypatch.delenv("HALO_IN_GRAPH_DUAL_STREAM_MIN_TOKENS", raising=False)
+    assert cgd.in_graph_dual_stream_enabled() is False
+    assert cgd.in_graph_dual_stream_min_tokens() == 4096
+    monkeypatch.setenv("HALO_IN_GRAPH_DUAL_STREAM", "1")
+    assert cgd.in_graph_dual_stream_enabled() is True
+
+    with cgd._in_graph_dual_stream_scope(True):
+        assert cgd._in_graph_dual_stream_state[0] is True
+    assert cgd._in_graph_dual_stream_state[0] is False
+
+    embed = nn.Embedding(16, 8)
+    embed.weight.requires_grad_(False)
+    embed.embed_norm = nn.LayerNorm(8, elementwise_affine=True)
+    embed.embed_norm.weight.requires_grad_(False)
+    embed.embed_norm.bias.requires_grad_(False)
+    backbone = SimpleNamespace(embed_tokens=embed)
+    assert cgd._can_run_embed_in_graph(backbone) is True
+
+    embed.embed_norm.bias.requires_grad_(True)
+    assert cgd._can_run_embed_in_graph(backbone) is False
+    embed.embed_norm.bias.requires_grad_(False)
+    embed.embed_norm.weight.requires_grad_(True)
+    assert cgd._can_run_embed_in_graph(backbone) is False
+    embed.embed_norm.weight.requires_grad_(False)
+    handle = embed.register_forward_hook(lambda *_a: None)
+    assert cgd._can_run_embed_in_graph(backbone) is False
+    handle.remove()
+    assert cgd._can_run_embed_in_graph(backbone) is True
+
+
 if __name__ == "__main__":
     raise SystemExit(pytest.main([__file__, "-v"]))

@@ -103,8 +103,13 @@ def dense_nvfp4_proj_mode() -> str:
 
 
 def dense_nvfp4_min_tokens() -> int:
-    """Minimum token count ``M`` at which ``HALO_DENSE_NVFP4_PROJ`` activates (default ``4096``)."""
+    """Minimum token count ``M`` at which forward ``HALO_DENSE_NVFP4_PROJ`` modes activate (default ``4096``)."""
     return env_int("HALO_DENSE_NVFP4_MIN_TOKENS", 4096)
+
+
+def dense_nvfp4_bwd_min_tokens() -> int:
+    """Minimum token count ``M`` at which ``qkv`` backward-only NVFP4 activates (``o_proj`` starts at ``2048``; default ``1024``)."""
+    return env_int("HALO_DENSE_NVFP4_BWD_MIN_TOKENS", 1024)
 
 
 def resolve_dense_proj_pair_mode(
@@ -122,9 +127,24 @@ def resolve_dense_proj_pair_mode(
     with ``min(n_out, k_in) < 2048`` where quant overhead exceeds NVFP4 GEMM savings).
     """
     proj_mode = dense_nvfp4_proj_mode()
-    if proj_mode == "off" or role not in ("qkv", "o_proj") or m_rows < dense_nvfp4_min_tokens():
+    if proj_mode == "off" or role not in ("qkv", "o_proj"):
         return None
     if (n_out is not None and n_out < _DENSE_NVFP4_MIN_DIM) or (k_in is not None and k_in < _DENSE_NVFP4_MIN_DIM):
+        return None
+    fwd_min = dense_nvfp4_min_tokens()
+    if proj_mode == "bwd":
+        bwd_min = min(fwd_min, dense_nvfp4_bwd_min_tokens())
+        if m_rows >= fwd_min:
+            base_fmt = "mxfp8" if (mxfp8_enabled and m_rows >= mxfp8_min_tokens) else "bf16"
+            return f"{base_fmt}_fwd_nvfp4_bwd"
+        if m_rows < bwd_min:
+            return None
+        if role == "qkv":
+            return "bf16_fwd_nvfp4_bwd"
+        if m_rows >= 2048 and mxfp8_enabled:
+            return "bf16_fwd_mxfp8_bwd"
+        return None
+    if m_rows < fwd_min:
         return None
     base_fmt = "mxfp8" if (mxfp8_enabled and m_rows >= mxfp8_min_tokens) else "bf16"
     if proj_mode == "all":
@@ -133,8 +153,6 @@ def resolve_dense_proj_pair_mode(
         return "nvfp4" if role == "o_proj" else None
     if proj_mode == "qkv":
         return "nvfp4" if role == "qkv" else None
-    if proj_mode == "bwd":
-        return f"{base_fmt}_fwd_nvfp4_bwd"
     if proj_mode == "o_proj_qkv_bwd":
         return "nvfp4" if role == "o_proj" else f"{base_fmt}_fwd_nvfp4_bwd"
     return None
@@ -276,6 +294,42 @@ def _dense_absmax_i32_kernel(
     tl.atomic_max(out_i32_ptr, local_max.to(tl.int32, bitcast=True))
 
 
+@triton.jit(do_not_specialize=["M", "K", "stride_xm"])
+def _dense_absmax_i32_2d_kernel(
+    x_ptr,
+    out_i32_ptr,
+    sr_seed_ptr,
+    M,
+    K,
+    stride_xm,
+    BLOCK_K: tl.constexpr,
+    ALIGNED_XM: tl.constexpr = False,
+    ALIGNED_K8: tl.constexpr = False,
+    BUMP_SEED: tl.constexpr = False,
+):
+    """Strided-row 2D vectorized ``LDG.E.128`` absmax (+ optional fused Philox seed bump) with zero contiguous copy."""
+    pid_m = tl.program_id(0).to(tl.int64)
+    if BUMP_SEED and pid_m == 0:
+        tl.atomic_add(sr_seed_ptr, 1)
+    row_stride = tl.num_programs(0).to(tl.int64)
+    sxm = tl.multiple_of(stride_xm.to(tl.int64), 8) if ALIGNED_XM else stride_xm.to(tl.int64)
+    k_lim = tl.multiple_of(K.to(tl.int64), 8) if ALIGNED_K8 else K.to(tl.int64)
+    m_lim = M.to(tl.int64)
+    offs_k_base = tl.arange(0, BLOCK_K).to(tl.int64)
+    local_max = tl.zeros((), dtype=tl.float32)
+    row = pid_m
+    while row < m_lim:
+        row_ptr = x_ptr + row * sxm
+        k0 = 0
+        while k0 < k_lim:
+            offs_k = k0 + offs_k_base
+            vals = tl.load(row_ptr + offs_k, mask=offs_k < k_lim, other=0.0).to(tl.float32)
+            local_max = tl.maximum(local_max, tl.max(tl.abs(vals), axis=0))
+            k0 += BLOCK_K
+        row += row_stride
+    tl.atomic_max(out_i32_ptr, local_max.to(tl.int32, bitcast=True))
+
+
 def _launch_dense_absmax_i32(
     x: torch.Tensor,
     num_sms: int,
@@ -283,24 +337,45 @@ def _launch_dense_absmax_i32(
     sr_seed_ptr: torch.Tensor | None = None,
 ) -> torch.Tensor:
     """Vectorized ``LDG.E.128`` absmax (+ optional fused in-kernel Philox seed bump for 0-extra-launch bwd)."""
+    if not x.is_contiguous() and (x.ndim != 2 or x.stride(1) != 1):
+        x = x.contiguous()
     amax_i32 = torch.zeros((1,), dtype=torch.int32, device=x.device)
     n_elements = x.numel()
     bump_seed = sr_seed_ptr is not None
     seed_arg = sr_seed_ptr if sr_seed_ptr is not None else amax_i32
     if n_elements > 0:
-        block_size = 4096
-        num_progs = min(max(num_sms * 4, 1), triton.cdiv(n_elements, block_size))
-        aligned_n8 = (x.data_ptr() % 16 == 0) and (n_elements % 8 == 0)
-        _dense_absmax_i32_kernel[(num_progs,)](
-            x,
-            amax_i32,
-            seed_arg,
-            n_elements,
-            BLOCK_SIZE=block_size,
-            ALIGNED_N8=aligned_n8,
-            BUMP_SEED=bump_seed,
-            num_warps=8,
-        )
+        if x.is_contiguous():
+            block_size = 4096
+            num_progs = min(max(num_sms * 4, 1), triton.cdiv(n_elements, block_size))
+            aligned_n8 = (x.data_ptr() % 16 == 0) and (n_elements % 8 == 0)
+            _dense_absmax_i32_kernel[(num_progs,)](
+                x,
+                amax_i32,
+                seed_arg,
+                n_elements,
+                BLOCK_SIZE=block_size,
+                ALIGNED_N8=aligned_n8,
+                BUMP_SEED=bump_seed,
+                num_warps=8,
+            )
+        else:
+            m_rows, k_cols = x.shape
+            num_progs = min(max(num_sms * 4, 1), m_rows)
+            aligned_xm = (x.stride(1) == 1) and (x.data_ptr() % 16 == 0) and (x.stride(0) % 8 == 0)
+            aligned_k8 = (k_cols % 8) == 0
+            _dense_absmax_i32_2d_kernel[(num_progs,)](
+                x,
+                amax_i32,
+                seed_arg,
+                m_rows,
+                k_cols,
+                x.stride(0),
+                BLOCK_K=2048,
+                ALIGNED_XM=aligned_xm,
+                ALIGNED_K8=aligned_k8,
+                BUMP_SEED=bump_seed,
+                num_warps=8,
+            )
     elif bump_seed:
         sr_seed_ptr.add_(1)
     return amax_i32
@@ -516,7 +591,7 @@ def quantize_2d_nvfp4_fwd_blocked(x: torch.Tensor, *, scale_mode: int = 1, rk_pe
     """Quantize 2D ``[M, K]`` tensor into a ``quack`` ``BlockScaledOperand(NVFP4)`` using 4/6 scaling."""
     if not _HAS_QUACK_BLOCKSCALED:
         raise RuntimeError("quack blockscaled is required for quantize_2d_nvfp4_fwd_blocked")
-    if not x.is_contiguous():
+    if x.stride(1) != 1:
         x = x.contiguous()
     m_rows, k_cols = x.shape
     rm = (m_rows + 127) // 128
@@ -568,7 +643,7 @@ def quantize_2d_nvfp4_bwd_sr_blocked(x: torch.Tensor, *, use_e4m3_ceil: bool = T
     """Quantize 2D ``[M, K]`` gradient into an unbiased Philox-SR ``BlockScaledOperand(NVFP4)``."""
     if not _HAS_QUACK_BLOCKSCALED:
         raise RuntimeError("quack blockscaled is required for quantize_2d_nvfp4_bwd_sr_blocked")
-    if not x.is_contiguous():
+    if x.stride(1) != 1:
         x = x.contiguous()
     m_rows, k_cols = x.shape
     rm = (m_rows + 127) // 128
@@ -918,6 +993,7 @@ __all__ = [
     "dense_lowp_mm_bwd",
     "dense_lowp_mm_fwd",
     "dense_lowp_mode",
+    "dense_nvfp4_bwd_min_tokens",
     "dense_nvfp4_min_tokens",
     "dense_nvfp4_proj_mode",
     "get_dense_lowp_weight_pair",

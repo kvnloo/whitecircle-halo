@@ -357,6 +357,21 @@ def test_nvfp4_blocked_vectorized_matches_scalar_zero_ulp():
     _run_in_triton_interpret("_check_nvfp4_vectorized_zero_ulp")
 
 
+def _check_nvfp4_strided_absmax_matches_contiguous() -> None:
+    """Verify strided 2D absmax matches contiguous absmax and ignores poisoned trailing columns."""
+    x_full = _make_realistic_bf16(40, 192, seed=107)
+    x_full[:, 136:] = 999.0
+    x_slice = x_full[:, :136]
+    assert not x_slice.is_contiguous() and x_slice.stride(1) == 1
+    amax_strided = m._launch_dense_absmax_i32(x_slice, num_sms=1)
+    amax_contig = m._launch_dense_absmax_i32(x_slice.contiguous(), num_sms=1)
+    assert torch.equal(amax_strided, amax_contig)
+
+
+def test_nvfp4_strided_absmax_matches_contiguous():
+    _run_in_triton_interpret("_check_nvfp4_strided_absmax_matches_contiguous")
+
+
 def test_nvfp4_blocked_sm120_cuobjdump_vectorized_ldg128_stg64():
     """Compile NVFP4 fwd & bwd quantizers offline to sm_120 and assert LDG.E.128, STG.E.64, LDG.U16==0, STACK:0."""
     import re  # noqa: PLC0415
@@ -426,8 +441,10 @@ def test_dense_nvfp4_proj_env_and_role_resolution(monkeypatch):
 
     monkeypatch.delenv("HALO_DENSE_NVFP4_PROJ", raising=False)
     monkeypatch.delenv("HALO_DENSE_NVFP4_MIN_TOKENS", raising=False)
+    monkeypatch.delenv("HALO_DENSE_NVFP4_BWD_MIN_TOKENS", raising=False)
     assert m.dense_nvfp4_proj_mode() == "bwd"
     assert m.dense_nvfp4_min_tokens() == 4096
+    assert m.dense_nvfp4_bwd_min_tokens() == 1024
     assert (
         m.resolve_dense_proj_pair_mode("o_proj", 8192, mxfp8_enabled=True, mxfp8_min_tokens=4096, n_out=2304, k_in=3072)
         == "mxfp8_fwd_nvfp4_bwd"
@@ -436,7 +453,24 @@ def test_dense_nvfp4_proj_env_and_role_resolution(monkeypatch):
         m.resolve_dense_proj_pair_mode("qkv", 4096, mxfp8_enabled=True, mxfp8_min_tokens=4096, n_out=6552, k_in=2304)
         == "mxfp8_fwd_nvfp4_bwd"
     )
+    assert (
+        m.resolve_dense_proj_pair_mode("o_proj", 2048, mxfp8_enabled=True, mxfp8_min_tokens=4096, n_out=2304, k_in=3072)
+        == "bf16_fwd_mxfp8_bwd"
+    )
+    assert m.resolve_dense_proj_pair_mode("o_proj", 2048, mxfp8_enabled=False, mxfp8_min_tokens=4096, n_out=2304, k_in=3072) is None
+    assert (
+        m.resolve_dense_proj_pair_mode("o_proj", 1024, mxfp8_enabled=True, mxfp8_min_tokens=4096, n_out=2304, k_in=3072)
+        is None
+    )
+    assert (
+        m.resolve_dense_proj_pair_mode("qkv", 1024, mxfp8_enabled=True, mxfp8_min_tokens=4096, n_out=6552, k_in=2304)
+        == "bf16_fwd_nvfp4_bwd"
+    )
+    assert m.resolve_dense_proj_pair_mode("qkv", 512, mxfp8_enabled=True, mxfp8_min_tokens=4096, n_out=6552, k_in=2304) is None
+    monkeypatch.setenv("HALO_DENSE_NVFP4_BWD_MIN_TOKENS", "4096")
     assert m.resolve_dense_proj_pair_mode("o_proj", 2048, mxfp8_enabled=True, mxfp8_min_tokens=4096, n_out=2304, k_in=3072) is None
+    assert m.resolve_dense_proj_pair_mode("qkv", 1024, mxfp8_enabled=True, mxfp8_min_tokens=4096, n_out=6552, k_in=2304) is None
+    monkeypatch.delenv("HALO_DENSE_NVFP4_BWD_MIN_TOKENS", raising=False)
 
     monkeypatch.setenv("HALO_DENSE_NVFP4_PROJ", "off")
     assert m.dense_nvfp4_proj_mode() == "off"

@@ -67,6 +67,59 @@ _FAILED = object()
 _TOPK_WEIGHT_NORM_EPS = 1e-20
 _L2_CLIP_EPS = 1e-6
 
+# Pre-allocated per-device auxiliary CUDA stream and capture-scope flag for race-free in-graph overlap.
+_aux_streams: dict[int, torch.cuda.Stream] = {}
+_in_graph_dual_stream_state: list[bool] = [False]
+
+
+def in_graph_dual_stream_enabled() -> bool:
+    """Whether opt-in auxiliary-stream overlap inside decoder CUDA Graphs is enabled (default False)."""
+    return env_flag("HALO_IN_GRAPH_DUAL_STREAM", False)
+
+
+def in_graph_dual_stream_min_tokens() -> int:
+    """Minimum token rows ``M`` to overlap auxiliary-stream work inside CUDA Graphs (default ``4096``)."""
+    return env_int("HALO_IN_GRAPH_DUAL_STREAM_MIN_TOKENS", 4096)
+
+
+def _get_aux_stream(device: torch.device, m_rows: int = 0) -> torch.cuda.Stream | None:
+    if (
+        not _in_graph_dual_stream_state[0]
+        or m_rows < in_graph_dual_stream_min_tokens()
+        or device.type != "cuda"
+        or not torch.cuda.is_available()
+    ):
+        return None
+    dev_idx = device.index if device.index is not None else torch.cuda.current_device()
+    stream = _aux_streams.get(dev_idx)
+    if stream is None:
+        if torch.cuda.is_current_stream_capturing():
+            return None
+        stream = torch.cuda.Stream(device=device)
+        _aux_streams[dev_idx] = stream
+    return stream
+
+
+def _ensure_aux_stream(device: torch.device) -> torch.cuda.Stream | None:
+    if device.type != "cuda" or not torch.cuda.is_available() or not in_graph_dual_stream_enabled():
+        return None
+    dev_idx = device.index if device.index is not None else torch.cuda.current_device()
+    stream = _aux_streams.get(dev_idx)
+    if stream is None:
+        stream = torch.cuda.Stream(device=device)
+        _aux_streams[dev_idx] = stream
+    return stream
+
+
+@contextlib.contextmanager
+def _in_graph_dual_stream_scope(enabled: bool):
+    prev = _in_graph_dual_stream_state[0]
+    _in_graph_dual_stream_state[0] = bool(enabled)
+    try:
+        yield
+    finally:
+        _in_graph_dual_stream_state[0] = prev
+
 
 # ---------------------------------------------------------------------------
 # 0. Wave 2 Triton Kernels: MXFP8 Dense Base (M>=4096), Small-M Mix & TF32 Router
@@ -788,12 +841,35 @@ class _FusedLoraLinearFn(torch.autograd.Function):
         # Zero-allocation, zero-memset stride-0 dummy view for beta=0.0 cuBLAS epilogue scaling.
         z1 = dy[:1, :1]
 
-        d_lora_b = None
-        if ctx.needs_input_grad[3]:
-            d_lora_b = torch.addmm(z1.expand(lora_b_w.shape), dy.t(), h, beta=0.0, alpha=scaling)
-
+        need_db = ctx.needs_input_grad[3]
         need_da = ctx.needs_input_grad[2]
         need_dx = ctx.needs_input_grad[0]
+        aux = _get_aux_stream(dy.device, dy.shape[0]) if (need_da and need_dx and x_2d.is_cuda) else None
+        if aux is not None and x_2d.dtype == lora_b_w.dtype == lora_a_w.dtype:
+            cur = torch.cuda.current_stream(dy.device)
+            ev_fork = torch.cuda.Event()
+            ev_fork.record(cur)
+            aux.wait_event(ev_fork)
+            with torch.cuda.stream(aux):
+                d_lora_b = (
+                    torch.addmm(z1.expand(lora_b_w.shape), dy.t(), h, beta=0.0, alpha=scaling) if need_db else None
+                )
+                d_h = torch.mm(dy, lora_b_w)
+                ev_dh = torch.cuda.Event()
+                ev_dh.record(aux)
+            dx_base = _dense_base_bwd_mm(dy, base_w, op_wt_bwd)
+            cur.wait_event(ev_dh)
+            d_h.record_stream(cur)
+            if d_lora_b is not None:
+                d_lora_b.record_stream(cur)
+            d_lora_a, dx_2d = fused_lora_bwd_da_dx(
+                x_2d, dx_base, d_h, lora_a_w, scaling, inplace=True, compute_da=True, compute_dx=True
+            )
+            assert dx_2d is not None
+            dx = dx_2d.reshape(ctx.x_shape)
+            return dx, None, d_lora_a, d_lora_b, None, None
+
+        d_lora_b = torch.addmm(z1.expand(lora_b_w.shape), dy.t(), h, beta=0.0, alpha=scaling) if need_db else None
         d_lora_a = None
         dx = None
         if need_da or need_dx:
@@ -935,8 +1011,6 @@ def _packed_base_and_lora_mxfp8_bwd_from_dy(
     a_ws = ab_weights[0::2]
     b_ws = ab_weights[1::2]
 
-    dx = _dense_base_bwd_mm(dy_all, w_cat, op_wt_bwd) if need_dx else None
-
     ab_grads: list[torch.Tensor | None] = [None] * (2 * n_lora)
     if n_lora > 0:
         any_da = any(need_das)
@@ -950,16 +1024,44 @@ def _packed_base_and_lora_mxfp8_bwd_from_dy(
             and all(a.dtype == x_2d.dtype for a in a_ws)
             and all(b.dtype == dy_all.dtype for b in b_ws)
         ):
-            dh_all, db_list = fused_lora_bwd_dy_dh_db_packed(
-                dy_all,
-                h_all,
-                b_ws,
-                splits,
-                lora_indices,
-                scaling,
-                compute_dh=need_dh,
-                compute_db=any_db,
-            )
+            aux = _get_aux_stream(dy_all.device, dy_all.shape[0]) if (need_dx and (need_dh or any_db)) else None
+            if aux is not None:
+                cur = torch.cuda.current_stream(dy_all.device)
+                ev_fork = torch.cuda.Event()
+                ev_fork.record(cur)
+                aux.wait_event(ev_fork)
+                with torch.cuda.stream(aux):
+                    dh_all, db_list = fused_lora_bwd_dy_dh_db_packed(
+                        dy_all,
+                        h_all,
+                        b_ws,
+                        splits,
+                        lora_indices,
+                        scaling,
+                        compute_dh=need_dh,
+                        compute_db=any_db,
+                    )
+                    ev_aux = torch.cuda.Event()
+                    ev_aux.record(aux)
+                dx = _dense_base_bwd_mm(dy_all, w_cat, op_wt_bwd)
+                cur.wait_event(ev_aux)
+                if dh_all is not None:
+                    dh_all.record_stream(cur)
+                for db in db_list:
+                    if db is not None:
+                        db.record_stream(cur)
+            else:
+                dx = _dense_base_bwd_mm(dy_all, w_cat, op_wt_bwd) if need_dx else None
+                dh_all, db_list = fused_lora_bwd_dy_dh_db_packed(
+                    dy_all,
+                    h_all,
+                    b_ws,
+                    splits,
+                    lora_indices,
+                    scaling,
+                    compute_dh=need_dh,
+                    compute_db=any_db,
+                )
             for k in range(n_lora):
                 if need_dbs[k]:
                     ab_grads[2 * k + 1] = db_list[k]
@@ -980,6 +1082,7 @@ def _packed_base_and_lora_mxfp8_bwd_from_dy(
                         if need_das[k]:
                             ab_grads[2 * k] = da_k
         else:
+            dx = _dense_base_bwd_mm(dy_all, w_cat, op_wt_bwd) if need_dx else None
             dys = dy_all.split(splits, dim=-1)
             h_list = h_all.split(ranks, dim=-1) if n_lora > 1 else (h_all,)
             z1 = dy_all[:1, :1]
@@ -1001,6 +1104,8 @@ def _packed_base_and_lora_mxfp8_bwd_from_dy(
                 a_cat = torch.cat(a_ws, dim=0) if n_lora > 1 else a_ws[0]
                 dh_all = torch.cat(dh_list, dim=-1) if n_lora > 1 else dh_list[0]
                 dx = torch.addmm(dx, dh_all, a_cat, beta=1.0, alpha=scaling)
+    else:
+        dx = _dense_base_bwd_mm(dy_all, w_cat, op_wt_bwd) if need_dx else None
     return dx, ab_grads
 
 
@@ -1963,21 +2068,33 @@ def _graph_safe_checkpoint_context(backbone: nn.Module):
             layer._gradient_checkpointing_func = orig_fn
 
 
+def _can_run_embed_in_graph(backbone: nn.Module) -> bool:
+    """True when ``backbone.embed_tokens`` is a frozen, hook-free module safe to run inside ``fwd_graph``."""
+    embed_mod = getattr(backbone, "embed_tokens", None)
+    if not isinstance(embed_mod, nn.Module):
+        return False
+    for param in embed_mod.parameters():
+        if param.requires_grad or hasattr(param, "_local_tensor"):
+            return False
+    for mod in embed_mod.modules():
+        if (
+            getattr(mod, "_forward_hooks", None)
+            or getattr(mod, "_forward_pre_hooks", None)
+            or hasattr(mod, "_hf_hook")
+        ):
+            return False
+    return True
+
+
 def _build_causal_mask_mapping(
     backbone: nn.Module,
-    inputs_embeds: torch.Tensor,
+    b_size: int,
+    seq_len: int,
     attention_mask: torch.Tensor | dict | None,
     position_ids: torch.Tensor,
+    inputs_embeds_fn,
 ) -> dict[str, torch.Tensor | None]:
-    """Precompute ``causal_mask_mapping`` OUTSIDE the CUDA graph.
-
-    For ``inkling2_relative_flex`` with 2D masks:
-      - ``attention_mask is None``: zero syncs, all ``None``.
-      - ``B > 1``: passes the 2D ``[B, S]`` mask directly with **ZERO** ``attention_mask.all()``
-        D2H syncs, so padded and unpadded batches share ONE static CUDA Graph key!
-      - ``B == 1``: performs at most ONE ``attention_mask.all()`` check (instead of 3) so
-        unpadded ``1024x1``/``2048x1`` keeps the zero-mask fast path.
-    """
+    """Precompute ``causal_mask_mapping`` OUTSIDE the CUDA graph (``B == 1`` uses ``attention_mask.all()`` check)."""
     if isinstance(attention_mask, dict):
         return attention_mask
     if attention_mask is None:
@@ -1985,7 +2102,6 @@ def _build_causal_mask_mapping(
 
     cfg = getattr(backbone, "config", None)
     attn_impl = getattr(cfg, "_attn_implementation", None)
-    b_size, seq_len = inputs_embeds.shape[0], inputs_embeds.shape[1]
     if (
         attn_impl == "inkling2_relative_flex"
         and attention_mask.ndim == 2
@@ -2000,7 +2116,8 @@ def _build_causal_mask_mapping(
             all_ones = cached_all_ones if cached_all_ones is not None else bool(torch.all(mask_2d == 1))
             if all_ones:
                 return {"full_attention": None, "sliding_attention": None, "linear_attention": None}
-        mask_2d = mask_2d.contiguous()
+        if not mask_2d.is_contiguous():
+            mask_2d = mask_2d.contiguous()
         return {"full_attention": mask_2d, "sliding_attention": mask_2d, "linear_attention": mask_2d}
 
     if _inkling2_loop_modeling is None:
@@ -2008,7 +2125,7 @@ def _build_causal_mask_mapping(
 
     mask_kwargs = {
         "config": backbone.config,
-        "inputs_embeds": inputs_embeds,
+        "inputs_embeds": inputs_embeds_fn(),
         "attention_mask": attention_mask,
         "cache": None,
         "position_ids": position_ids,
@@ -2117,7 +2234,8 @@ def install_inkling2_decoder_cuda_graphs(
             invalidate_vram_free_cache()
 
     def _capture_entry(
-        inputs_embeds: torch.Tensor,
+        primary_input: torch.Tensor,
+        embed_in_graph: bool,
         position_ids: torch.Tensor,
         full_mask: torch.Tensor | None,
         sliding_mask: torch.Tensor | None,
@@ -2126,7 +2244,7 @@ def install_inkling2_decoder_cuda_graphs(
         use_ckpt_graph: bool,
         trainable_params: tuple[torch.Tensor, ...],
     ) -> _CapturedEntry:
-        device = inputs_embeds.device
+        device = primary_input.device
         if not trainable_params:
             raise RuntimeError("No trainable parameters inside Inkling2LoopTextModel")
 
@@ -2137,7 +2255,12 @@ def install_inkling2_decoder_cuda_graphs(
 
         # Separate warmup tensors so `s_pos` enters `torch.cuda.graph` completely fresh for
         # `_batched_document_seq_idx`, `_batched_conv_window_mask`, and `_capture_bounds_cache`.
-        w_embeds = inputs_embeds.detach().clone().requires_grad_(inputs_embeds.requires_grad)
+        if embed_in_graph:
+            w_input_ids = primary_input.detach().clone()
+            w_embeds = None
+        else:
+            w_input_ids = None
+            w_embeds = primary_input.detach().clone().requires_grad_(primary_input.requires_grad)
         w_pos = position_ids.detach().clone()
         if seed_bgt1_nonpacked:
             _seed_bgt1_nonpacked_cache(w_pos)
@@ -2157,38 +2280,49 @@ def install_inkling2_decoder_cuda_graphs(
             )
         )
         w_mask_map = {"full_attention": w_full, "sliding_attention": w_sliding, "linear_attention": w_linear}
-        w_grad_targets = ([w_embeds] if w_embeds.requires_grad else []) + list(trainable_params)
+        w_grad_targets = ([w_embeds] if (w_embeds is not None and w_embeds.requires_grad) else []) + list(trainable_params)
 
         autocast_enabled = torch.is_autocast_enabled("cuda")
         autocast_dtype = torch.get_autocast_dtype("cuda") if autocast_enabled else torch.bfloat16
         ckpt_ctx = _graph_safe_checkpoint_context(backbone) if use_ckpt_graph else contextlib.nullcontext()
+        aux_stream = _ensure_aux_stream(device)
 
-        # 1 side-stream warmup iteration to initialize side-stream cuBLAS/Triton handles without mutating p.grad.
+        # 1 side-stream warmup iteration to initialize side-stream & aux-stream cuBLAS/Triton handles without mutating p.grad.
         side_stream = torch.cuda.Stream(device=device)
         side_stream.wait_stream(torch.cuda.current_stream(device))
         try:
             with (
                 ckpt_ctx,
                 torch.cuda.stream(side_stream),
+                _in_graph_dual_stream_scope(aux_stream is not None),
                 torch.amp.autocast("cuda", enabled=autocast_enabled, dtype=autocast_dtype, cache_enabled=False),
             ):
                 if use_ckpt_graph:
                     reset_pass_checkpoint_counters(backbone)
+                if embed_in_graph:
+                    with torch.no_grad():
+                        w_emb_run = backbone.embed_tokens(w_input_ids)
+                else:
+                    w_emb_run = w_embeds
                 w_out = orig_forward(
                     input_ids=None,
                     attention_mask=w_mask_map,
                     position_ids=w_pos,
                     cache=None,
-                    inputs_embeds=w_embeds,
+                    inputs_embeds=w_emb_run,
                     use_cache=False,
                 ).last_hidden_state
                 w_grad_out = torch.zeros_like(w_out)
                 _ = torch.autograd.grad(w_out, w_grad_targets, grad_outputs=w_grad_out, allow_unused=True)
-                del w_out, w_grad_out, w_embeds, w_full, w_sliding, w_linear, w_mask_map, w_grad_targets
+                if aux_stream is not None:
+                    side_stream.wait_stream(aux_stream)
+                del w_out, w_grad_out, w_emb_run, w_embeds, w_input_ids, w_full, w_sliding, w_linear, w_mask_map, w_grad_targets
         finally:
             _clear_pos_caches(w_pos)
             del w_pos
         torch.cuda.current_stream(device).wait_stream(side_stream)
+        if aux_stream is not None:
+            torch.cuda.current_stream(device).wait_stream(aux_stream)
         torch.cuda.synchronize(device)
         # Return warmup activation blocks before reserving the private CUDA Graph pool.
         torch.cuda.empty_cache()
@@ -2201,11 +2335,18 @@ def install_inkling2_decoder_cuda_graphs(
             )
 
         # Fresh static input tensors for capture (never seen during warmup).
-        s_embeds = inputs_embeds.detach().clone().requires_grad_(inputs_embeds.requires_grad)
+        if embed_in_graph:
+            s_input_ids = primary_input.detach().clone()
+            s_embeds = None
+            static_user: list[torch.Tensor] = [s_input_ids]
+        else:
+            s_input_ids = None
+            s_embeds = primary_input.detach().clone().requires_grad_(primary_input.requires_grad)
+            static_user = [s_embeds]
         s_pos = position_ids.detach().clone()
+        static_user.append(s_pos)
         if seed_bgt1_nonpacked:
             _seed_bgt1_nonpacked_cache(s_pos)
-        static_user: list[torch.Tensor] = [s_embeds, s_pos]
 
         s_full = full_mask.detach().clone() if full_mask is not None else None
         if s_full is not None:
@@ -2247,12 +2388,17 @@ def install_inkling2_decoder_cuda_graphs(
         total_slots = len(static_user) + len(trainable_params)
 
         def _run_fwd() -> torch.Tensor:
+            if embed_in_graph:
+                with torch.no_grad():
+                    embeds = backbone.embed_tokens(s_input_ids)
+            else:
+                embeds = s_embeds
             out = orig_forward(
                 input_ids=None,
                 attention_mask=static_mask_map,
                 position_ids=s_pos,
                 cache=None,
-                inputs_embeds=s_embeds,
+                inputs_embeds=embeds,
                 use_cache=False,
             )
             return out.last_hidden_state
@@ -2264,6 +2410,7 @@ def install_inkling2_decoder_cuda_graphs(
         try:
             with (
                 capture_ckpt_ctx,
+                _in_graph_dual_stream_scope(aux_stream is not None),
                 torch.amp.autocast("cuda", enabled=autocast_enabled, dtype=autocast_dtype, cache_enabled=False),
             ):
                 if use_ckpt_graph:
@@ -2377,26 +2524,55 @@ def install_inkling2_decoder_cuda_graphs(
                 **kwargs,
             )
 
-        from_frozen_embed = False
-        if inputs_embeds is None:
-            inputs_embeds = self.embed_tokens(input_ids)
-            embed_w = getattr(getattr(self, "embed_tokens", None), "weight", None)
-            from_frozen_embed = input_ids is not None and embed_w is not None and not embed_w.requires_grad
+        embed_in_graph = (
+            env_flag("HALO_DECODER_CUDA_GRAPHS_EMBED", True)
+            and inputs_embeds is None
+            and input_ids is not None
+            and (input_ids.shape[0] * input_ids.shape[1])
+            <= env_int("HALO_DECODER_CUDA_GRAPHS_EMBED_MAX_TOKENS", 2048)
+            and _can_run_embed_in_graph(self)
+        )
+        if embed_in_graph:
+            assert input_ids is not None
+            b_size, seq_len = input_ids.shape[0], input_ids.shape[1]
+            in_device = input_ids.device
+            lazy_embeds: list[torch.Tensor | None] = [None]
 
-        # Preserve original `inputs_embeds` for eager fallback (reentrant checkpointing requires `requires_grad=True`
-        # on a positional input), while detaching frozen-embedding leaf `inputs_embeds` (NEVER caller-supplied leaf
-        # `inputs_embeds`!) for graph capture/replay so Layer 0 skips wasted input-grad backprop.
-        raw_inputs_embeds = inputs_embeds
-        if from_frozen_embed and inputs_embeds.is_leaf and inputs_embeds.grad_fn is None and inputs_embeds.requires_grad:
-            graph_inputs_embeds = inputs_embeds.detach()
-            if not any_ckpt:
-                raw_inputs_embeds = graph_inputs_embeds
+            def _ensure_embeds() -> torch.Tensor:
+                if lazy_embeds[0] is None:
+                    lazy_embeds[0] = self.embed_tokens(input_ids)
+                return lazy_embeds[0]
+
+            def _eager_fallback_inputs() -> tuple[torch.Tensor | None, torch.Tensor | None]:
+                if any_ckpt:
+                    return None, _ensure_embeds()
+                return input_ids, None
         else:
-            graph_inputs_embeds = inputs_embeds
+            from_frozen_embed = False
+            if inputs_embeds is None:
+                inputs_embeds = self.embed_tokens(input_ids)
+                embed_w = getattr(getattr(self, "embed_tokens", None), "weight", None)
+                from_frozen_embed = input_ids is not None and embed_w is not None and not embed_w.requires_grad
+
+            raw_inputs_embeds = inputs_embeds
+            if from_frozen_embed and inputs_embeds.is_leaf and inputs_embeds.grad_fn is None and inputs_embeds.requires_grad:
+                graph_inputs_embeds = inputs_embeds.detach()
+                if not any_ckpt:
+                    raw_inputs_embeds = graph_inputs_embeds
+            else:
+                graph_inputs_embeds = inputs_embeds
+            b_size, seq_len = graph_inputs_embeds.shape[0], graph_inputs_embeds.shape[1]
+            in_device = graph_inputs_embeds.device
+
+            def _ensure_embeds() -> torch.Tensor:
+                return graph_inputs_embeds
+
+            def _eager_fallback_inputs() -> tuple[torch.Tensor | None, torch.Tensor | None]:
+                return None, raw_inputs_embeds
 
         pos_was_none = position_ids is None
         if pos_was_none:
-            pos_key = (graph_inputs_embeds.shape[1], graph_inputs_embeds.device)
+            pos_key = (seq_len, in_device)
             position_ids = _arange_pos_cache.get(pos_key)
             if position_ids is None:
                 position_ids = torch.arange(pos_key[0], device=pos_key[1]).unsqueeze(0)
@@ -2406,43 +2582,48 @@ def install_inkling2_decoder_cuda_graphs(
         # When batched zero-sync convs are installed, BOTH B == 1 and B > 1 compute document boundaries purely on GPU
         # with ZERO `positions_restart` D2H syncs. Only fall back to the host restart check if regional convs are off.
         batched_conv_zero_sync = bool(getattr(self, "_halo_batched_conv_zero_sync", False))
-        b_is_one = graph_inputs_embeds.shape[0] == 1 and position_ids.shape[0] == 1
+        b_is_one = b_size == 1 and position_ids.shape[0] == 1
         seed_bgt1_nonpacked = False
         if not b_is_one and not batched_conv_zero_sync:
             if not pos_was_none and bool(positions_restart(position_ids)):
+                fb_ids, fb_embs = _eager_fallback_inputs()
                 return orig_forward(
-                    input_ids=None,
+                    input_ids=fb_ids,
                     attention_mask=attention_mask,
                     position_ids=position_ids,
                     cache=None,
-                    inputs_embeds=raw_inputs_embeds,
+                    inputs_embeds=fb_embs,
                     use_cache=False,
                     **kwargs,
                 )
             seed_bgt1_nonpacked = True
 
-        mask_map = _build_causal_mask_mapping(self, graph_inputs_embeds, attention_mask, position_ids)
+        mask_map = _build_causal_mask_mapping(self, b_size, seq_len, attention_mask, position_ids, _ensure_embeds)
         full_mask = mask_map.get("full_attention")
         sliding_mask = mask_map.get("sliding_attention")
         linear_mask = mask_map.get("linear_attention")
 
         if getattr(self, "_forward_hooks", None) or getattr(self, "_forward_pre_hooks", None):
+            fb_ids, fb_embs = _eager_fallback_inputs()
             return orig_forward(
-                input_ids=None,
+                input_ids=fb_ids,
                 attention_mask=mask_map,
                 position_ids=position_ids,
                 cache=None,
-                inputs_embeds=raw_inputs_embeds,
+                inputs_embeds=fb_embs,
                 use_cache=False,
                 **kwargs,
             )
 
         trainable_params, frozen_params, param_sig = _resolve_cached_trainable_params(self, _cached_trainable)
 
+        primary_in = input_ids if embed_in_graph else graph_inputs_embeds
+        assert primary_in is not None
         key = (
-            tuple(graph_inputs_embeds.shape),
-            graph_inputs_embeds.dtype,
-            bool(graph_inputs_embeds.requires_grad),
+            embed_in_graph,
+            tuple(primary_in.shape),
+            primary_in.dtype,
+            bool(primary_in.requires_grad),
             tuple(position_ids.shape),
             position_ids.dtype,
             seed_bgt1_nonpacked,
@@ -2460,12 +2641,13 @@ def install_inkling2_decoder_cuda_graphs(
 
         entry = _graph_cache.get(key)
         if entry is _FAILED:
+            fb_ids, fb_embs = _eager_fallback_inputs()
             return orig_forward(
-                input_ids=None,
+                input_ids=fb_ids,
                 attention_mask=mask_map,
                 position_ids=position_ids,
                 cache=None,
-                inputs_embeds=raw_inputs_embeds,
+                inputs_embeds=fb_embs,
                 use_cache=False,
                 **kwargs,
             )
@@ -2473,22 +2655,24 @@ def install_inkling2_decoder_cuda_graphs(
         # First step for a given (shape, ckpt_mask): run 1 eager warmup step to compile kernels & caches.
         if entry is None:
             if len(_graph_cache) >= _MAX_CACHED_SHAPES:
+                fb_ids, fb_embs = _eager_fallback_inputs()
                 return orig_forward(
-                    input_ids=None,
+                    input_ids=fb_ids,
                     attention_mask=mask_map,
                     position_ids=position_ids,
                     cache=None,
-                    inputs_embeds=raw_inputs_embeds,
+                    inputs_embeds=fb_embs,
                     use_cache=False,
                     **kwargs,
                 )
             _graph_cache[key] = 1
+            fb_ids, fb_embs = _eager_fallback_inputs()
             return orig_forward(
-                input_ids=None,
+                input_ids=fb_ids,
                 attention_mask=mask_map,
                 position_ids=position_ids,
                 cache=None,
-                inputs_embeds=raw_inputs_embeds,
+                inputs_embeds=fb_embs,
                 use_cache=False,
                 **kwargs,
             )
@@ -2497,7 +2681,8 @@ def install_inkling2_decoder_cuda_graphs(
         if isinstance(entry, int):
             try:
                 entry = _capture_entry(
-                    graph_inputs_embeds,
+                    primary_in,
+                    embed_in_graph,
                     position_ids,
                     full_mask,
                     sliding_mask,
@@ -2506,17 +2691,17 @@ def install_inkling2_decoder_cuda_graphs(
                     use_ckpt_graph=any_ckpt,
                     trainable_params=trainable_params,
                 )
-                _graph_cache[key] = entry
                 _cached_trainable[0] = (trainable_params, frozen_params, param_sig)
+                _graph_cache[key] = entry
                 ckpt_phys = sum(1 for flag, _ in ckpt_mask if flag)
                 logger.info(
-                    f"✓ Captured 48L Inkling2LoopTextModel CUDA Graph for shape={tuple(graph_inputs_embeds.shape)} "
-                    f"(ckpt_phys={ckpt_phys}/{len(ckpt_mask)}, {len(entry.trainable_params)} trainable params, "
-                    f"clone_grads={clone_grads})"
+                    f"✓ Captured 48L Inkling2LoopTextModel CUDA Graph for shape={(b_size, seq_len)} "
+                    f"(embed_in_graph={embed_in_graph}, ckpt_phys={ckpt_phys}/{len(ckpt_mask)}, "
+                    f"{len(entry.trainable_params)} trainable params, clone_grads={clone_grads})"
                 )
             except Exception as exc:
                 logger.warning(
-                    f"Inkling2LoopTextModel CUDA Graph capture skipped for shape={tuple(graph_inputs_embeds.shape)} "
+                    f"Inkling2LoopTextModel CUDA Graph capture skipped for shape={(b_size, seq_len)} "
                     f"(ckpt_phys={sum(1 for flag, _ in ckpt_mask if flag)}/{len(ckpt_mask)}, falling back to eager): "
                     f"{type(exc).__name__}: {exc}"
                 )
@@ -2527,17 +2712,18 @@ def install_inkling2_decoder_cuda_graphs(
                 if torch.cuda.is_available():
                     torch.cuda.synchronize()
                     torch.cuda.empty_cache()
+                fb_ids, fb_embs = _eager_fallback_inputs()
                 return orig_forward(
-                    input_ids=None,
+                    input_ids=fb_ids,
                     attention_mask=mask_map,
                     position_ids=position_ids,
                     cache=None,
-                    inputs_embeds=raw_inputs_embeds,
+                    inputs_embeds=fb_embs,
                     use_cache=False,
                     **kwargs,
                 )
 
-        live_user: list[torch.Tensor] = [graph_inputs_embeds, position_ids]
+        live_user: list[torch.Tensor] = [primary_in, position_ids]
         if full_mask is not None:
             live_user.append(full_mask)
         if sliding_mask is not None and sliding_mask is not full_mask:
