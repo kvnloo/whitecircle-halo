@@ -256,3 +256,7 @@ def test_sm120_cubin_zero_stack_spills() -> None:
         assert "STACK:0" in out_res and "LOCAL:0" in out_res, out_res
     finally:
         os.unlink(cubin)
+
+
+if __name__ == "__main__":
+    raise SystemExit(pytest.main([__file__, "-v"]))
