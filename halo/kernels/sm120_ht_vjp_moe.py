@@ -1227,10 +1227,12 @@ def sm120_ht_vjp_bwd_glu_gate_up(
     if bank is None or not _nvfp4._sonicmoe_epilogue_enabled():
         return None
     out_features = w_data.shape[1]
-    in_features = w_data.shape[2] * 2
+    in_features = w_data.shape[2] * (2 if quant_format == "nvfp4" else 1)
     if out_features % 128 != 0 or d_mid.shape[1] * 2 != out_features:
         return None
-    if not supports_sm120_w4a4_bwd(d_mid, offs, quant_format, out_features, in_features):
+    if not supports_sm120_w4a4_bwd(
+        d_mid, offs, quant_format, out_features, in_features, total_m=d_mid.shape[0], w_data=w_data
+    ):
         return None
     cached = get_or_build_w4a4_bwd_cache(bank)
     if cached is None:

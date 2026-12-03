@@ -308,14 +308,33 @@ def can_use_sm120_algebraic_dw(
     """Whether ``_FrozenBankSonicMoEFFN`` can safely omit saving ``expert_out`` and compute ``dw = <d_mid, A>``."""
     if not moe_algebraic_dw_enabled(total_m) or not _sonicmoe_epilogue_enabled() or offs is None:
         return False
-    if gate_up_bank.quant_format != "nvfp4" or down_bank.quant_format != "nvfp4":
+    if gate_up_bank.quant_format != down_bank.quant_format:
+        return False
+    if gate_up_bank.quant_format == "mxfp8":
+        if not moe_mxfp8_bwd_nvfp4_enabled(total_m, gate_up_bank.data, down_bank.data):
+            return False
+    elif gate_up_bank.quant_format != "nvfp4":
         return False
     if gate_up_bank.out_features % 128 != 0 or gate_up_bank.out_features != 2 * down_bank.in_features:
         return False
-    if not supports_sm120_w4a4_bwd(tokens, offs, down_bank.quant_format, down_bank.out_features, down_bank.in_features):
+    if not supports_sm120_w4a4_bwd(
+        tokens,
+        offs,
+        down_bank.quant_format,
+        down_bank.out_features,
+        down_bank.in_features,
+        total_m=total_m,
+        w_data=down_bank.data,
+    ):
         return False
     if not supports_sm120_w4a4_bwd(
-        tokens, offs, gate_up_bank.quant_format, gate_up_bank.out_features, gate_up_bank.in_features
+        tokens,
+        offs,
+        gate_up_bank.quant_format,
+        gate_up_bank.out_features,
+        gate_up_bank.in_features,
+        total_m=total_m,
+        w_data=gate_up_bank.data,
     ):
         return False
     return get_or_build_w4a4_bwd_cache(down_bank) is not None and get_or_build_w4a4_bwd_cache(gate_up_bank) is not None
@@ -348,6 +367,50 @@ def _bwd_use_ms_eden() -> bool:
 
 def _mxfp8_w8a8_enabled() -> bool:
     return env_flag("HALO_MXFP8_W8A8", True)
+
+
+def moe_mxfp8_bwd_nvfp4_mode() -> str:
+    """Return normalized ``HALO_MOE_MXFP8_BWD_NVFP4`` mode (``"off"``, ``"on"``, ``"exclude_last"``, or ``"<min_m>"``)."""
+    raw = (env_str("HALO_MOE_MXFP8_BWD_NVFP4") or "off").strip().lower()
+    if raw in ("0", "false", "no", "none", "off"):
+        return "off"
+    if raw in ("1", "true", "yes", "on", "all"):
+        return "on"
+    if raw == "exclude_last":
+        return "exclude_last"
+    try:
+        min_m = int(raw)
+    except ValueError:
+        return "off"
+    return str(min_m) if min_m > 0 else "off"
+
+
+def _is_last_registered_bank(w_data: torch.Tensor | None) -> bool:
+    if w_data is None:
+        return False
+    pos = _bank_layer_position.get(id(w_data))
+    if pos is None:
+        return False
+    idx, total = pos
+    return total > 1 and idx == total - 1
+
+
+def moe_mxfp8_bwd_nvfp4_enabled(
+    total_m: int | None = None,
+    *w_datas: torch.Tensor | None,
+) -> bool:
+    """Whether MXFP8 frozen expert banks run NVFP4 Reverse SonicMoE backward while keeping exact MXFP8 forward."""
+    mode = moe_mxfp8_bwd_nvfp4_mode()
+    if mode == "off":
+        return False
+    if mode == "exclude_last":
+        if any(_is_last_registered_bank(w) for w in w_datas):
+            return False
+        return total_m is None or total_m > 0
+    if mode == "on":
+        return total_m is None or total_m > 0
+    min_m = int(mode)
+    return total_m is None or total_m >= min_m
 
 
 def _mxfp8_w8a8_fwd_allows(out_features: int, in_features: int, has_a_idx: bool) -> bool:
@@ -442,11 +505,20 @@ def supports_sm120_w4a4_bwd(
     quant_format: str,
     out_features: int,
     in_features: int,
+    *,
+    total_m: int | None = None,
+    w_data: torch.Tensor | None = None,
 ) -> bool:
-    """Whether native Blackwell ``MmaMXF4NVF4Op`` W4A4 SR handles this NVFP4 backward dgrad call."""
+    """Whether native Blackwell ``MmaMXF4NVF4Op`` W4A4 SR handles this NVFP4/MXFP8 backward dgrad call."""
     if _w4a4_mode() not in ("full", "bwd", "gate_up_bwd", "down_bwd", "w8a8_gate_up"):
         return False
-    if quant_format != "nvfp4" or not _has_quack_blockscaled():
+    if not _has_quack_blockscaled():
+        return False
+    if quant_format == "mxfp8":
+        m_eff = total_m if total_m is not None else grad_output.shape[0]
+        if not moe_mxfp8_bwd_nvfp4_enabled(m_eff, w_data):
+            return False
+    elif quant_format != "nvfp4":
         return False
     if in_features % _W4A4_OUT_ALIGN != 0 or out_features % _W4A4_IN_ALIGN != 0:
         return False
@@ -736,6 +808,14 @@ def _e8m0_to_bf16(code_u8):
     c16 = code_u8.to(tl.uint16)
     bits = tl.where(c16 == 0, 0x0040, tl.where(c16 == 255, 0x7FC0, c16 << 7))
     return bits.to(tl.bfloat16, bitcast=True)
+
+
+@triton.jit
+def _e8m0_to_f32(code_u8):
+    """Exact E8M0 uint8 -> float32 power-of-two scale (0 -> 2^-127, 255 -> NaN)."""
+    c32 = code_u8.to(tl.int32)
+    bits = tl.where(c32 == 0, 0x00400000, tl.where(c32 == 255, 0x7FC00000, c32 << 23))
+    return bits.to(tl.float32, bitcast=True)
 
 
 @triton.jit
@@ -3090,6 +3170,137 @@ def get_or_build_w4a4_rht_fwd_cache(
     return entry
 
 
+@triton.jit
+def _mxfp8_expert_amax_kernel(
+    w_ptr,
+    sc_ptr,
+    amax_i32_ptr,
+    N: tl.constexpr,
+    K: tl.constexpr,
+    BLOCK_N: tl.constexpr = 32,
+):
+    """Compute per-expert absmax into ``amax_i32_ptr[e]`` directly from MXFP8 ``(w_f8, sc_u8)``."""
+    e = tl.program_id(0).to(tl.int64)
+    pid_n = tl.program_id(1)
+    rk_idx = tl.program_id(2).to(tl.int64)
+
+    S_K: tl.constexpr = K // 32
+    offs_n = (pid_n * BLOCK_N + tl.arange(0, BLOCK_N)).to(tl.int64)
+    offs_k = (rk_idx * 64 + tl.arange(0, 64)).to(tl.int64)
+    offs_s = (rk_idx * 2 + tl.arange(0, 2)).to(tl.int64)
+
+    w_ptrs = w_ptr + (e * N + offs_n[:, None]) * K + offs_k[None, :]
+    sc_ptrs = sc_ptr + (e * N + offs_n[:, None]) * S_K + offs_s[None, :]
+
+    w_blk = tl.reshape(tl.load(w_ptrs).to(tl.float32), [BLOCK_N, 2, 32])
+    sc_f32 = _e8m0_to_f32(tl.load(sc_ptrs))
+    deq = tl.abs(w_blk) * sc_f32[:, :, None]
+    local_max = tl.max(deq)
+    tl.atomic_max(amax_i32_ptr + e, local_max.to(tl.int32, bitcast=True))
+
+
+@triton.jit
+def _mxfp8_to_nvfp4_46_bwd_transpose_kernel(
+    w_ptr,
+    sc_ptr,
+    g_ptr,
+    wt_q_ptr,
+    sfb_t_blocked_ptr,
+    N: tl.constexpr,
+    K: tl.constexpr,
+    SCALE_MODE: tl.constexpr = 0,
+    USE_PTX: tl.constexpr = True,
+):
+    """Zero-BF16 fused transpose MXFP8 ``[E, N, K]`` -> NVFP4 4/6 ``wt_q [E, K, N//2]`` + ``sfb_t``."""
+    e = tl.program_id(0).to(tl.int64)
+    pid_k = tl.program_id(1)
+    rn_idx = tl.program_id(2).to(tl.int64)
+
+    RM_T: tl.constexpr = K // 128
+    RK_T: tl.constexpr = N // 64
+    N_HALF: tl.constexpr = N // 2
+    S_K_MX: tl.constexpr = K // 32
+
+    inv_g = 1.0 / tl.load(g_ptr + e).to(tl.float32)
+
+    offs_n64 = tl.arange(0, 64)
+    offs_k32 = tl.arange(0, 32)
+    offs_n32 = tl.arange(0, 32)
+    offs_n4 = tl.arange(0, 4)
+
+    n_cols = (rn_idx * 64 + offs_n64).to(tl.int64)
+    k_rows = (pid_k * 32 + offs_k32).to(tl.int64)
+
+    w_ptrs = w_ptr + (e * N + n_cols[:, None]) * K + k_rows[None, :]
+    sc_ptrs = sc_ptr + (e * N + n_cols) * S_K_MX + pid_k.to(tl.int64)
+
+    w_f32 = tl.load(w_ptrs).to(tl.float32)
+    sc_mx = _e8m0_to_f32(tl.load(sc_ptrs))
+    deq_t = tl.trans(w_f32 * sc_mx[:, None])
+
+    y_blk = tl.reshape(deq_t * inv_g, [32, 4, 16])
+    amax_y = tl.max(tl.abs(y_blk), axis=2)
+    wt_u8, sc_fp8 = _quantize_nvfp4_46_tile(y_blk, amax_y, SCALE_MODE, USE_PTX)
+
+    wt_ptrs = wt_q_ptr + (e * K + k_rows[:, None]) * N_HALF + (rn_idx * 32 + offs_n32)[None, :].to(tl.int64)
+    tl.store(wt_ptrs, wt_u8)
+
+    rm_idx = (pid_k // 4).to(tl.int64)
+    r4 = (pid_k % 4).to(tl.int64)
+    sf_base = ((e * RM_T + rm_idx) * RK_T + rn_idx) * 512 + r4 * 4
+    sf_ptrs = sfb_t_blocked_ptr + sf_base + offs_k32[:, None].to(tl.int64) * 16 + offs_n4[None, :].to(tl.int64)
+    tl.store(sf_ptrs, sc_fp8)
+
+
+def build_mxfp8_to_nvfp4_bwd_tensors(
+    w_data_f8: torch.Tensor,
+    w_scales_u8: torch.Tensor,
+    *,
+    use_ptx: bool | None = None,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+    """Convert an MXFP8 expert bank ``[E, N, K]`` directly to NVFP4 4/6 transposed backward cache (zero BF16 temp)."""
+    num_experts, out_features, in_features = w_data_f8.shape
+    if in_features % 128 != 0 or out_features % 64 != 0:
+        raise ValueError(
+            f"Expected in_features % 128 == 0 and out_features % 64 == 0, got ({out_features}, {in_features})"
+        )
+    device = w_data_f8.device
+    ptx = w_data_f8.is_cuda if use_ptx is None else use_ptx
+    w_f8_c = w_data_f8.contiguous()
+    sc_u8_c = w_scales_u8.view(torch.uint8).contiguous()
+
+    with torch.no_grad():
+        amax_i32 = torch.zeros((num_experts,), dtype=torch.int32, device=device)
+        _mxfp8_expert_amax_kernel[(num_experts, out_features // 32, in_features // 64)](
+            w_f8_c, sc_u8_c, amax_i32, N=out_features, K=in_features, BLOCK_N=32, num_warps=4, num_stages=2
+        )
+        amax_f32 = amax_i32.view(torch.float32)
+        g_f32 = (amax_f32 / (448.0 * 4.0)).clamp(min=1e-12).contiguous()
+        wt_g_max = g_f32.max().clamp(min=1e-12).reshape(1).contiguous()
+        wt_g_ratio = (g_f32 / wt_g_max).contiguous()
+
+        wt_data = torch.empty((num_experts, in_features, out_features // 2), dtype=torch.uint8, device=device)
+        sfb_t = torch.empty(
+            (num_experts, in_features // 128, out_features // 64, 32, 4, 4),
+            dtype=torch.float8_e4m3fn,
+            device=device,
+        )
+        _mxfp8_to_nvfp4_46_bwd_transpose_kernel[(num_experts, in_features // 32, out_features // 64)](
+            w_f8_c,
+            sc_u8_c,
+            g_f32,
+            wt_data,
+            sfb_t,
+            N=out_features,
+            K=in_features,
+            SCALE_MODE=0,
+            USE_PTX=ptx,
+            num_warps=4,
+            num_stages=2,
+        )
+    return wt_data, sfb_t, wt_g_max, wt_g_ratio
+
+
 def get_or_build_w4a4_bwd_cache(
     bank,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor] | None:
@@ -3105,47 +3316,63 @@ def get_or_build_w4a4_bwd_cache(
     out_features = bank.out_features
     in_features = bank.in_features
     needed_bytes = num_experts * in_features * (out_features // 2 + out_features // 16)
+    evicted_w8a8 = False
+    if bank.quant_format == "mxfp8" and key in _w8a8_bwd_cache:
+        evicted_w8a8 = _w8a8_bwd_cache.pop(key, None) is not None
     free_bytes, _ = torch.cuda.mem_get_info(device)
     if free_bytes - needed_bytes < _min_free_bytes_for_cache():
-        _w4a4_bwd_cache[key] = None
-        weakref.finalize(bank.data, _w4a4_bwd_cache.pop, key, None)
-        return None
+        if evicted_w8a8:
+            torch.cuda.empty_cache()
+            free_bytes, _ = torch.cuda.mem_get_info(device)
+        if free_bytes - needed_bytes < _min_free_bytes_for_cache():
+            _w4a4_bwd_cache[key] = None
+            weakref.finalize(bank.data, _w4a4_bwd_cache.pop, key, None)
+            return None
 
     use_46 = _four_over_six_enabled()
-    g_div = 448.0 * (4.0 if use_46 else 6.0)
-    with torch.no_grad():
-        wt_data = torch.empty((num_experts, in_features, out_features // 2), dtype=torch.uint8, device=device)
-        sfb_t = torch.empty(
-            (num_experts, in_features // 128, out_features // 64, 32, 4, 4),
-            dtype=torch.float8_e4m3fn,
-            device=device,
-        )
-        wt_g_all = torch.empty((num_experts,), dtype=torch.float32, device=device)
-        chunk = 16
-        for lo in range(0, num_experts, chunk):
-            hi = min(lo + chunk, num_experts)
-            c = hi - lo
-            w_bf16 = bank.dequantize_linear(lo, hi)
-            wt_bf16 = w_bf16.transpose(1, 2).contiguous()
-            del w_bf16
-            g_c = (wt_bf16.abs().amax(dim=(1, 2)).float() / g_div).clamp(min=1e-12)
-            wt_g_all[lo:hi] = g_c
-            _quantize_3d_nvfp4_blocked_kernel[(c, in_features // 32, out_features // 64)](
-                wt_bf16,
-                g_c,
-                wt_data[lo:hi],
-                sfb_t[lo:hi],
-                M=in_features,
-                K=out_features,
-                USE_46=use_46,
-                USE_RHT=False,
-                num_warps=4,
-                num_stages=2,
+    if (
+        bank.quant_format == "mxfp8"
+        and use_46
+        and in_features % 128 == 0
+        and out_features % 64 == 0
+        and bank.data.dtype == torch.float8_e4m3fn
+    ):
+        entry = build_mxfp8_to_nvfp4_bwd_tensors(bank.data, bank.scales, use_ptx=bank.data.is_cuda)
+    else:
+        g_div = 448.0 * (4.0 if use_46 else 6.0)
+        with torch.no_grad():
+            wt_data = torch.empty((num_experts, in_features, out_features // 2), dtype=torch.uint8, device=device)
+            sfb_t = torch.empty(
+                (num_experts, in_features // 128, out_features // 64, 32, 4, 4),
+                dtype=torch.float8_e4m3fn,
+                device=device,
             )
-            del wt_bf16
-        wt_g_max = wt_g_all.max().clamp(min=1e-12).reshape(1).contiguous()
-        wt_g_ratio = (wt_g_all / wt_g_max).contiguous()
-    entry = (wt_data, sfb_t, wt_g_max, wt_g_ratio)
+            wt_g_all = torch.empty((num_experts,), dtype=torch.float32, device=device)
+            chunk = 16
+            for lo in range(0, num_experts, chunk):
+                hi = min(lo + chunk, num_experts)
+                c = hi - lo
+                w_bf16 = bank.dequantize_linear(lo, hi)
+                wt_bf16 = w_bf16.transpose(1, 2).contiguous()
+                del w_bf16
+                g_c = (wt_bf16.abs().amax(dim=(1, 2)).float() / g_div).clamp(min=1e-12)
+                wt_g_all[lo:hi] = g_c
+                _quantize_3d_nvfp4_blocked_kernel[(c, in_features // 32, out_features // 64)](
+                    wt_bf16,
+                    g_c,
+                    wt_data[lo:hi],
+                    sfb_t[lo:hi],
+                    M=in_features,
+                    K=out_features,
+                    USE_46=use_46,
+                    USE_RHT=False,
+                    num_warps=4,
+                    num_stages=2,
+                )
+                del wt_bf16
+            wt_g_max = wt_g_all.max().clamp(min=1e-12).reshape(1).contiguous()
+            wt_g_ratio = (wt_g_all / wt_g_max).contiguous()
+        entry = (wt_data, sfb_t, wt_g_max, wt_g_ratio)
     _w4a4_bwd_cache[key] = entry
     weakref.finalize(bank.data, _w4a4_bwd_cache.pop, key, None)
     return entry
@@ -3350,11 +3577,41 @@ def supports_sm120_sonicmoe_ffn(
         return False
     if total_m is not None and total_m < _SONICMOE_FFN_MIN_M:
         return False
+    if gate_up_bank.out_features != 2 * down_bank.in_features:
+        return False
+    if gate_up_bank.quant_format == "mxfp8" and down_bank.quant_format == "mxfp8":
+        if gate_up_bank.out_features % 128 != 0:
+            return False
+        if not moe_mxfp8_bwd_nvfp4_enabled(total_m, gate_up_bank.data, down_bank.data):
+            return False
+        if not supports_sm120_frozen_grouped_mm(
+            tokens, offs, gate_up_bank.quant_format, gate_up_bank.out_features, gate_up_bank.in_features
+        ):
+            return False
+        if not supports_sm120_frozen_grouped_mm(
+            tokens, offs, down_bank.quant_format, down_bank.out_features, down_bank.in_features
+        ):
+            return False
+        return supports_sm120_w4a4_bwd(
+            tokens,
+            offs,
+            gate_up_bank.quant_format,
+            gate_up_bank.out_features,
+            gate_up_bank.in_features,
+            total_m=total_m,
+            w_data=gate_up_bank.data,
+        ) and supports_sm120_w4a4_bwd(
+            tokens,
+            offs,
+            down_bank.quant_format,
+            down_bank.out_features,
+            down_bank.in_features,
+            total_m=total_m,
+            w_data=down_bank.data,
+        )
     if gate_up_bank.quant_format != "nvfp4" or down_bank.quant_format != "nvfp4":
         return False
     if gate_up_bank.global_scale is None or down_bank.global_scale is None:
-        return False
-    if gate_up_bank.out_features != 2 * down_bank.in_features:
         return False
     if _is_boundary_exact_bank(down_bank.data):
         return False
@@ -4379,8 +4636,9 @@ def sm120_sonicmoe_bwd_down_gather(
     bank=None,
 ) -> torch.Tensor | None:
     """Serialize-Once W4A4 ``down_proj`` dgrad directly from token-level ``dY [N, H]``; None if cache unavailable."""
+    in_features = w_data.shape[2] * (2 if quant_format == "nvfp4" else 1)
     if bank is None or not supports_sm120_w4a4_bwd(
-        grad_tokens, offs, quant_format, w_data.shape[1], w_data.shape[2] * 2
+        grad_tokens, offs, quant_format, w_data.shape[1], in_features, total_m=a_idx.shape[0], w_data=w_data
     ):
         return None
     cached = get_or_build_w4a4_bwd_cache(bank)
@@ -4403,11 +4661,14 @@ def sm120_sonicmoe_bwd_down_gather_wabs(
     bank=None,
 ) -> tuple[torch.Tensor, torch.Tensor] | None:
     """Serialize-Once W4A4 ``down_proj`` dgrad + bit-exact fused epilogue ``max |w * bf16(d_mid)|``."""
+    in_features = w_data.shape[2] * (2 if quant_format == "nvfp4" else 1)
     if (
         bank is None
         or grad_tokens.dtype != torch.bfloat16
         or not moe_fused_wabs_enabled(grad_tokens.device)
-        or not supports_sm120_w4a4_bwd(grad_tokens, offs, quant_format, w_data.shape[1], w_data.shape[2] * 2)
+        or not supports_sm120_w4a4_bwd(
+            grad_tokens, offs, quant_format, w_data.shape[1], in_features, total_m=a_idx.shape[0], w_data=w_data
+        )
     ):
         return None
     is_dynamic = env_flag("HALO_SM120_NVFP4_DYNAMIC_PERSISTENT", True)
@@ -4671,10 +4932,12 @@ def sm120_sonicmoe_bwd_glu_gate_up(
     if bank is None or not _sonicmoe_epilogue_enabled():
         return None
     out_features = w_data.shape[1]
-    in_features = w_data.shape[2] * 2
+    in_features = w_data.shape[2] * (2 if quant_format == "nvfp4" else 1)
     if out_features % 128 != 0 or d_mid.shape[1] * 2 != out_features:
         return None
-    if not supports_sm120_w4a4_bwd(d_mid, offs, quant_format, out_features, in_features):
+    if not supports_sm120_w4a4_bwd(
+        d_mid, offs, quant_format, out_features, in_features, total_m=d_mid.shape[0], w_data=w_data
+    ):
         return None
     cached = get_or_build_w4a4_bwd_cache(bank)
     if cached is None:
@@ -4716,10 +4979,12 @@ def sm120_sonicmoe_bwd_glu_gate_up_dw(
     if bank is None or not _sonicmoe_epilogue_enabled():
         return None
     out_features = w_data.shape[1]
-    in_features = w_data.shape[2] * 2
+    in_features = w_data.shape[2] * (2 if quant_format == "nvfp4" else 1)
     if out_features % 128 != 0 or d_mid.shape[1] * 2 != out_features:
         return None
-    if not supports_sm120_w4a4_bwd(d_mid, offs, quant_format, out_features, in_features):
+    if not supports_sm120_w4a4_bwd(
+        d_mid, offs, quant_format, out_features, in_features, total_m=d_mid.shape[0], w_data=w_data
+    ):
         return None
     cached = get_or_build_w4a4_bwd_cache(bank)
     if cached is None:
@@ -5002,10 +5267,12 @@ def sm120_sonicmoe_bwd_glu_gate_up_scatter(
     if _get_or_compile_scatter_bf16_nvfp4_sm120(False, is_dynamic) is None:
         return None
     out_features = w_data.shape[1]
-    in_features = w_data.shape[2] * 2
+    in_features = w_data.shape[2] * (2 if quant_format == "nvfp4" else 1)
     if out_features % 128 != 0 or d_mid.shape[1] * 2 != out_features:
         return None
-    if not supports_sm120_w4a4_bwd(d_mid, offs, quant_format, out_features, in_features):
+    if not supports_sm120_w4a4_bwd(
+        d_mid, offs, quant_format, out_features, in_features, total_m=d_mid.shape[0], w_data=w_data
+    ):
         return None
     cached = get_or_build_w4a4_bwd_cache(bank)
     if cached is None:
@@ -5056,10 +5323,12 @@ def sm120_sonicmoe_bwd_glu_gate_up_dw_scatter(
     if _get_or_compile_scatter_bf16_nvfp4_sm120(False, is_dynamic) is None:
         return None
     out_features = w_data.shape[1]
-    in_features = w_data.shape[2] * 2
+    in_features = w_data.shape[2] * (2 if quant_format == "nvfp4" else 1)
     if out_features % 128 != 0 or d_mid.shape[1] * 2 != out_features:
         return None
-    if not supports_sm120_w4a4_bwd(d_mid, offs, quant_format, out_features, in_features):
+    if not supports_sm120_w4a4_bwd(
+        d_mid, offs, quant_format, out_features, in_features, total_m=d_mid.shape[0], w_data=w_data
+    ):
         return None
     cached = get_or_build_w4a4_bwd_cache(bank)
     if cached is None:
@@ -5403,9 +5672,9 @@ def sm120_frozen_grouped_mm_bwd(
     bank=None,
 ) -> torch.Tensor:
     """Fused Blackwell NVFP4/MXFP8 grouped GEMM dgrad (SR W4A4 / W8A8 Tensor Cores or bit-exact W4A16/W8A16)."""
-    if (
-        bank is not None
-        and supports_sm120_w4a4_bwd(grad_output, offs, quant_format, w_data.shape[1], w_data.shape[2] * 2)
+    in_features = w_data.shape[2] * (2 if quant_format == "nvfp4" else 1)
+    if bank is not None and supports_sm120_w4a4_bwd(
+        grad_output, offs, quant_format, w_data.shape[1], in_features, total_m=grad_output.shape[0], w_data=w_data
     ):
         cached = get_or_build_w4a4_bwd_cache(bank)
         if cached is not None:
@@ -5413,7 +5682,7 @@ def sm120_frozen_grouped_mm_bwd(
             return torch.ops.halo.sm120_w4a4_grouped_mm_bwd(
                 grad_output, wt_data, sfb_t_blocked, wt_g_max, wt_g_ratio, offs
             )
-    elif bank is not None and supports_sm120_mxfp8_w8a8(
+    if bank is not None and supports_sm120_mxfp8_w8a8(
         grad_output, offs, quant_format, w_data.shape[1], w_data.shape[2]
     ):
         cached8 = get_or_build_w8a8_bwd_cache(bank)
