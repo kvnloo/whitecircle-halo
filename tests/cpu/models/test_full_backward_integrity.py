@@ -12,11 +12,8 @@ from peft import LoraConfig, get_peft_model
 from transformers.models.inkling2_loop.configuration_inkling2_loop import Inkling2LoopTextConfig
 from transformers.models.inkling2_loop.modeling_inkling2_loop import Inkling2LoopForCausalLM
 
-from halo.distributed.expert_parallel.moe_layer.compute import (
-    frozen_bank_sonicmoe_ffn,
-    sort_routing_by_expert,
-)
-from halo.kernels.lowp.frozen_bank import FrozenExpertBank
+from halo.kernels.lowp.frozen_bank import FrozenExpertBank, frozen_bank_sonicmoe_ffn
+from halo.kernels.moe_route_sort import sort_routing_by_expert
 from halo.kernels.sm120_ht_vjp_moe import (
     ht_vjp_k_bwd,
     resolve_ht_vjp_config,
