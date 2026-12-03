@@ -133,8 +133,8 @@ def _auto_k_bwd(n_tokens: int | None) -> int:
 
 
 def ht_vjp_k_bwd(n_tokens: int | None = None) -> int:
-    """Compacted MoE backward fan-out ``K_bwd`` per token (``auto`` default: 0 for N<2048, 5 for 2k..10k, 4 for >=10k)."""
-    raw = (env_str("HALO_MOE_HT_VJP_K_BWD") or "auto").strip().lower()
+    """Compacted MoE backward fan-out ``K_bwd`` per token (default ``0``: exact full ``top_k`` backward; opt-in via ``auto`` or int)."""
+    raw = (env_str("HALO_MOE_HT_VJP_K_BWD") or "0").strip().lower()
     if raw in ("0", "off", "false", "no", "none"):
         return 0
     if raw == "auto":
@@ -146,10 +146,10 @@ def ht_vjp_k_bwd(n_tokens: int | None = None) -> int:
             logger,
             _warned_invalid_k_bwd,
             raw,
-            "Ignoring invalid HALO_MOE_HT_VJP_K_BWD=%r (expected 'auto', 'off', or non-negative int); using 'auto'.",
+            "Ignoring invalid HALO_MOE_HT_VJP_K_BWD=%r (expected '0'/'off', 'auto', or non-negative int); using '0'.",
             raw,
         )
-        return _auto_k_bwd(n_tokens)
+        return 0
     if val < 0:
         warn_once(
             logger,

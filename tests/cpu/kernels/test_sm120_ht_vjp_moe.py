@@ -140,8 +140,15 @@ def test_env_config_resolution(monkeypatch):
     monkeypatch.setenv("HALO_MOE_HT_VJP_PREPACK", "0")
     assert ht_vjp_prepack_enabled() is False
     monkeypatch.delenv("HALO_MOE_HT_VJP_PREPACK", raising=False)
-    # Default ("auto" + "pps"): exact below 2048, K_bwd=5 (h_min=0 water-fill) for 2048..10239, K_bwd=4 for >=10240.
+    # Default ("0"): exact full top_k backward (zero backward skipping!) across ALL sequence lengths.
     assert sm120_ht_vjp_moe.ht_vjp_sampler() == "pps"
+    for n_tok in (64, 1024, 2048, 4096, 8192, 10240, 16384, 32768):
+        assert resolve_ht_vjp_config(n_tok, 8) is None
+    monkeypatch.setenv("HALO_MOE_HT_VJP_K_BWD", "bogus_value")
+    assert resolve_ht_vjp_config(8192, 8) is None
+
+    # Explicit opt-in ("auto" + "pps"): exact below 2048, K_bwd=5 (h_min=0 water-fill) for 2048..10239, K_bwd=4 for >=10240.
+    monkeypatch.setenv("HALO_MOE_HT_VJP_K_BWD", "auto")
     assert resolve_ht_vjp_config(64, 8) is None
     assert resolve_ht_vjp_config(1024, 8) is None
     assert resolve_ht_vjp_config(2048, 8) == (5, 0)
