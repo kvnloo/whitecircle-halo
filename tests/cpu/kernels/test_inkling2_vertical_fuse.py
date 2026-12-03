@@ -1029,5 +1029,48 @@ def test_bar_serial_chain_accum_dbs_and_dres_parity():
     _run_in_interpreter("_body_bar_serial_chain_and_split1p")
 
 
+def _body_bar_accum_dbs_storage_alias_safety():
+    """Verify ACCUM_DBS rejects in-place reuse when grad_bs_next aliases saved block_states (protects dq read)."""
+    from halo.kernels.inkling2_vertical_fuse import fused_block_attn_res_rmsnorm  # noqa: PLC0415
+
+    torch.manual_seed(97)
+    B, S, K, H = 1, 4, 3, 64
+    bs0 = (torch.randn(B, S, K, H) * 0.4).to(torch.bfloat16)
+    pa0 = (torch.randn(B, S, H) * 0.4).to(torch.bfloat16)
+    q0 = (torch.randn(1, H) * 0.25).to(torch.float32)
+    w0 = (torch.randn(1, H) * 0.1 + 1.0).to(torch.bfloat16)
+    g_out = (torch.randn(B, S, 1, H) * 0.3).to(torch.bfloat16)
+
+    def _run(alias_saved_bs: bool):
+        bs = bs0.clone().requires_grad_(True)
+        pa = pa0.clone().requires_grad_(True)
+        q = q0.clone().requires_grad_(True)
+        w = w0.clone().requires_grad_(True)
+        out, bs_next = fused_block_attn_res_rmsnorm(
+            bs, pa, q, rms_weights=w, out_dtype=torch.bfloat16, chain_blocks=True
+        )
+        grad_bs_next = bs.detach() if alias_saved_bs else bs0.clone()
+        assert grad_bs_next._base is None
+        dbs, dpa, dq, dw = torch.autograd.grad((out, bs_next), (bs, pa, q, w), grad_outputs=(g_out, grad_bs_next))
+        if alias_saved_bs:
+            # Saved block_states must never be overwritten before dq reads bs.float().
+            assert torch.equal(bs.detach(), bs0), "ACCUM_DBS mutated saved block_states in-place!"
+            assert dbs.untyped_storage().data_ptr() != bs.untyped_storage().data_ptr()
+        else:
+            # Unaliased owning buffer must still reuse storage in-place (zero hot-path overhead).
+            assert dbs.untyped_storage().data_ptr() == grad_bs_next.untyped_storage().data_ptr()
+        return dbs, dpa, dq, dw
+
+    ref_grads = _run(alias_saved_bs=False)
+    got_grads = _run(alias_saved_bs=True)
+    for nm, r_g, g_g in zip(("dbs", "dpa", "dq", "dw"), ref_grads, got_grads, strict=True):
+        assert torch.equal(g_g, r_g), f"BAR alias {nm} mismatch: max_diff={(g_g - r_g).abs().max().item()}"
+
+
+def test_bar_accum_dbs_detached_block_states_alias_safety():
+    """Verify TRITON_INTERPRET=1 parity when grad_bs_next is a detached alias of saved block_states."""
+    _run_in_interpreter("_body_bar_accum_dbs_storage_alias_safety")
+
+
 if __name__ == "__main__":
     raise SystemExit(pytest.main([__file__, "-v"]))

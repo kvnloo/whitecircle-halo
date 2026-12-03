@@ -961,6 +961,144 @@ print("MSG_GATE_BWD_SPLIT1P_OK")
     assert "MSG_GATE_BWD_SPLIT1P_OK" in proc.stdout
 
 
+def test_simplex_accum_du_storage_alias_safety() -> None:
+    """Verify ACCUM_DU rejects in-place reuse when incoming grads alias each other or saved inputs."""
+    n_tok, h_dim = 4, 64
+    u0_s = torch.randn(n_tok, h_dim, dtype=torch.float32)
+    u1_s = torch.randn(n_tok, h_dim, dtype=torch.float32)
+
+    # Distinct owning buffers -> reused in-place (zero-overhead hot path).
+    g0_fresh = torch.randn(n_tok, h_dim, dtype=torch.float32)
+    g1_fresh = torch.randn(n_tok, h_dim, dtype=torch.float32)
+    du0_ok, du1_ok, acc_ok = sm._prepare_accum_du_buffers(
+        g0_fresh, g1_fresh, n_tok, h_dim, u0_s.device, torch.float32, read_tensors=(u0_s, u1_s)
+    )
+    assert acc_ok is True and du0_ok is g0_fresh and du1_ok is g1_fresh
+
+    # Same owning tensor (_base is None) passed for both incoming grads -> must not alias.
+    g_same = torch.randn(n_tok, h_dim, dtype=torch.float32)
+    assert g_same._base is None
+    du0_same, du1_same, acc_same = sm._prepare_accum_du_buffers(
+        g_same, g_same, n_tok, h_dim, u0_s.device, torch.float32, read_tensors=(u0_s, u1_s)
+    )
+    assert acc_same is True
+    assert du0_same.untyped_storage().data_ptr() != du1_same.untyped_storage().data_ptr()
+    assert du0_same.untyped_storage().data_ptr() != g_same.untyped_storage().data_ptr()
+    assert du1_same.untyped_storage().data_ptr() != g_same.untyped_storage().data_ptr()
+
+    # Detached alias of g0 -> still shares storage despite _base is None.
+    g_det = g_same.detach()
+    assert g_det._base is None
+    du0_det, du1_det, _ = sm._prepare_accum_du_buffers(
+        g_same, g_det, n_tok, h_dim, u0_s.device, torch.float32, read_tensors=(u0_s, u1_s)
+    )
+    assert du0_det.untyped_storage().data_ptr() != du1_det.untyped_storage().data_ptr()
+
+    # Incoming grads aliasing saved u0 / u1 via .detach() (_base is None) -> must clone away from saved inputs.
+    u0_det, u1_det = u0_s.detach(), u1_s.detach()
+    assert u0_det._base is None and u1_det._base is None
+    du0_saved, du1_saved, acc_saved = sm._prepare_accum_du_buffers(
+        u0_det, u1_det, n_tok, h_dim, u0_s.device, torch.float32, read_tensors=(u0_s, u1_s)
+    )
+    assert acc_saved is True
+    assert du0_saved.untyped_storage().data_ptr() != u0_s.untyped_storage().data_ptr()
+    assert du1_saved.untyped_storage().data_ptr() != u1_s.untyped_storage().data_ptr()
+
+    # End-to-end TRITON_INTERPRET=1 autograd backward parity for both GroupFn and RMSNormFn.
+    script = r"""
+import torch
+from halo.models.families import inkling2_simplex_msg as sm
+
+torch.manual_seed(91)
+B, S, H, R = 1, 4, 64, 16
+N = B * S
+eps = 1e-6
+w_dh_qkv = torch.randn(3, H, R, dtype=torch.bfloat16) * 0.1
+layer_w = sm.SimplexLayerGateWeights(
+    w_down_h_qkv=w_dh_qkv,
+    w_down_h_qkv_flat=w_dh_qkv.permute(1, 0, 2).reshape(H, 3 * R).contiguous(),
+    w_fg_qkv=torch.randn(3, R, 2 * H, dtype=torch.bfloat16) * 0.1,
+    w_down_h_mlp=torch.randn(H, R, dtype=torch.bfloat16) * 0.1,
+    w_fg_mlp=torch.randn(R, 2 * H, dtype=torch.bfloat16) * 0.1,
+    w_rms_qkv=torch.ones(H, dtype=torch.bfloat16),
+    w_rms_mlp=torch.ones(H, dtype=torch.bfloat16),
+    rms_eps_qkv=eps,
+    rms_eps_mlp=eps,
+)
+
+h0 = torch.randn(B, S, H, dtype=torch.float32) * 0.5
+u0_base = torch.randn(N, H, dtype=torch.float32) * 0.5
+u1_base = torch.randn(N, H, dtype=torch.float32) * 0.5
+alpha0 = torch.rand(N, 4, dtype=torch.float32)
+ghm0 = torch.randn(N, 4, R, dtype=torch.bfloat16) * 0.2
+g_shared_init = torch.randn(N, H, dtype=torch.float32) * 0.4
+g_out_qkv = torch.randn(3, B, S, H, dtype=torch.float32) * 0.3
+g_y0 = torch.randn(B, S, H, dtype=torch.bfloat16) * 0.3
+g_y1 = torch.randn(B, S, H, dtype=torch.bfloat16) * 0.3
+g_y2 = torch.randn(B, S, H, dtype=torch.bfloat16) * 0.3
+
+for fn_kind in ("group", "rmsnorm"):
+    for alias_case in ("same_grad_tensor", "alias_saved_u"):
+        def _run_case(aliased: bool):
+            h = h0.clone().requires_grad_(True)
+            u0 = u0_base.clone().requires_grad_(True)
+            u1 = u1_base.clone().requires_grad_(True)
+            alpha = alpha0.clone().requires_grad_(True)
+            ghm = ghm0.clone().requires_grad_(True)
+            if fn_kind == "group":
+                out, u0_n, u1_n = sm.apply_simplex_qkv_gates(
+                    h, u0, u1, alpha, ghm, layer_w, eps, h_shared=True, chain_u=True
+                )
+                outs = (out, u0_n, u1_n)
+                g_main = (g_out_qkv,)
+            else:
+                q, k, v, u0_n, u1_n = sm.apply_simplex_qkv_gates_rmsnorm(
+                    h, u0, u1, alpha, ghm, layer_w, eps, layer_w.w_rms_qkv, eps,
+                    out_dtype=torch.bfloat16, h_shared=True, chain_u=True,
+                )
+                outs = (q, k, v, u0_n, u1_n)
+                g_main = (g_y0, g_y1, g_y2)
+
+            if alias_case == "same_grad_tensor":
+                g_keep = g_shared_init.clone()
+                assert g_keep._base is None
+                g_pair = (g_keep, g_keep) if aliased else (g_shared_init.clone(), g_shared_init.clone())
+                watch = g_keep
+                watch_ref = g_shared_init
+            else:
+                g_pair = (u0.detach(), u1.detach()) if aliased else (u0_base.clone(), u1_base.clone())
+                assert g_pair[0]._base is None and g_pair[1]._base is None
+                watch = (u0, u1)
+                watch_ref = (u0_base, u1_base)
+
+            grads = torch.autograd.grad(outs, (h, u0, u1, alpha, ghm), grad_outputs=(*g_main, *g_pair))
+            if aliased:
+                if alias_case == "same_grad_tensor":
+                    assert torch.equal(watch, watch_ref), f"{fn_kind} mutated shared incoming grad!"
+                else:
+                    assert torch.equal(watch[0].detach(), watch_ref[0]), f"{fn_kind} mutated saved u0!"
+                    assert torch.equal(watch[1].detach(), watch_ref[1]), f"{fn_kind} mutated saved u1!"
+            return grads
+
+        ref_grads = _run_case(aliased=False)
+        got_grads = _run_case(aliased=True)
+        for nm, r_g, g_g in zip(("dh", "du0", "du1", "dalpha", "dghm"), ref_grads, got_grads, strict=True):
+            assert torch.equal(g_g, r_g), (
+                f"{fn_kind}/{alias_case}/{nm} mismatch: max_diff={(g_g - r_g).abs().max().item()}"
+            )
+
+print("SIMPLEX_ACCUM_DU_ALIAS_SAFETY_OK")
+"""
+    env = dict(os.environ)
+    env["TRITON_INTERPRET"] = "1"
+    env["CUDA_VISIBLE_DEVICES"] = ""
+    repo_root = str(pathlib.Path(__file__).resolve().parents[3])
+    env["PYTHONPATH"] = f"{repo_root}:{env.get('PYTHONPATH', '')}".rstrip(":")
+    proc = subprocess.run([sys.executable, "-c", script], env=env, capture_output=True, text=True, check=False)
+    assert proc.returncode == 0, f"Subprocess failed:\nSTDOUT:\n{proc.stdout}\nSTDERR:\n{proc.stderr}"
+    assert "SIMPLEX_ACCUM_DU_ALIAS_SAFETY_OK" in proc.stdout
+
+
 if __name__ == "__main__":
     raise SystemExit(pytest.main([__file__, "-v"]))
 

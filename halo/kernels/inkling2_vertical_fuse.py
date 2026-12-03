@@ -476,6 +476,14 @@ def _fused_bar_rmsnorm_bwd_kernel(
             tl.store(dpb_ptr + row * stride_dpb_n + offs_h, dx_ps.to(dpb_ptr.dtype.element_ty), mask=h_mask)
 
 
+def _has_storage_overlap(tensor: torch.Tensor, others: tuple[torch.Tensor, ...]) -> bool:
+    """True if ``tensor`` shares non-empty underlying storage with any tensor in ``others`` (zero-sync)."""
+    ptr = tensor.untyped_storage().data_ptr()
+    if ptr == 0:
+        return False
+    return any(other.untyped_storage().data_ptr() == ptr for other in others)
+
+
 class _FusedBlockAttnResRMSNormFn(torch.autograd.Function):
     """Exact-IEEE fused ``[a+b ->] BlockAttnRes [-> weighted RMSNorm -> out_dtype]`` autograd function."""
 
@@ -783,11 +791,27 @@ class _FusedBlockAttnResRMSNormFn(torch.autograd.Function):
         if need_dbs:
             if accum_dbs:
                 assert grad_bs_next is not None
+                read_tensors = (
+                    bs,
+                    ps_saved,
+                    eb,
+                    q,
+                    w_rms,
+                    inv_rms_m,
+                    weights,
+                    logits,
+                    inv_rms_out,
+                    dout,
+                    dout1,
+                    dout2,
+                    dres,
+                )
                 if (
                     grad_bs_next.is_contiguous()
                     and grad_bs_next.dtype == bs_dtype
                     and grad_bs_next.shape == bs_full_shape
                     and grad_bs_next._base is None
+                    and not _has_storage_overlap(grad_bs_next, read_tensors)
                 ):
                     dbs_full = grad_bs_next
                 else:

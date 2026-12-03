@@ -1923,6 +1923,14 @@ class _SimplexReentrantUnpackFn(torch.autograd.Function):
 # ---------------------------------------------------------------------------
 
 
+def _has_storage_overlap(tensor: torch.Tensor, others: tuple[torch.Tensor, ...]) -> bool:
+    """True if ``tensor`` shares non-empty underlying storage with any tensor in ``others`` (zero-sync)."""
+    ptr = tensor.untyped_storage().data_ptr()
+    if ptr == 0:
+        return False
+    return any(other.untyped_storage().data_ptr() == ptr for other in others)
+
+
 def _prepare_accum_du_buffers(
     grad_u0_next: torch.Tensor | None,
     grad_u1_next: torch.Tensor | None,
@@ -1930,23 +1938,31 @@ def _prepare_accum_du_buffers(
     h_dim: int,
     device: torch.device,
     acc_dt: torch.dtype,
+    read_tensors: tuple[torch.Tensor, ...] = (),
 ) -> tuple[torch.Tensor, torch.Tensor, bool]:
     """Prepare ``(du0, du1, accum_du)`` reusing unaliased contiguous upstream chain buffers in-place."""
     if grad_u0_next is not None and grad_u1_next is not None:
+        p0 = grad_u0_next.untyped_storage().data_ptr()
+        p1 = grad_u1_next.untyped_storage().data_ptr()
+        grads_alias = p0 != 0 and p0 == p1
         if (
-            grad_u0_next.is_contiguous()
+            not grads_alias
+            and grad_u0_next.is_contiguous()
             and grad_u0_next.dtype == acc_dt
             and grad_u0_next.shape == (n_tok, h_dim)
             and grad_u0_next._base is None
+            and not _has_storage_overlap(grad_u0_next, read_tensors)
         ):
             du0 = grad_u0_next
         else:
             du0 = grad_u0_next.to(dtype=acc_dt).contiguous().clone()
         if (
-            grad_u1_next.is_contiguous()
+            not grads_alias
+            and grad_u1_next.is_contiguous()
             and grad_u1_next.dtype == acc_dt
             and grad_u1_next.shape == (n_tok, h_dim)
             and grad_u1_next._base is None
+            and not _has_storage_overlap(grad_u1_next, read_tensors)
         ):
             du1 = grad_u1_next
         else:
@@ -2078,7 +2094,15 @@ class _SimplexMessageGateGroupFn(torch.autograd.Function):
 
         dfg_mg = torch.empty_like(fg_mg)
         dh_epi = torch.empty((n_tok, h_dim) if h_shared else (g_count, n_tok, h_dim), device=u0.device, dtype=acc_dt)
-        du0, du1, accum_du = _prepare_accum_du_buffers(grad_u0_next, grad_u1_next, n_tok, h_dim, u0.device, acc_dt)
+        du0, du1, accum_du = _prepare_accum_du_buffers(
+            grad_u0_next,
+            grad_u1_next,
+            n_tok,
+            h_dim,
+            u0.device,
+            acc_dt,
+            read_tensors=(gate_h, h_c, h_inv_r, u0, u1, a_c, w_down_h, w_down_h_flat, w_fg, dout),
+        )
         g_alpha = torch.empty((n_tok, g_count), device=u0.device, dtype=acc_dt)
 
         split_dims = None if acc_fp64 else _simplex_split1p_h_dims(h_dim)
@@ -2555,7 +2579,30 @@ class _SimplexMessageGateRMSNormFn(torch.autograd.Function):
         fg_mg = (torch.mm(gate_h[0], w_fg).unsqueeze(0) if g_count == 1 else torch.bmm(gate_h, w_fg)).contiguous()
         dfg_mg = torch.empty_like(fg_mg)
         dh_epi = torch.empty((n_tok, h_dim) if h_shared else (g_count, n_tok, h_dim), device=u0_c.device, dtype=acc_dt)
-        du0, du1, accum_du = _prepare_accum_du_buffers(grad_u0_next, grad_u1_next, n_tok, h_dim, u0_c.device, acc_dt)
+        du0, du1, accum_du = _prepare_accum_du_buffers(
+            grad_u0_next,
+            grad_u1_next,
+            n_tok,
+            h_dim,
+            u0_c.device,
+            acc_dt,
+            read_tensors=(
+                gate_h,
+                h_c,
+                h_inv_r,
+                inv_r,
+                u0_c,
+                u1_c,
+                a_c,
+                w_down_h,
+                w_down_h_flat,
+                w_fg,
+                rms_w_c,
+                dy0,
+                dy1,
+                dy2,
+            ),
+        )
         g_alpha = torch.empty((n_tok, g_count), device=u0_c.device, dtype=acc_dt)
 
         use_2pass = (bwd_block_h is not None) or (h_dim > 4096)
