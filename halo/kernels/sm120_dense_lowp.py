@@ -22,6 +22,7 @@ from halo.env import (
     sm120_dense_lowp_mode,
     sm120_dense_lowp_offload_bf16_enabled,
     sm120_fused_nvfp4_amax_enabled,
+    sm120_swiglu_bwd_amax_enabled,
     zero_sync_ce_mxfp8_lm_head_enabled,
 )
 
@@ -55,6 +56,7 @@ _DECIMAL_GB = 1_000_000_000
 _NVFP4_MAG_LEVELS = (0.0, 0.5, 1.0, 1.5, 2.0, 3.0, 4.0, 6.0)
 _NVFP4_RN_THRESHOLDS = (0.25, 0.75, 1.25, 1.75, 2.5, 3.5, 5.0)
 RESTORE_HOOK_ATTR = "_halo_sm120_restore_hook"
+_AMAX_PARTIALS_ATTR = "_halo_sm120_amax_partials"
 _MODE_FORMATS: dict[str, tuple[str, str]] = {
     "hybrid": ("mxfp8", "nvfp4"),
     "mxfp8": ("mxfp8", "mxfp8"),
@@ -70,7 +72,7 @@ _packed_member_offloads: dict[int, tuple[weakref.ReferenceType[torch.Tensor], in
 _sr_seed_counters: dict[int, torch.Tensor] = {}
 # Per-(device, stream) static L2-coherent reduction scratch: (device_idx, stream_id) -> (partial_amax[256] fp32, done_counter[1] int32).
 _nvfp4_amax_scratch: dict[tuple[int, int], tuple[torch.Tensor, torch.Tensor]] = {}
-_warmed_gemm_variants: set[tuple[int, str, str, bool, bool, bool, bool]] = set()
+_warmed_gemm_variants: set[tuple[int, str, str, bool, bool, bool, bool, bool]] = set()
 
 
 @dataclass(frozen=True)
@@ -103,6 +105,93 @@ class _CachedDenseWeight:
     @property
     def nbytes(self) -> int:
         return self.fwd.nbytes + self.bwd_t.nbytes
+
+
+@dataclass(frozen=True)
+class _AmaxPartialsMetadata:
+    """Verified autograd-edge descriptor binding pre-collected per-CTA post-rounded amax partials to one ``dY``."""
+
+    partials: torch.Tensor
+    version: int
+    data_ptr: int
+    storage_offset: int
+    shape: tuple[int, ...]
+    stride: tuple[int, ...]
+    numel: int
+    dtype: torch.dtype
+    device: torch.device
+
+
+def supports_swiglu_bwd_amax(tensor: torch.Tensor) -> bool:
+    """Whether a packed SwiGLU backward ``dY [M, 2*H]`` should emit per-CTA post-BF16 amax partials for NVFP4."""
+    if not sm120_swiglu_bwd_amax_enabled():
+        return False
+    if sm120_dense_lowp_mode() not in ("hybrid", "nvfp4"):
+        return False
+    if tensor.ndim != 2 or tensor.dtype != torch.bfloat16 or tensor.numel() == 0:
+        return False
+    if tensor.is_cuda:
+        if not _HAS_TRITON or not is_sm120_cuda_device(tensor.device):
+            return False
+        if tensor.shape[0] < sm120_dense_lowp_min_rows():
+            return False
+        if tensor.shape[1] % _OUT_ALIGN != 0:
+            return False
+    return True
+
+
+def attach_amax_partials(tensor: torch.Tensor, partials: torch.Tensor) -> None:
+    """Bind per-CTA post-rounded ``fp32`` amax ``partials`` explicitly onto ``tensor`` for autograd-edge handoff."""
+    if not tensor.is_contiguous() or partials.ndim != 1 or partials.dtype != torch.float32 or partials.numel() == 0:
+        return
+    meta = _AmaxPartialsMetadata(
+        partials=partials.contiguous(),
+        version=tensor._version,
+        data_ptr=tensor.data_ptr(),
+        storage_offset=tensor.storage_offset(),
+        shape=tuple(tensor.shape),
+        stride=tuple(tensor.stride()),
+        numel=tensor.numel(),
+        dtype=tensor.dtype,
+        device=tensor.device,
+    )
+    setattr(tensor, _AMAX_PARTIALS_ATTR, meta)
+
+
+def find_verified_amax_partials(
+    tensor: torch.Tensor, *, expected_dtype: torch.dtype | None = None
+) -> torch.Tensor | None:
+    """Return pre-collected ``fp32`` amax partials attached to ``tensor`` only if it survived the autograd edge
+    unmodified (same version, storage, layout, dtype, and device), else ``None`` for full-tensor scan fallback."""
+    if not sm120_swiglu_bwd_amax_enabled():
+        return None
+    meta = getattr(tensor, _AMAX_PARTIALS_ATTR, None)
+    if not isinstance(meta, _AmaxPartialsMetadata):
+        return None
+    if (
+        tensor._version != meta.version
+        or tensor.data_ptr() != meta.data_ptr
+        or tensor.storage_offset() != meta.storage_offset
+        or tuple(tensor.shape) != meta.shape
+        or tuple(tensor.stride()) != meta.stride
+        or tensor.numel() != meta.numel
+        or not tensor.is_contiguous()
+        or tensor.dtype != meta.dtype
+        or tensor.device != meta.device
+    ):
+        return None
+    if expected_dtype is not None and tensor.dtype != expected_dtype:
+        return None
+    partials = meta.partials
+    if (
+        partials.ndim != 1
+        or partials.dtype != torch.float32
+        or partials.device != tensor.device
+        or not partials.is_contiguous()
+        or partials.numel() == 0
+    ):
+        return None
+    return partials
 
 
 @functools.lru_cache(maxsize=8)
@@ -319,12 +408,22 @@ def _rtne_e2m1_mag_f32_ref(ax: torch.Tensor) -> torch.Tensor:
     return torch.where(ax > 5.00, 6.0, q)
 
 
+def _reduce_amax_partials_pts_ref(amax_partials: torch.Tensor, *, inv_denom: float) -> torch.Tensor:
+    """Reduce 1-D fp32 per-CTA amax partials into ``per_tensor_scale``, preserving NaN, ``+Inf``, and the 1e-12 floor."""
+    partials_f32 = amax_partials.float()
+    any_nan = torch.isnan(partials_f32).any()
+    clean = torch.where(torch.isnan(partials_f32), torch.zeros_like(partials_f32), partials_f32.abs())
+    pts_finite = (clean.amax() * inv_denom).clamp(min=_NVFP4_PTS_MIN).reshape(1)
+    return torch.where(any_nan, torch.full_like(pts_finite, float("nan")), pts_finite)
+
+
 def quantize_nvfp4_blocked_ref(
     x: torch.Tensor,
     *,
     use_sr: bool = False,
     use_four_six: bool | None = None,
     generator: torch.Generator | None = None,
+    amax_partials: torch.Tensor | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
     """Bit-accurate reference NVFP4 (E2M1x2 packed uint8, block-16 E4M3 scales, fp32 per-tensor scale) quantizer.
 
@@ -339,7 +438,20 @@ def quantize_nvfp4_blocked_ref(
     four_six = (sm120_dense_lowp_four_six() if use_four_six is None else bool(use_four_six)) and not use_sr
     e4m3_cap = _NVFP4_FOUR_SIX_E4M3_MAX if four_six else _FP8_E4M3_MAX
     x_f32 = x.float()
-    pts = (x_f32.abs().amax() / (e4m3_cap * _FP4_E2M1_MAX)).clamp(min=_NVFP4_PTS_MIN).reshape(1)
+    inv_denom = 1.0 / (e4m3_cap * _FP4_E2M1_MAX)
+    if x.numel() == 0:
+        pts = torch.full((1,), _NVFP4_PTS_MIN, dtype=torch.float32, device=x.device)
+    elif (
+        amax_partials is not None
+        and sm120_swiglu_bwd_amax_enabled()
+        and amax_partials.ndim == 1
+        and amax_partials.dtype == torch.float32
+        and amax_partials.device == x.device
+        and amax_partials.numel() > 0
+    ):
+        pts = _reduce_amax_partials_pts_ref(amax_partials, inv_denom=inv_denom)
+    else:
+        pts = (x_f32.abs().amax() * inv_denom).clamp(min=_NVFP4_PTS_MIN).reshape(1)
     inv_pts = 1.0 / pts
     x_blk = x_f32.reshape(rows, cols // _NVFP4_BLOCK_SIZE, _NVFP4_BLOCK_SIZE)
     amax = x_blk.abs().amax(dim=-1)
@@ -428,6 +540,7 @@ def sm120_dense_linear_bwd_dx_ref(
     use_sr: bool = True,
     use_four_six: bool | None = None,
     generator: torch.Generator | None = None,
+    amax_partials: torch.Tensor | None = None,
 ) -> torch.Tensor:
     """Exact CPU/CUDA numerical reference matching SM120 ``MmaMXF8Op`` or SR ``MmaMXF4NVF4Op`` backward ``dX``."""
     wt = weight.t().contiguous()
@@ -437,7 +550,11 @@ def sm120_dense_linear_bwd_dx_ref(
         dx = torch.mm(dequantize_mxfp8_blocked_ref(qdy, sfdy), dequantize_mxfp8_blocked_ref(qwt, sfwt).t())
     elif quant_format == "nvfp4":
         qdy, sfdy, pts_dy = quantize_nvfp4_blocked_ref(
-            grad_out_2d, use_sr=use_sr, use_four_six=(False if use_sr else use_four_six), generator=generator
+            grad_out_2d,
+            use_sr=use_sr,
+            use_four_six=(False if use_sr else use_four_six),
+            generator=generator,
+            amax_partials=amax_partials,
         )
         qwt, sfwt, pts_wt = quantize_nvfp4_blocked_ref(wt, use_sr=False, use_four_six=use_four_six)
         dx = torch.mm(
@@ -691,6 +808,41 @@ if _HAS_TRITON:
             if INC_SEED:
                 tl.store(seed_counter_ptr, tl.load(seed_counter_ptr) + 1)
 
+    @triton.jit(do_not_specialize=["n_partials"])
+    def _reduce_nvfp4_amax_partials_pts_kernel(
+        partials_ptr,
+        pts_out_ptr,
+        seed_counter_ptr,
+        n_partials,
+        inv_denom,
+        min_pts,
+        INC_SEED: tl.constexpr,
+        BLOCK_SIZE: tl.constexpr,
+    ):
+        """Single-CTA reduction of pre-collected per-CTA post-BF16 amax partials into ``per_tensor_scale``
+        (plus optional SR seed advance at the original scale/seed point). Zero grid barriers, zero atomics."""
+        n_i64 = tl.zeros((), dtype=tl.int64) + n_partials
+        offs = tl.arange(0, BLOCK_SIZE).to(tl.int64)
+        local_max = tl.zeros((), dtype=tl.float32)
+        local_nan = tl.zeros((), dtype=tl.int32)
+        base = tl.zeros((), dtype=tl.int64)
+        while base < n_i64:
+            idx = base + offs
+            mask = idx < n_i64
+            vals = tl.load(partials_ptr + idx, mask=mask, other=0.0)
+            local_nan = local_nan | (tl.sum((vals != vals).to(tl.int32), axis=0) > 0).to(tl.int32)
+            chunk_max = tl.max(tl.abs(vals), axis=0)
+            local_max = tl.maximum(local_max, chunk_max)
+            base += BLOCK_SIZE
+        if local_nan != 0:
+            zero = tl.zeros((), dtype=tl.float32)
+            pts_val = zero / zero
+        else:
+            pts_val = tl.maximum(local_max * inv_denom, min_pts)
+        tl.store(pts_out_ptr, pts_val)
+        if INC_SEED:
+            tl.store(seed_counter_ptr, tl.load(seed_counter_ptr) + 1)
+
 
 # ---------------------------------------------------------------------------
 # CUDA Quantization Helpers, Weakref Weight Cache, and QuACK SM120 Dispatch
@@ -726,19 +878,62 @@ def compute_nvfp4_per_tensor_scale(
     e4m3_cap: float,
     use_sr: bool = False,
     seed_counter: torch.Tensor | None = None,
+    amax_partials: torch.Tensor | None = None,
 ) -> torch.Tensor:
     """Compute NVFP4 global ``per_tensor_scale`` ``max(abs(x).amax() / (e4m3_cap * 6.0), 1e-12)`` (and advance
-    ``seed_counter`` when ``use_sr`` is True) in one fused Triton reduction on CUDA, or stock PyTorch otherwise."""
+    ``seed_counter`` when ``use_sr`` is True) in one fused Triton reduction on CUDA, or stock PyTorch otherwise.
+
+    When ``amax_partials`` is supplied (1-D fp32 per-CTA maxima of already-rounded ``x_c``, with NaN encoded in the
+    affected partial), reduces only that small buffer at this exact scale/seed point instead of rescanning ``x_c``.
+    """
     inv_denom = 1.0 / (e4m3_cap * _FP4_E2M1_MAX)
+    numel = x_c.numel()
+    if numel == 0:
+        pts = torch.full((1,), _NVFP4_PTS_MIN, dtype=torch.float32, device=x_c.device)
+        if use_sr:
+            seed_arg = (
+                seed_counter
+                if seed_counter is not None
+                else (_get_sr_seed_counter(x_c.device) if x_c.is_cuda else None)
+            )
+            if seed_arg is not None:
+                seed_arg.add_(1)
+        return pts
+
+    use_partials = (
+        amax_partials is not None
+        and sm120_swiglu_bwd_amax_enabled()
+        and amax_partials.ndim == 1
+        and amax_partials.dtype == torch.float32
+        and amax_partials.device == x_c.device
+        and amax_partials.numel() > 0
+    )
+    if use_partials:
+        if x_c.is_cuda and _HAS_TRITON:
+            pts = torch.empty((1,), dtype=torch.float32, device=x_c.device)
+            seed_arg = seed_counter if seed_counter is not None else _get_sr_seed_counter(x_c.device)
+            partials_c = amax_partials.contiguous()
+            _reduce_nvfp4_amax_partials_pts_kernel[(1,)](
+                partials_c,
+                pts,
+                seed_arg,
+                partials_c.numel(),
+                inv_denom,
+                _NVFP4_PTS_MIN,
+                INC_SEED=use_sr,
+                BLOCK_SIZE=_NVFP4_AMAX_BLOCK_SIZE,
+                num_warps=8,
+                num_stages=2,
+            )
+            return pts
+        pts = _reduce_amax_partials_pts_ref(amax_partials, inv_denom=inv_denom)
+        if use_sr and seed_counter is not None:
+            seed_counter.add_(1)
+        return pts
+
     if x_c.is_cuda and _HAS_TRITON and sm120_fused_nvfp4_amax_enabled():
-        numel = x_c.numel()
         pts = torch.empty((1,), dtype=torch.float32, device=x_c.device)
         seed_arg = seed_counter if seed_counter is not None else _get_sr_seed_counter(x_c.device)
-        if numel == 0:
-            pts.fill_(_NVFP4_PTS_MIN)
-            if use_sr:
-                seed_arg.add_(1)
-            return pts
         partial_amax, done_counter = _get_nvfp4_amax_scratch(x_c.device)
         num_ctas = min(_NVFP4_AMAX_MAX_CTAS, max(1, (numel + _NVFP4_AMAX_BLOCK_SIZE - 1) // _NVFP4_AMAX_BLOCK_SIZE))
         _fused_nvfp4_amax_pts_kernel[(num_ctas,)](
@@ -770,6 +965,7 @@ def _quantize_2d_cuda(
     *,
     use_sr: bool = False,
     use_four_six: bool | None = None,
+    amax_partials: torch.Tensor | None = None,
 ) -> _QuantizedMatrix:
     """Quantize contiguous ``[M, K]`` bf16 CUDA tensor directly into ``sm_120`` blocked-SF format."""
     x_c = x_2d.contiguous()
@@ -795,7 +991,13 @@ def _quantize_2d_cuda(
     e4m3_cap = _NVFP4_FOUR_SIX_E4M3_MAX if four_six else _FP8_E4M3_MAX
     rk = cols // _NVFP4_K_ALIGN
     seed_counter = _get_sr_seed_counter(x_c.device)
-    pts = compute_nvfp4_per_tensor_scale(x_c, e4m3_cap=e4m3_cap, use_sr=use_sr, seed_counter=seed_counter)
+    pts = compute_nvfp4_per_tensor_scale(
+        x_c,
+        e4m3_cap=e4m3_cap,
+        use_sr=use_sr,
+        seed_counter=seed_counter,
+        amax_partials=amax_partials,
+    )
     q_u8 = torch.empty((rows, cols // 2), dtype=torch.uint8, device=x_c.device)
     sf_fp8 = torch.empty((rm, rk, 32, 4, 4), dtype=torch.float8_e4m3fn, device=x_c.device)
     _quantize_2d_nvfp4_blocked_kernel[(rm * 4, rk)](
@@ -1143,7 +1345,12 @@ def sm120_dense_linear_fwd(
     return F.linear(x_2d, weight, bias)
 
 
-def sm120_dense_linear_bwd_dx(grad_out_2d: torch.Tensor, weight: torch.Tensor) -> torch.Tensor:
+def sm120_dense_linear_bwd_dx(
+    grad_out_2d: torch.Tensor,
+    weight: torch.Tensor,
+    *,
+    amax_partials: torch.Tensor | None = None,
+) -> torch.Tensor:
     """Compute ``grad_out_2d @ weight`` on ``sm_120`` SR NVFP4/MXFP8 Tensor Cores when eligible, else BF16."""
     if supports_sm120_dense_lowp(grad_out_2d, weight):
         cached = get_or_build_sm120_dense_weight_cache(weight)
@@ -1154,6 +1361,7 @@ def sm120_dense_linear_bwd_dx(grad_out_2d: torch.Tensor, weight: torch.Tensor) -
                 cached.bwd_t.quant_format,
                 use_sr=use_sr,
                 use_four_six=(not use_sr and sm120_dense_lowp_four_six()),
+                amax_partials=amax_partials,
             )
             return _quack_blockscaled_mm(dy_q, cached.bwd_t, out_dtype=grad_out_2d.dtype)
     if weight.untyped_storage().nbytes() == 0:
@@ -1180,7 +1388,15 @@ class _SM120FrozenLinearFunction(torch.autograd.Function):
     def backward(ctx, grad_out: torch.Tensor):
         (weight,) = ctx.saved_tensors
         need_x, _, need_b = ctx.needs_input_grad
-        grad_x = sm120_dense_linear_bwd_dx(grad_out, weight) if need_x else None
+        if need_x:
+            amax_partials = find_verified_amax_partials(grad_out, expected_dtype=weight.dtype)
+            grad_x = (
+                sm120_dense_linear_bwd_dx(grad_out, weight, amax_partials=amax_partials)
+                if amax_partials is not None
+                else sm120_dense_linear_bwd_dx(grad_out, weight)
+            )
+        else:
+            grad_x = None
         grad_b = grad_out.sum(dim=0) if (ctx.has_bias and need_b) else None
         return grad_x, None, grad_b
 
@@ -1204,7 +1420,8 @@ def _warm_sm120_dense_kernels(device: torch.device, fwd_fmt: str, bwd_fmt: str, 
     use_sr = bwd_fmt == "nvfp4" and sm120_dense_lowp_bwd_sr()
     four_six = sm120_dense_lowp_four_six()
     fused_amax = sm120_fused_nvfp4_amax_enabled()
-    sig = (dev_idx, fwd_fmt, bwd_fmt, has_bias, use_sr, four_six, fused_amax)
+    swiglu_amax = sm120_swiglu_bwd_amax_enabled()
+    sig = (dev_idx, fwd_fmt, bwd_fmt, has_bias, use_sr, four_six, fused_amax, swiglu_amax)
     if sig in _warmed_gemm_variants or torch.cuda.is_current_stream_capturing():
         return
     with torch.no_grad():
@@ -1217,6 +1434,17 @@ def _warm_sm120_dense_kernels(device: torch.device, fwd_fmt: str, bwd_fmt: str, 
         dy_q = _quantize_2d_cuda(x, bwd_fmt, use_sr=use_sr, use_four_six=(not use_sr and four_six))
         wt_q = _quantize_2d_cuda(w, bwd_fmt, use_sr=False, use_four_six=four_six)
         _quack_blockscaled_mm(dy_q, wt_q, out_dtype=torch.bfloat16, bias=None)
+        if bwd_fmt == "nvfp4" and swiglu_amax:
+            dummy_partials = torch.ones((1,), dtype=torch.float32, device=device)
+            dummy_seed = torch.tensor([1], dtype=torch.int32, device=device)
+            for inc_seed in (False, True):
+                compute_nvfp4_per_tensor_scale(
+                    x,
+                    e4m3_cap=_FP8_E4M3_MAX,
+                    use_sr=inc_seed,
+                    seed_counter=dummy_seed,
+                    amax_partials=dummy_partials,
+                )
     _warmed_gemm_variants.add(sig)
 
 

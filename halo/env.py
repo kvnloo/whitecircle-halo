@@ -194,6 +194,12 @@ def sm120_fused_nvfp4_amax_enabled() -> bool:
     return env_flag("HALO_SM120_FUSED_NVFP4_AMAX", default=True)
 
 
+def sm120_swiglu_bwd_amax_enabled() -> bool:
+    """Collect per-CTA post-BF16 ``dY`` amax partials in packed SwiGLU backward and reduce them at the downstream
+    ``sm_120`` NVFP4 gate/up ``dX`` scale/seed point instead of rereading the full ``dY`` tensor."""
+    return env_flag("HALO_SM120_SWIGLU_BWD_AMAX", default=True)
+
+
 def sm120_dense_lowp_mode() -> str:
     """Native SM120 block-scaled quantization mode for frozen dense LoRA base projections: ``hybrid``
     (MXFP8 W8A8 forward + NVFP4 W4A4 stochastic-rounded backward), ``mxfp8`` (W8A8 both ways), ``nvfp4``

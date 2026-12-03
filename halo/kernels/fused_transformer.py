@@ -9,6 +9,7 @@ import torch
 import torch.nn.functional as F
 from torch.autograd.function import once_differentiable
 
+from halo.env import sm120_swiglu_bwd_amax_enabled
 from halo.kernels.lora_triton import (
     fused_dropout_lora_a_fwd,
     fused_grouped_lora_b_add,
@@ -20,7 +21,12 @@ from halo.kernels.lora_triton import (
     should_save_lora_x_drops,
     supports_fused_lora_triton,
 )
-from halo.kernels.sm120_dense_lowp import sm120_dense_linear_bwd_dx, sm120_dense_linear_fwd
+from halo.kernels.sm120_dense_lowp import (
+    attach_amax_partials,
+    sm120_dense_linear_bwd_dx,
+    sm120_dense_linear_fwd,
+    supports_swiglu_bwd_amax,
+)
 
 try:
     import triton
@@ -743,6 +749,7 @@ if _HAS_TRITON:
         dgate_ptr,
         dup_ptr,
         act_ptr,
+        partial_amax_ptr,
         n_rows,
         width,
         stride_gate,
@@ -750,12 +757,17 @@ if _HAS_TRITON:
         stride_dgate,
         stride_dup,
         WRITE_ACT: tl.constexpr,
+        EMIT_AMAX: tl.constexpr,
         BLOCK_M: tl.constexpr,
         ROWS: tl.constexpr,
     ):
-        row0 = tl.program_id(0).to(tl.int64) * ROWS
-        cols = tl.program_id(1) * BLOCK_M + tl.arange(0, BLOCK_M)
+        pid_m = tl.program_id(0).to(tl.int64)
+        pid_n = tl.program_id(1).to(tl.int64)
+        row0 = pid_m * ROWS
+        cols = pid_n * BLOCK_M + tl.arange(0, BLOCK_M)
         col_mask = cols < width
+        vec_max = tl.zeros((BLOCK_M,), dtype=tl.float32)
+        vec_nan = tl.zeros((BLOCK_M,), dtype=tl.int32)
         for r in tl.static_range(ROWS):
             row = row0 + r
             mask = col_mask & (row < n_rows)
@@ -766,10 +778,26 @@ if _HAS_TRITON:
             activated = gate * sig
             dgate = dout * up * (sig * (1.0 + gate * (1.0 - sig)))
             dup = dout * activated
-            tl.store(dgate_ptr + row * stride_dgate + cols, dgate.to(dgate_ptr.dtype.element_ty), mask=mask)
-            tl.store(dup_ptr + row * stride_dup + cols, dup.to(dup_ptr.dtype.element_ty), mask=mask)
+            dgate_out = dgate.to(dgate_ptr.dtype.element_ty)
+            dup_out = dup.to(dup_ptr.dtype.element_ty)
+            tl.store(dgate_ptr + row * stride_dgate + cols, dgate_out, mask=mask)
+            tl.store(dup_ptr + row * stride_dup + cols, dup_out, mask=mask)
+            if EMIT_AMAX:
+                # Collect maxima and NaN presence on the exact post-rounded values written to memory.
+                dg_f32 = tl.where(mask, dgate_out.to(tl.float32), 0.0)
+                du_f32 = tl.where(mask, dup_out.to(tl.float32), 0.0)
+                vec_nan = vec_nan | ((dg_f32 != dg_f32) | (du_f32 != du_f32)).to(tl.int32)
+                vec_max = tl.maximum(vec_max, tl.maximum(tl.abs(dg_f32), tl.abs(du_f32)))
             if WRITE_ACT:
                 tl.store(act_ptr + row * width + cols, (activated * up).to(act_ptr.dtype.element_ty), mask=mask)
+        if EMIT_AMAX:
+            local_max = tl.max(vec_max, axis=0)
+            local_nan = (tl.sum(vec_nan, axis=0) > 0).to(tl.int32)
+            if local_nan != 0:
+                zero = tl.zeros((), dtype=tl.float32)
+                local_max = zero / zero
+            cta_id = pid_m * tl.num_programs(1).to(tl.int64) + pid_n
+            tl.store(partial_amax_ptr + cta_id, local_max)
 
 
 def _rms_norm_bwd_cuda(
@@ -1365,6 +1393,28 @@ def _swiglu_forward_2d(gate: torch.Tensor, up: torch.Tensor) -> torch.Tensor:
     return out
 
 
+def _collect_swiglu_bwd_amax_partials_ref(dgate: torch.Tensor, dup: torch.Tensor) -> torch.Tensor:
+    """Compute per-CTA post-rounded amax partials matching ``_swiglu_bwd_recompute_kernel``'s ``(ROWS, BLOCK_M)``
+    tiling on CPU, preserving NaN, ``+/-Inf``, signed zero, and partial boundary tiles."""
+    n_rows, width = dgate.shape
+    (grid_m, grid_n), block_m, rows = _swiglu_launch(n_rows, width)
+    pad_r = grid_m * rows - n_rows
+    pad_c = grid_n * block_m - width
+    dg_f32 = dgate.float()
+    du_f32 = dup.float()
+    if pad_r or pad_c:
+        dg_f32 = F.pad(dg_f32, (0, pad_c, 0, pad_r), value=0.0)
+        du_f32 = F.pad(du_f32, (0, pad_c, 0, pad_r), value=0.0)
+    dg_tiles = dg_f32.view(grid_m, rows, grid_n, block_m).permute(0, 2, 1, 3)
+    du_tiles = du_f32.view(grid_m, rows, grid_n, block_m).permute(0, 2, 1, 3)
+    tile_nan = torch.isnan(dg_tiles).any(dim=(-2, -1)) | torch.isnan(du_tiles).any(dim=(-2, -1))
+    dg_clean = torch.where(torch.isnan(dg_tiles), torch.zeros_like(dg_tiles), dg_tiles.abs())
+    du_clean = torch.where(torch.isnan(du_tiles), torch.zeros_like(du_tiles), du_tiles.abs())
+    tile_max = torch.maximum(dg_clean.amax(dim=(-2, -1)), du_clean.amax(dim=(-2, -1)))
+    partials = torch.where(tile_nan, torch.full_like(tile_max, float("nan")), tile_max)
+    return partials.reshape(-1).contiguous()
+
+
 def _swiglu_backward_recompute_2d(
     gate: torch.Tensor,
     up: torch.Tensor,
@@ -1373,15 +1423,22 @@ def _swiglu_backward_recompute_2d(
     dup: torch.Tensor,
     *,
     need_act: bool,
-) -> torch.Tensor | None:
+    emit_amax: bool = False,
+) -> tuple[torch.Tensor | None, torch.Tensor | None]:
     n_rows, width = gate.shape
     act = torch.empty((n_rows, width), device=gate.device, dtype=gate.dtype) if need_act else None
     if n_rows == 0 or width == 0:
-        return act
+        return act, None
     d_act_2d = d_act.contiguous().view(n_rows, width)
+    amax_partials: torch.Tensor | None = None
     if _use_triton(gate):
         grid, block_m, rows = _swiglu_launch(n_rows, width)
         act_arg = act if need_act else gate
+        if emit_amax:
+            amax_partials = torch.empty((grid[0] * grid[1],), device=gate.device, dtype=torch.float32)
+            partial_arg = amax_partials
+        else:
+            partial_arg = gate
         _swiglu_bwd_recompute_kernel[grid](
             gate,
             up,
@@ -1389,6 +1446,7 @@ def _swiglu_backward_recompute_2d(
             dgate,
             dup,
             act_arg,
+            partial_arg,
             n_rows,
             width,
             gate.stride(0),
@@ -1396,6 +1454,7 @@ def _swiglu_backward_recompute_2d(
             dgate.stride(0),
             dup.stride(0),
             WRITE_ACT=need_act,
+            EMIT_AMAX=emit_amax,
             BLOCK_M=block_m,
             ROWS=rows,
         )
@@ -1407,9 +1466,11 @@ def _swiglu_backward_recompute_2d(
         activated = g_f32 * sig
         dgate.copy_((d_f32 * u_f32 * (sig * (1.0 + g_f32 * (1.0 - sig)))).to(dgate.dtype))
         dup.copy_((d_f32 * activated).to(dup.dtype))
+        if emit_amax:
+            amax_partials = _collect_swiglu_bwd_amax_partials_ref(dgate, dup)
         if need_act:
             act.copy_((activated * u_f32).to(act.dtype))
-    return act
+    return act, amax_partials
 
 
 def _down_proj_forward_and_meta(
@@ -1759,7 +1820,7 @@ class _FusedSwiGLUDownProjFunction(torch.autograd.Function):
         if need_dact:
             dgate_2d = torch.empty(gate_2d.shape, device=gate_2d.device, dtype=gate_2d.dtype)
             dup_2d = torch.empty(up_2d.shape, device=up_2d.device, dtype=up_2d.dtype)
-            act = _swiglu_backward_recompute_2d(gate_2d, up_2d, d_act, dgate_2d, dup_2d, need_act=need_act)
+            act, _ = _swiglu_backward_recompute_2d(gate_2d, up_2d, d_act, dgate_2d, dup_2d, need_act=need_act)
             grad_gate = dgate_2d.view(*ctx.leading_shape, -1) if need_gate else None
             grad_up = dup_2d.view(*ctx.leading_shape, -1) if need_up else None
         else:
@@ -1871,15 +1932,19 @@ class _FusedPackedSwiGLUDownProjFunction(torch.autograd.Function):
         need_act = need_w_base or (need_w_a and cached_x_drop is None)
         if need_gate_up:
             d_gate_up_2d = torch.empty(rows_2d.shape, device=rows_2d.device, dtype=rows_2d.dtype)
-            act = _swiglu_backward_recompute_2d(
+            emit_amax = supports_swiglu_bwd_amax(d_gate_up_2d)
+            act, amax_partials = _swiglu_backward_recompute_2d(
                 rows_2d[:, :width],
                 rows_2d[:, width:],
                 d_act,
                 d_gate_up_2d[:, :width],
                 d_gate_up_2d[:, width:],
                 need_act=need_act,
+                emit_amax=emit_amax,
             )
             grad_gate_up = d_gate_up_2d.view(ctx.gate_up_shape)
+            if amax_partials is not None:
+                attach_amax_partials(grad_gate_up, amax_partials)
         else:
             grad_gate_up = None
             act = _swiglu_forward_2d(rows_2d[:, :width], rows_2d[:, width:]) if need_act else None
@@ -1994,3 +2059,18 @@ def warm_fused_transformer_kernels(
         w_down.requires_grad_(w_grad)
         fused_swiglu_down_proj(gate, up, w_down).sum().backward()
         fused_packed_swiglu_down_proj(gate_up, w_down).sum().backward()
+    if dtype == torch.bfloat16 and sm120_swiglu_bwd_amax_enabled():
+        with torch.no_grad():
+            rows_2d = gate_up.detach().reshape(seq_len, 2 * intermediate_size)
+            d_act_warm = torch.zeros((seq_len, intermediate_size), device=device, dtype=dtype)
+            d_gu_warm = torch.empty_like(rows_2d)
+            for need_act in (False, True):
+                _swiglu_backward_recompute_2d(
+                    rows_2d[:, :intermediate_size],
+                    rows_2d[:, intermediate_size:],
+                    d_act_warm,
+                    d_gu_warm[:, :intermediate_size],
+                    d_gu_warm[:, intermediate_size:],
+                    need_act=need_act,
+                    emit_amax=True,
+                )

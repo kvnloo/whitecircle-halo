@@ -97,7 +97,7 @@ def _emulate_sm120_on_cpu(monkeypatch, *, mode: str = "hybrid", exact_base: bool
     formats = {"hybrid": ("mxfp8", "nvfp4"), "mxfp8": ("mxfp8", "mxfp8"), "nvfp4": ("nvfp4", "nvfp4")}[mode]
     fwd_fmt, bwd_fmt = formats
     gen = torch.Generator(device="cpu").manual_seed(seed)
-    calls = {"fwd": 0, "bwd": 0}
+    calls = {"fwd": 0, "bwd": 0, "bwd_partials": 0}
 
     def fake_supports(x_2d, weight, bias=None, *, mode=None):
         if x_2d.ndim != 2 or weight.ndim != 2 or weight.requires_grad:
@@ -114,14 +114,21 @@ def _emulate_sm120_on_cpu(monkeypatch, *, mode: str = "hybrid", exact_base: bool
             return sm120_dense_linear_fwd_ref(x_2d, weight, bias, quant_format=fwd_fmt)
         return F.linear(x_2d, weight, bias)
 
-    def fake_bwd(grad_out_2d, weight):
+    def fake_bwd(grad_out_2d, weight, *, amax_partials=None):
         if fake_supports(grad_out_2d, weight):
             calls["bwd"] += 1
+            if amax_partials is not None:
+                calls["bwd_partials"] += 1
             if exact_base:
                 return torch.mm(grad_out_2d, weight)
             use_sr = bwd_fmt == "nvfp4" and sm120_dense_lowp_bwd_sr()
             return sm120_dense_linear_bwd_dx_ref(
-                grad_out_2d, weight, quant_format=bwd_fmt, use_sr=use_sr, generator=gen
+                grad_out_2d,
+                weight,
+                quant_format=bwd_fmt,
+                use_sr=use_sr,
+                generator=gen,
+                amax_partials=amax_partials,
             )
         return torch.mm(grad_out_2d, weight)
 
@@ -855,11 +862,13 @@ def test_sft_trainer_post_peft_wrap_prewarms_sm120_before_capture(monkeypatch, t
     def fake_supports_op(x_2d, weight, bias=None, *, mode=None):
         return x_2d.ndim == 2 and x_2d.shape[0] >= sm120_dense_lowp_min_rows() and fake_supports_weight(weight)
 
-    def fake_quant_cuda(x_2d, fmt, *, use_sr=False, use_four_six=None):
+    def fake_quant_cuda(x_2d, fmt, *, use_sr=False, use_four_six=None, amax_partials=None):
         if fmt == "mxfp8":
             q, sf = quantize_mxfp8_blocked_ref(x_2d)
             return sm120_dense_lowp._QuantizedMatrix(qdata=q, scale=sf, quant_format="mxfp8")
-        q, sf, pts = quantize_nvfp4_blocked_ref(x_2d, use_sr=use_sr, use_four_six=use_four_six)
+        q, sf, pts = quantize_nvfp4_blocked_ref(
+            x_2d, use_sr=use_sr, use_four_six=use_four_six, amax_partials=amax_partials
+        )
         return sm120_dense_lowp._QuantizedMatrix(qdata=q, scale=sf, quant_format="nvfp4", per_tensor_scale=pts)
 
     def fake_quack_mm(a_q, b_q, *, out_dtype, bias=None):

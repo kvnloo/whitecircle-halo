@@ -36,6 +36,7 @@ from halo.kernels.lora_triton import (
 from halo.kernels.sm120_dense_lowp import (
     RESTORE_HOOK_ATTR,
     compute_storage_refcounts,
+    find_verified_amax_partials,
     sm120_dense_linear_bwd_dx,
     sm120_dense_linear_fwd,
     sm120_frozen_linear,
@@ -957,7 +958,16 @@ class _FusedGroupedLoraLinearFunction(torch.autograd.Function):
                     if packed_base_weight.dtype == base_dtype
                     else packed_base_weight.to(base_dtype)
                 )
-                grad_x_2d = sm120_dense_linear_bwd_dx(g_base, w_base)
+                amax_partials = (
+                    find_verified_amax_partials(grad_out, expected_dtype=base_dtype)
+                    if grad_out_2d.dtype == base_dtype
+                    else None
+                )
+                grad_x_2d = (
+                    sm120_dense_linear_bwd_dx(g_base, w_base, amax_partials=amax_partials)
+                    if amax_partials is not None
+                    else sm120_dense_linear_bwd_dx(g_base, w_base)
+                )
                 if grad_h_all is not None:
                     grad_x_2d = fused_grouped_lora_bwd_dx_add(
                         grad_x_2d,
@@ -1034,7 +1044,16 @@ class _FusedGroupedLoraLinearFunction(torch.autograd.Function):
                     if packed_base_weight.dtype == base_dtype
                     else packed_base_weight.to(base_dtype)
                 )
-                grad_x_2d = sm120_dense_linear_bwd_dx(g_base, w_base)
+                amax_partials = (
+                    find_verified_amax_partials(grad_out, expected_dtype=base_dtype)
+                    if grad_out_2d.dtype == base_dtype
+                    else None
+                )
+                grad_x_2d = (
+                    sm120_dense_linear_bwd_dx(g_base, w_base, amax_partials=amax_partials)
+                    if amax_partials is not None
+                    else sm120_dense_linear_bwd_dx(g_base, w_base)
+                )
                 if grad_h_all is not None:
                     w_a_cat = torch.cat(
                         [w if w.dtype == lora_dtype else w.to(lora_dtype) for w in lora_a_weights], dim=0
