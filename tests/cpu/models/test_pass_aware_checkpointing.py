@@ -264,7 +264,7 @@ def test_auto_skip_coat_and_fp32_only_relaxation_and_runtime_tighten(monkeypatch
         == "fp32_only"
     )
 
-    # Case 2b (calibrated Iter 26 1024x8 on 96 GiB GPU): unlocks "fp32_only" while keeping 2048x5 on full COAT (None)!
+    # Case 2b (calibrated Iter 26 1024x8 & 2048x5 on 96 GiB GPU): 1024x8 -> "fp32_only", 2048x5 -> "bf16_skip:<bytes>"!
     step_1024x8 = StepMemory(
         peak=int(41.46 * _GIB),
         head_phase_peak=int(41.46 * _GIB),
@@ -298,18 +298,17 @@ def test_auto_skip_coat_and_fp32_only_relaxation_and_runtime_tighten(monkeypatch
         coat_bf16_saved_bytes=int(23.70 * _GIB),
         coat_fp32_saved_bytes=int(23.64 * _GIB),
     )
-    assert (
-        resolve_runtime_compression_override(
-            step_2048x5,
-            int(84.69 * _GIB),
-            int(82.03 * _GIB),
-            any_ckpt=False,
-            compress_mode="fp8",
-            total_device_bytes=96 * _GIB,
-        )
-        is None
+    ov_2048x5 = resolve_runtime_compression_override(
+        step_2048x5,
+        int(84.69 * _GIB),
+        int(82.03 * _GIB),
+        any_ckpt=False,
+        compress_mode="fp8",
+        total_device_bytes=96 * _GIB,
     )
-    # Multi-GPU high non_torch_bytes respects device ceiling and stays full COAT (None).
+    skip_2048x5 = ac.parse_bf16_skip_override(ov_2048x5)
+    assert skip_2048x5 is not None and 7 * _GIB <= skip_2048x5 < int(23.70 * _GIB)
+    # Multi-GPU very high non_torch_bytes respects device ceiling and stays full COAT (None).
     step_high_nontorch = StepMemory(
         peak=int(41.46 * _GIB),
         head_phase_peak=int(41.46 * _GIB),
@@ -317,14 +316,14 @@ def test_auto_skip_coat_and_fp32_only_relaxation_and_runtime_tighten(monkeypatch
         layer_recompute_bytes=int(0.70 * _GIB),
         layer_input_bytes=int(0.04 * _GIB),
         reserved_peak=int(42.73 * _GIB),
-        non_torch_bytes=12 * _GIB,
+        non_torch_bytes=18 * _GIB,
         coat_bf16_saved_bytes=int(18.96 * _GIB),
         coat_fp32_saved_bytes=int(18.91 * _GIB),
     )
     assert (
         resolve_runtime_compression_override(
             step_high_nontorch,
-            int(76.0 * _GIB),
+            int(74.0 * _GIB),
             int(72.87 * _GIB),
             any_ckpt=False,
             compress_mode="fp8",
@@ -336,7 +335,7 @@ def test_auto_skip_coat_and_fp32_only_relaxation_and_runtime_tighten(monkeypatch
     # Case 3 (tight or partial ckpt): stays None (full COAT).
     assert (
         resolve_runtime_compression_override(
-            step_fp32_only, budget, 75 * _GIB, any_ckpt=False, compress_mode="fp8"
+            step_fp32_only, budget, 82 * _GIB, any_ckpt=False, compress_mode="fp8"
         )
         is None
     )
@@ -347,7 +346,8 @@ def test_auto_skip_coat_and_fp32_only_relaxation_and_runtime_tighten(monkeypatch
         is None
     )
 
-    # End-to-end callback tighten resets runtime override back to None and tightens pass mask!
+    # End-to-end 2-stage callback tighten: Stage 1 reverts COAT override -> full COAT (keeping 0/N ckpt);
+    # Stage 2 tightens pass mask (Pass 2 first) if a subsequent step still exceeds ceiling at full COAT!
     model = _TinyLoopedBackbone(dim=16)
     for layer in model.layers:
         layer.gradient_checkpointing = True
@@ -372,12 +372,15 @@ def test_auto_skip_coat_and_fp32_only_relaxation_and_runtime_tighten(monkeypatch
     ac.set_runtime_compression_override(model, "off")
     assert ac.build_compression_config(model, 8192) is None
 
-    # Reserved 93 GiB > 95.5% of 96 GiB (91.68 GiB) -> triggers runtime tighten + restores full COAT!
+    # Step 4: Reserved 93 GiB > 95.5% of 96 GiB (91.68 GiB) -> Stage 1 restores full COAT only (0/8 ckpt kept)!
     cb.on_step_end(SimpleNamespace(), SimpleNamespace(global_step=4), SimpleNamespace(), model=model)
     cfg = ac.build_compression_config(model, 8192)
-    assert cfg is not None and cfg.compress_bf16 is True
+    assert cfg is not None and cfg.compress_bf16 is True and cfg.bf16_skip_budget_bytes == 0
+    assert not any(any(row) for row in cb._pass_mask)
+
+    # Step 5: Still 93 GiB > 91.68 GiB at full COAT -> Stage 2 tightens pass mask (Pass 2 first)!
+    cb.on_step_end(SimpleNamespace(), SimpleNamespace(global_step=5), SimpleNamespace(), model=model)
     assert any(any(row) for row in cb._pass_mask)
-    # Tightening prioritized Pass 2 (highest pass index) first!
     assert cb._pass_mask[1][2] is True and cb._pass_mask[2][2] is True
 
     # Variable-length micro-batch growth unconditionally reverts COAT override even when pass mask stays all-False.

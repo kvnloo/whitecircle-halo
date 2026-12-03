@@ -588,7 +588,11 @@ class DynamicCheckpointingControllerCallback(TrainerCallback):
                 total_calls = sum(self.layer_passes)
                 sac_note = f", op-level SAC on {sac_layers} layers" if sac_layers else ""
                 eff_comp = runtime_comp_override if runtime_comp_override is not None else compress_mode
-                comp_note = f", act_compress={eff_comp}" if eff_comp else ""
+                if isinstance(eff_comp, str) and eff_comp.startswith("bf16_skip:") and eff_comp[10:].isdigit():
+                    eff_comp_display = f"bf16_skip({int(eff_comp[10:]) / gib:.2f}GiB)"
+                else:
+                    eff_comp_display = eff_comp
+                comp_note = f", act_compress={eff_comp_display}" if eff_comp_display else ""
                 coat_note = (
                     f", coat_saved=({reading.coat_bf16_saved_bytes / gib:.2f}B/{reading.coat_fp32_saved_bytes / gib:.2f}F GiB)"
                     if (reading.coat_bf16_saved_bytes > 0 or reading.coat_fp32_saved_bytes > 0)
@@ -612,18 +616,29 @@ class DynamicCheckpointingControllerCallback(TrainerCallback):
                 )
             return
 
-        # Runtime safety guard on steps 3+: if reserved memory approaches device capacity, re-enable full COAT
-        # compression (if relaxed) and re-checkpoint more calls/layers (highest-cost Pass 1/2 calls first).
+        # Runtime safety guard on steps 3+: if reserved memory approaches device capacity, first revert any
+        # relaxed COAT override (off / fp32_only / bf16_skip:<bytes>) back to full COAT while keeping current
+        # checkpointing intact; only if a subsequent step still exceeds ceiling at full COAT, tighten checkpointing.
         if model is None or (self._mask is None and self._pass_mask is None):
             return
+        active_override = getattr(model, "_halo_act_compress_override", None)
         all_currently_ckpt = (
             all(all(row) for row in self._pass_mask) if self._pass_mask is not None else all(self._mask or ())
         )
-        if not all_currently_ckpt:
+        if not all_currently_ckpt or active_override is not None:
             reserved_peak = self.reader.reserved_peak()
             ceiling = int(self.total_device_bytes * _RUNTIME_TIGHTEN_RESERVED_FRACTION)
             if reserved_peak > ceiling:
-                set_runtime_compression_override(model, None)
+                if active_override is not None:
+                    set_runtime_compression_override(model, None)
+                    if is_global_main_process():
+                        gib = 2**30
+                        logger.warning(
+                            f"Dynamic checkpointing step {state.global_step} "
+                            f"(reserved {reserved_peak / gib:.2f} GiB > {ceiling / gib:.2f} GiB): "
+                            f"reverting act_compress override {active_override!r} -> full COAT."
+                        )
+                    return
                 if self._pass_mask is not None:
                     unckpt_calls: list[tuple[int, int, int]] = []
                     per_call = self._reading.per_call_recompute_bytes if self._reading is not None else ()

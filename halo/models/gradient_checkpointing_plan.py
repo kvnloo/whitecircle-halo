@@ -276,6 +276,10 @@ _LATE_PASS_FALLBACK_WEIGHT = 1.7
 _COAT_RELAX_OFF_MARGIN_BYTES = 2 * 2**30
 _COAT_RELAX_FP32_ONLY_MARGIN_BYTES = 2 * 2**30
 _COAT_FP32_ONLY_DEVICE_FRACTION = 0.97
+# Budget-capped partial BF16 COAT skipping ("bf16_skip:<bytes>"): skips FP8 packing of BF16 activations up to
+# available headroom when full "fp32_only" does not fit, leaving headroom below the ceiling for allocator overhead.
+_COAT_BF16_SKIP_HEADROOM_BYTES = 2 * 2**30
+_COAT_BF16_SKIP_MIN_BYTES = int(1.5 * 2**30)
 # Step-2 full-ckpt COAT probe sums every packed tensor across forward boundaries + 48 layer recomputes (~18% are
 # boundary or non-coincident tensors not simultaneously live at steady-state 0/N peak: measured 15.55/18.96 = 0.82).
 _COAT_MEASURED_PEAK_COINCIDENCE = 0.85
@@ -383,12 +387,12 @@ def resolve_runtime_compression_override(
     passes_per_layer: Sequence[int] | None = None,
     total_device_bytes: int | None = None,
 ) -> str | None:
-    """Decide whether to auto-skip COAT (``'off'``) or prefer ``'fp32_only'`` COAT when ``0/N`` ckpt fits.
+    """Decide whether to relax COAT (``'off'``, ``'fp32_only'``, or ``'bf16_skip:<bytes>'``) when ``0/N`` ckpt fits.
 
     Uses exact Step-2 measured ``(coat_bf16_saved_bytes, coat_fp32_saved_bytes)`` when available (falling back
     to conservative activation-ratio estimates otherwise). ``'off'`` stays strictly inside ``budget_bytes``;
-    ``'fp32_only'`` accounts for Step-2's conservative over-prediction of steady-state ``0/N`` peaks while
-    respecting ``total_device_bytes - step.non_torch_bytes`` and Step 3+ runtime tightening.
+    ``'fp32_only'`` and ``'bf16_skip:<bytes>'`` account for Step-2's conservative over-prediction of steady-state
+    ``0/N`` peaks while respecting ``total_device_bytes - step.non_torch_bytes`` and Step 3+ runtime tightening.
     """
     if any_ckpt or compress_mode is None:
         return None
@@ -414,8 +418,21 @@ def resolve_runtime_compression_override(
             )
             if estimated_fp32_only_peak <= fp32_only_ceiling:
                 return "fp32_only"
-        elif estimated_fp32_only_peak + _COAT_RELAX_FP32_ONLY_MARGIN_BYTES <= budget_bytes:
-            return "fp32_only"
+            skip_ceiling = fp32_only_ceiling
+        else:
+            if estimated_fp32_only_peak + _COAT_RELAX_FP32_ONLY_MARGIN_BYTES <= budget_bytes:
+                return "fp32_only"
+            skip_ceiling = budget_bytes
+        # Budget-capped partial BF16 COAT skip: reclaim spare VRAM headroom when full "fp32_only" does not fit.
+        reserve_overhead = max(step.reserved_peak - step.peak, 0)
+        headroom = max(_COAT_BF16_SKIP_HEADROOM_BYTES, reserve_overhead)
+        available = skip_ceiling - predicted_peak - headroom
+        if available >= _COAT_BF16_SKIP_MIN_BYTES:
+            skip_budget = int(available / _COAT_MEASURED_PEAK_COINCIDENCE)
+            if step.coat_bf16_saved_bytes > 0:
+                skip_budget = min(skip_budget, step.coat_bf16_saved_bytes - 1)
+            if skip_budget >= _COAT_BF16_SKIP_MIN_BYTES:
+                return f"bf16_skip:{skip_budget}"
     return None
 
 

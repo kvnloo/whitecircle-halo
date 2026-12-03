@@ -33,6 +33,7 @@ _LAYOUT_BASE_VIEW = 1
 _LAYOUT_CHANNEL_LAST_3D = 2
 
 _SUPPORTED_MODES = frozenset({"off", "fp8", "nvfp4", "auto"})
+_BF16_SKIP_PREFIX = "bf16_skip:"
 
 _local = threading.local()
 # Thread-safe Step-2 COAT savings probe state (autograd backward recompute runs on worker threads, not main thread!).
@@ -94,6 +95,7 @@ class ActivationCompressionConfig:
     skip_ptrs: frozenset[int]
     allow_cpu: bool = False
     compress_bf16: bool = True
+    bf16_skip_budget_bytes: int = 0
 
 
 def current_activation_compression_config() -> ActivationCompressionConfig | None:
@@ -133,12 +135,22 @@ def stop_coat_savings_probe() -> tuple[int, int]:
         return out
 
 
+def parse_bf16_skip_override(override: str | None) -> int | None:
+    """Parse a ``'bf16_skip:<bytes>'`` runtime override into a positive byte budget, or ``None``."""
+    if not isinstance(override, str) or not override.startswith(_BF16_SKIP_PREFIX):
+        return None
+    raw = override[len(_BF16_SKIP_PREFIX) :]
+    if not raw.isdigit():
+        return None
+    val = int(raw)
+    return val if val > 0 else None
+
+
 def set_runtime_compression_override(model: nn.Module | None, override: str | None) -> None:
-    """Set a runtime COAT policy override on ``model`` (``None``, ``'off'``, or ``'fp32_only'``) from the dynamic
-    memory controller once Step-2 VRAM headroom proves full compression is unnecessary."""
+    """Set a runtime COAT override on ``model`` (``None``, ``'off'``, ``'fp32_only'``, or ``'bf16_skip:<bytes>'``)."""
     if model is None:
         return
-    if override not in (None, "off", "fp32_only"):
+    if override not in (None, "off", "fp32_only") and parse_bf16_skip_override(override) is None:
         raise ValueError(f"Unsupported runtime compression override: {override!r}")
     for mod in model.modules():
         if override is None:
@@ -166,6 +178,7 @@ def build_compression_config(
         raise ValueError(f"Unsupported activation compression mode: {resolved!r}")
     skip_ptrs = get_static_storage_ptrs(model) if model is not None else frozenset()
     compress_bf16 = False if (mode is None and override == "fp32_only") else env_flag("HALO_ACT_COMPRESS_BF16", True)
+    bf16_skip_budget = (parse_bf16_skip_override(override) or 0) if (mode is None and compress_bf16) else 0
     return ActivationCompressionConfig(
         mode=resolved,
         fp8_group_size=_fp8_group_size(),
@@ -175,6 +188,7 @@ def build_compression_config(
         skip_ptrs=skip_ptrs,
         allow_cpu=allow_cpu,
         compress_bf16=compress_bf16,
+        bf16_skip_budget_bytes=bf16_skip_budget,
     )
 
 
@@ -730,6 +744,19 @@ def _unpack_activation(packed: _PackedActivation | torch.Tensor) -> torch.Tensor
     return flat.view(b, s, d).transpose(1, 2)
 
 
+def _est_saved_bytes_for_storage(storage_nbytes: int, elem_size: int, cfg: ActivationCompressionConfig) -> int:
+    """Estimate bytes saved by compressing ``storage_nbytes`` under ``cfg`` (matches Step-2 COAT probe math)."""
+    n_elems = storage_nbytes // elem_size
+    if cfg.mode == "fp8":
+        g = cfg.fp8_group_size
+        n_groups = (n_elems + g - 1) // g
+        compressed = n_elems + n_groups * 4
+    else:
+        n_groups = (n_elems + 15) // 16
+        compressed = n_groups * 8 + n_groups * 2
+    return max(storage_nbytes - compressed, 0)
+
+
 @contextlib.contextmanager
 def activation_compression_context_from_config(
     cfg: ActivationCompressionConfig | None,
@@ -743,6 +770,36 @@ def activation_compression_context_from_config(
     # Cleared unconditionally in `finally` so no references to graph-pool tensors ever survive exit.
     dedup: dict[tuple, tuple[weakref.ref[torch.Tensor], _PackedPayload]] = {}
     pack_seq = 0
+    bf16_skip_budget = cfg.bf16_skip_budget_bytes
+    bf16_skipped_saved_bytes = 0
+    # Maps skipped storage data_ptr -> (weakref(root), root._version) so sibling views of an already-skipped
+    # BF16 storage are skipped with zero double-counting and zero wasted compression.
+    skipped_storages: dict[int, tuple[weakref.ref[torch.Tensor], int]] = {}
+
+    def _try_skip_bf16(base_tensor: torch.Tensor) -> bool:
+        nonlocal bf16_skipped_saved_bytes
+        if bf16_skip_budget <= 0 or _coat_probe_state["active"]:
+            return False
+        if base_tensor.dtype not in (torch.bfloat16, torch.float16):
+            return False
+        storage = base_tensor.untyped_storage()
+        storage_nbytes = storage.nbytes()
+        base_nbytes = base_tensor.numel() * base_tensor.element_size()
+        # Never skip a small slice of a much larger backing storage (e.g. hoisted multi-layer all_messages[l]):
+        # returning the raw view would pin the entire multi-layer buffer in VRAM.
+        if storage_nbytes > 4 * base_nbytes:
+            return False
+        root = base_tensor._base if base_tensor._base is not None else base_tensor
+        ptr = storage.data_ptr()
+        hit = skipped_storages.get(ptr)
+        if hit is not None and hit[0]() is root and hit[1] == root._version:
+            return True
+        est_saved = _est_saved_bytes_for_storage(storage_nbytes, base_tensor.element_size(), cfg)
+        if bf16_skipped_saved_bytes + est_saved <= bf16_skip_budget:
+            skipped_storages[ptr] = (weakref.ref(root), root._version)
+            bf16_skipped_saved_bytes += est_saved
+            return True
+        return False
 
     def _pack_with_dedup(base_tensor: torch.Tensor) -> _PackedPayload:
         nonlocal pack_seq
@@ -777,12 +834,16 @@ def activation_compression_context_from_config(
         # Strict invariant: every compressed tensor unpacks with IDENTICAL (shape, stride) so regional
         # torch.compile / Inductor `assert_size_stride` and causal_conv1d channel-last checks never fail.
         if tensor.is_contiguous():
+            if _try_skip_bf16(tensor):
+                return tensor
             payload = _pack_with_dedup(tensor)
             return _PackedActivation(payload, tuple(tensor.shape), tuple(tensor.stride()), _LAYOUT_CONTIG)
         base = tensor._base
         if base is not None and base.is_contiguous() and base.dtype == tensor.dtype and base.storage_offset() == 0:
             t_numel = tensor.numel()
             if base.numel() <= 4 * t_numel:
+                if _try_skip_bf16(base):
+                    return tensor
                 payload = _pack_with_dedup(base)
                 return _PackedActivation(
                     payload,
@@ -812,6 +873,8 @@ def activation_compression_context_from_config(
                         rel_off,
                     )
         if tensor.ndim == 3 and tuple(tensor.stride()) == (tensor.shape[1] * tensor.shape[2], 1, tensor.shape[1]):
+            if _try_skip_bf16(tensor):
+                return tensor
             contig = tensor.transpose(1, 2).contiguous()
             q, scales = pack_flat_tensor(contig.reshape(-1), cfg.mode, cfg.fp8_group_size)
             payload = _PackedPayload(q, scales, contig.numel(), tensor.dtype, cfg.mode, cfg.fp8_group_size)
@@ -832,6 +895,7 @@ def activation_compression_context_from_config(
                 payload.reuse_unpack = True
                 payload.remaining_uses = payload.use_count
         dedup.clear()
+        skipped_storages.clear()
         stack.pop()
 
 

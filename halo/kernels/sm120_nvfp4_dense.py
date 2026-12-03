@@ -49,6 +49,8 @@ except Exception:
 _VALID_MODES = ("off", "mxfp8", "nvfp4", "mxfp8_fwd_nvfp4_bwd", "nvfp4_fwd_mxfp8_bwd")
 _DENSE_LOWP_MIN_FREE_VRAM_BYTES = 4 * (1024**3)
 _LM_HEAD_CHUNK_ROWS = 1024
+_LM_HEAD_LARGE_CHUNK_ROWS = 2048
+_LM_HEAD_LARGE_CHUNK_MIN_FREE_VRAM_BYTES = 6 * (1024**3)
 _LM_HEAD_PAD_OUT_MULTIPLE = 64
 
 _dense_lowp_weight_cache: dict[tuple[int, str, int], tuple[tuple, DenseLowpWeightPair]] = {}
@@ -618,13 +620,24 @@ class _DenseLowpLinearFn(torch.autograd.Function):
         return dx_2d.reshape(ctx.x_shape), None, None
 
 
+def _resolve_lm_head_chunk_rows(n_active: int, base_chunk_rows: int, free_bytes: int | None) -> int:
+    """Choose ``lm_head`` chunk size from ``(n_active, free_bytes)``: 2048 when ``>= 2048`` & ``>= 6 GiB`` free."""
+    if free_bytes is None or n_active <= base_chunk_rows:
+        return base_chunk_rows
+    if n_active >= _LM_HEAD_LARGE_CHUNK_ROWS and free_bytes >= _LM_HEAD_LARGE_CHUNK_MIN_FREE_VRAM_BYTES:
+        return max(base_chunk_rows, _LM_HEAD_LARGE_CHUNK_ROWS)
+    if free_bytes >= _DENSE_LOWP_MIN_FREE_VRAM_BYTES:
+        return max(base_chunk_rows, _LM_HEAD_CHUNK_ROWS)
+    return base_chunk_rows
+
+
 def get_lm_head_lowp_weight_pair(
     w: torch.Tensor,
     n_active: int,
     *,
     base_chunk_rows: int = 512,
 ) -> tuple[DenseLowpWeightPair | None, int]:
-    """Return ``(pair, eff_chunk_rows)`` for frozen ``lm_head`` (zero-pads unaligned ``V`` and uses ``cr=1024``)."""
+    """Return ``(pair, eff_chunk_rows)`` for frozen ``lm_head`` (zero-pads ``V``; ``cr=2048`` when free ``>= 6 GiB``)."""
     mode = lm_head_lowp_mode()
     if mode == "off" or n_active < lm_head_lowp_min_tokens():
         return None, base_chunk_rows
@@ -636,12 +649,12 @@ def get_lm_head_lowp_weight_pair(
     )
     if pair is None:
         return None, base_chunk_rows
-    eff_chunk = base_chunk_rows
-    if n_active > base_chunk_rows and w.is_cuda and not torch.cuda.is_current_stream_capturing():
-        free_bytes, _ = torch.cuda.mem_get_info(w.device)
-        if free_bytes >= _DENSE_LOWP_MIN_FREE_VRAM_BYTES:
-            eff_chunk = max(base_chunk_rows, _LM_HEAD_CHUNK_ROWS)
-    return pair, eff_chunk
+    free_bytes = (
+        torch.cuda.mem_get_info(w.device)[0]
+        if (n_active > base_chunk_rows and w.is_cuda and not torch.cuda.is_current_stream_capturing())
+        else None
+    )
+    return pair, _resolve_lm_head_chunk_rows(n_active, base_chunk_rows, free_bytes)
 
 
 def dense_lowp_linear(
