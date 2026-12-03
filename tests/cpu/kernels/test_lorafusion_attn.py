@@ -924,12 +924,59 @@ def test_sm120_offline_zero_spill_m1_vertical_mega() -> None:
                 "COMPUTE_DA": True,
                 "ALIGNED_8": True,
                 "K_DIV_BK": True,
+                "R_ALIGNED_8": True,
             },
-            {"num_warps": 4, "num_stages": 2},
+            {"num_warps": 8, "num_stages": 1},
+        ),
+        (
+            "m1c_lora_da_dx_sigmoid_bwd_r32",
+            _fused_lora_da_dx_sigmoid_bwd_kernel,
+            {
+                "o_ptr": "*bf16",
+                "g_ptr": "*bf16",
+                "dx_base_ptr": "*bf16",
+                "dh_ptr": "*bf16",
+                "a_ptr": "*bf16",
+                "do_out_ptr": "*bf16",
+                "dg_out_ptr": "*bf16",
+                "da_out_ptr": "*fp32",
+                "scaling": "fp32",
+                "N": "i32",
+                "K": "i32",
+                "R": "i32",
+                "M_CHUNK": "i32",
+                "stride_om": "i32",
+                "stride_gm": "i32",
+                "stride_dxm": "i32",
+                "stride_dhm": "i32",
+                "stride_ar": "i32",
+                "stride_dom": "i32",
+                "stride_dgm": "i32",
+                "stride_da_s": "i32",
+                "stride_da_r": "i32",
+            },
+            {
+                "BLOCK_M": 32,
+                "BLOCK_K": 128,
+                "R_PAD": 32,
+                "DIRECT_DA": False,
+                "COMPUTE_DO": True,
+                "COMPUTE_DG": True,
+                "COMPUTE_DA": True,
+                "ALIGNED_8": True,
+                "K_DIV_BK": True,
+                "R_ALIGNED_8": True,
+            },
+            {"num_warps": 8, "num_stages": 2},
         ),
     ]
+    div16_m1 = {"K", "R", "stride_dhm", "stride_ar", "stride_da_s", "stride_da_r"}
     for name, fn, sig, consts, opts in specs:
-        attrs = {(idx,): [["tt.divisibility", 16]] for idx, (_, v) in enumerate(sig.items()) if v.startswith("*")}
+        attrs = {
+            (idx,): [["tt.divisibility", 16]]
+            for idx, (k, v) in enumerate(sig.items())
+            if v.startswith("*") or k in div16_m1
+        }
         src = ASTSource(fn=fn, signature=sig, constexprs=consts, attrs=attrs)
         compiled = triton.compile(src, target=target, options=opts)
         with tempfile.NamedTemporaryFile(suffix=".cubin") as f:
@@ -944,6 +991,9 @@ def test_sm120_offline_zero_spill_m1_vertical_mega() -> None:
         ldg128 = len(re.findall(r"LDG\.E(?:\.[A-Z0-9]+)*\.128|LDGSTS\.E(?:\.[A-Z0-9]+)*\.128", sass))
         stg128 = len(re.findall(r"STG\.E(?:\.[A-Z0-9]+)*\.128", sass))
         assert ldg128 > 0 and stg128 > 0, f"{name} missing 128-bit ops: ldg128={ldg128} stg128={stg128}"
+        if name.startswith("m1c_"):
+            u16 = len(re.findall(r"(?:LDG|STG)\.E(?:\.[A-Z0-9]+)*\.U?16", sass))
+            assert u16 == 0, f"{name} emitted scalar U16 ops: {u16}"
 
 
 def test_sigmoid_gate_m1a_nvfp4_bwd_stacking(monkeypatch):

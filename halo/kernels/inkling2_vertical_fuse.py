@@ -258,6 +258,7 @@ def _fused_bar_rmsnorm_bwd_kernel(
     COMPUTE_DEB: tl.constexpr = False,
     HAS_SPLIT_DOUT: tl.constexpr = False,
     DUAL_DPS: tl.constexpr = False,
+    ACCUM_DBS: tl.constexpr = False,
 ):
     """Exact-IEEE fused backward of ``[a+b ->] BlockAttnRes [-> weighted RMSNorm]`` (Theorem 3 single-pass).
 
@@ -412,9 +413,9 @@ def _fused_bar_rmsnorm_bwd_kernel(
         q1 = tl.load(q_ptr + stride_q_row + offs_h, mask=h_mask, other=0.0).to(tl.float32)
         q2 = tl.load(q_ptr + 2 * stride_q_row + offs_h, mask=h_mask, other=0.0).to(tl.float32)
 
-    # Pass 2a: dbs[row, m, h].
+    # Pass 2a: dbs[row, m, h] (in-place 0-ULP BF16-rounded += when ACCUM_DBS=True).
     if COMPUTE_DBS:
-        if SKIP_SLOT0:
+        if SKIP_SLOT0 and not ACCUM_DBS:
             tl.store(dbs_row + offs_h, tl.zeros((H_PAD,), dtype=tl.float32).to(dbs_ptr.dtype.element_ty), mask=h_mask)
         m_start = 1 if SKIP_SLOT0 else 0
         for m in range(m_start, K):
@@ -432,6 +433,9 @@ def _fused_bar_rmsnorm_bwd_kernel(
                 das2 = tl.sum(tl.where(is_m, da2_vec, 0.0), axis=0) * scale
                 dy = dy + wm1 * do1 + das1 * q1 + wm2 * do2 + das2 * q2
             dx = inv_r * dy - beta * x
+            if ACCUM_DBS:
+                prev = tl.load(dbs_row + m * stride_dbs_k + offs_h, mask=h_mask, other=0.0).to(tl.float32)
+                dx = prev + dx.to(dbs_ptr.dtype.element_ty).to(tl.float32)
             tl.store(dbs_row + m * stride_dbs_k + offs_h, dx.to(dbs_ptr.dtype.element_ty), mask=h_mask)
 
     # Pass 2a': deb[row, h] for extra_block slot K (eliminates CatBackward0 slice copy!).
@@ -490,6 +494,8 @@ class _FusedBlockAttnResRMSNormFn(torch.autograd.Function):
         skip_slot0: bool = False,
         q_first: bool = False,
         return_tuple: bool = False,
+        chain_blocks: bool = False,
+        chain_partial: bool = False,
     ):
         orig_lead = partial_a.shape[:-1]
         H = partial_a.shape[-1]
@@ -505,6 +511,8 @@ class _FusedBlockAttnResRMSNormFn(torch.autograd.Function):
         has_rmsnorm = rms_weights is not None
         use_tuple = bool(return_tuple and Q == 3 and not has_add)
         eff_q_first = bool(q_first or use_tuple)
+        ret_chain_blocks = bool(chain_blocks)
+        ret_chain_partial = bool(chain_partial and not has_add)
 
         bs = block_states.reshape(N, K, H)
         if bs.stride(-1) != 1:
@@ -543,8 +551,8 @@ class _FusedBlockAttnResRMSNormFn(torch.autograd.Function):
 
         m_pad = max(4, triton.next_power_of_2(M))
         h_pad = max(64, triton.next_power_of_2(H))
-        scale = H**-0.5
         num_warps = 8 if h_pad >= 2048 else 4
+        scale = H**-0.5
 
         if N > 0:
             _fused_bar_rmsnorm_fwd_kernel[(N,)](
@@ -606,6 +614,8 @@ class _FusedBlockAttnResRMSNormFn(torch.autograd.Function):
             skip_slot0 and K > 0,
             eff_q_first,
             use_tuple,
+            ret_chain_blocks,
+            ret_chain_partial,
             block_states.dtype,
             partial_a.dtype,
             partial_b.dtype if has_add else partial_a.dtype,
@@ -615,11 +625,29 @@ class _FusedBlockAttnResRMSNormFn(torch.autograd.Function):
             rms_weights.shape if has_rmsnorm else None,
         )
         out_view = out.view(Q, *orig_lead, H) if eff_q_first else out.view(*orig_lead, Q, H)
-        if use_tuple:
-            return out_view[0], out_view[1], out_view[2]
-        if has_add:
-            return out_view, res_out.view(*orig_lead, H)
-        return out_view
+        if not ret_chain_blocks and not ret_chain_partial:
+            if use_tuple:
+                return out_view[0], out_view[1], out_view[2]
+            if has_add:
+                return out_view, res_out.view(*orig_lead, H)
+            return out_view
+
+        outs: list[torch.Tensor] = (
+            [out_view[0], out_view[1], out_view[2]]
+            if use_tuple
+            else ([out_view, res_out.view(*orig_lead, H)] if has_add else [out_view])
+        )
+        if ret_chain_blocks:
+            bs_ret = block_states.view_as(block_states)
+            if not (block_states.requires_grad and K > 0):
+                ctx.mark_non_differentiable(bs_ret)
+            outs.append(bs_ret)
+        if ret_chain_partial:
+            pa_ret = partial_a.view_as(partial_a)
+            if not partial_a.requires_grad:
+                ctx.mark_non_differentiable(pa_ret)
+            outs.append(pa_ret)
+        return tuple(outs)
 
     @staticmethod
     def backward(ctx, *grad_outs: torch.Tensor | None):
@@ -638,6 +666,8 @@ class _FusedBlockAttnResRMSNormFn(torch.autograd.Function):
             skip_slot0,
             q_first,
             use_tuple,
+            ret_chain_blocks,
+            ret_chain_partial,
             bs_dtype,
             pa_dtype,
             pb_dtype,
@@ -649,11 +679,27 @@ class _FusedBlockAttnResRMSNormFn(torch.autograd.Function):
         N = ps_saved.shape[0]
         M = K + (2 if has_extra_block else 1)
 
+        idx = 3 if use_tuple else (2 if has_add else 1)
+        grad_bs_next = grad_outs[idx] if ret_chain_blocks else None
+        if ret_chain_blocks:
+            idx += 1
+        grad_pa_next = grad_outs[idx] if ret_chain_partial else None
+
         if use_tuple:
             g0, g1, g2 = grad_outs[0], grad_outs[1], grad_outs[2]
-            grad_res = None
+            grad_res = grad_pa_next
             if g0 is None and g1 is None and g2 is None:
-                return (None,) * 12
+                dbs_pass = (
+                    (grad_bs_next if grad_bs_next.dtype == bs_dtype else grad_bs_next.to(bs_dtype))
+                    if (grad_bs_next is not None and ctx.needs_input_grad[0])
+                    else None
+                )
+                dpa_pass = (
+                    (grad_res if grad_res.dtype == pa_dtype else grad_res.to(pa_dtype))
+                    if (grad_res is not None and ctx.needs_input_grad[1])
+                    else None
+                )
+                return (dbs_pass, dpa_pass) + (None,) * 12
             ref_g = g0 if g0 is not None else (g1 if g1 is not None else g2)
             assert ref_g is not None
             d0 = g0.reshape(N, H) if g0 is not None else torch.zeros((N, H), device=ref_g.device, dtype=ref_g.dtype)
@@ -682,21 +728,26 @@ class _FusedBlockAttnResRMSNormFn(torch.autograd.Function):
             has_split_dout = True
         else:
             grad_out = grad_outs[0]
-            grad_res = grad_outs[1] if has_add else None
+            grad_res = grad_outs[1] if has_add else grad_pa_next
             if grad_out is None:
-                if grad_res is None:
-                    return (None,) * 12
+                if grad_res is None and grad_bs_next is None:
+                    return (None,) * 14
+                dbs_only = (
+                    (grad_bs_next if grad_bs_next.dtype == bs_dtype else grad_bs_next.to(bs_dtype))
+                    if (grad_bs_next is not None and ctx.needs_input_grad[0])
+                    else None
+                )
                 dpa_only = (
                     (grad_res if grad_res.dtype == pa_dtype else grad_res.to(pa_dtype))
-                    if ctx.needs_input_grad[1]
+                    if (grad_res is not None and ctx.needs_input_grad[1])
                     else None
                 )
                 dpb_only = (
                     (grad_res if grad_res.dtype == pb_dtype else grad_res.to(pb_dtype))
-                    if (has_add and ctx.needs_input_grad[2])
+                    if (grad_res is not None and has_add and ctx.needs_input_grad[2])
                     else None
                 )
-                return None, dpa_only, dpb_only, None, None, None, None, None, None, None, None, None
+                return (dbs_only, dpa_only, dpb_only) + (None,) * 11
             if q_first:
                 dout = grad_out.reshape(Q, N, H)
                 if dout.stride(-1) != 1:
@@ -727,7 +778,26 @@ class _FusedBlockAttnResRMSNormFn(torch.autograd.Function):
         need_dwrms = has_rmsnorm and ctx.needs_input_grad[5]
 
         da = torch.empty((N, M, Q), device=ps_saved.device, dtype=torch.float32) if need_dq else inv_rms_m
-        dbs = torch.empty((N, K, H), device=ps_saved.device, dtype=bs_dtype) if need_dbs else bs
+        accum_dbs = bool(need_dbs and grad_bs_next is not None)
+        bs_full_shape = (*orig_lead, K, H)
+        if need_dbs:
+            if accum_dbs:
+                assert grad_bs_next is not None
+                if (
+                    grad_bs_next.is_contiguous()
+                    and grad_bs_next.dtype == bs_dtype
+                    and grad_bs_next.shape == bs_full_shape
+                    and grad_bs_next._base is None
+                ):
+                    dbs_full = grad_bs_next
+                else:
+                    dbs_full = grad_bs_next.to(dtype=bs_dtype).contiguous().clone()
+            else:
+                dbs_full = torch.empty(bs_full_shape, device=ps_saved.device, dtype=bs_dtype)
+            dbs = dbs_full.view(N, K, H)
+        else:
+            dbs_full = None
+            dbs = bs
         deb = torch.empty((N, H), device=ps_saved.device, dtype=eb_dtype) if need_deb else eb
         dual_dps = bool(need_dpa and need_dpb and pa_dtype != pb_dtype)
         if dual_dps:
@@ -744,8 +814,8 @@ class _FusedBlockAttnResRMSNormFn(torch.autograd.Function):
             torch.empty((N, Q, H), device=ps_saved.device, dtype=torch.float32) if need_dwrms else inv_rms_m
         )
 
-        num_warps = 8 if h_pad >= 2048 else 4
         if N > 0 and (need_dbs or need_deb or need_dps or need_dq or need_dwrms):
+            num_warps = 8 if h_pad >= 2048 else 4
             _fused_bar_rmsnorm_bwd_kernel[(N,)](
                 bs,
                 ps_saved,
@@ -804,6 +874,7 @@ class _FusedBlockAttnResRMSNormFn(torch.autograd.Function):
                 COMPUTE_DEB=need_deb,
                 HAS_SPLIT_DOUT=has_split_dout,
                 DUAL_DPS=dual_dps,
+                ACCUM_DBS=accum_dbs,
                 num_warps=num_warps,
             )
 
@@ -823,7 +894,7 @@ class _FusedBlockAttnResRMSNormFn(torch.autograd.Function):
             dw_rms = dw_part.sum(dim=0).view(wrms_shape).to(wrms_dtype)
 
         dbs_out = (
-            dbs.view(*orig_lead, K, H)
+            dbs_full
             if need_dbs
             else (torch.zeros_like(bs).view(*orig_lead, K, H) if ctx.needs_input_grad[0] else None)
         )
@@ -839,7 +910,7 @@ class _FusedBlockAttnResRMSNormFn(torch.autograd.Function):
             dpa_out = None
             dpb_out = None
 
-        return dbs_out, dpa_out, dpb_out, deb_out, dq, dw_rms, None, None, None, None, None, None
+        return dbs_out, dpa_out, dpb_out, deb_out, dq, dw_rms, None, None, None, None, None, None, None, None
 
 
 def fused_block_attn_res_rmsnorm(
@@ -856,12 +927,16 @@ def fused_block_attn_res_rmsnorm(
     skip_slot0: bool = False,
     q_first: bool = False,
     return_tuple: bool = False,
+    chain_blocks: bool = False,
+    chain_partial: bool = False,
 ):
     """Exact-IEEE vertical fusion of ``[partial_a + partial_b ->] BlockAttnRes [-> weighted RMSNorm -> out_dtype]``.
 
     Returns ``out [..., Q, H]`` (or ``[Q, ..., H]`` when ``q_first=True``, or ``(q, k, v)`` when ``return_tuple=True``
     with ``Q=3``) when ``partial_b is None``, or ``(out, residual_fp32 [..., H])`` when ``partial_b`` is provided.
     Optional ``extra_block`` appends one boundary block residual slot ``K`` without calling ``torch.cat``.
+    Optional ``chain_blocks`` / ``chain_partial`` append zero-copy ``view_as`` tokens to serially accumulate
+    ``d_blocks`` / ``d_partial`` in registers during backward, eliminating autograd fan-out ``torch.add`` launches.
     """
     return _FusedBlockAttnResRMSNormFn.apply(
         block_states,
@@ -876,4 +951,6 @@ def fused_block_attn_res_rmsnorm(
         skip_slot0,
         q_first,
         return_tuple,
+        chain_blocks,
+        chain_partial,
     )

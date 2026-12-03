@@ -150,6 +150,7 @@ def test_sm120_sass_zero_spill_zero_approx_vectorized() -> None:
                 "HAS_DY1": g == 3,
                 "HAS_DY2": g == 3,
                 "ACC_FP64": False,
+                "ACCUM_DU": False,
             },
             ptr_count=15,
             num_warps=8,
@@ -171,6 +172,7 @@ def test_sm120_sass_zero_spill_zero_approx_vectorized() -> None:
                     "HAS_DY1": g == 3,
                     "HAS_DY2": g == 3,
                     "ACC_FP64": False,
+                    "ACCUM_DU": False,
                 },
                 ptr_count=15,
                 num_warps=4,
@@ -584,6 +586,379 @@ print("SIMPLEX_PREP_PARITY_OK")
     proc = subprocess.run([sys.executable, "-c", script], env=env, capture_output=True, text=True, check=False)
     assert proc.returncode == 0, f"Subprocess failed:\nSTDOUT:\n{proc.stdout}\nSTDERR:\n{proc.stderr}"
     assert "SIMPLEX_PREP_PARITY_OK" in proc.stdout
+
+
+def test_sm120_sass_simplex_accum_du() -> None:
+    """Verify sm_120 ACCUM_DU bwd kernel compiles with STACK:0 LOCAL:0 STL:0 LDL:0 approx:0 U16:0."""
+    if not pathlib.Path("/usr/local/cuda/bin/cuobjdump").exists():
+        pytest.skip("cuobjdump unavailable")
+
+    sig_bwd = {
+        "fg_mg_ptr": "*bf16",
+        "h_ptr": "*fp32",
+        "u0_ptr": "*fp32",
+        "u1_ptr": "*fp32",
+        "alpha_ptr": "*fp32",
+        "rms_w_ptr": "*bf16",
+        "inv_r_ptr": "*fp32",
+        "dy0_ptr": "*bf16",
+        "dy1_ptr": "*bf16",
+        "dy2_ptr": "*bf16",
+        "dfg_mg_ptr": "*bf16",
+        "dh_epi_ptr": "*fp32",
+        "du0_ptr": "*fp32",
+        "du1_ptr": "*fp32",
+        "g_alpha_ptr": "*fp32",
+        "N": "i32",
+        "stride_a_n": "i32",
+        "stride_a_g": "i32",
+    }
+    for g_cnt, hs, rws in ((1, True, True), (3, True, True), (3, False, False)):
+        st = _audit_cubin(
+            sm._simplex_msg_gate_rmsnorm_bwd_kernel,
+            sig_bwd,
+            {
+                "H": 2304,
+                "G": g_cnt,
+                "H_SHARED": hs,
+                "RW_SHARED": rws,
+                "BLOCK_H": 4096,
+                "HAS_DY0": True,
+                "HAS_DY1": g_cnt == 3,
+                "HAS_DY2": g_cnt == 3,
+                "ACC_FP64": False,
+                "ACCUM_DU": True,
+            },
+            ptr_count=15,
+            num_warps=8,
+        )
+        assert st["stack"] == 0 and st["local"] == 0 and st["stl"] == 0 and st["ldl"] == 0
+        assert st["ptx_approx"] == 0 and st["ldg128"] > 0 and st["stg128"] > 0 and st["lu16"] == 0
+
+
+def test_simplex_chain_u_accum_du_parity() -> None:
+    """Verify chain_u ACCUM_DU (rmsnorm + group, unckpt + mixed ckpt) under TRITON_INTERPRET=1."""
+    script = r"""
+import torch
+from torch.utils.checkpoint import checkpoint
+from halo.models.families import inkling2_simplex_msg as sm
+
+torch.manual_seed(19)
+N, H, R = 6, 64, 16
+u0_base = torch.randn(N, H, dtype=torch.float32) * 0.4
+u1_base = torch.randn(N, H, dtype=torch.float32) * 0.4
+h_base = torch.randn(2, 3, H, dtype=torch.float32) * 0.4
+alpha_l = torch.rand(N, 4, dtype=torch.float32)
+ghm_l = torch.randn(N, 4, R, dtype=torch.bfloat16) * 0.2
+w_dh_qkv = torch.randn(3, H, R, dtype=torch.bfloat16) * 0.1
+w_dh_flat = w_dh_qkv.permute(1, 0, 2).reshape(H, 3 * R).contiguous()
+w_fg_qkv = torch.randn(3, R, 2 * H, dtype=torch.bfloat16) * 0.1
+w_dh_mlp = torch.randn(H, R, dtype=torch.bfloat16) * 0.1
+w_fg_mlp = torch.randn(R, 2 * H, dtype=torch.bfloat16) * 0.1
+w_rms = (torch.randn(H, dtype=torch.bfloat16) * 0.1 + 1.0).contiguous()
+lw = sm.SimplexLayerGateWeights(
+    w_down_h_qkv=w_dh_qkv,
+    w_down_h_qkv_flat=w_dh_flat,
+    w_fg_qkv=w_fg_qkv,
+    w_down_h_mlp=w_dh_mlp,
+    w_fg_mlp=w_fg_mlp,
+    w_rms_qkv=w_rms,
+    rms_eps_qkv=1e-6,
+    w_rms_mlp=w_rms,
+    rms_eps_mlp=1e-6,
+)
+g_m = torch.randn(2, 3, H, dtype=torch.float32)
+
+# 1) Fused RMSNorm path: 2 layers (4 sites) unchained reference vs chained (none / non_reentrant / reentrant)
+u0_r = u0_base.clone().requires_grad_(True)
+u1_r = u1_base.clone().requires_grad_(True)
+h_r = h_base.clone().requires_grad_(True)
+q0, k0, v0 = sm.apply_simplex_qkv_gates_rmsnorm(
+    h_r, u0_r, u1_r, alpha_l, ghm_l, lw, 1e-6, w_rms, 1e-6, out_dtype=torch.bfloat16, h_shared=True
+)
+m0 = sm.apply_simplex_mlp_gate_rmsnorm(
+    q0.float() + k0.float(), u0_r, u1_r, alpha_l, ghm_l, lw, 1e-6, w_rms, 1e-6, out_dtype=torch.bfloat16
+)
+q1, k1, v1 = sm.apply_simplex_qkv_gates_rmsnorm(
+    m0.float() + v0.float(), u0_r, u1_r, alpha_l, ghm_l, lw, 1e-6, w_rms, 1e-6, out_dtype=torch.bfloat16, h_shared=True
+)
+m1 = sm.apply_simplex_mlp_gate_rmsnorm(
+    q1.float() + k1.float() + v1.float(), u0_r, u1_r, alpha_l, ghm_l, lw, 1e-6, w_rms, 1e-6, out_dtype=torch.bfloat16
+)
+(m1.float() * g_m).sum().backward()
+
+for mode in ("none", "non_reentrant", "reentrant"):
+    u0_c = u0_base.clone().requires_grad_(True)
+    u1_c = u1_base.clone().requires_grad_(True)
+    h_c = h_base.clone().requires_grad_(True)
+
+    def _blk0(hi, u0i, u1i):
+        qa, ka, va, u0a, u1a = sm.apply_simplex_qkv_gates_rmsnorm(
+            hi, u0i, u1i, alpha_l, ghm_l, lw, 1e-6, w_rms, 1e-6, out_dtype=torch.bfloat16, h_shared=True, chain_u=True
+        )
+        ma, u0b, u1b = sm.apply_simplex_mlp_gate_rmsnorm(
+            qa.float() + ka.float(), u0a, u1a, alpha_l, ghm_l, lw, 1e-6, w_rms, 1e-6, out_dtype=torch.bfloat16, chain_u=True
+        )
+        return ma.float() + va.float(), u0b, u1b
+
+    if mode == "none":
+        h_mid, u0_mid, u1_mid = _blk0(h_c, u0_c, u1_c)
+    else:
+        h_mid = checkpoint(lambda hi, a0, a1: _blk0(hi, a0, a1)[0], h_c, u0_c, u1_c, use_reentrant=(mode == "reentrant"))
+        u0_mid, u1_mid = u0_c, u1_c
+
+    qb, kb, vb, u0_d, u1_d = sm.apply_simplex_qkv_gates_rmsnorm(
+        h_mid, u0_mid, u1_mid, alpha_l, ghm_l, lw, 1e-6, w_rms, 1e-6, out_dtype=torch.bfloat16, h_shared=True, chain_u=True
+    )
+    mb, _u0_drop, _u1_drop = sm.apply_simplex_mlp_gate_rmsnorm(
+        qb.float() + kb.float() + vb.float(), u0_d, u1_d, alpha_l, ghm_l, lw, 1e-6, w_rms, 1e-6,
+        out_dtype=torch.bfloat16, chain_u=True,
+    )
+    (mb.float() * g_m).sum().backward()
+    assert torch.equal(mb, m1)
+    assert torch.allclose(u0_c.grad, u0_r.grad, atol=1e-5, rtol=1e-5), f"mode={mode} u0 diff"
+    assert torch.allclose(u1_c.grad, u1_r.grad, atol=1e-5, rtol=1e-5), f"mode={mode} u1 diff"
+    assert torch.allclose(h_c.grad, h_r.grad, atol=1e-5, rtol=1e-5), f"mode={mode} h diff"
+
+# 2) Non-RMSNorm group path (1024x1): chain_u exact parity
+u0_gr = u0_base.clone().requires_grad_(True)
+u1_gr = u1_base.clone().requires_grad_(True)
+h_gr = h_base.clone().requires_grad_(True)
+qg_r = sm.apply_simplex_qkv_gates(h_gr, u0_gr, u1_gr, alpha_l, ghm_l, lw, 1e-6, h_shared=True)
+mg_r = sm.apply_simplex_mlp_gate(qg_r.sum(dim=0), u0_gr, u1_gr, alpha_l, ghm_l, lw, 1e-6)
+(mg_r * g_m).sum().backward()
+
+u0_gc = u0_base.clone().requires_grad_(True)
+u1_gc = u1_base.clone().requires_grad_(True)
+h_gc = h_base.clone().requires_grad_(True)
+qg_c, u0_g1, u1_g1 = sm.apply_simplex_qkv_gates(h_gc, u0_gc, u1_gc, alpha_l, ghm_l, lw, 1e-6, h_shared=True, chain_u=True)
+mg_c, _u0_g2, _u1_g2 = sm.apply_simplex_mlp_gate(qg_c.sum(dim=0), u0_g1, u1_g1, alpha_l, ghm_l, lw, 1e-6, chain_u=True)
+(mg_c * g_m).sum().backward()
+assert torch.equal(mg_c, mg_r)
+assert torch.allclose(u0_gc.grad, u0_gr.grad, atol=1e-5, rtol=1e-5)
+assert torch.allclose(u1_gc.grad, u1_gr.grad, atol=1e-5, rtol=1e-5)
+
+# 3) H=2304 split1p fwd parity vs single-tile reference
+H2, R2 = 2304, 16
+u0_2 = torch.randn(2, H2, dtype=torch.float32) * 0.3
+u1_2 = torch.randn(2, H2, dtype=torch.float32) * 0.3
+h_2 = torch.randn(1, 2, H2, dtype=torch.float32) * 0.3
+a_2 = torch.rand(2, 4, dtype=torch.float32)
+ghm_2 = torch.randn(2, 4, R2, dtype=torch.bfloat16) * 0.1
+w_dh2 = torch.randn(3, H2, R2, dtype=torch.bfloat16) * 0.05
+w_fg2 = torch.randn(3, R2, 2 * H2, dtype=torch.bfloat16) * 0.05
+w_rms2 = (torch.randn(H2, dtype=torch.bfloat16) * 0.1 + 1.0).contiguous()
+lw2 = sm.SimplexLayerGateWeights(
+    w_down_h_qkv=w_dh2,
+    w_down_h_qkv_flat=w_dh2.permute(1, 0, 2).reshape(H2, 3 * R2).contiguous(),
+    w_fg_qkv=w_fg2,
+    w_down_h_mlp=w_dh2[0].contiguous(),
+    w_fg_mlp=w_fg2[0].contiguous(),
+    w_rms_qkv=w_rms2,
+    rms_eps_qkv=1e-6,
+    w_rms_mlp=w_rms2,
+    rms_eps_mlp=1e-6,
+)
+q2_f, k2_f, v2_f = sm.apply_simplex_qkv_gates_rmsnorm(
+    h_2, u0_2, u1_2, a_2, ghm_2, lw2, 1e-6, w_rms2, 1e-6, out_dtype=torch.bfloat16, h_shared=True
+)
+qkv_ref_raw = sm.apply_simplex_qkv_gates(h_2, u0_2, u1_2, a_2, ghm_2, lw2, 1e-6, h_shared=True)
+for idx, y_f in enumerate((q2_f, k2_f, v2_f)):
+    y_r = torch.nn.functional.rms_norm(qkv_ref_raw[idx], (H2,), w_rms2.float(), 1e-6).to(torch.bfloat16)
+    cos = torch.nn.functional.cosine_similarity(y_f.float().reshape(1, -1), y_r.float().reshape(1, -1)).item()
+    assert cos > 0.99995, f"H=2304 split1p fwd qkv[{idx}] cos={cos}"
+
+print("SIMPLEX_CHAIN_AND_SPLIT1P_OK")
+"""
+    env = dict(os.environ)
+    env["TRITON_INTERPRET"] = "1"
+    env["CUDA_VISIBLE_DEVICES"] = ""
+    repo_root = str(pathlib.Path(__file__).resolve().parents[3])
+    env["PYTHONPATH"] = f"{repo_root}:{env.get('PYTHONPATH', '')}".rstrip(":")
+    proc = subprocess.run([sys.executable, "-c", script], env=env, capture_output=True, text=True, check=False)
+    assert proc.returncode == 0, f"Subprocess failed:\nSTDOUT:\n{proc.stdout}\nSTDERR:\n{proc.stderr}"
+    assert "SIMPLEX_CHAIN_AND_SPLIT1P_OK" in proc.stdout
+
+
+def test_sm120_sass_add_rms_bwd_split1p() -> None:
+    """Verify _add_rms_norm_bwd_split1p_kernel (2048+256, nw=4) compiles to sm_120 with STACK:0 approx:0 U16:0."""
+    if not pathlib.Path("/usr/local/cuda/bin/cuobjdump").exists():
+        pytest.skip("cuobjdump unavailable")
+
+    sig_split1p = {
+        "h_ptr": "*fp32",
+        "dh_norm_ptr": "*bf16",
+        "dh_epi_ptr": "*fp32",
+        "inv_r_ptr": "*fp32",
+        "dh_out_ptr": "*fp32",
+        "M_ROWS": "i32",
+        "stride_h_m": "i32",
+        "stride_dn_m": "i32",
+        "stride_de_m": "i32",
+    }
+    for h_ty in ("*fp32", "*bf16"):
+        sig = {**sig_split1p, "h_ptr": h_ty, "dh_out_ptr": h_ty}
+        st = _audit_cubin(
+            sm._add_rms_norm_bwd_split1p_kernel,
+            sig,
+            {"H": 2304, "H_LO": 2048, "H_HI": 256, "ACC_FP64": False, "ALIGNED_H8": True},
+            ptr_count=5,
+            num_warps=4,
+        )
+        assert st["stack"] == 0 and st["local"] == 0 and st["stl"] == 0 and st["ldl"] == 0
+        assert st["ptx_approx"] == 0 and st["ldg128"] > 0 and st["stg128"] > 0 and st["lu16"] == 0
+
+
+def test_add_rms_bwd_split1p_interpret_parity() -> None:
+    """Verify _add_rms_norm_bwd_split1p_kernel matches multi-tile baseline at H=2304 under TRITON_INTERPRET=1."""
+    script = r"""
+import torch
+from halo.models.families import inkling2_simplex_msg as sm
+
+torch.manual_seed(31)
+N, H = 3, 2304
+
+# Compare _add_rms_norm_bwd_split1p_kernel against _add_rms_norm_bwd_kernel
+h_fp32 = torch.randn(N, H, dtype=torch.float32) * 0.5
+dn_bf16 = torch.randn(N, H, dtype=torch.bfloat16) * 0.5
+de_fp32 = torch.randn(N, H, dtype=torch.float32) * 0.5
+inv_r = torch.rand(N, dtype=torch.float32) + 0.5
+
+ref_out = torch.empty_like(h_fp32)
+sm._add_rms_norm_bwd_kernel[(N,)](
+    h_fp32, dn_bf16, de_fp32, inv_r, ref_out, N,
+    h_fp32.stride(0), dn_bf16.stride(0), de_fp32.stride(0),
+    H=H, BLOCK_H=512, ACC_FP64=False, num_warps=4,
+)
+split_out = sm._launch_add_rms_norm_bwd(h_fp32, dn_bf16, de_fp32, inv_r, N, H, 512, False)
+assert torch.allclose(split_out, ref_out, atol=1e-5, rtol=1e-5), (
+    f"add_rms_bwd_split1p diff={(split_out - ref_out).abs().max().item()}"
+)
+
+print("ADD_RMS_BWD_SPLIT1P_OK")
+"""
+    env = dict(os.environ)
+    env["TRITON_INTERPRET"] = "1"
+    env["CUDA_VISIBLE_DEVICES"] = ""
+    repo_root = str(pathlib.Path(__file__).resolve().parents[3])
+    env["PYTHONPATH"] = f"{repo_root}:{env.get('PYTHONPATH', '')}".rstrip(":")
+    proc = subprocess.run([sys.executable, "-c", script], env=env, capture_output=True, text=True, check=False)
+    assert proc.returncode == 0, f"Subprocess failed:\nSTDOUT:\n{proc.stdout}\nSTDERR:\n{proc.stderr}"
+    assert "ADD_RMS_BWD_SPLIT1P_OK" in proc.stdout
+
+
+def test_sm120_sass_msg_gate_bwd_split1p() -> None:
+    """Verify _simplex_msg_gate_bwd_split1p_kernel compiles to sm_120 with STACK:0 U16:0 across G/H_SHARED/ACCUM_DU."""
+    if not pathlib.Path("/usr/local/cuda/bin/cuobjdump").exists():
+        pytest.skip("cuobjdump unavailable")
+
+    sig_msg_split1p = {
+        "fg_mg_ptr": "*bf16",
+        "h_ptr": "*fp32",
+        "u0_ptr": "*fp32",
+        "u1_ptr": "*fp32",
+        "alpha_ptr": "*fp32",
+        "dout_ptr": "*fp32",
+        "dfg_mg_ptr": "*bf16",
+        "dh_epi_ptr": "*fp32",
+        "du0_ptr": "*fp32",
+        "du1_ptr": "*fp32",
+        "g_alpha_ptr": "*fp32",
+        "N": "i32",
+        "stride_fg_g": "i32",
+        "stride_fg_n": "i32",
+        "stride_h_g": "i32",
+        "stride_h_n": "i32",
+        "stride_a_n": "i32",
+        "stride_a_g": "i32",
+        "stride_do_g": "i32",
+        "stride_do_n": "i32",
+        "stride_dfg_g": "i32",
+        "stride_dfg_n": "i32",
+        "stride_dh_g": "i32",
+        "stride_dh_n": "i32",
+    }
+    for g_val, h_shared, accum_du in ((3, True, False), (3, True, True), (3, False, True), (1, True, True)):
+        st = _audit_cubin(
+            sm._simplex_msg_gate_bwd_split1p_kernel,
+            sig_msg_split1p,
+            {
+                "H": 2304,
+                "H_LO": 2048,
+                "H_HI": 256,
+                "G": g_val,
+                "H_SHARED": h_shared,
+                "ACC_FP64": False,
+                "ALIGNED_H8": True,
+                "ACCUM_DU": accum_du,
+            },
+            ptr_count=11,
+            num_warps=4,
+            num_stages=1,
+        )
+        assert st["stack"] == 0 and st["local"] == 0 and st["stl"] == 0 and st["ldl"] == 0
+        assert st["ptx_approx"] == 0 and st["ldg128"] > 0 and st["stg128"] > 0 and st["lu16"] == 0
+
+
+def test_msg_gate_bwd_split1p_interpret_parity() -> None:
+    """Verify _simplex_msg_gate_bwd_split1p_kernel matches multi-tile baseline at H=2304 incl. ACCUM_DU."""
+    script = r"""
+import torch
+from halo.models.families import inkling2_simplex_msg as sm
+
+torch.manual_seed(51)
+N, H, H_LO, H_HI = 3, 2304, 2048, 256
+for G, h_shared in ((3, True), (3, False), (1, True)):
+    for accum_du in (False, True):
+        fg_mg = torch.randn(G, N, 2 * H, dtype=torch.bfloat16) * 0.5
+        h = (torch.randn(N, H, dtype=torch.float32) if h_shared else torch.randn(G, N, H, dtype=torch.float32)) * 0.6
+        u0 = torch.randn(N, H, dtype=torch.float32) * 0.5
+        u1 = torch.randn(N, H, dtype=torch.float32) * 0.5
+        alpha = torch.rand(N, G, dtype=torch.float32)
+        dout = torch.randn(G, N, H, dtype=torch.float32) * 0.4
+        du0_init = torch.randn(N, H, dtype=torch.float32) * 0.3
+        du1_init = torch.randn(N, H, dtype=torch.float32) * 0.3
+
+        def _run(fn, extra):
+            dfg = torch.empty_like(fg_mg)
+            dh = torch.empty_like(h)
+            du0 = du0_init.clone() if accum_du else torch.empty_like(u0)
+            du1 = du1_init.clone() if accum_du else torch.empty_like(u1)
+            ga = torch.empty(N, G, dtype=torch.float32)
+            fn[(N,)](
+                fg_mg, h, u0, u1, alpha, dout, dfg, dh, du0, du1, ga, N,
+                fg_mg.stride(0), fg_mg.stride(1),
+                0 if h_shared else h.stride(0), h.stride(0) if h_shared else h.stride(1),
+                alpha.stride(0), alpha.stride(1),
+                dout.stride(0), dout.stride(1),
+                dfg.stride(0), dfg.stride(1),
+                0 if h_shared else dh.stride(0), dh.stride(0) if h_shared else dh.stride(1),
+                H=H, G=G, H_SHARED=h_shared, ACC_FP64=False, ACCUM_DU=accum_du, **extra,
+            )
+            return dfg, dh, du0, du1, ga
+
+        ref = _run(sm._simplex_msg_gate_bwd_kernel, {"BLOCK_H": 512, "num_warps": 4})
+        got = _run(sm._simplex_msg_gate_bwd_split1p_kernel, {"H_LO": H_LO, "H_HI": H_HI, "ALIGNED_H8": True, "num_warps": 4, "num_stages": 1})
+        for nm, r_t, g_t in zip(("dfg", "dh", "du0", "du1", "ga"), ref, got, strict=True):
+            if r_t.dtype == torch.bfloat16:
+                assert (g_t.view(torch.int16) - r_t.view(torch.int16)).abs().max().item() <= 1, (
+                    f"msg_gate_bwd_split1p {nm} ULP>1"
+                )
+            else:
+                assert torch.allclose(g_t, r_t, atol=1e-5, rtol=1e-5), (
+                    f"msg_gate_bwd_split1p {nm} diff={(g_t - r_t).abs().max().item()}"
+                )
+
+print("MSG_GATE_BWD_SPLIT1P_OK")
+"""
+    env = dict(os.environ)
+    env["TRITON_INTERPRET"] = "1"
+    env["CUDA_VISIBLE_DEVICES"] = ""
+    repo_root = str(pathlib.Path(__file__).resolve().parents[3])
+    env["PYTHONPATH"] = f"{repo_root}:{env.get('PYTHONPATH', '')}".rstrip(":")
+    proc = subprocess.run([sys.executable, "-c", script], env=env, capture_output=True, text=True, check=False)
+    assert proc.returncode == 0, f"Subprocess failed:\nSTDOUT:\n{proc.stdout}\nSTDERR:\n{proc.stderr}"
+    assert "MSG_GATE_BWD_SPLIT1P_OK" in proc.stdout
 
 
 if __name__ == "__main__":

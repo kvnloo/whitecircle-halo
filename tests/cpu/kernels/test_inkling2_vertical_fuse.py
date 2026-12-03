@@ -526,6 +526,7 @@ def test_sm120_offline_zero_spill_exact_ieee_and_128bit():
                 "COMPUTE_DEB": False,
                 "HAS_SPLIT_DOUT": False,
                 "DUAL_DPS": True,
+                "ACCUM_DBS": False,
             },
             {"num_warps": 8},
         ),
@@ -549,6 +550,7 @@ def test_sm120_offline_zero_spill_exact_ieee_and_128bit():
                 "COMPUTE_DEB": True,
                 "HAS_SPLIT_DOUT": False,
                 "DUAL_DPS": False,
+                "ACCUM_DBS": False,
             },
             {"num_warps": 8},
         ),
@@ -572,6 +574,7 @@ def test_sm120_offline_zero_spill_exact_ieee_and_128bit():
                 "COMPUTE_DEB": False,
                 "HAS_SPLIT_DOUT": True,
                 "DUAL_DPS": False,
+                "ACCUM_DBS": False,
             },
             {"num_warps": 8},
         ),
@@ -749,6 +752,281 @@ def _body_bar_zero_copy_modes() -> None:
 def test_bar_zero_copy_split_dout_dual_dps_and_extra_block_parity():
     """Verify TRITON_INTERPRET=1 exact parity for split (dq,dk,dv), DUAL_DPS, and extra_block zero-cat modes."""
     _run_in_interpreter("_body_bar_zero_copy_modes")
+
+
+def test_sm120_sass_bar_accum_dbs():
+    """Verify sm_120 BAR bwd kernel with ACCUM_DBS=True compiles with STACK:0, approx:0, 128-bit, U16:0."""
+    if not shutil.which("cuobjdump"):
+        pytest.skip("cuobjdump not available")
+    from halo.kernels.inkling2_vertical_fuse import _fused_bar_rmsnorm_bwd_kernel  # noqa: PLC0415
+
+    target = GPUTarget("cuda", 120, 64)
+    div16_keys = {
+        "stride_bs_n",
+        "stride_bs_k",
+        "stride_ps_n",
+        "stride_eb_n",
+        "stride_q_row",
+        "stride_wrms_q",
+        "stride_dout_n",
+        "stride_dout_q",
+        "stride_dres_n",
+        "stride_dbs_n",
+        "stride_dbs_k",
+        "stride_deb_n",
+        "stride_dps_n",
+        "stride_dpb_n",
+        "stride_dwp_s",
+        "stride_dwp_q",
+    }
+    bwd_sig = {
+        "bs_ptr": "*bf16",
+        "ps_ptr": "*fp32",
+        "eb_ptr": "*bf16",
+        "q_ptr": "*fp32",
+        "w_rms_ptr": "*bf16",
+        "dout_ptr": "*bf16",
+        "dout1_ptr": "*bf16",
+        "dout2_ptr": "*bf16",
+        "dres_ptr": "*fp32",
+        "inv_rms_m_ptr": "*fp32",
+        "weights_ptr": "*fp32",
+        "logits_ptr": "*fp32",
+        "inv_rms_out_ptr": "*fp32",
+        "da_ptr": "*fp32",
+        "dbs_ptr": "*bf16",
+        "deb_ptr": "*bf16",
+        "dps_ptr": "*fp32",
+        "dpb_ptr": "*bf16",
+        "dw_rms_part_ptr": "*fp32",
+        "N": "i32",
+        "K": "i32",
+        "stride_bs_n": "i32",
+        "stride_bs_k": "i32",
+        "stride_ps_n": "i32",
+        "stride_eb_n": "i32",
+        "stride_q_row": "i32",
+        "stride_wrms_q": "i32",
+        "stride_dout_n": "i32",
+        "stride_dout_q": "i32",
+        "stride_dres_n": "i32",
+        "stride_ir_n": "i32",
+        "stride_w_n": "i32",
+        "stride_w_m": "i32",
+        "stride_iro_n": "i32",
+        "stride_dbs_n": "i32",
+        "stride_dbs_k": "i32",
+        "stride_deb_n": "i32",
+        "stride_dps_n": "i32",
+        "stride_dpb_n": "i32",
+        "stride_dwp_s": "i32",
+        "stride_dwp_q": "i32",
+        "scale": "fp32",
+    }
+    specs = [
+        (
+            "bar_bwd_Q1_dres_dual_accum",
+            _fused_bar_rmsnorm_bwd_kernel,
+            bwd_sig,
+            {
+                "H": 2304,
+                "H_PAD": 4096,
+                "Q_VAL": 1,
+                "M_PAD": 8,
+                "HAS_RMSNORM": True,
+                "HAS_DRES": True,
+                "STORE_DA": False,
+                "COMPUTE_DBS": True,
+                "COMPUTE_DPS": True,
+                "COMPUTE_DW_RMS": False,
+                "SKIP_SLOT0": True,
+                "HAS_EXTRA_BLOCK": False,
+                "COMPUTE_DEB": False,
+                "HAS_SPLIT_DOUT": False,
+                "DUAL_DPS": True,
+                "ACCUM_DBS": True,
+            },
+            {"num_warps": 8},
+        ),
+        (
+            "bar_bwd_Q1_extra_accum",
+            _fused_bar_rmsnorm_bwd_kernel,
+            bwd_sig,
+            {
+                "H": 2304,
+                "H_PAD": 4096,
+                "Q_VAL": 1,
+                "M_PAD": 8,
+                "HAS_RMSNORM": True,
+                "HAS_DRES": False,
+                "STORE_DA": False,
+                "COMPUTE_DBS": True,
+                "COMPUTE_DPS": True,
+                "COMPUTE_DW_RMS": False,
+                "SKIP_SLOT0": True,
+                "HAS_EXTRA_BLOCK": True,
+                "COMPUTE_DEB": True,
+                "HAS_SPLIT_DOUT": False,
+                "DUAL_DPS": False,
+                "ACCUM_DBS": True,
+            },
+            {"num_warps": 8},
+        ),
+        (
+            "bar_bwd_Q3_split_dres_accum",
+            _fused_bar_rmsnorm_bwd_kernel,
+            bwd_sig,
+            {
+                "H": 2304,
+                "H_PAD": 4096,
+                "Q_VAL": 3,
+                "M_PAD": 8,
+                "HAS_RMSNORM": True,
+                "HAS_DRES": True,
+                "STORE_DA": False,
+                "COMPUTE_DBS": True,
+                "COMPUTE_DPS": True,
+                "COMPUTE_DW_RMS": False,
+                "SKIP_SLOT0": True,
+                "HAS_EXTRA_BLOCK": False,
+                "COMPUTE_DEB": False,
+                "HAS_SPLIT_DOUT": True,
+                "DUAL_DPS": False,
+                "ACCUM_DBS": True,
+            },
+            {"num_warps": 8},
+        ),
+    ]
+    for name, fn, sig, consts, opts in specs:
+        attrs = {
+            (idx,): [["tt.divisibility", 16]]
+            for idx, (k, v) in enumerate(sig.items())
+            if v.startswith("*") or k in div16_keys
+        }
+        compiled = triton.compile(ASTSource(fn, sig, consts, attrs), target=target, options=opts)
+        ptx = compiled.asm["ptx"]
+        assert not re.findall(r"(?:rsqrt|sqrt)\.approx", ptx), f"{name} emitted approx rsqrt/sqrt"
+        with tempfile.NamedTemporaryFile(suffix=".cubin") as f:
+            f.write(compiled.asm["cubin"])
+            f.flush()
+            res = subprocess.check_output(["cuobjdump", "--dump-resource-usage", f.name], text=True)
+            sass = subprocess.check_output(["cuobjdump", "--dump-sass", f.name], text=True)
+        assert "STACK:0" in res and "LOCAL:0" in res, f"{name} spilled:\n{res}"
+        assert len(re.findall(r"\b(?:STL|LDL)(?:\.\w+)?\b", sass)) == 0, f"{name} emitted STL/LDL"
+        assert len(re.findall(r"LDG\.E(?:\.[A-Z0-9]+)*\.128", sass)) > 0, f"{name} zero LDG.E.128"
+        assert len(re.findall(r"STG\.E(?:\.[A-Z0-9]+)*\.128", sass)) > 0, f"{name} zero STG.E.128"
+        assert len(re.findall(r"\bLDG\.E\.U16\b", sass)) == 0, f"{name} emitted scalar LDG.E.U16"
+
+
+def _body_bar_serial_chain_and_split1p() -> None:
+    from torch.utils.checkpoint import checkpoint  # noqa: PLC0415
+
+    from halo.kernels.inkling2_vertical_fuse import fused_block_attn_res_rmsnorm  # noqa: PLC0415
+
+    torch.manual_seed(11)
+    B, S, K, H = 2, 4, 3, 64
+    bs0 = (torch.randn(B, S, K, H) * 0.4).to(torch.bfloat16)
+    x0 = (torch.randn(B, S, H) * 0.4).to(torch.bfloat16)
+    q1s = [(torch.randn(1, H) * 0.2).to(torch.float32) for _ in range(4)]
+    w1s = [(torch.randn(1, H) * 0.1 + 1.0).to(torch.bfloat16) for _ in range(4)]
+    pb_add = [(torch.randn(B, S, H) * 0.2).to(torch.bfloat16) for _ in range(2)]
+
+    # Reference: standard fan-out (no chaining) across 2 layers (4 BAR calls: attn->mlp, attn->boundary mlp)
+    bs_r = bs0.clone().requires_grad_(True)
+    x_r = x0.clone().requires_grad_(True)
+    a0 = fused_block_attn_res_rmsnorm(bs_r, x_r, q1s[0], rms_weights=w1s[0], skip_slot0=True)
+    m0, res0 = fused_block_attn_res_rmsnorm(
+        bs_r, x_r, q1s[1], partial_b=a0[..., 0, :] + pb_add[0], rms_weights=w1s[1], skip_slot0=True
+    )
+    x1_r = (m0[..., 0, :].float() + res0).to(torch.bfloat16)
+    a1 = fused_block_attn_res_rmsnorm(bs_r, x1_r, q1s[2], rms_weights=w1s[2], skip_slot0=True)
+    m1 = fused_block_attn_res_rmsnorm(
+        bs_r, a1[..., 0, :] + pb_add[1], q1s[3], extra_block=x1_r, rms_weights=w1s[3], skip_slot0=True
+    )
+    g_out = torch.randn_like(m1[..., 0, :])
+    (m1[..., 0, :].float() * g_out.float()).sum().backward()
+
+    # Chained (chain_blocks + chain_partial) — uncheckpointed + mixed use_reentrant={False, True}!
+    for ckpt_mode in ("none", "non_reentrant", "reentrant"):
+        bs_c = bs0.clone().requires_grad_(True)
+        x_c = x0.clone().requires_grad_(True)
+
+        def _layer0(xi, bsi):
+            a0_c, bsi_1, pa0_1 = fused_block_attn_res_rmsnorm(
+                bsi, xi, q1s[0], rms_weights=w1s[0], skip_slot0=True, chain_blocks=True, chain_partial=True
+            )
+            m0_c, res0_c, bsi_2 = fused_block_attn_res_rmsnorm(
+                bsi_1, pa0_1, q1s[1], partial_b=a0_c[..., 0, :] + pb_add[0], rms_weights=w1s[1],
+                skip_slot0=True, chain_blocks=True,
+            )
+            return (m0_c[..., 0, :].float() + res0_c).to(torch.bfloat16), bsi_2
+
+        if ckpt_mode == "none":
+            x1_c, bs_mid = _layer0(x_c, bs_c)
+        else:
+            use_reent = ckpt_mode == "reentrant"
+            x1_c = checkpoint(lambda xi, bsi: _layer0(xi, bsi)[0], x_c, bs_c, use_reentrant=use_reent)
+            bs_mid = bs_c
+
+        a1_c, bs_3, pa1_1 = fused_block_attn_res_rmsnorm(
+            bs_mid, x1_c, q1s[2], rms_weights=w1s[2], skip_slot0=True, chain_blocks=True, chain_partial=True
+        )
+        m1_c, _bs_drop = fused_block_attn_res_rmsnorm(
+            bs_3, a1_c[..., 0, :] + pb_add[1], q1s[3], extra_block=pa1_1, rms_weights=w1s[3],
+            skip_slot0=True, chain_blocks=True,
+        )
+        (m1_c[..., 0, :].float() * g_out.float()).sum().backward()
+
+        assert torch.equal(m1_c, m1)
+        assert bs_c.grad[:, :, 0, :].abs().max().item() == 0.0
+        cos_bs = _cosine_sim(bs_c.grad, bs_r.grad)
+        cos_x = _cosine_sim(x_c.grad, x_r.grad)
+        assert cos_bs > 0.9999, f"mode={ckpt_mode} bs grad cos={cos_bs}"
+        assert cos_x > 0.9999, f"mode={ckpt_mode} x grad cos={cos_x}"
+
+    # Verify H=2304 forward + backward + ACCUM_DBS exact parity vs PyTorch reference!
+    H2 = 2304
+    bs2 = (torch.randn(1, 2, 2, H2) * 0.3).to(torch.bfloat16)
+    pa2 = (torch.randn(1, 2, H2) * 0.3).to(torch.bfloat16)
+    q3 = (torch.randn(3, H2) * 0.1).to(torch.float32)
+    w3 = (torch.randn(3, H2) * 0.1 + 1.0).to(torch.bfloat16)
+    bs2_f = bs2.clone().requires_grad_(True)
+    pa2_f = pa2.clone().requires_grad_(True)
+    o0, o1, o2, bs2_next, pa2_next = fused_block_attn_res_rmsnorm(
+        bs2_f, pa2_f, q3, rms_weights=w3, out_dtype=torch.bfloat16, q_first=True, return_tuple=True,
+        chain_blocks=True, chain_partial=True,
+    )
+    o_extra, _ = fused_block_attn_res_rmsnorm(
+        bs2_next, o0, q3[:1], extra_block=pa2_next, rms_weights=w3[:1], out_dtype=torch.bfloat16, chain_blocks=True
+    )
+    g_s = torch.randn_like(o_extra[..., 0, :])
+    g1_s = torch.randn_like(o1)
+    ((o_extra[..., 0, :].float() * g_s.float()).sum() + (o1.float() * g1_s.float()).sum()).backward()
+
+    # Pure PyTorch reference at H=2304
+    bs2_r = bs2.clone().requires_grad_(True)
+    pa2_r = pa2.clone().requires_grad_(True)
+    stk1 = torch.cat([bs2_r, pa2_r.unsqueeze(-2)], dim=-2).float()
+    stk1_n = F.rms_norm(stk1, (H2,), None, 1e-6)
+    w_att = (stk1_n @ q3.t() * (H2**-0.5)).softmax(dim=-2)
+    y_att = w_att.transpose(-1, -2) @ stk1_n
+    o0_r = F.rms_norm(y_att[..., 0, :], (H2,), w3[0].float(), 1e-6).to(torch.bfloat16)
+    o1_r = F.rms_norm(y_att[..., 1, :], (H2,), w3[1].float(), 1e-6).to(torch.bfloat16)
+    stk2 = torch.cat([bs2_r, pa2_r.unsqueeze(-2), o0_r.unsqueeze(-2)], dim=-2).float()
+    stk2_n = F.rms_norm(stk2, (H2,), None, 1e-6)
+    w_m = (stk2_n @ q3[:1].t() * (H2**-0.5)).softmax(dim=-2)
+    y_m = (w_m.transpose(-1, -2) @ stk2_n)[..., 0, :]
+    o_extra_r = F.rms_norm(y_m, (H2,), w3[0].float(), 1e-6).to(torch.bfloat16)
+    ((o_extra_r.float() * g_s.float()).sum() + (o1_r.float() * g1_s.float()).sum()).backward()
+
+    assert _cosine_sim(o_extra[..., 0, :], o_extra_r) > 0.9999
+    assert _cosine_sim(bs2_f.grad, bs2_r.grad) > 0.9995
+    assert _cosine_sim(pa2_f.grad, pa2_r.grad) > 0.9995
+
+
+def test_bar_serial_chain_accum_dbs_and_dres_parity():
+    """Verify TRITON_INTERPRET=1 parity for BAR serial-chain ACCUM_DBS, HAS_DRES, mixed ckpt, and H=2304."""
+    _run_in_interpreter("_body_bar_serial_chain_and_split1p")
 
 
 if __name__ == "__main__":

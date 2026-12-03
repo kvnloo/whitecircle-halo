@@ -1743,6 +1743,7 @@ def _fused_lora_da_dx_sigmoid_bwd_kernel(
     COMPUTE_DA: tl.constexpr,
     ALIGNED_8: tl.constexpr,
     K_DIV_BK: tl.constexpr,
+    R_ALIGNED_8: tl.constexpr = False,
 ):
     """Single-read ``LoRA dA/dX`` + ``SigmoidGate`` backward writing ``d_ogate`` directly into strided ``dg_out``."""
     pid_s = tl.program_id(0)
@@ -1753,13 +1754,14 @@ def _fused_lora_da_dx_sigmoid_bwd_kernel(
     m_iters = tl.cdiv(tl.maximum(m_end - m_start, 0), BLOCK_M)
 
     k_off = pid_k * BLOCK_K
-    offs_k = tl.arange(0, BLOCK_K)
-    offs_r = tl.arange(0, R_PAD)
+    offs_k = tl.max_contiguous(tl.multiple_of(tl.arange(0, BLOCK_K), 16), 16)
+    offs_r = tl.max_contiguous(tl.multiple_of(tl.arange(0, R_PAD), 8), 8)
     r_mask = offs_r < R
 
     som = tl.multiple_of(stride_om.to(tl.int64), 8) if ALIGNED_8 else stride_om.to(tl.int64)
     sgm = tl.multiple_of(stride_gm.to(tl.int64), 8) if ALIGNED_8 else stride_gm.to(tl.int64)
     sdxm = tl.multiple_of(stride_dxm.to(tl.int64), 8) if ALIGNED_8 else stride_dxm.to(tl.int64)
+    sdhm = tl.multiple_of(stride_dhm.to(tl.int64), 8) if R_ALIGNED_8 else stride_dhm.to(tl.int64)
     sdom = tl.multiple_of(stride_dom.to(tl.int64), 8) if ALIGNED_8 else stride_dom.to(tl.int64)
     sdgm = tl.multiple_of(stride_dgm.to(tl.int64), 8) if ALIGNED_8 else stride_dgm.to(tl.int64)
     sar = tl.multiple_of(stride_ar.to(tl.int64), 8) if ALIGNED_8 else stride_ar.to(tl.int64)
@@ -1788,11 +1790,18 @@ def _fused_lora_da_dx_sigmoid_bwd_kernel(
         m_mask = offs_m < m_end
         offs_m64 = offs_m.to(tl.int64)
 
-        dh_tile = tl.load(
-            dh_ptr + offs_m64[:, None] * stride_dhm + offs_r[None, :],
-            mask=m_mask[:, None] & r_mask[None, :],
-            other=0.0,
-        )
+        if R_ALIGNED_8:
+            dh_tile = tl.load(
+                dh_ptr + offs_m64[:, None] * sdhm + offs_r[None, :],
+                mask=m_mask[:, None],
+                other=0.0,
+            )
+        else:
+            dh_tile = tl.load(
+                dh_ptr + offs_m64[:, None] * sdhm + offs_r[None, :],
+                mask=m_mask[:, None] & r_mask[None, :],
+                other=0.0,
+            )
         if K_DIV_BK:
             g_tile = tl.load(g_ptr + offs_m64[:, None] * sgm + k_off + offs_k[None, :], mask=m_mask[:, None], other=0.0)
             if COMPUTE_DA or COMPUTE_DG:
@@ -1954,8 +1963,8 @@ def fused_lora_da_dx_sigmoid_bwd(
     block_k = 128
     n_k_tiles = triton.cdiv(k_dim, block_k)
     n_m_tiles = triton.cdiv(n_rows, block_m)
-    max_splits = 16 if r_pad <= 32 else 12
-    split_m = min(max_splits, n_m_tiles, max(1, triton.cdiv(256, n_k_tiles)))
+    max_splits = 17 if r_pad <= 32 else 12
+    split_m = min(max_splits, n_m_tiles, max(1, triton.cdiv(374, n_k_tiles)))
     m_chunk = triton.cdiv(n_m_tiles, split_m) * block_m
     actual_sm = triton.cdiv(n_rows, m_chunk)
     direct_da = actual_sm == 1
@@ -1984,7 +1993,14 @@ def fused_lora_da_dx_sigmoid_bwd(
     da_row_stride = da_buf.stride(1) if (compute_da and not direct_da) else (da_buf.stride(0) if compute_da else 0)
 
     aligned_8 = (
-        (o_c.stride(0) % 8 == 0)
+        (o_c.data_ptr() % 16 == 0)
+        and (g_c.data_ptr() % 16 == 0)
+        and (dxb_arg.data_ptr() % 16 == 0)
+        and (do_arg.data_ptr() % 16 == 0)
+        and (dg_arg.data_ptr() % 16 == 0)
+        and (a_arg.data_ptr() % 16 == 0)
+        and (da_buf.data_ptr() % 16 == 0)
+        and (o_c.stride(0) % 8 == 0)
         and (g_c.stride(0) % 8 == 0)
         and (dxb_arg.stride(0) % 8 == 0)
         and (do_arg.stride(0) % 8 == 0)
@@ -1992,6 +2008,12 @@ def fused_lora_da_dx_sigmoid_bwd(
         and (a_arg.stride(0) % 8 == 0)
         and (da_row_stride % 8 == 0)
         and (k_dim % 8 == 0)
+    )
+    r_aligned_8 = (
+        (r_dim == r_pad)
+        and (r_dim % 8 == 0)
+        and (dh_c.data_ptr() % 16 == 0)
+        and (dh_c.stride(0) % 8 == 0)
     )
 
     _fused_lora_da_dx_sigmoid_bwd_kernel[(actual_sm, n_k_tiles)](
@@ -2026,8 +2048,9 @@ def fused_lora_da_dx_sigmoid_bwd(
         COMPUTE_DA=compute_da,
         ALIGNED_8=aligned_8,
         K_DIV_BK=(k_dim % block_k == 0),
-        num_warps=4,
-        num_stages=2,
+        R_ALIGNED_8=r_aligned_8,
+        num_warps=8,
+        num_stages=1 if r_pad <= 16 else 2,
     )
 
     if compute_da and not direct_da and da_out is not None:
