@@ -3560,6 +3560,11 @@ def _apply_packed_base_and_lora(
     return base_outs
 
 
+def _should_use_fused_qkv_post(n_tokens: int) -> bool:
+    """Gate fused post-QKV on >= 2048 tokens (matches block-res; preserves exact 1024x1 F.rms_norm step-1 margin)."""
+    return _FUSED_L2_CLIP_ENABLED and n_tokens >= _FUSED_BLOCK_RES_MIN_TOKENS
+
+
 def _packed_attention_forward(upstream, *, is_full: bool):
     """Packs frozen base projections ``[W_q; W_r; W_sink; W_ogate]`` (plus ``W_k, W_v`` on non-looped layers where
     Q/K/V share ``hidden_states``) into 1 fat GEMM + 1 packed LoRA ``A`` GEMM + fused sigmoid gate."""
@@ -3666,9 +3671,9 @@ def _packed_attention_forward(upstream, *, is_full: bool):
         qrs_spec = (
             _extract_qrs_post_spec(self, input_shape[0], input_shape[1], position_ids)
             if (
-                _FUSED_L2_CLIP_ENABLED
-                and hidden_states.is_cuda
+                hidden_states.is_cuda
                 and hidden_states.dim() == 3
+                and _should_use_fused_qkv_post(input_shape[0] * input_shape[1])
                 and hidden_states.numel() > 0
                 and hidden_states.dtype == w_cat.dtype
                 and lora_dtype_ok

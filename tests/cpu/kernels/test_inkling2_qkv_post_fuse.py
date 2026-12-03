@@ -14,6 +14,7 @@ from triton.backends.compiler import GPUTarget
 from triton.compiler import ASTSource
 
 import halo.kernels.inkling2_qkv_post_fuse as qpf
+import halo.models.families.inkling2 as ink2
 
 
 def test_qkv_post_fuse_triton_interpret_exact_parity() -> None:
@@ -637,6 +638,16 @@ print("LOOP_LORA_PARITY_OK")
     res = subprocess.run([sys.executable, "-c", script], env=env, capture_output=True, text=True, check=False)
     assert res.returncode == 0, f"Loop LoRA parity test failed:\nSTDOUT:\n{res.stdout}\nSTDERR:\n{res.stderr}"
     assert "LOOP_LORA_PARITY_OK" in res.stdout
+
+
+def test_fused_qkv_post_token_threshold_gate() -> None:
+    """Fused post-QKV activates at >= 2048 tokens (2k..32k) and skips 1024x1 to preserve exact F.rms_norm margin."""
+    assert not ink2._should_use_fused_qkv_post(1024)
+    assert not ink2._should_use_fused_qkv_post(2047)
+    assert ink2._should_use_fused_qkv_post(2048)
+    assert ink2._should_use_fused_qkv_post(4096)
+    assert ink2._should_use_fused_qkv_post(1024 * 8)
+    assert ink2._should_use_fused_qkv_post(2048 * 5)
 
 
 if __name__ == "__main__":
