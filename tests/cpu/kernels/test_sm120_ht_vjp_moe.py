@@ -941,7 +941,11 @@ def test_prepack_matched_draw_and_checkpoint_replay_bit_exact(monkeypatch, k_bwd
         ws = [r[1].clone().requires_grad_(True) for r in routings]
 
         def _call_layer(idx, h_in, w_in):
-            gu_b, dn_b = (gu0, dn0) if idx == 0 else (gu1, dn1)
+            gu_raw, dn_raw = (gu0, dn0) if idx == 0 else (gu1, dn1)
+            # Re-wrap fresh FrozenExpertBank dataclasses every call (matching build_frozen_bank in compute.py)
+            # so RecomputeScope slot keying on persistent bank.data is verified across Pass 1 -> Pass 2 recompute!
+            gu_b = FrozenExpertBank(gu_raw.quant_format, gu_raw.data, gu_raw.scales, gu_raw.global_scale)
+            dn_b = FrozenExpertBank(dn_raw.quant_format, dn_raw.data, dn_raw.scales, dn_raw.global_scale)
             sti, _, offs, imap = routings[idx]
             return frozen_bank_sonicmoe_ffn(
                 h_in, w_in, sti, imap, offs, gu_b, dn_b, gate_cap=gate_cap, up_cap=up_cap

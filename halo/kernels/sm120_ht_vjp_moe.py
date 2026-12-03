@@ -185,9 +185,16 @@ def _step_state():
     return state
 
 
+def _resolve_bank_tensor(owner: object) -> object:
+    """Return the persistent backing tensor for ``owner`` without triggering ``Tensor.data`` wrapper creation."""
+    if isinstance(owner, torch.Tensor):
+        return owner
+    return getattr(owner, "data", owner)
+
+
 def _bank_identity(owner: object) -> tuple[int, int, int]:
     """Return ``(bank_key, layer_idx, total_layers)`` for ``owner`` (a ``FrozenExpertBank`` or tensor)."""
-    data = getattr(owner, "data", owner)
+    data = _resolve_bank_tensor(owner)
     tid = id(data)
     pos = _nvfp4._bank_layer_position.get(tid)
     if pos is not None:
@@ -229,7 +236,10 @@ def resolve_ht_vjp_invocation_seed(owner: object, device: torch.device) -> tuple
     recomputing = (torch._C._current_graph_task_id() != -1) or (scope is not None and scope.is_recompute)
     step_counter = get_ht_seed_counter(device)
     state = _step_state()
-    bank_key, layer_idx, total_layers = _bank_identity(owner)
+    # Key RecomputeScope slots on the persistent buffer tensor (``owner.data``), NOT the transient
+    # ``FrozenExpertBank`` dataclass wrapper that ``build_frozen_bank`` recreates on every forward/recompute call.
+    slot_owner = _resolve_bank_tensor(owner)
+    bank_key, layer_idx, total_layers = _bank_identity(slot_owner)
 
     if not recomputing:
         pass_counts: dict[int, int] = state["pass_counts"]
@@ -246,14 +256,14 @@ def resolve_ht_vjp_invocation_seed(owner: object, device: torch.device) -> tuple
         pass_counts[bank_key] = pass_idx + 1
         call_salt = _make_call_salt(layer_idx, pass_idx)
         if scope is not None:
-            scope.slot(owner, "ht_vjp_seed")["call_salt"] = call_salt
+            scope.slot(slot_owner, "ht_vjp_seed")["call_salt"] = call_salt
         else:
             recompute_salts.setdefault(bank_key, []).append(call_salt)
         return step_counter, call_salt
 
     state["in_forward"] = False
     if scope is not None:
-        call_salt = int(scope.slot(owner, "ht_vjp_seed")["call_salt"])
+        call_salt = int(scope.slot(slot_owner, "ht_vjp_seed")["call_salt"])
     else:
         stack = state["recompute_salts"].get(bank_key)
         call_salt = stack.pop() if stack else _make_call_salt(layer_idx, 0)
