@@ -268,6 +268,7 @@ def _simplex_prep_norm_kernel(
     h1_ptr,
     u0_ptr,
     u1_ptr,
+    u01_ptr,
     du_ptr,
     inv_r0_ptr,
     inv_r1_ptr,
@@ -281,12 +282,17 @@ def _simplex_prep_norm_kernel(
     H: tl.constexpr,
     BLOCK_H: tl.constexpr,
     ACC_FP64: tl.constexpr,
+    WRITE_U01: tl.constexpr = False,
+    ALIGNED_H8: tl.constexpr = False,
 ):
-    """Fused RMSNorm(h0), RMSNorm(h1), du = u1 - u0, and per-token scalar Gram entries (r0, r1, c)."""
+    """Fused RMSNorm(h0), RMSNorm(h1), du = u1 - u0, Gram scalars (r0, r1, c), and optional direct u01 [2N, H] cast."""
     acc_ty = tl.float64 if ACC_FP64 else tl.float32
     row = tl.program_id(0).to(tl.int64)
-    h0_row = h0_ptr + row * stride_h0_n
-    h1_row = h1_ptr + row * stride_h1_n
+    n64 = N.to(tl.int64)
+    sh0 = tl.multiple_of(stride_h0_n.to(tl.int64), 8) if ALIGNED_H8 else stride_h0_n.to(tl.int64)
+    sh1 = tl.multiple_of(stride_h1_n.to(tl.int64), 8) if ALIGNED_H8 else stride_h1_n.to(tl.int64)
+    h0_row = h0_ptr + row * sh0
+    h1_row = h1_ptr + row * sh1
 
     ss0 = tl.zeros((), dtype=acc_ty)
     ss1 = tl.zeros((), dtype=acc_ty)
@@ -322,14 +328,321 @@ def _simplex_prep_norm_kernel(
         u1 = x1 * inv_r1
         tl.store(u0_row + offs, u0, mask=mask)
         tl.store(u1_row + offs, u1, mask=mask)
+        if WRITE_U01:
+            tl.store(u01_ptr + row * H + offs, u0.to(u01_ptr.dtype.element_ty), mask=mask)
+            tl.store(u01_ptr + (n64 + row) * H + offs, u1.to(u01_ptr.dtype.element_ty), mask=mask)
         tl.store(du_row + offs, u1 - u0, mask=mask)
         rr0 += tl.sum(u0 * u0, axis=0)
         rr1 += tl.sum(u1 * u1, axis=0)
         cc += tl.sum(u0 * u1, axis=0)
 
-    tl.store(r0_ptr + row, rr0 / H)
-    tl.store(r1_ptr + row, rr1 / H)
-    tl.store(c_ptr + row, cc / H)
+    if ACC_FP64:
+        tl.store(r0_ptr + row, rr0 / H)
+        tl.store(r1_ptr + row, rr1 / H)
+        tl.store(c_ptr + row, cc / H)
+    else:
+        tl.store(r0_ptr + row, tl.div_rn(rr0, float(H)))
+        tl.store(r1_ptr + row, tl.div_rn(rr1, float(H)))
+        tl.store(c_ptr + row, tl.div_rn(cc, float(H)))
+
+
+@triton.jit(do_not_specialize=["N"])
+def _simplex_prep_epilogue_fwd_kernel(
+    logits_ptr,
+    r0_ptr,
+    r1_ptr,
+    c_ptr,
+    z01_ptr,
+    alpha_layers_ptr,
+    rho_ptr,
+    ghm_layers_ptr,
+    N,
+    gate_eps,
+    inv_sqrt_h,
+    L: tl.constexpr,
+    R: tl.constexpr,
+    BLOCK_R: tl.constexpr,
+):
+    """Fuses sigmoid(logits*inv_sqrt_h), exact IEEE rho, z0/z1 mix, cast, and layer-major [L, N, 4, R] store."""
+    n = tl.program_id(0).to(tl.int64)
+    l_idx = tl.program_id(1).to(tl.int64)
+    n64 = N.to(tl.int64)
+
+    r0 = tl.load(r0_ptr + n).to(tl.float32)
+    r1 = tl.load(r1_ptr + n).to(tl.float32)
+    c = tl.load(c_ptr + n).to(tl.float32)
+
+    s_offs = l_idx * 4 + tl.arange(0, 4)
+    logit = tl.load(logits_ptr + n * (L * 4) + s_offs).to(tl.float32) * inv_sqrt_h
+    alpha = tl.sigmoid(logit)
+    oma = 1.0 - alpha
+    msq = oma * oma * r0 + (2.0 * oma * alpha) * c + alpha * alpha * r1 + gate_eps
+    rho = tl.div_rn(1.0, tl.sqrt_rn(msq))
+
+    tl.store(alpha_layers_ptr + (l_idx * n64 + n) * 4 + tl.arange(0, 4), alpha)
+    tl.store(rho_ptr + n * (L * 4) + s_offs, rho)
+
+    r_offs = tl.arange(0, BLOCK_R)
+    r_mask = r_offs < R
+    sr_base = (l_idx * 4 + tl.arange(0, 4)[:, None]) * R + r_offs[None, :]
+    sr_mask = r_mask[None, :]
+    z0 = tl.load(z01_ptr + n * (L * 4 * R) + sr_base, mask=sr_mask, other=0.0).to(tl.float32)
+    z1 = tl.load(z01_ptr + (n64 + n) * (L * 4 * R) + sr_base, mask=sr_mask, other=0.0).to(tl.float32)
+    ghm = rho[:, None] * (oma[:, None] * z0 + alpha[:, None] * z1)
+    tl.store(
+        ghm_layers_ptr + ((l_idx * n64 + n) * 4 + tl.arange(0, 4)[:, None]) * R + r_offs[None, :],
+        ghm.to(ghm_layers_ptr.dtype.element_ty),
+        mask=sr_mask,
+    )
+
+
+@triton.jit(do_not_specialize=["N", "ga_mask", "gg_mask"])
+def _simplex_prep_bwd_stage1_kernel(
+    ga0,
+    ga1,
+    ga2,
+    ga3,
+    ga4,
+    ga5,
+    ga6,
+    ga7,
+    ga8,
+    ga9,
+    ga10,
+    ga11,
+    gg0,
+    gg1,
+    gg2,
+    gg3,
+    gg4,
+    gg5,
+    gg6,
+    gg7,
+    gg8,
+    gg9,
+    gg10,
+    gg11,
+    z01_ptr,
+    alpha_layers_ptr,
+    rho_ptr,
+    r0_ptr,
+    r1_ptr,
+    c_ptr,
+    dz01_ptr,
+    gr0_part_ptr,
+    gr1_part_ptr,
+    gc_part_ptr,
+    da_tilde_ptr,
+    N,
+    ga_mask,
+    gg_mask,
+    inv_sqrt_h,
+    L: tl.constexpr,
+    R: tl.constexpr,
+    BLOCK_R: tl.constexpr,
+    USE_DIRECT_PTRS: tl.constexpr,
+):
+    """Fuses per-layer grad_alpha/grad_ghm read (zero torch.stack, CUDA-Graph safe!) + adjoints + dz01 store."""
+    n = tl.program_id(0).to(tl.int64)
+    l_idx = tl.program_id(1).to(tl.int64)
+    l_i32 = tl.program_id(1)
+    n64 = N.to(tl.int64)
+
+    r0 = tl.load(r0_ptr + n).to(tl.float32)
+    r1 = tl.load(r1_ptr + n).to(tl.float32)
+    c = tl.load(c_ptr + n).to(tl.float32)
+
+    s_offs = l_idx * 4 + tl.arange(0, 4)
+    alpha = tl.load(alpha_layers_ptr + (l_idx * n64 + n) * 4 + tl.arange(0, 4)).to(tl.float32)
+    rho = tl.load(rho_ptr + n * (L * 4) + s_offs).to(tl.float32)
+    oma = 1.0 - alpha
+
+    r_offs = tl.arange(0, BLOCK_R)
+    r_mask = r_offs < R
+    sr_mask = r_mask[None, :]
+    row_g_offs = (n * 4 + tl.arange(0, 4)[:, None]) * R + r_offs[None, :]
+    a_offs = n * 4 + tl.arange(0, 4)
+
+    if USE_DIRECT_PTRS:
+        has_ga = (ga_mask & (1 << l_i32)) != 0
+        has_gg = (gg_mask & (1 << l_i32)) != 0
+        ga_ptr = ga0
+        if l_i32 == 1 and L > 1:
+            ga_ptr = ga1
+        if l_i32 == 2 and L > 2:
+            ga_ptr = ga2
+        if l_i32 == 3 and L > 3:
+            ga_ptr = ga3
+        if l_i32 == 4 and L > 4:
+            ga_ptr = ga4
+        if l_i32 == 5 and L > 5:
+            ga_ptr = ga5
+        if l_i32 == 6 and L > 6:
+            ga_ptr = ga6
+        if l_i32 == 7 and L > 7:
+            ga_ptr = ga7
+        if l_i32 == 8 and L > 8:
+            ga_ptr = ga8
+        if l_i32 == 9 and L > 9:
+            ga_ptr = ga9
+        if l_i32 == 10 and L > 10:
+            ga_ptr = ga10
+        if l_i32 == 11 and L > 11:
+            ga_ptr = ga11
+        grad_alpha = tl.load(ga_ptr + a_offs, mask=has_ga, other=0.0).to(tl.float32)
+
+        gg_ptr = gg0
+        if l_i32 == 1 and L > 1:
+            gg_ptr = gg1
+        if l_i32 == 2 and L > 2:
+            gg_ptr = gg2
+        if l_i32 == 3 and L > 3:
+            gg_ptr = gg3
+        if l_i32 == 4 and L > 4:
+            gg_ptr = gg4
+        if l_i32 == 5 and L > 5:
+            gg_ptr = gg5
+        if l_i32 == 6 and L > 6:
+            gg_ptr = gg6
+        if l_i32 == 7 and L > 7:
+            gg_ptr = gg7
+        if l_i32 == 8 and L > 8:
+            gg_ptr = gg8
+        if l_i32 == 9 and L > 9:
+            gg_ptr = gg9
+        if l_i32 == 10 and L > 10:
+            gg_ptr = gg10
+        if l_i32 == 11 and L > 11:
+            gg_ptr = gg11
+        dgh = tl.load(gg_ptr + row_g_offs, mask=sr_mask & has_gg, other=0.0).to(tl.float32)
+    else:
+        grad_alpha = tl.load(ga0 + (l_idx * n64 + n) * 4 + tl.arange(0, 4)).to(tl.float32)
+        dgh = tl.load(
+            gg0 + ((l_idx * n64 + n) * 4 + tl.arange(0, 4)[:, None]) * R + r_offs[None, :],
+            mask=sr_mask,
+            other=0.0,
+        ).to(tl.float32)
+
+    sr_base = (l_idx * 4 + tl.arange(0, 4)[:, None]) * R + r_offs[None, :]
+    z0 = tl.load(z01_ptr + n * (L * 4 * R) + sr_base, mask=sr_mask, other=0.0).to(tl.float32)
+    z1 = tl.load(z01_ptr + (n64 + n) * (L * 4 * R) + sr_base, mask=sr_mask, other=0.0).to(tl.float32)
+
+    dz0 = (rho * oma)[:, None] * dgh
+    dz1 = (rho * alpha)[:, None] * dgh
+    tl.store(dz01_ptr + n * (L * 4 * R) + sr_base, dz0.to(dz01_ptr.dtype.element_ty), mask=sr_mask)
+    tl.store(dz01_ptr + (n64 + n) * (L * 4 * R) + sr_base, dz1.to(dz01_ptr.dtype.element_ty), mask=sr_mask)
+
+    z_mix = oma[:, None] * z0 + alpha[:, None] * z1
+    g_rho = tl.sum(tl.where(sr_mask, dgh * z_mix, 0.0), axis=1)
+    g_msq = -0.5 * (rho * rho * rho) * g_rho
+    g_alpha_z = rho * tl.sum(tl.where(sr_mask, dgh * (z1 - z0), 0.0), axis=1)
+    g_alpha_msq = g_msq * (2.0 * (alpha * r1 - oma * r0 + (1.0 - 2.0 * alpha) * c))
+    g_alpha = grad_alpha + g_alpha_z + g_alpha_msq
+
+    da_tilde = g_alpha * alpha * oma * inv_sqrt_h
+    tl.store(da_tilde_ptr + n * (L * 4) + s_offs, da_tilde.to(da_tilde_ptr.dtype.element_ty))
+    tl.store(gr0_part_ptr + n * L + l_idx, tl.sum(g_msq * (oma * oma), axis=0))
+    tl.store(gr1_part_ptr + n * L + l_idx, tl.sum(g_msq * (alpha * alpha), axis=0))
+    tl.store(gc_part_ptr + n * L + l_idx, tl.sum(g_msq * (2.0 * oma * alpha), axis=0))
+
+
+@triton.jit(do_not_specialize=["N"])
+def _simplex_prep_bwd_stage2_kernel(
+    gu0_ptr,
+    gu1_ptr,
+    dz01_dx_ptr,
+    du_attn_ptr,
+    u0_ptr,
+    u1_ptr,
+    inv_r0_ptr,
+    inv_r1_ptr,
+    gr0_part_ptr,
+    gr1_part_ptr,
+    gc_part_ptr,
+    dh12_ptr,
+    dh18_ptr,
+    N,
+    L: tl.constexpr,
+    L_PAD: tl.constexpr,
+    H: tl.constexpr,
+    BLOCK_H: tl.constexpr,
+    HAS_GU0: tl.constexpr = True,
+    HAS_GU1: tl.constexpr = True,
+    COMPUTE_DH0: tl.constexpr = True,
+    COMPUTE_DH1: tl.constexpr = True,
+):
+    """Reduces L-slot scalars and fuses gu0/gu1 + RMSNorm(h12/h18) backward directly into dh12/dh18."""
+    n = tl.program_id(0).to(tl.int64)
+    n64 = N.to(tl.int64)
+    inv_h = 1.0 / float(H)
+    l_offs = tl.arange(0, L_PAD)
+    l_mask = l_offs < L
+    g_r0 = tl.sum(tl.load(gr0_part_ptr + n * L + l_offs, mask=l_mask, other=0.0).to(tl.float32), axis=0)
+    g_r1 = tl.sum(tl.load(gr1_part_ptr + n * L + l_offs, mask=l_mask, other=0.0).to(tl.float32), axis=0)
+    g_c = tl.sum(tl.load(gc_part_ptr + n * L + l_offs, mask=l_mask, other=0.0).to(tl.float32), axis=0)
+
+    ir0 = tl.load(inv_r0_ptr + n).to(tl.float32)
+    ir1 = tl.load(inv_r1_ptr + n).to(tl.float32)
+
+    dot0 = 0.0
+    dot1 = 0.0
+    for h_start in range(0, H, BLOCK_H):
+        offs = h_start + tl.arange(0, BLOCK_H)
+        mask = offs < H
+        u0_v = tl.load(u0_ptr + n * H + offs, mask=mask, other=0.0).to(tl.float32)
+        u1_v = tl.load(u1_ptr + n * H + offs, mask=mask, other=0.0).to(tl.float32)
+        du_a = tl.load(du_attn_ptr + n * H + offs, mask=mask, other=0.0).to(tl.float32)
+        if COMPUTE_DH0:
+            gu0_v = (
+                tl.load(dz01_dx_ptr + n * H + offs, mask=mask, other=0.0).to(tl.float32)
+                + (2.0 * inv_h * g_r0) * u0_v
+                + (inv_h * g_c) * u1_v
+                - du_a
+            )
+            if HAS_GU0:
+                gu0_v = gu0_v + tl.load(gu0_ptr + n * H + offs, mask=mask, other=0.0).to(tl.float32)
+            dot0 += tl.sum(gu0_v * u0_v, axis=0)
+        if COMPUTE_DH1:
+            gu1_v = (
+                tl.load(dz01_dx_ptr + (n64 + n) * H + offs, mask=mask, other=0.0).to(tl.float32)
+                + (2.0 * inv_h * g_r1) * u1_v
+                + (inv_h * g_c) * u0_v
+                + du_a
+            )
+            if HAS_GU1:
+                gu1_v = gu1_v + tl.load(gu1_ptr + n * H + offs, mask=mask, other=0.0).to(tl.float32)
+            dot1 += tl.sum(gu1_v * u1_v, axis=0)
+
+    mean0 = dot0 * inv_h
+    mean1 = dot1 * inv_h
+    for h_start in range(0, H, BLOCK_H):
+        offs = h_start + tl.arange(0, BLOCK_H)
+        mask = offs < H
+        u0_v = tl.load(u0_ptr + n * H + offs, mask=mask, other=0.0).to(tl.float32)
+        u1_v = tl.load(u1_ptr + n * H + offs, mask=mask, other=0.0).to(tl.float32)
+        du_a = tl.load(du_attn_ptr + n * H + offs, mask=mask, other=0.0).to(tl.float32)
+        if COMPUTE_DH0:
+            gu0_v = (
+                tl.load(dz01_dx_ptr + n * H + offs, mask=mask, other=0.0).to(tl.float32)
+                + (2.0 * inv_h * g_r0) * u0_v
+                + (inv_h * g_c) * u1_v
+                - du_a
+            )
+            if HAS_GU0:
+                gu0_v = gu0_v + tl.load(gu0_ptr + n * H + offs, mask=mask, other=0.0).to(tl.float32)
+            dh0 = ir0 * (gu0_v - mean0 * u0_v)
+            tl.store(dh12_ptr + n * H + offs, dh0.to(dh12_ptr.dtype.element_ty), mask=mask)
+        if COMPUTE_DH1:
+            gu1_v = (
+                tl.load(dz01_dx_ptr + (n64 + n) * H + offs, mask=mask, other=0.0).to(tl.float32)
+                + (2.0 * inv_h * g_r1) * u1_v
+                + (inv_h * g_c) * u0_v
+                + du_a
+            )
+            if HAS_GU1:
+                gu1_v = gu1_v + tl.load(gu1_ptr + n * H + offs, mask=mask, other=0.0).to(tl.float32)
+            dh1 = ir1 * (gu1_v - mean1 * u1_v)
+            tl.store(dh18_ptr + n * H + offs, dh1.to(dh18_ptr.dtype.element_ty), mask=mask)
 
 
 @triton.jit(do_not_specialize=["N", "stride_fg_g", "stride_fg_n", "stride_h_g", "stride_h_n", "stride_a_n", "stride_a_g"])
@@ -1033,9 +1346,11 @@ class _SimplexMessagePrepFn(torch.autograd.Function):
 
         acc_fp64 = q_msg.dtype == torch.float64
         acc_dt = torch.float64 if acc_fp64 else torch.float32
+        use_fused_zero_copy = (not acc_fp64) and (n_tok > 0) and (rank <= 128)
 
         u0 = torch.empty((n_tok, h_dim), device=h0_2d.device, dtype=acc_dt)
         u1 = torch.empty((n_tok, h_dim), device=h0_2d.device, dtype=acc_dt)
+        u01_d = torch.empty((2 * n_tok, h_dim), device=h0_2d.device, dtype=w_dm_flat.dtype) if use_fused_zero_copy else u0
         du = torch.empty((n_tok, h_dim), device=h0_2d.device, dtype=acc_dt)
         inv_r0 = torch.empty((n_tok,), device=h0_2d.device, dtype=acc_dt)
         inv_r1 = torch.empty((n_tok,), device=h0_2d.device, dtype=acc_dt)
@@ -1044,26 +1359,71 @@ class _SimplexMessagePrepFn(torch.autograd.Function):
         c = torch.empty((n_tok,), device=h0_2d.device, dtype=acc_dt)
 
         block_h = 512 if h_dim >= 512 else max(64, triton.next_power_of_2(h_dim))
-        _simplex_prep_norm_kernel[(n_tok,)](
-            h0_2d,
-            h1_2d,
-            u0,
-            u1,
-            du,
-            inv_r0,
-            inv_r1,
-            r0,
-            r1,
-            c,
-            n_tok,
-            h0_2d.stride(0),
-            h1_2d.stride(0),
-            float(msg_eps),
-            H=h_dim,
-            BLOCK_H=block_h,
-            ACC_FP64=acc_fp64,
-            num_warps=4,
+        norm_warps = 2 if (block_h >= 512 and not acc_fp64) else 4
+        aligned_h8 = (
+            (h0_2d.data_ptr() % 16 == 0)
+            and (h1_2d.data_ptr() % 16 == 0)
+            and (h0_2d.stride(0) % 8 == 0)
+            and (h1_2d.stride(0) % 8 == 0)
         )
+        if n_tok > 0:
+            _simplex_prep_norm_kernel[(n_tok,)](
+                h0_2d,
+                h1_2d,
+                u0,
+                u1,
+                u01_d,
+                du,
+                inv_r0,
+                inv_r1,
+                r0,
+                r1,
+                c,
+                n_tok,
+                h0_2d.stride(0),
+                h1_2d.stride(0),
+                float(msg_eps),
+                H=h_dim,
+                BLOCK_H=block_h,
+                ACC_FP64=acc_fp64,
+                WRITE_U01=use_fused_zero_copy,
+                ALIGNED_H8=aligned_h8,
+                num_warps=norm_warps,
+            )
+
+        if use_fused_zero_copy:
+            logits_q = torch.mm(du, q_msg.t())
+            z01 = torch.mm(u01_d, w_dm_flat)
+            alpha_layers_t = torch.empty((num_loop_layers, n_tok, 4), device=h0_2d.device, dtype=torch.float32)
+            rho = torch.empty((n_tok, s_slots), device=h0_2d.device, dtype=torch.float32)
+            ghm_layers_t = torch.empty(
+                (num_loop_layers, n_tok, 4, rank), device=h0_2d.device, dtype=w_dm_flat.dtype
+            )
+            block_r = max(16, triton.next_power_of_2(rank))
+            epi_warps = 1 if block_r <= 64 else 2
+            _simplex_prep_epilogue_fwd_kernel[(n_tok, num_loop_layers)](
+                logits_q,
+                r0,
+                r1,
+                c,
+                z01,
+                alpha_layers_t,
+                rho,
+                ghm_layers_t,
+                n_tok,
+                float(gate_eps),
+                float(h_dim**-0.5),
+                L=num_loop_layers,
+                R=rank,
+                BLOCK_R=block_r,
+                num_warps=epi_warps,
+            )
+            alpha_layers = alpha_layers_t.unbind(0)
+            ghm_layers = ghm_layers_t.unbind(0)
+            ctx.set_materialize_grads(False)
+            ctx.save_for_backward(u0, u1, inv_r0, inv_r1, r0, r1, c, alpha_layers_t, rho, z01, q_msg, w_dm_flat)
+            ctx.meta = (orig_lead, h_dim, num_loop_layers, s_slots, rank, h12.dtype, h18.dtype, acc_dt, True)
+            return (u0, u1, *alpha_layers, *ghm_layers)
 
         # Exact 2-point softmax = sigmoid((u1 - u0) @ Q_msg^T / sqrt(H)) -> 2x fewer FLOPs!
         alpha = torch.sigmoid(torch.mm(du, q_msg.t()) * (h_dim**-0.5))  # [N, S_slots]
@@ -1075,8 +1435,8 @@ class _SimplexMessagePrepFn(torch.autograd.Function):
         rho = torch.rsqrt(msq)  # [N, S_slots]
 
         # ONE fat GEMM [2N, H] @ [H, 4*L*R] across all 48 message slots!
-        u01_d = torch.cat([u0, u1], dim=0).to(w_dm_flat.dtype)
-        z01 = torch.mm(u01_d, w_dm_flat)
+        u01_cat = torch.cat([u0, u1], dim=0).to(w_dm_flat.dtype)
+        z01 = torch.mm(u01_cat, w_dm_flat)
         z0 = z01[:n_tok].view(n_tok, s_slots, rank)
         z1 = z01[n_tok:].view(n_tok, s_slots, rank)
 
@@ -1090,18 +1450,140 @@ class _SimplexMessagePrepFn(torch.autograd.Function):
 
         # Save ONLY compact pass tensors (NO h12/h18, NO all_messages, NO du!).
         ctx.save_for_backward(u0, u1, inv_r0, inv_r1, r0_col, r1_col, c_col, alpha, rho, z0, z1, q_msg, w_dm_flat)
-        ctx.meta = (orig_lead, h_dim, num_loop_layers, s_slots, rank, h12.dtype, h18.dtype, acc_dt)
+        ctx.meta = (orig_lead, h_dim, num_loop_layers, s_slots, rank, h12.dtype, h18.dtype, acc_dt, False)
         return (u0, u1, *alpha_layers, *ghm_layers)
 
     @staticmethod
     def backward(ctx, grad_u0: torch.Tensor | None, grad_u1: torch.Tensor | None, *grad_rest: torch.Tensor | None):
-        u0, u1, inv_r0, inv_r1, r0_col, r1_col, c_col, alpha, rho, z0, z1, q_msg, w_dm_flat = ctx.saved_tensors
-        orig_lead, h_dim, num_loop_layers, s_slots, rank, h12_dtype, h18_dtype, acc_dt = ctx.meta
-        n_tok = u0.shape[0]
+        orig_lead, h_dim, num_loop_layers, s_slots, rank, h12_dtype, h18_dtype, acc_dt, used_fused = ctx.meta
         need_h12 = ctx.needs_input_grad[0]
         need_h18 = ctx.needs_input_grad[1]
         if not (need_h12 or need_h18):
             return None, None, None, None, None, None, None
+
+        if used_fused:
+            u0, u1, inv_r0, inv_r1, r0, r1, c, alpha_layers_t, rho, z01, q_msg, w_dm_flat = ctx.saved_tensors
+            n_tok = u0.shape[0]
+            block_r = max(16, triton.next_power_of_2(rank))
+            ga_raw = grad_rest[:num_loop_layers]
+            gg_raw = grad_rest[num_loop_layers:]
+
+            dz01 = torch.empty((2 * n_tok, s_slots * rank), device=u0.device, dtype=w_dm_flat.dtype)
+            gr0_p = torch.empty((n_tok, num_loop_layers), device=u0.device, dtype=torch.float32)
+            gr1_p = torch.empty((n_tok, num_loop_layers), device=u0.device, dtype=torch.float32)
+            gc_p = torch.empty((n_tok, num_loop_layers), device=u0.device, dtype=torch.float32)
+            da_tilde = torch.empty((n_tok, s_slots), device=u0.device, dtype=q_msg.dtype)
+
+            use_direct_ptrs = num_loop_layers <= 12
+            if use_direct_ptrs:
+                ga_mask = 0
+                gg_mask = 0
+                ga_args: list[torch.Tensor] = [alpha_layers_t] * 12
+                gg_args: list[torch.Tensor] = [z01] * 12
+                for idx in range(num_loop_layers):
+                    g_a = ga_raw[idx]
+                    if g_a is not None:
+                        ga_mask |= 1 << idx
+                        if g_a.dtype != torch.float32:
+                            g_a = g_a.to(torch.float32)
+                        ga_args[idx] = g_a if g_a.is_contiguous() else g_a.contiguous()
+                    g_g = gg_raw[idx]
+                    if g_g is not None:
+                        gg_mask |= 1 << idx
+                        if g_g.dtype != w_dm_flat.dtype:
+                            g_g = g_g.to(w_dm_flat.dtype)
+                        gg_args[idx] = g_g if g_g.is_contiguous() else g_g.contiguous()
+            else:
+                ga_mask = 0
+                gg_mask = 0
+                ga_stack = torch.stack(
+                    [
+                        g.to(torch.float32) if g is not None else torch.zeros((n_tok, 4), device=u0.device, dtype=torch.float32)
+                        for g in ga_raw
+                    ],
+                    dim=0,
+                ).contiguous()
+                gg_stack = torch.stack(
+                    [
+                        g.to(w_dm_flat.dtype)
+                        if g is not None
+                        else torch.zeros((n_tok, 4, rank), device=u0.device, dtype=w_dm_flat.dtype)
+                        for g in gg_raw
+                    ],
+                    dim=0,
+                ).contiguous()
+                ga_args = [ga_stack] * 12
+                gg_args = [gg_stack] * 12
+
+            s1_warps = 1 if block_r <= 64 else 2
+            _simplex_prep_bwd_stage1_kernel[(n_tok, num_loop_layers)](
+                *ga_args,
+                *gg_args,
+                z01,
+                alpha_layers_t,
+                rho,
+                r0,
+                r1,
+                c,
+                dz01,
+                gr0_p,
+                gr1_p,
+                gc_p,
+                da_tilde,
+                n_tok,
+                ga_mask,
+                gg_mask,
+                float(h_dim**-0.5),
+                L=num_loop_layers,
+                R=rank,
+                BLOCK_R=block_r,
+                USE_DIRECT_PTRS=use_direct_ptrs,
+                num_warps=s1_warps,
+            )
+
+            dz01_dx = torch.mm(dz01, w_dm_flat.t())
+            du_attn = torch.mm(da_tilde, q_msg)
+
+            has_gu0 = grad_u0 is not None
+            has_gu1 = grad_u1 is not None
+            gu0_c = (grad_u0 if grad_u0.is_contiguous() else grad_u0.contiguous()) if has_gu0 else u0
+            gu1_c = (grad_u1 if grad_u1.is_contiguous() else grad_u1.contiguous()) if has_gu1 else u1
+            dh12_2d = torch.empty((n_tok, h_dim), device=u0.device, dtype=h12_dtype) if need_h12 else u0
+            dh18_2d = torch.empty((n_tok, h_dim), device=u0.device, dtype=h18_dtype) if need_h18 else u1
+
+            l_pad = max(4, triton.next_power_of_2(num_loop_layers))
+            block_h = 1024 if h_dim >= 1024 else (512 if h_dim >= 512 else max(64, triton.next_power_of_2(h_dim)))
+            _simplex_prep_bwd_stage2_kernel[(n_tok,)](
+                gu0_c,
+                gu1_c,
+                dz01_dx,
+                du_attn,
+                u0,
+                u1,
+                inv_r0,
+                inv_r1,
+                gr0_p,
+                gr1_p,
+                gc_p,
+                dh12_2d,
+                dh18_2d,
+                n_tok,
+                L=num_loop_layers,
+                L_PAD=l_pad,
+                H=h_dim,
+                BLOCK_H=block_h,
+                HAS_GU0=has_gu0,
+                HAS_GU1=has_gu1,
+                COMPUTE_DH0=need_h12,
+                COMPUTE_DH1=need_h18,
+                num_warps=4,
+            )
+            dh12 = dh12_2d.view(*orig_lead, h_dim) if need_h12 else None
+            dh18 = dh18_2d.view(*orig_lead, h_dim) if need_h18 else None
+            return dh12, dh18, None, None, None, None, None
+
+        u0, u1, inv_r0, inv_r1, r0_col, r1_col, c_col, alpha, rho, z0, z1, q_msg, w_dm_flat = ctx.saved_tensors
+        n_tok = u0.shape[0]
 
         grad_alpha_list = [
             g if g is not None else torch.zeros((n_tok, 4), device=u0.device, dtype=acc_dt)

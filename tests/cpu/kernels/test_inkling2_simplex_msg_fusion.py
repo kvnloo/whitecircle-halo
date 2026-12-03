@@ -370,6 +370,222 @@ def test_frozen_rms_weight_guards_and_token_threshold() -> None:
     assert not ink._should_fuse_simplex_rmsnorm(8192, True, None)
 
 
+def test_sm120_sass_simplex_prep_zero_copy() -> None:
+    """All 4 fused _SimplexMessagePrepFn kernels compile to sm_120 with STACK:0 LOCAL:0 STL:0 LDL:0 approx:0."""
+    if not pathlib.Path("/usr/local/cuda/bin/cuobjdump").exists():
+        pytest.skip("cuobjdump unavailable")
+
+    sig_norm = {
+        "h0_ptr": "*bf16",
+        "h1_ptr": "*bf16",
+        "u0_ptr": "*fp32",
+        "u1_ptr": "*fp32",
+        "u01_ptr": "*bf16",
+        "du_ptr": "*fp32",
+        "inv_r0_ptr": "*fp32",
+        "inv_r1_ptr": "*fp32",
+        "r0_ptr": "*fp32",
+        "r1_ptr": "*fp32",
+        "c_ptr": "*fp32",
+        "N": "i32",
+        "stride_h0_n": "i32",
+        "stride_h1_n": "i32",
+        "eps": "fp32",
+    }
+    st_n = _audit_cubin(
+        sm._simplex_prep_norm_kernel,
+        sig_norm,
+        {"H": 2304, "BLOCK_H": 512, "ACC_FP64": False, "WRITE_U01": True, "ALIGNED_H8": True},
+        ptr_count=11,
+        num_warps=2,
+    )
+    assert st_n["stack"] == 0 and st_n["local"] == 0 and st_n["stl"] == 0 and st_n["ldl"] == 0
+    assert st_n["ptx_approx"] == 0 and st_n["ldg128"] > 0 and st_n["stg128"] > 0 and st_n["lu16"] == 0
+
+    sig_epi = {
+        "logits_ptr": "*fp32",
+        "r0_ptr": "*fp32",
+        "r1_ptr": "*fp32",
+        "c_ptr": "*fp32",
+        "z01_ptr": "*bf16",
+        "alpha_layers_ptr": "*fp32",
+        "rho_ptr": "*fp32",
+        "ghm_layers_ptr": "*bf16",
+        "N": "i32",
+        "gate_eps": "fp32",
+        "inv_sqrt_h": "fp32",
+    }
+    st_e = _audit_cubin(
+        sm._simplex_prep_epilogue_fwd_kernel,
+        sig_epi,
+        {"L": 12, "R": 64, "BLOCK_R": 64},
+        ptr_count=8,
+        num_warps=1,
+    )
+    assert st_e["stack"] == 0 and st_e["local"] == 0 and st_e["stl"] == 0 and st_e["ldl"] == 0
+    assert st_e["ptx_approx"] == 0 and st_e["ldg128"] > 0 and st_e["stg128"] > 0 and st_e["lu16"] == 0
+
+    sig_s1: dict[str, str] = {f"ga{i}": "*fp32" for i in range(12)}
+    sig_s1.update({f"gg{i}": "*bf16" for i in range(12)})
+    sig_s1.update(
+        {
+            "z01_ptr": "*bf16",
+            "alpha_layers_ptr": "*fp32",
+            "rho_ptr": "*fp32",
+            "r0_ptr": "*fp32",
+            "r1_ptr": "*fp32",
+            "c_ptr": "*fp32",
+            "dz01_ptr": "*bf16",
+            "gr0_part_ptr": "*fp32",
+            "gr1_part_ptr": "*fp32",
+            "gc_part_ptr": "*fp32",
+            "da_tilde_ptr": "*fp32",
+            "N": "i32",
+            "ga_mask": "i32",
+            "gg_mask": "i32",
+            "inv_sqrt_h": "fp32",
+        }
+    )
+    for use_direct in (True, False):
+        st_s1 = _audit_cubin(
+            sm._simplex_prep_bwd_stage1_kernel,
+            sig_s1,
+            {"L": 12, "R": 64, "BLOCK_R": 64, "USE_DIRECT_PTRS": use_direct},
+            ptr_count=35,
+            num_warps=1,
+        )
+        assert st_s1["stack"] == 0 and st_s1["local"] == 0 and st_s1["stl"] == 0 and st_s1["ldl"] == 0
+        assert st_s1["ptx_approx"] == 0 and st_s1["ldg128"] > 0 and st_s1["stg128"] > 0 and st_s1["lu16"] == 0
+
+    sig_s2 = {
+        "gu0_ptr": "*fp32",
+        "gu1_ptr": "*fp32",
+        "dz01_dx_ptr": "*bf16",
+        "du_attn_ptr": "*fp32",
+        "u0_ptr": "*fp32",
+        "u1_ptr": "*fp32",
+        "inv_r0_ptr": "*fp32",
+        "inv_r1_ptr": "*fp32",
+        "gr0_part_ptr": "*fp32",
+        "gr1_part_ptr": "*fp32",
+        "gc_part_ptr": "*fp32",
+        "dh12_ptr": "*bf16",
+        "dh18_ptr": "*bf16",
+        "N": "i32",
+    }
+    st_s2 = _audit_cubin(
+        sm._simplex_prep_bwd_stage2_kernel,
+        sig_s2,
+        {
+            "L": 12,
+            "L_PAD": 16,
+            "H": 2304,
+            "BLOCK_H": 1024,
+            "HAS_GU0": True,
+            "HAS_GU1": True,
+            "COMPUTE_DH0": True,
+            "COMPUTE_DH1": True,
+        },
+        ptr_count=13,
+        num_warps=4,
+    )
+    assert st_s2["stack"] == 0 and st_s2["local"] == 0 and st_s2["stl"] == 0 and st_s2["ldl"] == 0
+    assert st_s2["ptx_approx"] == 0 and st_s2["ldg128"] > 0 and st_s2["stg128"] > 0 and st_s2["lu16"] == 0
+
+
+def test_simplex_prep_zero_copy_autograd_parity() -> None:
+    """Verify fused zero-copy _SimplexMessagePrepFn exact autograd parity under TRITON_INTERPRET=1."""
+    script = r"""
+import torch
+from halo.models.families import inkling2_simplex_msg as sm
+
+torch.manual_seed(7)
+H, R = 128, 32
+msg_eps, gate_eps = 1e-6, 1e-6
+
+for L, drop_some, drop_u0, req_h12 in [
+    (12, False, False, True),
+    (4, True, True, False),
+    (14, False, False, True),
+]:
+    N = 10
+    s_slots = L * 4
+    h12_raw = (torch.randn(2, 5, H) * 0.5).to(torch.bfloat16)
+    h18_raw = (torch.randn(2, 5, H) * 0.5).to(torch.bfloat16)
+    q_msg = (torch.randn(s_slots, H) * 0.1).to(torch.float32)
+    w_dm = (torch.randn(H, s_slots * R) * 0.05).to(torch.bfloat16)
+
+    # Fused zero-copy path (BF16/FP32)
+    h12_f = h12_raw.clone().requires_grad_(req_h12)
+    h18_f = h18_raw.clone().requires_grad_(True)
+    outs_f = sm._SimplexMessagePrepFn.apply(h12_f, h18_f, q_msg, w_dm, msg_eps, gate_eps, L)
+    u0_f, u1_f = outs_f[0], outs_f[1]
+    a_f = outs_f[2 : 2 + L]
+    g_f = outs_f[2 + L :]
+
+    # Reference FP64 path (hits fallback inside _SimplexMessagePrepFn because q_msg.dtype == float64)
+    h12_r = h12_raw.double().clone().requires_grad_(req_h12)
+    h18_r = h18_raw.double().clone().requires_grad_(True)
+    outs_r = sm._SimplexMessagePrepFn.apply(h12_r, h18_r, q_msg.double(), w_dm.double(), msg_eps, gate_eps, L)
+    u0_r, u1_r = outs_r[0], outs_r[1]
+    a_r = outs_r[2 : 2 + L]
+    g_r = outs_r[2 + L :]
+
+    assert (u0_f.double() - u0_r).abs().max().item() < 1e-5
+    assert (u1_f.double() - u1_r).abs().max().item() < 1e-5
+    for idx in range(L):
+        assert (a_f[idx].double() - a_r[idx]).abs().max().item() < 1e-5
+        cos_g = torch.nn.functional.cosine_similarity(
+            g_f[idx].double().reshape(1, -1), g_r[idx].reshape(1, -1)
+        ).item()
+        assert cos_g > 0.9999, f"L={L} idx={idx} ghm cos={cos_g}"
+
+    # Backward with random upstream gradients (including optional None drops)
+    gu0 = None if drop_u0 else torch.randn_like(u0_f)
+    gu1 = torch.randn_like(u1_f)
+    ga_list = [None if (drop_some and idx % 2 == 0) else torch.randn_like(a_f[idx]) for idx in range(L)]
+    gg_list = [None if (drop_some and idx % 2 == 1) else torch.randn_like(g_f[idx]) for idx in range(L)]
+
+    loss_f = (u1_f * gu1).sum()
+    loss_r = (u1_r * gu1.double()).sum()
+    if gu0 is not None:
+        loss_f = loss_f + (u0_f * gu0).sum()
+        loss_r = loss_r + (u0_r * gu0.double()).sum()
+    for idx in range(L):
+        if ga_list[idx] is not None:
+            loss_f = loss_f + (a_f[idx] * ga_list[idx]).sum()
+            loss_r = loss_r + (a_r[idx] * ga_list[idx].double()).sum()
+        if gg_list[idx] is not None:
+            loss_f = loss_f + (g_f[idx].float() * gg_list[idx].float()).sum()
+            loss_r = loss_r + (g_r[idx] * gg_list[idx].double()).sum()
+
+    loss_f.backward()
+    loss_r.backward()
+
+    cos18 = torch.nn.functional.cosine_similarity(
+        h18_f.grad.double().reshape(1, -1), h18_r.grad.reshape(1, -1)
+    ).item()
+    assert cos18 > 0.9998, f"L={L} dh18 cos={cos18}"
+    if req_h12:
+        cos12 = torch.nn.functional.cosine_similarity(
+            h12_f.grad.double().reshape(1, -1), h12_r.grad.reshape(1, -1)
+        ).item()
+        assert cos12 > 0.9998, f"L={L} dh12 cos={cos12}"
+    else:
+        assert h12_f.grad is None
+
+print("SIMPLEX_PREP_PARITY_OK")
+"""
+    env = dict(os.environ)
+    env["TRITON_INTERPRET"] = "1"
+    env["CUDA_VISIBLE_DEVICES"] = ""
+    repo_root = str(pathlib.Path(__file__).resolve().parents[3])
+    env["PYTHONPATH"] = f"{repo_root}:{env.get('PYTHONPATH', '')}".rstrip(":")
+    proc = subprocess.run([sys.executable, "-c", script], env=env, capture_output=True, text=True, check=False)
+    assert proc.returncode == 0, f"Subprocess failed:\nSTDOUT:\n{proc.stdout}\nSTDERR:\n{proc.stderr}"
+    assert "SIMPLEX_PREP_PARITY_OK" in proc.stdout
+
+
 if __name__ == "__main__":
     raise SystemExit(pytest.main([__file__, "-v"]))
 

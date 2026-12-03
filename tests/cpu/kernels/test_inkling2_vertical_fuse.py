@@ -366,6 +366,7 @@ def test_sm120_offline_zero_spill_exact_ieee_and_128bit():
         "bs_ptr": "*bf16",
         "pa_ptr": "*bf16",
         "pb_ptr": "*bf16",
+        "eb_ptr": "*bf16",
         "res_out_ptr": "*fp32",
         "q_ptr": "*fp32",
         "w_rms_ptr": "*bf16",
@@ -380,6 +381,7 @@ def test_sm120_offline_zero_spill_exact_ieee_and_128bit():
         "stride_bs_k": "i32",
         "stride_pa_n": "i32",
         "stride_pb_n": "i32",
+        "stride_eb_n": "i32",
         "stride_res_n": "i32",
         "stride_q_row": "i32",
         "stride_wrms_q": "i32",
@@ -396,9 +398,12 @@ def test_sm120_offline_zero_spill_exact_ieee_and_128bit():
     bwd_sig = {
         "bs_ptr": "*bf16",
         "ps_ptr": "*fp32",
+        "eb_ptr": "*bf16",
         "q_ptr": "*fp32",
         "w_rms_ptr": "*bf16",
         "dout_ptr": "*bf16",
+        "dout1_ptr": "*bf16",
+        "dout2_ptr": "*bf16",
         "dres_ptr": "*fp32",
         "inv_rms_m_ptr": "*fp32",
         "weights_ptr": "*fp32",
@@ -406,13 +411,16 @@ def test_sm120_offline_zero_spill_exact_ieee_and_128bit():
         "inv_rms_out_ptr": "*fp32",
         "da_ptr": "*fp32",
         "dbs_ptr": "*bf16",
-        "dps_ptr": "*bf16",
+        "deb_ptr": "*bf16",
+        "dps_ptr": "*fp32",
+        "dpb_ptr": "*bf16",
         "dw_rms_part_ptr": "*fp32",
         "N": "i32",
         "K": "i32",
         "stride_bs_n": "i32",
         "stride_bs_k": "i32",
         "stride_ps_n": "i32",
+        "stride_eb_n": "i32",
         "stride_q_row": "i32",
         "stride_wrms_q": "i32",
         "stride_dout_n": "i32",
@@ -424,7 +432,9 @@ def test_sm120_offline_zero_spill_exact_ieee_and_128bit():
         "stride_iro_n": "i32",
         "stride_dbs_n": "i32",
         "stride_dbs_k": "i32",
+        "stride_deb_n": "i32",
         "stride_dps_n": "i32",
+        "stride_dpb_n": "i32",
         "stride_dwp_s": "i32",
         "stride_dwp_q": "i32",
         "scale": "fp32",
@@ -434,6 +444,7 @@ def test_sm120_offline_zero_spill_exact_ieee_and_128bit():
         "stride_bs_k",
         "stride_pa_n",
         "stride_pb_n",
+        "stride_eb_n",
         "stride_res_n",
         "stride_q_row",
         "stride_wrms_q",
@@ -445,25 +456,58 @@ def test_sm120_offline_zero_spill_exact_ieee_and_128bit():
         "stride_dres_n",
         "stride_dbs_n",
         "stride_dbs_k",
+        "stride_deb_n",
         "stride_dps_n",
+        "stride_dpb_n",
     }
     specs = [
         (
             "bar_rms_fwd_Q1_add",
             _fused_bar_rmsnorm_fwd_kernel,
             fwd_sig,
-            {"H": 2304, "H_PAD": 4096, "Q_VAL": 1, "M_PAD": 8, "HAS_ADD": True, "HAS_RMSNORM": True},
+            {
+                "H": 2304,
+                "H_PAD": 4096,
+                "Q_VAL": 1,
+                "M_PAD": 8,
+                "HAS_ADD": True,
+                "HAS_RMSNORM": True,
+                "HAS_EXTRA_BLOCK": False,
+            },
+            {"num_warps": 8},
+        ),
+        (
+            "bar_rms_fwd_Q1_extra",
+            _fused_bar_rmsnorm_fwd_kernel,
+            fwd_sig,
+            {
+                "H": 2304,
+                "H_PAD": 4096,
+                "Q_VAL": 1,
+                "M_PAD": 8,
+                "HAS_ADD": False,
+                "HAS_RMSNORM": True,
+                "HAS_EXTRA_BLOCK": True,
+            },
             {"num_warps": 8},
         ),
         (
             "bar_rms_fwd_Q3",
             _fused_bar_rmsnorm_fwd_kernel,
             fwd_sig,
-            {"H": 2304, "H_PAD": 4096, "Q_VAL": 3, "M_PAD": 8, "HAS_ADD": False, "HAS_RMSNORM": True},
+            {
+                "H": 2304,
+                "H_PAD": 4096,
+                "Q_VAL": 3,
+                "M_PAD": 8,
+                "HAS_ADD": False,
+                "HAS_RMSNORM": True,
+                "HAS_EXTRA_BLOCK": False,
+            },
             {"num_warps": 8},
         ),
         (
-            "bar_rms_bwd_Q1_dres",
+            "bar_rms_bwd_Q1_dres_dual_dps",
             _fused_bar_rmsnorm_bwd_kernel,
             bwd_sig,
             {
@@ -478,11 +522,38 @@ def test_sm120_offline_zero_spill_exact_ieee_and_128bit():
                 "COMPUTE_DPS": True,
                 "COMPUTE_DW_RMS": False,
                 "SKIP_SLOT0": True,
+                "HAS_EXTRA_BLOCK": False,
+                "COMPUTE_DEB": False,
+                "HAS_SPLIT_DOUT": False,
+                "DUAL_DPS": True,
             },
             {"num_warps": 8},
         ),
         (
-            "bar_rms_bwd_Q3",
+            "bar_rms_bwd_Q1_extra",
+            _fused_bar_rmsnorm_bwd_kernel,
+            bwd_sig,
+            {
+                "H": 2304,
+                "H_PAD": 4096,
+                "Q_VAL": 1,
+                "M_PAD": 8,
+                "HAS_RMSNORM": True,
+                "HAS_DRES": False,
+                "STORE_DA": False,
+                "COMPUTE_DBS": True,
+                "COMPUTE_DPS": True,
+                "COMPUTE_DW_RMS": False,
+                "SKIP_SLOT0": True,
+                "HAS_EXTRA_BLOCK": True,
+                "COMPUTE_DEB": True,
+                "HAS_SPLIT_DOUT": False,
+                "DUAL_DPS": False,
+            },
+            {"num_warps": 8},
+        ),
+        (
+            "bar_rms_bwd_Q3_split_dout",
             _fused_bar_rmsnorm_bwd_kernel,
             bwd_sig,
             {
@@ -497,6 +568,10 @@ def test_sm120_offline_zero_spill_exact_ieee_and_128bit():
                 "COMPUTE_DPS": True,
                 "COMPUTE_DW_RMS": False,
                 "SKIP_SLOT0": True,
+                "HAS_EXTRA_BLOCK": False,
+                "COMPUTE_DEB": False,
+                "HAS_SPLIT_DOUT": True,
+                "DUAL_DPS": False,
             },
             {"num_warps": 8},
         ),
@@ -566,6 +641,114 @@ def test_is_plain_rms_norm_accepts_liger_native_subclass_and_gates_tokens():
     assert ink2._can_fuse_bar_v1(bar, bs_2k, pa_2k, (native,))
     # Without rms_norms (HAS_RMSNORM=False), BAR fusion still works at 1024 tokens.
     assert ink2._can_fuse_bar_v1(bar, bs_1k, pa_1k, None)
+
+
+def _body_bar_zero_copy_modes() -> None:
+    from halo.kernels.inkling2_vertical_fuse import fused_block_attn_res_rmsnorm  # noqa: PLC0415
+
+    torch.manual_seed(42)
+    B, S, H = 2, 5, 64
+
+    # 1. Q=3 return_tuple=True (HAS_SPLIT_DOUT=True) + partial None grad parity vs reference.
+    bs = (torch.randn(B, S, 3, H) * 0.5).to(torch.float32)
+    pa = (torch.randn(B, S, H) * 0.5).to(torch.bfloat16)
+    q = (torch.randn(3, H) * 0.25).to(torch.float32)
+    w_rms = (torch.randn(3, H) * 0.2 + 1.0).to(torch.bfloat16)
+
+    for mask_g1 in (False, True):
+        bs_f = bs.clone().requires_grad_(True)
+        pa_f = pa.clone().requires_grad_(True)
+        q_f = q.clone().requires_grad_(True)
+        w_f = w_rms.clone().requires_grad_(True)
+        o0, o1, o2 = fused_block_attn_res_rmsnorm(
+            bs_f, pa_f, q_f, rms_weights=w_f, out_dtype=torch.bfloat16, q_first=True, return_tuple=True
+        )
+        g0 = torch.randn_like(o0)
+        g1 = None if mask_g1 else torch.randn_like(o1)
+        g2 = torch.randn_like(o2)
+        loss_f = (o0.float() * g0.float()).sum() + (o2.float() * g2.float()).sum()
+        if g1 is not None:
+            loss_f = loss_f + (o1.float() * g1.float()).sum()
+        loss_f.backward()
+
+        bs_r = bs.clone().requires_grad_(True)
+        pa_r = pa.clone().requires_grad_(True)
+        q_r = q.clone().requires_grad_(True)
+        w_r = w_rms.clone().requires_grad_(True)
+        out_r = fused_block_attn_res_rmsnorm(
+            bs_r, pa_r, q_r, rms_weights=w_r, out_dtype=torch.bfloat16, q_first=True, return_tuple=False
+        )
+        assert torch.equal(o0, out_r[0]) and torch.equal(o1, out_r[1]) and torch.equal(o2, out_r[2])
+        loss_r = (out_r[0].float() * g0.float()).sum() + (out_r[2].float() * g2.float()).sum()
+        if g1 is not None:
+            loss_r = loss_r + (out_r[1].float() * g1.float()).sum()
+        loss_r.backward()
+        assert torch.allclose(bs_f.grad, bs_r.grad, atol=1e-5, rtol=1e-5)
+        assert torch.allclose(pa_f.grad.float(), pa_r.grad.float(), atol=1e-3, rtol=1e-3)
+        assert torch.allclose(q_f.grad, q_r.grad, atol=1e-5, rtol=1e-5)
+        assert torch.allclose(w_f.grad.float(), w_r.grad.float(), atol=1e-3, rtol=1e-3)
+
+    # 2. DUAL_DPS=True: mixed partial_a (FP32) + partial_b (BF16) produces exact FP32 dpa & BF16 dpb.
+    pa_32 = (torch.randn(B, S, H) * 0.5).to(torch.float32).requires_grad_(True)
+    pb_16 = (torch.randn(B, S, H) * 0.5).to(torch.bfloat16).requires_grad_(True)
+    bs_d = bs.clone().requires_grad_(True)
+    q1 = (torch.randn(1, H) * 0.25).to(torch.float32)
+    out_d, res_d = fused_block_attn_res_rmsnorm(
+        bs_d, pa_32, q1, partial_b=pb_16, out_dtype=torch.float32
+    )
+    g_out = torch.randn_like(out_d)
+    g_res = torch.randn_like(res_d)
+    ((out_d * g_out).sum() + (res_d * g_res).sum()).backward()
+    assert pa_32.grad is not None and pb_16.grad is not None
+    assert pa_32.grad.dtype == torch.float32 and pb_16.grad.dtype == torch.bfloat16
+    # Triton 3.6 CPU interpreter casts FP32 -> BF16 via truncation (RTZ, <= 1 ULP vs PyTorch RNE).
+    ulp_diff = (pb_16.grad.view(torch.int16) - pa_32.grad.to(torch.bfloat16).view(torch.int16)).abs().max().item()
+    assert ulp_diff <= 1, f"DUAL_DPS BF16 diff exceeded 1 ULP: {ulp_diff}"
+
+    # 3. HAS_EXTRA_BLOCK=True (K=0 dead slot 0 AND K=3 live boundary) bit-exact vs torch.cat.
+    for k_slots, eb_req in ((0, False), (3, True)):
+        bs_e = (torch.randn(B, S, k_slots, H) * 0.5).to(torch.float32)
+        eb = (torch.randn(B, S, H) * 0.5).to(torch.bfloat16)
+        pa_e = (torch.randn(B, S, H) * 0.5).to(torch.bfloat16)
+        w1 = (torch.randn(1, H) * 0.2 + 1.0).to(torch.bfloat16)
+
+        bs_f = bs_e.clone().requires_grad_(k_slots > 0)
+        eb_f = eb.clone().requires_grad_(eb_req)
+        pa_f = pa_e.clone().requires_grad_(True)
+        q_f = q1.clone().requires_grad_(True)
+        w_f = w1.clone().requires_grad_(True)
+        out_f = fused_block_attn_res_rmsnorm(
+            bs_f, pa_f, q_f, extra_block=eb_f, rms_weights=w_f, out_dtype=torch.bfloat16
+        )
+        g_e = torch.randn_like(out_f)
+        (out_f.float() * g_e.float()).sum().backward()
+
+        bs_r = bs_e.clone().requires_grad_(k_slots > 0)
+        eb_r = eb.clone().requires_grad_(eb_req)
+        pa_r = pa_e.clone().requires_grad_(True)
+        q_r = q1.clone().requires_grad_(True)
+        w_r = w1.clone().requires_grad_(True)
+        cat_bs = torch.cat([bs_r, eb_r.unsqueeze(-2).to(bs_r.dtype)], dim=-2)
+        out_r = fused_block_attn_res_rmsnorm(cat_bs, pa_r, q_r, rms_weights=w_r, out_dtype=torch.bfloat16)
+        (out_r.float() * g_e.float()).sum().backward()
+
+        assert torch.equal(out_f, out_r)
+        assert torch.allclose(pa_f.grad.float(), pa_r.grad.float(), atol=1e-3, rtol=1e-3)
+        assert torch.allclose(q_f.grad, q_r.grad, atol=1e-5, rtol=1e-5)
+        assert torch.allclose(w_f.grad.float(), w_r.grad.float(), atol=1e-3, rtol=1e-3)
+        if k_slots > 0:
+            assert torch.allclose(bs_f.grad, bs_r.grad, atol=1e-5, rtol=1e-5)
+        if eb_req:
+            assert eb_f.grad is not None and eb_r.grad is not None
+            eb_ulp = (eb_f.grad.view(torch.int16) - eb_r.grad.view(torch.int16)).abs().max().item()
+            assert eb_ulp <= 1, f"extra_block grad diff exceeded 1 BF16 ULP: {eb_ulp}"
+        else:
+            assert eb_f.grad is None
+
+
+def test_bar_zero_copy_split_dout_dual_dps_and_extra_block_parity():
+    """Verify TRITON_INTERPRET=1 exact parity for split (dq,dk,dv), DUAL_DPS, and extra_block zero-cat modes."""
+    _run_in_interpreter("_body_bar_zero_copy_modes")
 
 
 if __name__ == "__main__":
