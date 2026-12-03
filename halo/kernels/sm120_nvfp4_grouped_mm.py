@@ -3001,9 +3001,14 @@ def _launch_weighted_absmax_i32(x: torch.Tensor, row_weights: torch.Tensor | Non
     if n_rows > 0 and k > 0:
         has_rw = row_weights is not None
         rw_arg = row_weights.contiguous() if has_rw else x
-        block_rows = 8
-        block_k = 1024 if k > 512 else (512 if k > 256 else 256)
-        num_progs = min(num_sms * 16, triton.cdiv(n_rows, block_rows))
+        if n_rows >= 16384 or not x.is_cuda:
+            block_rows = 8
+            block_k = 1024 if k > 512 else (512 if k > 256 else 256)
+            num_progs = min(num_sms * 16, triton.cdiv(n_rows, block_rows))
+        else:
+            block_rows = 1
+            block_k = 1024 if k >= 1024 else (512 if k >= 512 else 256)
+            num_progs = min(num_sms * 2, n_rows)
         _weighted_absmax_i32_kernel[(num_progs,)](
             x,
             rw_arg,

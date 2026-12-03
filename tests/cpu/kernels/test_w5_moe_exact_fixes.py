@@ -31,6 +31,7 @@ def test_mxfp8_w8a8_fwd_allows_default_full_and_overrides(monkeypatch: pytest.Mo
     monkeypatch.setenv("HALO_MXFP8_W8A8_FWD", "off")
     assert not gmm._mxfp8_w8a8_fwd_allows(2304, 2304, True)
     assert not gmm._mxfp8_w8a8_fwd_allows(2304, 1152, False)
+    assert rl._SM120_EXACT_ROUTER_MIN_TOKENS == 2048
 
 
 def test_weighted_absmax_and_router_sm120_cuobjdump_zero_spill() -> None:
@@ -68,12 +69,12 @@ def test_weighted_absmax_and_router_sm120_cuobjdump_zero_spill() -> None:
         assert m_loc and int(m_loc.group(1)) == 0, f"{tag}: LOCAL spill:\n{out}"
         assert m_reg and int(m_reg.group(1)) <= max_reg, f"{tag}: REG={m_reg.group(1) if m_reg else '?'} > {max_reg}"
 
-    for k, bk in ((768, 1024), (1152, 1024), (512, 512)):
+    for k, br, bk in ((768, 8, 1024), (1152, 8, 1024), (1152, 1, 1024), (512, 8, 512)):
         _audit(
-            f"absmax_K{k}",
+            f"absmax_K{k}_R{br}",
             gmm._weighted_absmax_i32_kernel,
             {"x_ptr": "*bf16", "row_weights_ptr": "*fp32", "out_i32_ptr": "*i32", "n_rows": "i32"},
-            {"K": k, "BLOCK_ROWS": 8, "BLOCK_K": bk, "HAS_ROW_WEIGHT": True},
+            {"K": k, "BLOCK_ROWS": br, "BLOCK_K": bk, "HAS_ROW_WEIGHT": True},
             num_warps=4,
             num_stages=2,
             max_reg=48,

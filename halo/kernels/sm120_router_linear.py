@@ -15,6 +15,8 @@ import triton.language as tl
 from halo.env import env_flag
 from halo.hardware import is_sm120_gpu
 
+_SM120_EXACT_ROUTER_MIN_TOKENS = 2048
+
 
 def can_use_sm120_exact_router_linear(x: torch.Tensor, weight: torch.Tensor) -> bool:
     """Whether ``sm120_exact_router_linear`` applies to ``(x, weight)`` on SM120."""
@@ -29,6 +31,8 @@ def can_use_sm120_exact_router_linear(x: torch.Tensor, weight: torch.Tensor) -> 
     if x.ndim != 2 or weight.ndim != 2 or x.shape[1] != weight.shape[1]:
         return False
     if x.shape[0] <= 0 or weight.shape[0] <= 0 or x.shape[1] % 16 != 0:
+        return False
+    if x.is_cuda and x.shape[0] < _SM120_EXACT_ROUTER_MIN_TOKENS:
         return False
     return x.dtype in (torch.bfloat16, torch.float32) and weight.dtype in (torch.bfloat16, torch.float32)
 
