@@ -371,8 +371,8 @@ def _mxfp8_w8a8_enabled() -> bool:
 
 
 def moe_mxfp8_bwd_nvfp4_mode() -> str:
-    """Return normalized ``HALO_MOE_MXFP8_BWD_NVFP4`` mode (default ``"on"``; ``"off"``, ``"exclude_last"``, or ``"<min_m>"``)."""
-    raw = (env_str("HALO_MOE_MXFP8_BWD_NVFP4") or "on").strip().lower()
+    """Return normalized ``HALO_MOE_MXFP8_BWD_NVFP4`` mode (default ``"16384"``; ``"on"``, ``"off"``, ``"exclude_last"``, or ``"<min_m>"``)."""
+    raw = (env_str("HALO_MOE_MXFP8_BWD_NVFP4") or "16384").strip().lower()
     if raw in ("0", "false", "no", "none", "off"):
         return "off"
     if raw in ("1", "true", "yes", "on", "all"):
