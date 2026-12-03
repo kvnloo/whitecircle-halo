@@ -388,34 +388,42 @@ def test_compute_nvfp4_per_tensor_scale_exact_and_edge_cases(e4m3_cap):
 
 def test_philox_triton_kernel_uses_signed_int32_mix_literal():
     """Triton 3.6 rejects unsigned literals > 2^31-1 in int32 expressions (e.g. ``hi32 * 0x9E3779B9``).
-    Ensure the Triton Philox helper uses the signed int32 constant ``-1640531527``."""
+    Ensure every Triton JIT function in ``lora_triton`` uses signed int32 constants (except 0xFFFFFFFF masks)."""
     assert (-1640531527 & 0xFFFFFFFF) == 0x9E3779B9
     src = inspect.getsource(lora_triton)
     tree = ast.parse(src)
-    philox_fn = None
-    for node in ast.walk(tree):
-        if isinstance(node, ast.FunctionDef) and node.name == "_philox_dropout_mask":
-            philox_fn = node
-            break
-    assert philox_fn is not None
-    for node in ast.walk(philox_fn):
-        if isinstance(node, ast.Constant) and isinstance(node.value, int):
-            # 0xFFFFFFFF is used only for int64 bit-masking before `.to(tl.int32)`.
-            assert node.value == 0xFFFFFFFF or (-(2**31) <= node.value <= 2**31 - 1), (
-                f"Out-of-range int32 literal {hex(node.value)} in _philox_dropout_mask"
-            )
+    jit_fns = [
+        node
+        for node in ast.walk(tree)
+        if isinstance(node, ast.FunctionDef)
+        and any(
+            (isinstance(d, ast.Attribute) and d.attr == "jit")
+            or (isinstance(d, ast.Call) and isinstance(d.func, ast.Attribute) and d.func.attr == "jit")
+            for d in node.decorator_list
+        )
+    ]
+    names = {fn.name for fn in jit_fns}
+    assert "_philox_dropout_keep4x" in names
+    assert "_philox_dropout_bwd_dx_fused_gemm_kernel" in names
+    for fn in jit_fns:
+        for node in ast.walk(fn):
+            if isinstance(node, ast.Constant) and isinstance(node.value, int):
+                # 0xFFFFFFFF is used only for int64 bit-masking before `.to(tl.int32)`.
+                assert node.value == 0xFFFFFFFF or (-(2**31) <= node.value <= 2**31 - 1), (
+                    f"Out-of-range int32 literal {hex(node.value)} in {fn.name}"
+                )
 
 
 def test_cpu_philox_u01_matches_triton_rand_spec():
-    """``_cpu_philox_u01`` must match Triton's per-element ``tl.rand(seed_i32, offset)``
-    counter layout ``(offset, 0, 0, 0)`` and ``uint_to_uniform_float(c0)`` conversion bit-for-bit."""
+    """``_cpu_philox_u01`` must match the 4-chunk ``tl.rand4x(seed_i32, q_id)`` layout and
+    ``uint_to_uniform_float`` conversion bit-for-bit across aligned and unaligned lengths."""
 
-    def _scalar_triton_rand(seed: int, offset: int) -> float:
+    def _scalar_triton_rand4x(seed: int, q_id: int) -> tuple[float, float, float, float]:
         mask32 = 0xFFFFFFFF
         seed_i32 = ((seed + 0x80000000) & mask32) - 0x80000000
         seed_u64 = seed_i32 & 0xFFFFFFFFFFFFFFFF
         k0, k1 = seed_u64 & mask32, (seed_u64 >> 32) & mask32
-        c0, c1, c2, c3 = offset & mask32, 0, 0, 0
+        c0, c1, c2, c3 = q_id & mask32, 0, 0, 0
         for _ in range(10):
             p0 = c0 * 0xD2511F53
             p1 = c2 * 0xCD9E8D57
@@ -425,31 +433,126 @@ def test_cpu_philox_u01_matches_triton_rand_spec():
             c3 = p0 & mask32
             k0 = (k0 + 0x9E3779B9) & mask32
             k1 = (k1 + 0xBB67AE85) & mask32
-        signed = c0 - 0x100000000 if c0 >= 0x80000000 else c0
-        nonneg = ~signed if signed < 0 else signed
-        return float(torch.tensor(nonneg, dtype=torch.float32) * 4.6566127342e-10)
+        out = []
+        for c in (c0, c1, c2, c3):
+            signed = c - 0x100000000 if c >= 0x80000000 else c
+            nonneg = ~signed if signed < 0 else signed
+            out.append(float(torch.tensor(nonneg, dtype=torch.float32) * 4.6566127342e-10))
+        return (out[0], out[1], out[2], out[3])
 
+    chunk = lora_triton._PHILOX_CHUNK
+    group = lora_triton._PHILOX_GROUP
     assert _cpu_philox_u01(1, 0, torch.device("cpu")).numel() == 0
-    for seed in (0, 1337, -42, 0x7FFFFFFF):
-        u = _cpu_philox_u01(seed, 19, torch.device("cpu"))
-        assert u.dtype == torch.float32
-        assert bool(((u >= 0.0) & (u < 1.0)).all())
-        expected = torch.tensor([_scalar_triton_rand(seed, i) for i in range(19)], dtype=torch.float32)
-        assert torch.equal(u, expected), f"Mismatch for seed={seed}"
+    for n_elems in (19, 275, 512):
+        for seed in (0, 1337, -42, 0x7FFFFFFF):
+            u = _cpu_philox_u01(seed, n_elems, torch.device("cpu"))
+            assert u.dtype == torch.float32
+            assert bool(((u >= 0.0) & (u < 1.0)).all())
+            expected_vals = []
+            for elem_id in range(n_elems):
+                g_id = elem_id // group
+                in_group = elem_id % group
+                lane = in_group // chunk
+                in_chunk = in_group % chunk
+                expected_vals.append(_scalar_triton_rand4x(seed, g_id * chunk + in_chunk)[lane])
+            expected = torch.tensor(expected_vals, dtype=torch.float32)
+            assert torch.equal(u, expected), f"Mismatch for seed={seed}, n_elems={n_elems}"
 
     if torch.cuda.is_available() and triton is not None and tl is not None:
 
         @triton.jit
-        def _ref_rand_kernel(out_ptr, seed_i32, n_elems, BLOCK: tl.constexpr):
-            offs = tl.arange(0, BLOCK)
-            mask = offs < n_elems
-            tl.store(out_ptr + offs, tl.rand(seed_i32, offs.to(tl.int32)), mask=mask)
+        def _ref_rand4x_kernel(out_ptr, seed_i32, n_elems, CHUNK: tl.constexpr):
+            g_id = tl.program_id(0).to(tl.int64)
+            c_offs = tl.arange(0, CHUNK).to(tl.int64)
+            q_id = g_id * CHUNK + c_offs
+            u0, u1, u2, u3 = tl.rand4x(seed_i32, (q_id & 0xFFFFFFFF).to(tl.int32))
+            base = g_id * (4 * CHUNK) + c_offs
+            tl.store(out_ptr + base, u0, mask=base < n_elems)
+            tl.store(out_ptr + base + CHUNK, u1, mask=(base + CHUNK) < n_elems)
+            tl.store(out_ptr + base + 2 * CHUNK, u2, mask=(base + 2 * CHUNK) < n_elems)
+            tl.store(out_ptr + base + 3 * CHUNK, u3, mask=(base + 3 * CHUNK) < n_elems)
 
-        for seed in (0, 1337, -42):
-            gpu_out = torch.empty((19,), dtype=torch.float32, device="cuda")
-            _ref_rand_kernel[(1,)](gpu_out, seed, 19, BLOCK=32)
-            cpu_out = _cpu_philox_u01(seed, 19, torch.device("cpu"))
-            assert torch.equal(cpu_out, gpu_out.cpu()), f"CPU vs Triton tl.rand mismatch for seed={seed}"
+        for n_elems in (19, 275, 512):
+            for seed in (0, 1337, -42):
+                gpu_out = torch.empty((n_elems,), dtype=torch.float32, device="cuda")
+                grid = ((n_elems + group - 1) // group,)
+                _ref_rand4x_kernel[grid](gpu_out, seed, n_elems, CHUNK=chunk)
+                cpu_out = _cpu_philox_u01(seed, n_elems, torch.device("cpu"))
+                assert torch.equal(cpu_out, gpu_out.cpu()), f"CPU vs Triton tl.rand4x mismatch for seed={seed}"
+
+
+def test_saved_x_drops_skips_backward_recompute_and_respects_row_budget(monkeypatch):
+    """Forward ``x_drops`` caching must obey the non-ckpt/ckpt row budgets, eliminate backward dropout
+    recomputation when active, and produce bit-exact gradients compared with forced recomputation."""
+    assert lora_triton.should_save_lora_x_drops(1024) is True
+    assert lora_triton.should_save_lora_x_drops(2048) is True
+    assert lora_triton.should_save_lora_x_drops(4096) is False
+    assert lora_triton.should_save_lora_x_drops(16384) is False
+    with lora_dropout_checkpoint_rng_context():
+        assert lora_triton.should_save_lora_x_drops(4096) is True
+        assert lora_triton.should_save_lora_x_drops(8192) is True
+        assert lora_triton.should_save_lora_x_drops(16384) is False
+    with torch.no_grad():
+        assert lora_triton.should_save_lora_x_drops(1024) is False
+
+    torch.manual_seed(91)
+    m_rows, k_dim, rank = 16, 64, 8
+    out_splits = (32, 16, 16)
+    packed_w = torch.randn((sum(out_splits), k_dim), dtype=torch.float32)
+    wa_base = [torch.randn((rank, k_dim), dtype=torch.float32) for _ in out_splits]
+    wb_base = [torch.randn((w, rank), dtype=torch.float32) for w in out_splits]
+    x_base = torch.randn((1, m_rows, k_dim), dtype=torch.float32)
+    g_out = torch.randn((1, m_rows, sum(out_splits)), dtype=torch.float32)
+
+    orig_multi = lora_triton._philox_dropout_multi
+
+    def _run(save_drops: bool):
+        calls = 0
+
+        def _counting_multi(*args, **kwargs):
+            nonlocal calls
+            calls += 1
+            return orig_multi(*args, **kwargs)
+
+        monkeypatch.setattr(lora_triton, "_philox_dropout_multi", _counting_multi)
+        monkeypatch.setattr(fused_lora, "should_save_lora_x_drops", lambda _m: save_drops)
+        monkeypatch.setattr(
+            fused_lora,
+            "resolve_lora_dropout_seed",
+            lambda dev, *, use_dropout: (torch.tensor([1234], dtype=torch.int32, device=dev), False),
+        )
+        x = x_base.clone().requires_grad_(True)
+        wa = [w.clone().requires_grad_(True) for w in wa_base]
+        wb = [w.clone().requires_grad_(True) for w in wb_base]
+        y = _FusedGroupedLoraLinearFunction.apply(
+            x,
+            packed_w,
+            None,
+            out_splits,
+            (rank, rank, rank),
+            (2.0, 2.0, 2.0),
+            (False, False, False),
+            (0.05, 0.05, 0.05),
+            *wa,
+            *wb,
+            None,
+            None,
+            None,
+        )
+        y.backward(g_out)
+        return y.detach(), x.grad.detach(), [w.grad.detach() for w in wa], [w.grad.detach() for w in wb], calls
+
+    y_cached, gx_cached, gwa_cached, gwb_cached, calls_cached = _run(True)
+    y_recomp, gx_recomp, gwa_recomp, gwb_recomp, calls_recomp = _run(False)
+
+    assert calls_cached == 1, "Cached x_drops must skip backward _philox_dropout_multi recomputation"
+    assert calls_recomp == 2, "Uncached x_drops must recompute in backward"
+    assert torch.equal(y_cached, y_recomp)
+    assert torch.equal(gx_cached, gx_recomp)
+    for a_c, a_r in zip(gwa_cached, gwa_recomp, strict=True):
+        assert torch.equal(a_c, a_r)
+    for b_c, b_r in zip(gwb_cached, gwb_recomp, strict=True):
+        assert torch.equal(b_c, b_r)
 
 
 def test_warm_sm120_dense_lora_model_warms_bf16_triton_for_fp32_stored_weights(monkeypatch):
@@ -733,6 +836,40 @@ def test_cuda_triton_fused_lora_and_graph_replay(n_branches, dropout_p):
         assert not torch.equal(y1, y2), "Static CUDA Graph replay must draw fresh Philox dropout masks"
     else:
         torch.testing.assert_close(y1, y2, rtol=0, atol=0)
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA GPU required for fused 2D LoRA dX verification")
+@pytest.mark.parametrize("n_branches", [1, 2, 3])
+@pytest.mark.parametrize("rank", [8, 64])
+@pytest.mark.parametrize("weight_dtype", [torch.bfloat16, torch.float32])
+def test_cuda_fused_2d_dx_gemm_matches_cpu_philox_reference(n_branches, rank, weight_dtype):
+    """Fused 2D Tensor Core ``_philox_dropout_bwd_dx_fused_gemm_kernel`` (K % 256 == 0, including
+    non-multiple-of-32 M and fp32 stored W_A) must match the exact CPU Philox reference."""
+    torch.manual_seed(707 + n_branches * 13 + rank)
+    device = torch.device("cuda")
+    m_rows, k_dim = 45, 512
+    dropout_ps = tuple(0.05 for _ in range(n_branches))
+    dx_init = torch.randn((m_rows, k_dim), dtype=torch.bfloat16)
+    dh_all = torch.randn((m_rows, n_branches * rank), dtype=torch.bfloat16)
+    wa_list = [torch.randn((rank, k_dim), dtype=weight_dtype) * 0.1 for _ in range(n_branches)]
+    seed_cpu = torch.tensor([2025], dtype=torch.int32)
+
+    dx_gpu = dx_init.to(device=device)
+    lora_triton.fused_grouped_lora_bwd_dx_add(
+        dx_gpu,
+        dh_all.to(device=device),
+        [w.to(device=device) for w in wa_list],
+        dropout_ps,
+        seed_snap=seed_cpu.to(device=device),
+    )
+
+    dx_ref = dx_init.float()
+    for idx in range(n_branches):
+        dh_b = dh_all[:, idx * rank : (idx + 1) * rank].float()
+        part = torch.mm(dh_b, wa_list[idx].to(torch.bfloat16).float())
+        mask = _cpu_philox_mask(2025 * 3 + idx, m_rows, k_dim, dropout_ps[idx], torch.device("cpu"))
+        dx_ref = dx_ref + part * mask
+    torch.testing.assert_close(dx_gpu.cpu().float(), dx_ref, rtol=2e-2, atol=2e-2)
 
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA GPU required for fused NVFP4 amax kernel")
