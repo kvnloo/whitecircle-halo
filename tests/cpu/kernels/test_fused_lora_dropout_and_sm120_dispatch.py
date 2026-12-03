@@ -521,21 +521,32 @@ def test_saved_x_drops_skips_backward_recompute_and_respects_row_budget(monkeypa
     with torch.no_grad():
         assert lora_triton.should_save_lora_x_drops(1024) is False
 
-    # CUDA VRAM headroom gate: accepts when free headroom >= min(16 GB, 20% total) and opts out when tight.
+    # CUDA VRAM headroom gate: uses real available VRAM (mem_get_info free + PyTorch free cache) against
+    # safety margin + estimated step retention footprint.
     with monkeypatch.context() as mp:
         fake_dev_96 = SimpleNamespace(type="cuda", index=0)
         fake_dev_24 = SimpleNamespace(type="cuda", index=1)
         totals = {0: 96 * 10**9, 1: 24 * 10**9}
-        allocated = {0: 48 * 10**9, 1: 18 * 10**9}
-        mp.setattr(lora_triton, "_device_total_memory", {})
-        mp.setattr(torch.cuda, "get_device_properties", lambda idx: SimpleNamespace(total_memory=totals[idx]))
+        driver_free = {0: 46 * 10**9, 1: 11 * 10**9}
+        reserved = {0: 48 * 10**9, 1: 12 * 10**9}
+        allocated = {0: 46 * 10**9, 1: 11 * 10**9}
+        mp.setattr(lora_triton, "_pre_capture_vram_snapshot", {})
+        mp.setattr(torch.cuda, "is_current_stream_capturing", lambda: False)
+        mp.setattr(torch.cuda, "mem_get_info", lambda dev: (driver_free[dev.index], totals[dev.index]))
+        mp.setattr(torch.cuda, "memory_reserved", lambda dev: reserved[dev.index])
         mp.setattr(torch.cuda, "memory_allocated", lambda dev: allocated[dev.index])
-        assert lora_triton.should_save_lora_x_drops(8192, device=fake_dev_96, extra_bytes=200 * 10**6) is True
-        allocated[0] = 81 * 10**9
-        assert lora_triton.should_save_lora_x_drops(8192, device=fake_dev_96, extra_bytes=200 * 10**6) is False
-        assert lora_triton.should_save_lora_x_drops(2048, device=fake_dev_24, extra_bytes=100 * 10**6) is True
-        allocated[1] = 20 * 10**9
-        assert lora_triton.should_save_lora_x_drops(2048, device=fake_dev_24, extra_bytes=100 * 10**6) is False
+        # 46 GB driver_free + 2 GB allocator_free = 48 GB >= 16 GB margin + 128*160 MB (20.48 GB) = 36.48 GB.
+        assert lora_triton.should_save_lora_x_drops(8192, device=fake_dev_96, extra_bytes=160 * 10**6) is True
+        driver_free[0] = 15 * 10**9
+        reserved[0] = 80 * 10**9
+        allocated[0] = 79 * 10**9
+        assert lora_triton.should_save_lora_x_drops(8192, device=fake_dev_96, extra_bytes=160 * 10**6) is False
+        # 24 GB GPU: 11 GB driver_free + 1 GB allocator_free = 12 GB >= 4.8 GB margin + 128*40 MB (5.12 GB) = 9.92 GB.
+        assert lora_triton.should_save_lora_x_drops(2048, device=fake_dev_24, extra_bytes=40 * 10**6) is True
+        driver_free[1] = 4 * 10**9
+        reserved[1] = 19 * 10**9
+        allocated[1] = 19 * 10**9
+        assert lora_triton.should_save_lora_x_drops(2048, device=fake_dev_24, extra_bytes=40 * 10**6) is False
 
     torch.manual_seed(91)
     k_dim, rank = 64, 8
@@ -1065,6 +1076,90 @@ def test_grouped_lora_retained_vs_regenerated_bf16_bitwise_parity_consecutive_st
             assert torch.equal(a1.view(torch.uint16), a2.view(torch.uint16))
         for b1, b2 in zip(db_r, db_g, strict=True):
             assert torch.equal(b1.view(torch.uint16), b2.view(torch.uint16))
+
+
+def test_saved_x_drops_vram_headroom_external_memory_capture_safety_and_step_margin(monkeypatch):
+    """VRAM headroom gating must account for external/non-PyTorch allocations via ``mem_get_info`` + PyTorch free
+    cache, price a conservative full-step retention margin (not one call), and never invoke ``mem_get_info`` inside
+    CUDA Graph capture (reusing a pre-capture budget or falling back to ``<= 2048`` rows when unverified)."""
+    fake_dev = SimpleNamespace(type="cuda", index=0)
+    total_96 = 96 * 10**9
+    state = {
+        "capturing": False,
+        "driver_free": 23 * 10**9,
+        "reserved": 8 * 10**9,
+        "allocated": 8 * 10**9,
+        "mem_info_calls": 0,
+    }
+
+    def _mock_mem_get_info(_dev):
+        if state["capturing"]:
+            raise AssertionError("torch.cuda.mem_get_info must never be called during CUDA Graph capture")
+        state["mem_info_calls"] += 1
+        return (state["driver_free"], total_96)
+
+    with monkeypatch.context() as mp:
+        mp.setattr(lora_triton, "_pre_capture_vram_snapshot", {})
+        mp.setattr(torch.cuda, "is_current_stream_capturing", lambda: state["capturing"])
+        mp.setattr(torch.cuda, "mem_get_info", _mock_mem_get_info)
+        mp.setattr(torch.cuda, "memory_reserved", lambda _dev: state["reserved"])
+        mp.setattr(torch.cuda, "memory_allocated", lambda _dev: state["allocated"])
+
+        # (a) High external/non-PyTorch usage (65 GB held externally; this process only allocates 8 GB):
+        # available = 23 GB < 16 GB margin + 10.24/20.48 GB step bytes -> rejects 4096 and 8192 while allowing 2048.
+        assert lora_triton.should_save_lora_x_drops(8192, device=fake_dev, extra_bytes=160 * 10**6) is False
+        assert lora_triton.should_save_lora_x_drops(4096, device=fake_dev, extra_bytes=80 * 10**6) is False
+        assert lora_triton.should_save_lora_x_drops(2048, device=fake_dev, extra_bytes=40 * 10**6) is True
+        # PyTorch free cached bytes (reserved - allocated = 20 GB) count toward real available VRAM (23 + 20 = 43 GB).
+        state["reserved"] = 28 * 10**9
+        state["allocated"] = 8 * 10**9
+        assert lora_triton.should_save_lora_x_drops(8192, device=fake_dev, extra_bytes=160 * 10**6) is True
+
+        # (b) Conservative step-level retention margin (not single-call extra_bytes):
+        # 24 GB real available exceeds 16 GB margin + 160 MB single call, yet MUST reject 8192 because
+        # full-step retention (128 * 160 MB = 20.48 GB) + 16 GB margin = 36.48 GB > 24 GB.
+        state["driver_free"] = 24 * 10**9
+        state["reserved"] = 72 * 10**9
+        state["allocated"] = 72 * 10**9
+        assert lora_triton.should_save_lora_x_drops(8192, device=fake_dev, extra_bytes=160 * 10**6) is False
+        assert lora_triton.should_save_lora_x_drops(8192, device=fake_dev, extra_bytes=0) is False
+        assert lora_triton.should_save_lora_x_drops(2048, device=fake_dev, extra_bytes=40 * 10**6) is True
+
+        # (c) CUDA Graph capture with NO pre-capture snapshot: never calls mem_get_info, falls back to <= 2048 rows.
+        lora_triton._pre_capture_vram_snapshot.clear()
+        calls_before = state["mem_info_calls"]
+        state["capturing"] = True
+        assert lora_triton.should_save_lora_x_drops(1024, device=fake_dev, extra_bytes=20 * 10**6) is True
+        assert lora_triton.should_save_lora_x_drops(2048, device=fake_dev, extra_bytes=40 * 10**6) is True
+        assert lora_triton.should_save_lora_x_drops(4096, device=fake_dev, extra_bytes=80 * 10**6) is False
+        assert lora_triton.should_save_lora_x_drops(8192, device=fake_dev, extra_bytes=160 * 10**6) is False
+        assert state["mem_info_calls"] == calls_before
+
+        # (d) CUDA Graph capture WITH pre-capture snapshot: never calls mem_get_info and reuses cached external_bytes.
+        # First probe eagerly on a clean 96 GB GPU (external = 2 GB, allocated = 40 GB -> available = 54 GB).
+        state["capturing"] = False
+        state["driver_free"] = 50 * 10**9
+        state["reserved"] = 44 * 10**9
+        state["allocated"] = 40 * 10**9
+        assert lora_triton.should_save_lora_x_drops(8192, device=fake_dev, extra_bytes=160 * 10**6) is True
+        calls_before = state["mem_info_calls"]
+        state["capturing"] = True
+        assert lora_triton.should_save_lora_x_drops(8192, device=fake_dev, extra_bytes=160 * 10**6) is True
+        # Live allocated growth during capture past budget (96 - 2 - 60 = 34 GB < 36.48 GB) opts out safely.
+        state["allocated"] = 60 * 10**9
+        assert lora_triton.should_save_lora_x_drops(8192, device=fake_dev, extra_bytes=160 * 10**6) is False
+        assert state["mem_info_calls"] == calls_before
+
+        # And if pre-capture eager probe saw high external usage (65 GB), capture also rejects 8192 without mem_get_info.
+        state["capturing"] = False
+        state["driver_free"] = 23 * 10**9
+        state["reserved"] = 8 * 10**9
+        state["allocated"] = 8 * 10**9
+        assert lora_triton.should_save_lora_x_drops(8192, device=fake_dev, extra_bytes=160 * 10**6) is False
+        calls_before = state["mem_info_calls"]
+        state["capturing"] = True
+        assert lora_triton.should_save_lora_x_drops(8192, device=fake_dev, extra_bytes=160 * 10**6) is False
+        assert state["mem_info_calls"] == calls_before
 
 
 def test_packed_lora_b_equal_width_runs_parity_state_dict_and_cached_weights(monkeypatch):

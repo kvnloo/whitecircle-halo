@@ -35,14 +35,19 @@ _PHILOX_CTA_ELEMS = _PHILOX_GROUPS_PER_CTA * _PHILOX_GROUP
 _DX_FUSED_BLOCK_M = 32
 _DX_FUSED_BLOCK_R = 32
 _PACK_CAST_BLOCK = 2048
+_CONSERVATIVE_RETAINED_X_DROPS_ROWS = 2048
 _MAX_RETAINED_X_DROPS_ROWS = 8192
 _MIN_X_DROPS_VRAM_HEADROOM_BYTES = 16 * 10**9
 _MIN_X_DROPS_VRAM_HEADROOM_FRACTION = 0.2
+# Conservative multiplier from one projection's operand bytes to a full step's retained operands.
+_ESTIMATED_STEP_RETENTION_MULTIPLIER = 128
+_FALLBACK_STEP_RETENTION_BYTES_PER_ROW = 2 * 10**6
 
 # Per-device GPU Philox epoch counters for static-CUDA-Graph-safe dropout.
 _lora_dropout_seed_counters: dict[int, torch.Tensor] = {}
-# Cached per-device total GPU memory in bytes for zero-sync headroom checks.
-_device_total_memory: dict[int, int] = {}
+# Cached per-device ``(total_bytes, external_bytes)`` probed outside capture so CUDA Graph capture
+# never invokes ``torch.cuda.mem_get_info()``.
+_pre_capture_vram_snapshot: dict[int, tuple[int, int]] = {}
 # Thread-local flags for checkpoint RNG routing and activation-compression opt-out.
 _rng_local = threading.local()
 # Warmed Triton kernel signatures so load-time warmup compiles each variant once.
@@ -149,20 +154,35 @@ def _is_checkpoint_or_offload_hook_active() -> bool:
     return getattr(hooks[0], "__module__", "") in ("torch.utils.checkpoint", "torch.autograd.graph")
 
 
-def _get_device_total_memory(device: torch.device) -> int:
+def _estimate_step_x_drops_bytes(m_rows: int, extra_bytes: int) -> int:
+    if extra_bytes > 0:
+        return extra_bytes * _ESTIMATED_STEP_RETENTION_MULTIPLIER
+    return max(m_rows, 0) * _FALLBACK_STEP_RETENTION_BYTES_PER_ROW
+
+
+def _has_x_drops_vram_headroom(device: torch.device, m_rows: int, extra_bytes: int) -> bool:
     idx = device.index if device.index is not None else torch.cuda.current_device()
-    total = _device_total_memory.get(idx)
-    if total is None:
-        total = int(torch.cuda.get_device_properties(idx).total_memory)
-        _device_total_memory[idx] = total
-    return total
+    step_bytes = _estimate_step_x_drops_bytes(m_rows, extra_bytes)
+    if torch.cuda.is_current_stream_capturing():
+        snapshot = _pre_capture_vram_snapshot.get(idx)
+        if snapshot is None:
+            return m_rows <= _CONSERVATIVE_RETAINED_X_DROPS_ROWS
+        total_bytes, external_bytes = snapshot
+        allocated_bytes = int(torch.cuda.memory_allocated(device))
+        available_bytes = max(0, total_bytes - external_bytes - allocated_bytes)
+    else:
+        driver_free, total_bytes = torch.cuda.mem_get_info(device)
+        driver_free = int(driver_free)
+        total_bytes = int(total_bytes)
+        reserved_bytes = int(torch.cuda.memory_reserved(device))
+        allocated_bytes = int(torch.cuda.memory_allocated(device))
+        allocator_free = max(0, reserved_bytes - allocated_bytes)
+        available_bytes = driver_free + allocator_free
+        external_bytes = max(0, total_bytes - driver_free - reserved_bytes)
+        _pre_capture_vram_snapshot[idx] = (total_bytes, external_bytes)
 
-
-def _has_x_drops_vram_headroom(device: torch.device, extra_bytes: int) -> bool:
-    total_bytes = _get_device_total_memory(device)
-    allocated_bytes = int(torch.cuda.memory_allocated(device))
-    min_headroom = min(_MIN_X_DROPS_VRAM_HEADROOM_BYTES, int(total_bytes * _MIN_X_DROPS_VRAM_HEADROOM_FRACTION))
-    return total_bytes - allocated_bytes - max(extra_bytes, 0) >= min_headroom
+    safety_margin = min(_MIN_X_DROPS_VRAM_HEADROOM_BYTES, int(total_bytes * _MIN_X_DROPS_VRAM_HEADROOM_FRACTION))
+    return available_bytes >= safety_margin + step_bytes
 
 
 def should_save_lora_x_drops(
@@ -174,8 +194,10 @@ def should_save_lora_x_drops(
 ) -> bool:
     """Whether retaining forward ``x_drops`` for backward ``dW_A`` avoids recomputation within safe VRAM bounds.
 
-    Enabled on uncompressed, non-checkpointed training layers up to ``M <= 8192`` rows while sufficient GPU VRAM
-    headroom remains. Strictly opts out when ``HALO_LORA_RETAIN_DROPPED_OPERANDS`` is disabled, activation
+    Enabled on uncompressed, non-checkpointed training layers up to ``M <= 8192`` rows while real available GPU VRAM
+    covers an explicit safety margin plus the estimated full-step retained operand footprint. Inside CUDA Graph
+    capture, reuses the pre-capture VRAM snapshot without calling ``mem_get_info()`` (or falls back to ``M <= 2048``
+    when unverified). Strictly opts out when ``HALO_LORA_RETAIN_DROPPED_OPERANDS`` is disabled, activation
     compression or checkpointing/offload hooks are active, or ``M > 8192`` so long-context peak VRAM never regresses.
 
     Callers inside ``torch.autograd.Function.forward`` must pass ``grad_enabled`` (e.g. ``bool(ctx.next_functions)``
@@ -194,7 +216,7 @@ def should_save_lora_x_drops(
     ):
         return False
     if device is not None and device.type == "cuda":
-        return _has_x_drops_vram_headroom(device, extra_bytes)
+        return _has_x_drops_vram_headroom(device, m_rows, extra_bytes)
     return True
 
 
