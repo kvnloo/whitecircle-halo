@@ -26,6 +26,7 @@ from halo.kernels.lorafusion_attn import (
     fused_lora_bwd_da_dx,
     fused_lora_bwd_dy_dh_db_packed,
     fused_mxfp8_quant_and_lora_a,
+    fused_sigmoid_mxfp8_quant_and_lora_a,
 )
 from halo.kernels.sm120_nvfp4_dense import (
     DenseLowpWeightPair,
@@ -803,6 +804,75 @@ class _FusedLoraLinearFn(torch.autograd.Function):
         return dx, None, d_lora_a, d_lora_b, None, None
 
 
+def _sigmoid_gate_lora_mxfp8_fwd_raw(
+    o_2d: torch.Tensor,
+    g_2d: torch.Tensor,
+    base_w: torch.Tensor,
+    lora_a_w: torch.Tensor,
+    lora_b_w: torch.Tensor,
+    scaling: float,
+) -> tuple[torch.Tensor, torch.Tensor, object | None]:
+    """M1a: single-read ``SigmoidGate`` + MXFP8 quant + LoRA-A, honoring Iter 46 ``o_proj`` NVFP4/MXFP8 mode."""
+    m_rows = o_2d.shape[0]
+    n_out, k_in = base_w.shape
+    pair_mode = resolve_dense_proj_pair_mode(
+        "o_proj",
+        m_rows,
+        mxfp8_enabled=_dense_mxfp8_enabled(),
+        mxfp8_min_tokens=_dense_mxfp8_min_tokens(),
+        n_out=n_out,
+        k_in=k_in,
+    )
+    if pair_mode is not None:
+        pair = get_dense_lowp_weight_pair(
+            base_w,
+            mode=pair_mode,
+            min_free_vram_bytes=_DENSE_MXFP8_MIN_FREE_VRAM_BYTES,
+        )
+        if pair is not None:
+            bwd_spec: object | None = pair if (pair.bwd_fmt != "bf16" and pair.op_wt_bwd is not None) else None
+            if pair.fwd_fmt == "mxfp8" and pair.op_w_fwd is not None and lora_a_w.dtype == o_2d.dtype:
+                op_x, h = fused_sigmoid_mxfp8_quant_and_lora_a(o_2d, g_2d, lora_a_w, return_operand=True)
+                base_out = _dense_mxfp8_mm_from_operand(op_x, pair.op_w_fwd)
+                out = torch.addmm(base_out, h, lora_b_w.t(), beta=1.0, alpha=scaling)
+                return out, h, bwd_spec
+            if pair.fwd_fmt in ("nvfp4", "mxfp8") and pair.op_w_fwd is not None:
+                gated = torch.empty_like(o_2d)
+                n_el = o_2d.numel()
+                if n_el > 0:
+                    block = 1024
+                    ink2._sigmoid_gate_fwd_kernel[(triton.cdiv(n_el, block),)](
+                        o_2d, g_2d, gated, n_el, BLOCK=block, num_warps=4
+                    )
+                base_out = (
+                    dense_lowp_mm_fwd(gated, pair)
+                    if pair.fwd_fmt == "nvfp4"
+                    else _dense_mxfp8_mm(gated, pair.op_w_fwd)
+                )
+                h = torch.mm(gated, lora_a_w.t())
+                out = torch.addmm(base_out, h, lora_b_w.t(), beta=1.0, alpha=scaling)
+                return out, h, bwd_spec
+            out, h, _ = ink2._sigmoid_gate_lora_fwd_raw_bf16(o_2d, g_2d, base_w, lora_a_w, lora_b_w, scaling)
+            return out, h, bwd_spec
+
+    mx_ops = _get_dense_mxfp8_weight_ops(base_w) if m_rows >= _dense_mxfp8_min_tokens() else None
+    if mx_ops is not None and lora_a_w.dtype == o_2d.dtype:
+        op_x, h = fused_sigmoid_mxfp8_quant_and_lora_a(o_2d, g_2d, lora_a_w, return_operand=True)
+        base_out = _dense_mxfp8_mm_from_operand(op_x, mx_ops[0])
+        out = torch.addmm(base_out, h, lora_b_w.t(), beta=1.0, alpha=scaling)
+        return out, h, mx_ops[1]
+    return ink2._sigmoid_gate_lora_fwd_raw_bf16(o_2d, g_2d, base_w, lora_a_w, lora_b_w, scaling)
+
+
+def _sigmoid_gate_lora_mxfp8_bwd_dx_base(
+    dy_2d: torch.Tensor,
+    base_w: torch.Tensor,
+    op_wt_bwd: object | None,
+) -> torch.Tensor:
+    """NVFP4 Philox-SR / MXFP8 / BF16 backward base GEMM paired with M1c ``fused_lora_da_dx_sigmoid_bwd``."""
+    return _dense_base_bwd_mm(dy_2d, base_w, op_wt_bwd)
+
+
 def _packed_base_and_lora_mxfp8_fwd_raw(
     x_2d: torch.Tensor,
     w_cat: torch.Tensor,
@@ -1288,7 +1358,7 @@ def install_inkling2_regional_optimizations(backbone: nn.Module) -> dict[str, in
 
     ops = _get_compiled_ops() if use_regional_compile else None
 
-    # Patch packed NVFP4/MXFP8 + LoRAFusion B2/B3/B4 hooks onto inkling2 even if HALO_REGIONAL_COMPILE=0.
+    # Patch packed NVFP4/MXFP8 + LoRAFusion B2/B3/B4 + M1a SigmoidGate+MXFP8/NVFP4 hooks onto inkling2 even if HALO_REGIONAL_COMPILE=0.
     if (
         (_dense_mxfp8_enabled() or dense_nvfp4_proj_mode() != "off")
         and "packed_mxfp8" not in _ink2_module_patches
@@ -1297,6 +1367,8 @@ def install_inkling2_regional_optimizations(backbone: nn.Module) -> dict[str, in
         ink2._FusedPackedBaseAndLoraFn = _FusedPackedBaseAndLoraMXFP8Fn
         ink2._packed_base_and_lora_fwd_raw = _packed_base_and_lora_mxfp8_fwd_raw
         ink2._packed_base_and_lora_bwd_from_dy = _packed_base_and_lora_mxfp8_bwd_from_dy
+        ink2._sigmoid_gate_lora_fwd_raw = _sigmoid_gate_lora_mxfp8_fwd_raw
+        ink2._sigmoid_gate_lora_bwd_dx_base = _sigmoid_gate_lora_mxfp8_bwd_dx_base
         _ink2_module_patches.add("packed_mxfp8")
 
     if ops is not None and "regional_qkv" not in _ink2_module_patches:

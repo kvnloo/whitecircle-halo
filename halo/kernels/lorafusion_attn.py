@@ -976,13 +976,13 @@ def fused_lora_bwd_da_dx(
 @triton.jit
 def _e8m0_rceil_scale_and_inv(amax_f32):
     """OCP MX RCEIL E8M0 scale matching ``quack.to_mx(scaling_mode='rceil')`` and exact ``inv_scale``."""
-    ratio_i32 = (amax_f32 * (1.0 / 448.0)).to(tl.int32, bitcast=True)
-    exp_biased = (ratio_i32 >> 23) & 0xFF
-    has_frac = (ratio_i32 & 0x7FFFFF) != 0
-    raw_code = tl.minimum(exp_biased + has_frac.to(tl.int32), 254)
-    is_zero = amax_f32 == 0.0
-    code = tl.where(is_zero, 0, tl.maximum(raw_code, 1))
-    safe_code = tl.minimum(tl.maximum(code, 1), 253)
+    scaled = amax_f32 * (1.0 / 448.0)
+    is_zero = scaled <= 0.0
+    bits = scaled.to(tl.int32, bitcast=True)
+    exp = (bits >> 23) & 0xFF
+    has_mant = (bits & 0x7FFFFF) != 0
+    code = tl.where(is_zero, 0, tl.minimum(tl.maximum(exp + tl.where(has_mant, 1, 0), 1), 254))
+    safe_code = tl.where(is_zero, 127, code)
     inv_scale = tl.where(is_zero, 0.0, ((254 - safe_code) << 23).to(tl.float32, bitcast=True))
     return code.to(tl.uint8), inv_scale
 
@@ -1168,6 +1168,581 @@ def fused_mxfp8_quant_and_lora_a(
 
         return BlockScaledOperand(q, sf, MXFP8_E4M3), h_out
     return q, sf, h_out
+
+
+# ---------------------------------------------------------------------------
+# 3b. Vertical Megafusion: Fused SigmoidGate + MXFP8 Quant + LoRA-A (Fwd)
+#     and Fused LoRA dA/dX + SigmoidGate + Direct-Write dOGate (Bwd)
+# ---------------------------------------------------------------------------
+
+
+@triton.jit(do_not_specialize=["M", "K", "RM", "RK", "RK_CHUNK"])
+def _fused_sigmoid_mxfp8_quant_and_lora_a_kernel(
+    o_ptr,
+    g_ptr,
+    a_ptr,
+    q_ptr,
+    sf_ptr,
+    h_out_ptr,
+    M,
+    K,
+    R,
+    RM,
+    RK,
+    RK_CHUNK,
+    stride_om,
+    stride_gm,
+    stride_ar,
+    stride_hs,
+    stride_hm,
+    R_PAD: tl.constexpr,
+    COMPUTE_LORA_A: tl.constexpr,
+    DIRECT_H: tl.constexpr,
+    ALIGNED_8: tl.constexpr,
+    K_DIV_128: tl.constexpr,
+):
+    """Single-read ``o * sigmoid(ogate)`` -> MXFP8 ``(q_fp8, sf_e8m0)`` + ``h = gated @ A^T`` (zero ``gated`` HBM)."""
+    pid_m = tl.program_id(0)
+    pid_sk = tl.program_id(1)
+
+    rk_start = pid_sk * RK_CHUNK
+    rk_end = tl.minimum(rk_start + RK_CHUNK, RK)
+    rk_iters = tl.maximum(rk_end - rk_start, 0)
+
+    offs_r32 = tl.arange(0, 32)
+    offs_k128 = tl.arange(0, 128)
+    offs_k4 = tl.arange(0, 4)
+    offs_rank = tl.arange(0, R_PAD)
+
+    rows = pid_m * 32 + offs_r32
+    rows64 = rows.to(tl.int64)
+    m_mask = rows < M
+    r_mask = offs_rank < R
+
+    rm_idx = (pid_m // 4).to(tl.int64)
+    r4 = (pid_m % 4).to(tl.int64)
+    k_pad = tl.multiple_of(RK.to(tl.int64) * 128, 128)
+
+    som = tl.multiple_of(stride_om.to(tl.int64), 8) if ALIGNED_8 else stride_om.to(tl.int64)
+    sgm = tl.multiple_of(stride_gm.to(tl.int64), 8) if ALIGNED_8 else stride_gm.to(tl.int64)
+    sar = tl.multiple_of(stride_ar.to(tl.int64), 8) if ALIGNED_8 else stride_ar.to(tl.int64)
+    shm = tl.multiple_of(stride_hm.to(tl.int64), 8) if ALIGNED_8 else stride_hm.to(tl.int64)
+
+    if COMPUTE_LORA_A:
+        h_acc = tl.zeros((32, R_PAD), dtype=tl.float32)
+
+    for it in range(rk_iters):
+        rk_idx = (rk_start + it).to(tl.int64)
+        k_off = rk_idx * 128
+        if K_DIV_128:
+            o_raw = tl.load(o_ptr + rows64[:, None] * som + k_off + offs_k128[None, :], mask=m_mask[:, None], other=0.0)
+            g_raw = tl.load(g_ptr + rows64[:, None] * sgm + k_off + offs_k128[None, :], mask=m_mask[:, None], other=0.0)
+        else:
+            k_mask = (k_off + offs_k128) < K
+            o_raw = tl.load(
+                o_ptr + rows64[:, None] * som + k_off + offs_k128[None, :],
+                mask=m_mask[:, None] & k_mask[None, :],
+                other=0.0,
+            )
+            g_raw = tl.load(
+                g_ptr + rows64[:, None] * sgm + k_off + offs_k128[None, :],
+                mask=m_mask[:, None] & k_mask[None, :],
+                other=0.0,
+            )
+        # Exact intermediate rounding matches unfused SigmoidGate -> Quant+LoRA-A to 0 ULP.
+        gated_q = (o_raw.to(tl.float32) * tl.sigmoid(g_raw.to(tl.float32))).to(o_ptr.dtype.element_ty)
+
+        if COMPUTE_LORA_A:
+            if K_DIV_128:
+                a_tile = tl.load(
+                    a_ptr + offs_rank[:, None].to(tl.int64) * sar + k_off + offs_k128[None, :],
+                    mask=r_mask[:, None],
+                    other=0.0,
+                )
+            else:
+                k_mask = (k_off + offs_k128) < K
+                a_tile = tl.load(
+                    a_ptr + offs_rank[:, None].to(tl.int64) * sar + k_off + offs_k128[None, :],
+                    mask=r_mask[:, None] & k_mask[None, :],
+                    other=0.0,
+                )
+            h_acc = tl.dot(gated_q, tl.trans(a_tile), h_acc, input_precision="ieee", out_dtype=tl.float32)
+
+        x_blk = tl.reshape(gated_q.to(tl.float32), [32, 4, 32])
+        amax = tl.max(tl.abs(x_blk), axis=2)
+        code_u8, inv_scale = _e8m0_rceil_scale_and_inv(amax)
+        q_f8 = tl.reshape(
+            tl.minimum(tl.maximum(x_blk * inv_scale[:, :, None], -448.0), 448.0),
+            [32, 128],
+        ).to(tl.float8e4nv)
+        tl.store(q_ptr + rows64[:, None] * k_pad + k_off + offs_k128[None, :], q_f8, mask=m_mask[:, None])
+
+        sf_base = (rm_idx * RK.to(tl.int64) + rk_idx) * 512 + r4 * 4
+        sf_ptrs = sf_ptr + sf_base + offs_r32[:, None].to(tl.int64) * 16 + offs_k4[None, :]
+        sc_out = tl.where(m_mask[:, None], code_u8, tl.zeros((32, 4), dtype=tl.uint8))
+        tl.store(sf_ptrs, sc_out)
+
+    if COMPUTE_LORA_A:
+        h_base = h_out_ptr if DIRECT_H else (h_out_ptr + pid_sk.to(tl.int64) * stride_hs)
+        h_val = h_acc.to(h_out_ptr.dtype.element_ty) if DIRECT_H else h_acc
+        tl.store(
+            h_base + rows64[:, None] * shm + offs_rank[None, :],
+            h_val,
+            mask=m_mask[:, None] & r_mask[None, :],
+        )
+
+
+def fused_sigmoid_mxfp8_quant_and_lora_a(
+    o: torch.Tensor,
+    ogate: torch.Tensor,
+    a_cat: torch.Tensor,
+    *,
+    return_operand: bool = False,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor] | tuple[object, torch.Tensor]:
+    """Read ``(o, ogate)`` ONCE to emit MXFP8 ``(q_fp8, sf_blocked)`` AND ``h = (o * sigmoid(ogate)) @ a_cat^T``."""
+    o_c = o if o.stride(-1) == 1 else o.contiguous()
+    g_c = ogate if ogate.stride(-1) == 1 else ogate.contiguous()
+    a_c = a_cat if a_cat.stride(-1) == 1 else a_cat.contiguous()
+    m_rows, k_dim = o_c.shape
+    r_tot = a_c.shape[0]
+
+    rm = triton.cdiv(m_rows, 128)
+    rk = triton.cdiv(k_dim, 128)
+    k_pad = rk * 128
+    q = torch.empty((m_rows, k_pad), device=o_c.device, dtype=torch.float8_e4m3fn)
+    sf = torch.empty((rm, rk, 32, 4, 4), device=o_c.device, dtype=torch.uint8)
+
+    if m_rows == 0:
+        h_empty = torch.empty((0, r_tot), device=o_c.device, dtype=o_c.dtype)
+        if return_operand:
+            from quack.blockscaled.operand import MXFP8_E4M3, BlockScaledOperand  # noqa: PLC0415
+
+            return BlockScaledOperand(q, sf, MXFP8_E4M3), h_empty
+        return q, sf, h_empty
+
+    r_fast = min(r_tot, 64)
+    r_pad = max(16, triton.next_power_of_2(r_fast))
+    m_blocks = rm * 4
+    if m_blocks >= 192:
+        target_sk = 1
+    elif m_blocks >= 96:
+        target_sk = 2
+    else:
+        target_sk = 4
+    split_k = min(target_sk, rk)
+    rk_chunk = triton.cdiv(rk, split_k)
+    actual_sk = triton.cdiv(rk, rk_chunk)
+    direct_h = actual_sk == 1
+
+    h_fast = torch.empty((m_rows, r_fast), device=o_c.device, dtype=o_c.dtype)
+    h_buf = h_fast if direct_h else torch.empty((actual_sk, m_rows, r_fast), device=o_c.device, dtype=torch.float32)
+    aligned_8 = (
+        (o_c.stride(0) % 8 == 0)
+        and (g_c.stride(0) % 8 == 0)
+        and (a_c.stride(0) % 8 == 0)
+        and ((h_buf.stride(1) if not direct_h else h_buf.stride(0)) % 8 == 0)
+        and (k_dim % 8 == 0)
+    )
+
+    _fused_sigmoid_mxfp8_quant_and_lora_a_kernel[(m_blocks, actual_sk)](
+        o_c,
+        g_c,
+        a_c[:r_fast],
+        q,
+        sf,
+        h_buf,
+        m_rows,
+        k_dim,
+        r_fast,
+        rm,
+        rk,
+        rk_chunk,
+        o_c.stride(0),
+        g_c.stride(0),
+        a_c.stride(0),
+        h_buf.stride(0) if not direct_h else 0,
+        h_buf.stride(1) if not direct_h else h_buf.stride(0),
+        R_PAD=r_pad,
+        COMPUTE_LORA_A=True,
+        DIRECT_H=direct_h,
+        ALIGNED_8=aligned_8,
+        K_DIV_128=(k_dim % 128 == 0),
+        num_warps=4,
+        num_stages=1,
+    )
+
+    if not direct_h:
+        block_r_red = 64
+        _reduce_splits_2d_kernel[(triton.cdiv(m_rows, block_r_red), 1)](
+            h_buf,
+            h_fast,
+            m_rows,
+            r_fast,
+            actual_sk,
+            h_buf.stride(0),
+            h_buf.stride(1),
+            h_fast.stride(0),
+            BLOCK_R=block_r_red,
+            BLOCK_C=r_pad,
+            num_warps=4,
+        )
+
+    if r_tot > r_fast:
+        gated_tail = (o_c.float() * torch.sigmoid(g_c.float())).to(o_c.dtype)
+        h_tail = torch.mm(gated_tail, a_c[r_fast:].t())
+        h_out = torch.cat((h_fast, h_tail), dim=-1)
+    else:
+        h_out = h_fast
+
+    if return_operand:
+        from quack.blockscaled.operand import MXFP8_E4M3, BlockScaledOperand  # noqa: PLC0415
+
+        return BlockScaledOperand(q, sf, MXFP8_E4M3), h_out
+    return q, sf, h_out
+
+
+@triton.jit(do_not_specialize=["N", "M_CHUNK", "stride_om", "stride_gm", "stride_dxm", "stride_dom", "stride_dgm"])
+def _fused_lora_da_dx_sigmoid_bwd_kernel(
+    o_ptr,
+    g_ptr,
+    dx_base_ptr,
+    dh_ptr,
+    a_ptr,
+    do_out_ptr,
+    dg_out_ptr,
+    da_out_ptr,
+    scaling,
+    N,
+    K,
+    R,
+    M_CHUNK,
+    stride_om,
+    stride_gm,
+    stride_dxm,
+    stride_dhm,
+    stride_ar,
+    stride_dom,
+    stride_dgm,
+    stride_da_s,
+    stride_da_r,
+    BLOCK_M: tl.constexpr,
+    BLOCK_K: tl.constexpr,
+    R_PAD: tl.constexpr,
+    DIRECT_DA: tl.constexpr,
+    COMPUTE_DO: tl.constexpr,
+    COMPUTE_DG: tl.constexpr,
+    COMPUTE_DA: tl.constexpr,
+    ALIGNED_8: tl.constexpr,
+    K_DIV_BK: tl.constexpr,
+):
+    """Single-read ``LoRA dA/dX`` + ``SigmoidGate`` backward writing ``d_ogate`` directly into strided ``dg_out``."""
+    pid_s = tl.program_id(0)
+    pid_k = tl.program_id(1).to(tl.int64)
+
+    m_start = pid_s * M_CHUNK
+    m_end = tl.minimum(m_start + M_CHUNK, N)
+    m_iters = tl.cdiv(tl.maximum(m_end - m_start, 0), BLOCK_M)
+
+    k_off = pid_k * BLOCK_K
+    offs_k = tl.arange(0, BLOCK_K)
+    offs_r = tl.arange(0, R_PAD)
+    r_mask = offs_r < R
+
+    som = tl.multiple_of(stride_om.to(tl.int64), 8) if ALIGNED_8 else stride_om.to(tl.int64)
+    sgm = tl.multiple_of(stride_gm.to(tl.int64), 8) if ALIGNED_8 else stride_gm.to(tl.int64)
+    sdxm = tl.multiple_of(stride_dxm.to(tl.int64), 8) if ALIGNED_8 else stride_dxm.to(tl.int64)
+    sdom = tl.multiple_of(stride_dom.to(tl.int64), 8) if ALIGNED_8 else stride_dom.to(tl.int64)
+    sdgm = tl.multiple_of(stride_dgm.to(tl.int64), 8) if ALIGNED_8 else stride_dgm.to(tl.int64)
+    sar = tl.multiple_of(stride_ar.to(tl.int64), 8) if ALIGNED_8 else stride_ar.to(tl.int64)
+    sdar = tl.multiple_of(stride_da_r.to(tl.int64), 8) if ALIGNED_8 else stride_da_r.to(tl.int64)
+
+    need_dx: tl.constexpr = COMPUTE_DO or COMPUTE_DG
+    if need_dx:
+        if K_DIV_BK:
+            a_tile = tl.load(
+                a_ptr + offs_r[:, None].to(tl.int64) * sar + k_off + offs_k[None, :],
+                mask=r_mask[:, None],
+                other=0.0,
+            )
+        else:
+            k_mask = (k_off + offs_k) < K
+            a_tile = tl.load(
+                a_ptr + offs_r[:, None].to(tl.int64) * sar + k_off + offs_k[None, :],
+                mask=r_mask[:, None] & k_mask[None, :],
+                other=0.0,
+            )
+    if COMPUTE_DA:
+        da_acc = tl.zeros((R_PAD, BLOCK_K), dtype=tl.float32)
+
+    for it in range(m_iters):
+        offs_m = m_start + it * BLOCK_M + tl.arange(0, BLOCK_M)
+        m_mask = offs_m < m_end
+        offs_m64 = offs_m.to(tl.int64)
+
+        dh_tile = tl.load(
+            dh_ptr + offs_m64[:, None] * stride_dhm + offs_r[None, :],
+            mask=m_mask[:, None] & r_mask[None, :],
+            other=0.0,
+        )
+        if K_DIV_BK:
+            g_tile = tl.load(g_ptr + offs_m64[:, None] * sgm + k_off + offs_k[None, :], mask=m_mask[:, None], other=0.0)
+            if COMPUTE_DA or COMPUTE_DG:
+                o_tile = tl.load(
+                    o_ptr + offs_m64[:, None] * som + k_off + offs_k[None, :],
+                    mask=m_mask[:, None],
+                    other=0.0,
+                )
+            if need_dx:
+                dx_base = tl.load(
+                    dx_base_ptr + offs_m64[:, None] * sdxm + k_off + offs_k[None, :],
+                    mask=m_mask[:, None],
+                    other=0.0,
+                )
+        else:
+            k_mask = (k_off + offs_k) < K
+            mk_mask = m_mask[:, None] & k_mask[None, :]
+            g_tile = tl.load(g_ptr + offs_m64[:, None] * sgm + k_off + offs_k[None, :], mask=mk_mask, other=0.0)
+            if COMPUTE_DA or COMPUTE_DG:
+                o_tile = tl.load(o_ptr + offs_m64[:, None] * som + k_off + offs_k[None, :], mask=mk_mask, other=0.0)
+            if need_dx:
+                dx_base = tl.load(
+                    dx_base_ptr + offs_m64[:, None] * sdxm + k_off + offs_k[None, :],
+                    mask=mk_mask,
+                    other=0.0,
+                )
+
+        s = tl.sigmoid(g_tile.to(tl.float32))
+        if COMPUTE_DA or COMPUTE_DG:
+            o_f = o_tile.to(tl.float32)
+        if COMPUTE_DA:
+            gated_q = (o_f * s).to(o_ptr.dtype.element_ty)
+            da_acc = tl.dot(tl.trans(dh_tile), gated_q, da_acc, input_precision="ieee", out_dtype=tl.float32)
+
+        if need_dx:
+            lora_dx = tl.dot(dh_tile, a_tile, input_precision="ieee", out_dtype=tl.float32)
+            d_gated_f = (dx_base.to(tl.float32) + lora_dx * scaling).to(o_ptr.dtype.element_ty).to(tl.float32)
+            if K_DIV_BK:
+                if COMPUTE_DO:
+                    tl.store(
+                        do_out_ptr + offs_m64[:, None] * sdom + k_off + offs_k[None, :],
+                        (d_gated_f * s).to(do_out_ptr.dtype.element_ty),
+                        mask=m_mask[:, None],
+                    )
+                if COMPUTE_DG:
+                    tl.store(
+                        dg_out_ptr + offs_m64[:, None] * sdgm + k_off + offs_k[None, :],
+                        (d_gated_f * o_f * s * (1.0 - s)).to(dg_out_ptr.dtype.element_ty),
+                        mask=m_mask[:, None],
+                    )
+            else:
+                k_mask = (k_off + offs_k) < K
+                mk_mask = m_mask[:, None] & k_mask[None, :]
+                if COMPUTE_DO:
+                    tl.store(
+                        do_out_ptr + offs_m64[:, None] * sdom + k_off + offs_k[None, :],
+                        (d_gated_f * s).to(do_out_ptr.dtype.element_ty),
+                        mask=mk_mask,
+                    )
+                if COMPUTE_DG:
+                    tl.store(
+                        dg_out_ptr + offs_m64[:, None] * sdgm + k_off + offs_k[None, :],
+                        (d_gated_f * o_f * s * (1.0 - s)).to(dg_out_ptr.dtype.element_ty),
+                        mask=mk_mask,
+                    )
+
+    if COMPUTE_DA:
+        da_base = da_out_ptr if DIRECT_DA else (da_out_ptr + pid_s.to(tl.int64) * stride_da_s)
+        da_scaled = da_acc * scaling
+        da_val = da_scaled.to(da_out_ptr.dtype.element_ty) if DIRECT_DA else da_scaled
+        if K_DIV_BK:
+            tl.store(
+                da_base + offs_r[:, None].to(tl.int64) * sdar + k_off + offs_k[None, :],
+                da_val,
+                mask=r_mask[:, None],
+            )
+        else:
+            k_mask = (k_off + offs_k) < K
+            tl.store(
+                da_base + offs_r[:, None].to(tl.int64) * sdar + k_off + offs_k[None, :],
+                da_val,
+                mask=r_mask[:, None] & k_mask[None, :],
+            )
+
+
+def fused_lora_da_dx_sigmoid_bwd(
+    o: torch.Tensor,
+    ogate: torch.Tensor,
+    dx_base: torch.Tensor | None,
+    dh: torch.Tensor,
+    lora_a: torch.Tensor | None,
+    scaling: float,
+    *,
+    dg_out: torch.Tensor | None = None,
+    compute_do: bool = True,
+    compute_dg: bool = True,
+    compute_da: bool = True,
+) -> tuple[torch.Tensor | None, torch.Tensor | None, torch.Tensor | None]:
+    """Single-read ``LoRA dA/dX`` + ``SigmoidGate`` backward returning ``(dO, dOGate, dA)``.
+
+    When ``dg_out`` is provided (e.g. a strided slice of packed ``dy_all``), writes ``dOGate`` directly into
+    ``dg_out`` with zero intermediate copy.
+    """
+    o_c = o if o.stride(-1) == 1 else o.contiguous()
+    g_c = ogate if ogate.stride(-1) == 1 else ogate.contiguous()
+    dh_c = dh if dh.stride(-1) == 1 else dh.contiguous()
+    n_rows, k_dim = o_c.shape
+    r_dim = dh_c.shape[1]
+    need_dx = compute_do or compute_dg
+
+    if not (need_dx or compute_da):
+        return None, None, None
+
+    if need_dx and (dx_base is None or lora_a is None):
+        raise ValueError("dx_base and lora_a are required when compute_do=True or compute_dg=True")
+    dx_base_c = (dx_base if dx_base.stride(-1) == 1 else dx_base.contiguous()) if (need_dx and dx_base is not None) else None
+    a_c = (lora_a if lora_a.stride(-1) == 1 else lora_a.contiguous()) if lora_a is not None else None
+
+    if n_rows == 0:
+        do_empty = torch.empty((0, k_dim), device=o_c.device, dtype=o_c.dtype) if compute_do else None
+        dg_empty = (
+            dg_out if dg_out is not None else torch.empty((0, k_dim), device=g_c.device, dtype=g_c.dtype)
+        ) if compute_dg else None
+        da_dtype = a_c.dtype if a_c is not None else o_c.dtype
+        da_zero = torch.zeros((r_dim, k_dim), device=o_c.device, dtype=da_dtype) if compute_da else None
+        return do_empty, dg_empty, da_zero
+
+    if r_dim > 64:
+        gated = (o_c.float() * torch.sigmoid(g_c.float())).to(o_c.dtype)
+        da_fb, d_gated = fused_lora_bwd_da_dx(
+            gated,
+            dx_base_c,
+            dh_c,
+            a_c,
+            scaling,
+            inplace=False,
+            compute_da=compute_da,
+            compute_dx=need_dx,
+        )
+        do_fb: torch.Tensor | None = None
+        dg_fb: torch.Tensor | None = None
+        if need_dx:
+            assert d_gated is not None
+            s = torch.sigmoid(g_c.float())
+            dg_f = d_gated.float()
+            if compute_do:
+                do_fb = (dg_f * s).to(o_c.dtype)
+            if compute_dg:
+                dg_val = (dg_f * o_c.float() * s * (1.0 - s)).to(g_c.dtype)
+                if dg_out is not None:
+                    dg_out.copy_(dg_val)
+                    dg_fb = dg_out
+                else:
+                    dg_fb = dg_val
+        return do_fb, dg_fb, da_fb
+
+    r_pad = max(16, triton.next_power_of_2(r_dim))
+    block_m = 32
+    block_k = 128
+    n_k_tiles = triton.cdiv(k_dim, block_k)
+    n_m_tiles = triton.cdiv(n_rows, block_m)
+    max_splits = 16 if r_pad <= 32 else 12
+    split_m = min(max_splits, n_m_tiles, max(1, triton.cdiv(256, n_k_tiles)))
+    m_chunk = triton.cdiv(n_m_tiles, split_m) * block_m
+    actual_sm = triton.cdiv(n_rows, m_chunk)
+    direct_da = actual_sm == 1
+
+    do_out = torch.empty((n_rows, k_dim), device=o_c.device, dtype=o_c.dtype) if compute_do else None
+    if compute_dg:
+        if dg_out is not None and dg_out.stride(-1) == 1:
+            dg_res = dg_out
+        else:
+            dg_res = torch.empty((n_rows, k_dim), device=g_c.device, dtype=g_c.dtype)
+    else:
+        dg_res = None
+
+    da_dtype = a_c.dtype if a_c is not None else o_c.dtype
+    da_out = torch.empty((r_dim, k_dim), device=o_c.device, dtype=da_dtype) if compute_da else None
+    da_buf = (
+        (da_out if direct_da else torch.empty((actual_sm, r_dim, k_dim), device=o_c.device, dtype=torch.float32))
+        if compute_da
+        else o_c
+    )
+
+    do_arg = do_out if (compute_do and do_out is not None) else o_c
+    dg_arg = dg_res if (compute_dg and dg_res is not None) else g_c
+    dxb_arg = dx_base_c if (need_dx and dx_base_c is not None) else o_c
+    a_arg = a_c if (need_dx and a_c is not None) else o_c
+    da_row_stride = da_buf.stride(1) if (compute_da and not direct_da) else (da_buf.stride(0) if compute_da else 0)
+
+    aligned_8 = (
+        (o_c.stride(0) % 8 == 0)
+        and (g_c.stride(0) % 8 == 0)
+        and (dxb_arg.stride(0) % 8 == 0)
+        and (do_arg.stride(0) % 8 == 0)
+        and (dg_arg.stride(0) % 8 == 0)
+        and (a_arg.stride(0) % 8 == 0)
+        and (da_row_stride % 8 == 0)
+        and (k_dim % 8 == 0)
+    )
+
+    _fused_lora_da_dx_sigmoid_bwd_kernel[(actual_sm, n_k_tiles)](
+        o_c,
+        g_c,
+        dxb_arg,
+        dh_c,
+        a_arg,
+        do_arg,
+        dg_arg,
+        da_buf,
+        float(scaling),
+        n_rows,
+        k_dim,
+        r_dim,
+        m_chunk,
+        o_c.stride(0),
+        g_c.stride(0),
+        dxb_arg.stride(0),
+        dh_c.stride(0),
+        a_arg.stride(0),
+        do_arg.stride(0),
+        dg_arg.stride(0),
+        da_buf.stride(0) if (compute_da and not direct_da) else 0,
+        da_row_stride,
+        BLOCK_M=block_m,
+        BLOCK_K=block_k,
+        R_PAD=r_pad,
+        DIRECT_DA=direct_da,
+        COMPUTE_DO=compute_do,
+        COMPUTE_DG=compute_dg,
+        COMPUTE_DA=compute_da,
+        ALIGNED_8=aligned_8,
+        K_DIV_BK=(k_dim % block_k == 0),
+        num_warps=4,
+        num_stages=2,
+    )
+
+    if compute_da and not direct_da and da_out is not None:
+        block_r_red = min(32, r_pad)
+        block_c_red = 128
+        _reduce_splits_2d_kernel[(triton.cdiv(r_dim, block_r_red), triton.cdiv(k_dim, block_c_red))](
+            da_buf,
+            da_out,
+            r_dim,
+            k_dim,
+            actual_sm,
+            da_buf.stride(0),
+            da_buf.stride(1),
+            da_out.stride(0),
+            BLOCK_R=block_r_red,
+            BLOCK_C=block_c_red,
+            num_warps=4,
+        )
+
+    if compute_dg and dg_out is not None and dg_res is not None and dg_res is not dg_out:
+        dg_out.copy_(dg_res)
+        dg_res = dg_out
+
+    return do_out, dg_res, da_out
 
 
 # ---------------------------------------------------------------------------

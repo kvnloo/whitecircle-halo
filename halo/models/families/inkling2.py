@@ -28,6 +28,7 @@ from halo.kernels.inkling2_qkv_post_fuse import (
     fused_short_conv_norm_fwd,
 )
 from halo.kernels.inkling2_vertical_fuse import fused_block_attn_res_rmsnorm
+from halo.kernels.lorafusion_attn import fused_lora_da_dx_sigmoid_bwd
 from halo.kernels.sm120_nvfp4_dense import (
     dense_lowp_mm_bwd,
     dense_lowp_mm_bwd_mxfp8_prequant,
@@ -905,6 +906,137 @@ class _FusedSigmoidGate(torch.autograd.Function):
         block = 1024
         _sigmoid_gate_bwd_kernel[(triton.cdiv(n, block),)](x_c, g_c, dout, dx, dg, n, BLOCK=block, num_warps=4)
         return dx, dg
+
+
+def _sigmoid_gate_lora_fwd_raw_bf16(
+    o_2d: torch.Tensor,
+    g_2d: torch.Tensor,
+    base_w: torch.Tensor,
+    lora_a_w: torch.Tensor,
+    lora_b_w: torch.Tensor,
+    scaling: float,
+) -> tuple[torch.Tensor, torch.Tensor, object | None]:
+    """Default BF16 SigmoidGate + ``o_proj`` base & LoRA forward (never saves ``gated`` for backward)."""
+    gated = torch.empty_like(o_2d)
+    n_el = o_2d.numel()
+    block = 1024
+    _sigmoid_gate_fwd_kernel[(triton.cdiv(n_el, block),)](o_2d, g_2d, gated, n_el, BLOCK=block, num_warps=4)
+    base_out = torch.mm(gated, base_w.t())
+    h = torch.mm(gated, lora_a_w.t())
+    out = torch.addmm(base_out, h, lora_b_w.t(), beta=1.0, alpha=scaling)
+    return out, h, None
+
+
+def _sigmoid_gate_lora_fwd_raw(
+    o_2d: torch.Tensor,
+    g_2d: torch.Tensor,
+    base_w: torch.Tensor,
+    lora_a_w: torch.Tensor,
+    lora_b_w: torch.Tensor,
+    scaling: float,
+) -> tuple[torch.Tensor, torch.Tensor, object | None]:
+    """Hook upgraded to M1a (single-read SigmoidGate + MXFP8 quant + LoRA-A) by ``cuda_graph_decoder``."""
+    return _sigmoid_gate_lora_fwd_raw_bf16(o_2d, g_2d, base_w, lora_a_w, lora_b_w, scaling)
+
+
+def _sigmoid_gate_lora_bwd_dx_base(
+    dy_2d: torch.Tensor,
+    base_w: torch.Tensor,
+    op_wt_bwd: object | None,
+) -> torch.Tensor:
+    """Hook upgraded to MXFP8/lowp backward base GEMM by ``cuda_graph_decoder``."""
+    del op_wt_bwd
+    return torch.mm(dy_2d, base_w)
+
+
+class _FusedSigmoidGateLoraLinearFn(torch.autograd.Function):
+    """Vertical megafusion of ``SigmoidGate`` + ``o_proj`` frozen-base/LoRA linear (M1a Fwd + M1c Bwd).
+
+    Never saves ``gated`` for backward (saving ``48 * N * 3072 * 2`` B VRAM) and writes ``d_ogate`` directly into
+    a preallocated packed ``dy_all`` slice when ``pack_meta`` is provided, eliminating ``COPY_DOGATE``.
+    """
+
+    @staticmethod
+    def forward(
+        ctx,
+        o: torch.Tensor,
+        ogate: torch.Tensor,
+        base_w: torch.Tensor,
+        lora_a_w: torch.Tensor,
+        lora_b_w: torch.Tensor,
+        scaling: float,
+        pack_meta: tuple[int, int] | None = None,
+    ) -> torch.Tensor:
+        o_shape = o.shape
+        k_dim = o_shape[-1]
+        o_2d = o.reshape(-1, k_dim)
+        if not o_2d.is_contiguous():
+            o_2d = o_2d.contiguous()
+        g_2d = ogate.reshape(-1, k_dim)
+        if not g_2d.is_contiguous():
+            g_2d = g_2d.contiguous()
+        out_2d, h, op_wt_bwd = _sigmoid_gate_lora_fwd_raw(o_2d, g_2d, base_w, lora_a_w, lora_b_w, float(scaling))
+        ctx.save_for_backward(o_2d, g_2d, h, base_w, lora_a_w, lora_b_w)
+        ctx.meta = (o_shape, float(scaling), pack_meta)
+        ctx.op_wt_bwd = op_wt_bwd
+        return out_2d.reshape(*o_shape[:-1], base_w.shape[0])
+
+    @staticmethod
+    def backward(ctx, grad_out: torch.Tensor):
+        o_2d, g_2d, h, base_w, lora_a_w, lora_b_w = ctx.saved_tensors
+        o_shape, scaling, pack_meta = ctx.meta
+        dy = grad_out.reshape(-1, grad_out.shape[-1])
+        if dy.stride(-1) != 1:
+            dy = dy.contiguous()
+
+        need_do = ctx.needs_input_grad[0]
+        need_dg = ctx.needs_input_grad[1]
+        need_da = ctx.needs_input_grad[3]
+        need_db = ctx.needs_input_grad[4]
+
+        d_lora_b = None
+        if need_db:
+            if dy.shape[0] > 0:
+                z1 = dy[:1, :1]
+                d_lora_b = torch.addmm(z1.expand(lora_b_w.shape), dy.t(), h, beta=0.0, alpha=scaling)
+            else:
+                d_lora_b = torch.zeros_like(lora_b_w)
+
+        do_out: torch.Tensor | None = None
+        dg_out: torch.Tensor | None = None
+        d_lora_a: torch.Tensor | None = None
+        if need_do or need_dg or need_da:
+            d_h = torch.mm(dy, lora_b_w)
+            dx_base = _sigmoid_gate_lora_bwd_dx_base(dy, base_w, ctx.op_wt_bwd) if (need_do or need_dg) else None
+            dg_out_2d: torch.Tensor | None = None
+            dg_packed_3d: torch.Tensor | None = None
+            if need_dg and pack_meta is not None and len(o_shape) == 3 and o_2d.shape[0] > 0:
+                w_tot, off_g = pack_meta
+                b_sz, s_len, o_dim = o_shape
+                dy_all_3d = torch.empty((b_sz, s_len, w_tot), device=o_2d.device, dtype=g_2d.dtype)
+                dg_packed_3d = dy_all_3d[:, :, off_g : off_g + o_dim]
+                dg_out_2d = dy_all_3d.view(b_sz * s_len, w_tot)[:, off_g : off_g + o_dim]
+
+            do_2d, dg_2d, d_lora_a = fused_lora_da_dx_sigmoid_bwd(
+                o_2d,
+                g_2d,
+                dx_base,
+                d_h,
+                lora_a_w,
+                scaling,
+                dg_out=dg_out_2d,
+                compute_do=need_do,
+                compute_dg=need_dg,
+                compute_da=need_da,
+            )
+            if do_2d is not None:
+                do_out = do_2d.reshape(o_shape)
+            if dg_packed_3d is not None:
+                dg_out = dg_packed_3d
+            elif dg_2d is not None:
+                dg_out = dg_2d.reshape(o_shape)
+
+        return do_out, dg_out, None, d_lora_a, d_lora_b, None, None
 
 
 def _gated_output_projection_forward(self, attn_output: torch.Tensor, hidden_states: torch.Tensor) -> torch.Tensor:
@@ -3462,13 +3594,32 @@ class _FusedPackedQKVPostFn(torch.autograd.Function):
 
         b_size, s_len, _ = x_shape
         w_tot = sum(splits)
-        dy_all_3d = torch.empty((b_size, s_len, w_tot), device=x_2d.device, dtype=x_2d.dtype)
 
         off0 = 0
         off1 = off0 + splits[0]
         off2 = off1 + splits[1]
         off3 = off2 + splits[2]
         off4 = off3 + splits[3]
+
+        # Reuse preallocated packed dy_all_3d directly when M1c already wrote d_ogate into [:, :, off3:off4].
+        dogate_base = getattr(dogate, "_base", None) if dogate is not None else None
+        dogate_in_place = (
+            dogate is not None
+            and dogate_base is not None
+            and dogate_base.is_contiguous()
+            and dogate_base.shape == (b_size, s_len, w_tot)
+            and dogate_base.dtype == x_2d.dtype
+            and dogate_base.device == x_2d.device
+            and dogate.shape == (b_size, s_len, splits[3])
+            and dogate.stride() == (s_len * w_tot, w_tot, 1)
+            and dogate.storage_offset() == off3
+        )
+        if dogate_in_place:
+            dy_all_3d = dogate_base
+            dogate_for_copy = None
+        else:
+            dy_all_3d = torch.empty((b_size, s_len, w_tot), device=x_2d.device, dtype=x_2d.dtype)
+            dogate_for_copy = dogate
 
         q_thr, r_thr, log_alpha, log_n_floor = qrs_meta
         dq_in = dq_attn if dq_attn is not None else torch.zeros_like(q_out)
@@ -3496,8 +3647,8 @@ class _FusedPackedQKVPostFn(torch.autograd.Function):
             dq_out=dy_all_3d[:, :, off0:off1],
             dr_out=dy_all_3d[:, :, off1:off2],
             dsink_out=dy_all_3d[:, :, off2:off3] if dsinks_attn is not None else None,
-            dogate_in=dogate,
-            dogate_out=dy_all_3d[:, :, off3:off4] if dogate is not None else None,
+            dogate_in=dogate_for_copy,
+            dogate_out=dy_all_3d[:, :, off3:off4] if dogate_for_copy is not None else None,
         )
 
         ddw_k: torch.Tensor | None = None
@@ -4082,6 +4233,30 @@ def _packed_attention_forward(upstream, *, is_full: bool):
 
         attn_output = attn_output.reshape(*input_shape, -1).contiguous()
         if _FUSED_SIGMOID_GATE_ENABLED and attn_output.is_cuda and not torch.compiler.is_compiling():
+            o_info = None if _has_hooks(self.o_proj.linear) else _extract_frozen_base_and_lora(self.o_proj.linear)
+            if (
+                o_info is not None
+                and o_info[1] is not None
+                and attn_output.numel() > 0
+                and o_info[0].dtype
+                == attn_output.dtype
+                == ogate_raw.dtype
+                == o_info[1][0].weight.dtype
+                == o_info[1][1].weight.dtype
+                and o_info[1][0].weight.shape[0] <= 64
+            ):
+                o_base_w, (o_lora_a, o_lora_b, o_scaling) = o_info
+                pack_meta = (sum(splits), sum(splits[:3])) if used_fused_post else None
+                attn_output = _FusedSigmoidGateLoraLinearFn.apply(
+                    attn_output,
+                    ogate_raw,
+                    o_base_w,
+                    o_lora_a.weight,
+                    o_lora_b.weight,
+                    o_scaling,
+                    pack_meta,
+                )
+                return attn_output, attn_weights
             gated = _FusedSigmoidGate.apply(attn_output, ogate_raw)
         else:
             gated = (attn_output.float() * torch.sigmoid(ogate_raw.float())).to(attn_output.dtype)

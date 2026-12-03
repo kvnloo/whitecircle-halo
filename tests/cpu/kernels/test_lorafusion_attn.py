@@ -690,5 +690,346 @@ def test_sm120_offline_zero_spill_and_128bit_vectorization():
         assert ldg128 > 0, f"{name} emitted zero 128-bit loads"
 
 
+def _interp_test_sigmoid_mxfp8_quant_and_lora_a() -> None:
+    from halo.kernels.lorafusion_attn import (  # noqa: PLC0415
+        _mxfp8_quant_only_blocked_kernel,
+        fused_sigmoid_mxfp8_quant_and_lora_a,
+    )
+    from halo.models.families.inkling2 import _sigmoid_gate_fwd_kernel  # noqa: PLC0415
+
+    for m_rows, k_dim, r_dim in ((64, 256, 16), (37, 192, 24), (0, 256, 16)):
+        o = _realistic_bf16((m_rows, k_dim), seed=101 + m_rows)
+        ogate = _realistic_bf16((m_rows, k_dim), seed=202 + k_dim)
+        a_w = _realistic_bf16((r_dim, k_dim), seed=303 + r_dim, std=0.05)
+
+        q_out, sf_out, h_out = fused_sigmoid_mxfp8_quant_and_lora_a(o, ogate, a_w, return_operand=False)
+        rm = triton.cdiv(m_rows, 128)
+        rk = triton.cdiv(k_dim, 128)
+        assert q_out.shape == (m_rows, rk * 128)
+        assert sf_out.shape == (rm, rk, 32, 4, 4)
+        assert h_out.shape == (m_rows, r_dim)
+        if m_rows == 0:
+            continue
+
+        gated_ref = torch.empty_like(o)
+        n_el = o.numel()
+        _sigmoid_gate_fwd_kernel[(triton.cdiv(n_el, 1024),)](o, ogate, gated_ref, n_el, BLOCK=1024, num_warps=4)
+        q_ref = torch.empty_like(q_out)
+        sf_ref = torch.empty_like(sf_out)
+        _mxfp8_quant_only_blocked_kernel[(rm * 4, rk)](
+            gated_ref, q_ref, sf_ref, m_rows, k_dim, rm, rk, gated_ref.stride(0), num_warps=4
+        )
+        assert torch.equal(q_out.view(torch.uint8), q_ref.view(torch.uint8)), "MXFP8 qdata not 0-ULP bit-exact"
+        assert torch.equal(sf_out, sf_ref), "MXFP8 blocked SF not 0-ULP bit-exact"
+        h_ref = gated_ref.double() @ a_w.double().t()
+        _assert_exact_parity(h_out, h_ref)
+
+
+def _interp_test_lora_da_dx_sigmoid_bwd() -> None:
+    from halo.kernels.lorafusion_attn import fused_lora_da_dx_sigmoid_bwd  # noqa: PLC0415
+
+    scaling = 2.0
+    for m_rows, k_dim, r_dim, use_packed in (
+        (48, 256, 16, True),
+        (37, 192, 24, False),
+        (16, 256, 72, True),
+        (0, 256, 16, True),
+    ):
+        o = _realistic_bf16((m_rows, k_dim), seed=401 + m_rows + r_dim)
+        ogate = _realistic_bf16((m_rows, k_dim), seed=501 + k_dim + r_dim)
+        dx_base = _realistic_bf16((m_rows, k_dim), seed=601 + m_rows)
+        dh = _realistic_bf16((m_rows, r_dim), seed=701 + r_dim, std=0.2)
+        lora_a = _realistic_bf16((r_dim, k_dim), seed=801 + k_dim, std=0.05)
+
+        if m_rows > 0:
+            s_ref = torch.sigmoid(ogate.double())
+            gated_ref = (o.double() * s_ref).to(torch.bfloat16).double()
+            d_gated_ref = (dx_base.double() + (dh.double() @ lora_a.double()) * scaling).to(torch.bfloat16).double()
+            do_ref = d_gated_ref * s_ref
+            dg_ref = d_gated_ref * o.double() * s_ref * (1.0 - s_ref)
+            da_ref = (dh.double().t() @ gated_ref) * scaling
+
+        for c_do, c_dg, c_da in ((True, True, True), (True, True, False), (False, False, True), (True, False, True)):
+            dg_slice = None
+            if use_packed and c_dg:
+                packed_buf = torch.zeros((m_rows, k_dim * 3), dtype=torch.bfloat16)
+                dg_slice = packed_buf[:, k_dim : 2 * k_dim]
+            do_out, dg_out, da_out = fused_lora_da_dx_sigmoid_bwd(
+                o,
+                ogate,
+                dx_base if (c_do or c_dg) else None,
+                dh,
+                lora_a if (c_do or c_dg) else None,
+                scaling,
+                dg_out=dg_slice,
+                compute_do=c_do,
+                compute_dg=c_dg,
+                compute_da=c_da,
+            )
+            assert (do_out is not None) == c_do
+            assert (dg_out is not None) == c_dg
+            assert (da_out is not None) == c_da
+            if dg_slice is not None:
+                assert dg_out is dg_slice
+            if m_rows == 0:
+                continue
+            if c_do:
+                assert do_out is not None
+                _assert_exact_parity(do_out, do_ref)
+            if c_dg:
+                assert dg_out is not None
+                _assert_exact_parity(dg_out, dg_ref)
+            if c_da:
+                assert da_out is not None
+                _assert_exact_parity(da_out, da_ref)
+
+
+def _interp_test_sigmoid_gate_lora_autograd_and_packed_reuse() -> None:
+    from halo.models.families.inkling2 import _FusedSigmoidGateLoraLinearFn  # noqa: PLC0415
+
+    b_sz, s_len, k_dim, n_out, r_dim = 2, 16, 256, 192, 16
+    scaling = 2.0
+    w_tot = 3 * k_dim
+    off_g = k_dim
+
+    o = _realistic_bf16((b_sz, s_len, k_dim), seed=901).requires_grad_(True)
+    ogate = _realistic_bf16((b_sz, s_len, k_dim), seed=902).requires_grad_(True)
+    base_w = _realistic_bf16((n_out, k_dim), seed=903, std=0.04)
+    lora_a = _realistic_bf16((r_dim, k_dim), seed=904, std=0.05).requires_grad_(True)
+    lora_b = _realistic_bf16((n_out, r_dim), seed=905, std=0.05).requires_grad_(True)
+    grad_y = _realistic_bf16((b_sz, s_len, n_out), seed=906)
+
+    y_fused = _FusedSigmoidGateLoraLinearFn.apply(o, ogate, base_w, lora_a, lora_b, scaling, (w_tot, off_g))
+    # Capture the exact gradient tensor passed back to ogate (before AccumulateGrad copies/accumulates).
+    captured: list[torch.Tensor] = []
+    ogate.register_hook(lambda g: captured.append(g) or g)
+    y_fused.backward(grad_y)
+
+    assert len(captured) == 1
+    dg_view = captured[0]
+    dg_base = getattr(dg_view, "_base", None)
+    assert dg_base is not None and dg_base.is_contiguous()
+    assert dg_base.shape == (b_sz, s_len, w_tot)
+    assert dg_view.shape == (b_sz, s_len, k_dim)
+    assert dg_view.stride() == (s_len * w_tot, w_tot, 1)
+    assert dg_view.storage_offset() == off_g
+
+    # Reference pure PyTorch autograd in FP64
+    o_ref = o.detach().double().requires_grad_(True)
+    g_ref = ogate.detach().double().requires_grad_(True)
+    a_ref = lora_a.detach().double().requires_grad_(True)
+    b_ref = lora_b.detach().double().requires_grad_(True)
+    gated = o_ref * torch.sigmoid(g_ref)
+    y_ref = gated @ base_w.double().t() + scaling * ((gated @ a_ref.t()) @ b_ref.t())
+    y_ref.backward(grad_y.double())
+
+    _assert_exact_parity(y_fused.detach(), y_ref.detach())
+    assert o.grad is not None and ogate.grad is not None and lora_a.grad is not None and lora_b.grad is not None
+    _assert_exact_parity(o.grad, o_ref.grad)
+    _assert_exact_parity(ogate.grad, g_ref.grad)
+    _assert_exact_parity(lora_a.grad, a_ref.grad)
+    _assert_exact_parity(lora_b.grad, b_ref.grad)
+
+
+def test_fused_sigmoid_mxfp8_quant_and_lora_a_parity() -> None:
+    """M1a fused SigmoidGate + MXFP8 quant + LoRA-A matches unfused to 0 ULP on quant + exact h."""
+    _run_in_interpreter("_interp_test_sigmoid_mxfp8_quant_and_lora_a")
+
+
+def test_fused_lora_da_dx_sigmoid_bwd_parity() -> None:
+    """M1c fused LoRA dA/dX + SigmoidGate backward matches FP64 reference across packed/unpacked & grad masks."""
+    _run_in_interpreter("_interp_test_lora_da_dx_sigmoid_bwd")
+
+
+def test_fused_sigmoid_gate_lora_autograd_and_packed_reuse() -> None:
+    """_FusedSigmoidGateLoraLinearFn autograd parity + zero-copy packed dy_all _base handoff."""
+    _run_in_interpreter("_interp_test_sigmoid_gate_lora_autograd_and_packed_reuse")
+
+
+def test_sm120_offline_zero_spill_m1_vertical_mega() -> None:
+    """M1a & M1c Triton kernels compile cleanly for sm_120 with STACK:0 LOCAL:0 STL:0 LDL:0 and LDG/STG.E.128."""
+    if shutil.which("cuobjdump") is None:
+        pytest.skip("cuobjdump not available")
+
+    from halo.kernels.lorafusion_attn import (  # noqa: PLC0415
+        _fused_lora_da_dx_sigmoid_bwd_kernel,
+        _fused_sigmoid_mxfp8_quant_and_lora_a_kernel,
+    )
+
+    target = GPUTarget("cuda", 120, 32)
+    specs = [
+        (
+            "m1a_sigmoid_mxfp8_lora_a",
+            _fused_sigmoid_mxfp8_quant_and_lora_a_kernel,
+            {
+                "o_ptr": "*bf16",
+                "g_ptr": "*bf16",
+                "a_ptr": "*bf16",
+                "q_ptr": "*fp8e4nv",
+                "sf_ptr": "*u8",
+                "h_out_ptr": "*bf16",
+                "M": "i32",
+                "K": "i32",
+                "R": "i32",
+                "RM": "i32",
+                "RK": "i32",
+                "RK_CHUNK": "i32",
+                "stride_om": "i32",
+                "stride_gm": "i32",
+                "stride_ar": "i32",
+                "stride_hs": "i32",
+                "stride_hm": "i32",
+            },
+            {"R_PAD": 16, "COMPUTE_LORA_A": True, "DIRECT_H": True, "ALIGNED_8": True, "K_DIV_128": True},
+            {"num_warps": 4, "num_stages": 1},
+        ),
+        (
+            "m1c_lora_da_dx_sigmoid_bwd",
+            _fused_lora_da_dx_sigmoid_bwd_kernel,
+            {
+                "o_ptr": "*bf16",
+                "g_ptr": "*bf16",
+                "dx_base_ptr": "*bf16",
+                "dh_ptr": "*bf16",
+                "a_ptr": "*bf16",
+                "do_out_ptr": "*bf16",
+                "dg_out_ptr": "*bf16",
+                "da_out_ptr": "*fp32",
+                "scaling": "fp32",
+                "N": "i32",
+                "K": "i32",
+                "R": "i32",
+                "M_CHUNK": "i32",
+                "stride_om": "i32",
+                "stride_gm": "i32",
+                "stride_dxm": "i32",
+                "stride_dhm": "i32",
+                "stride_ar": "i32",
+                "stride_dom": "i32",
+                "stride_dgm": "i32",
+                "stride_da_s": "i32",
+                "stride_da_r": "i32",
+            },
+            {
+                "BLOCK_M": 32,
+                "BLOCK_K": 128,
+                "R_PAD": 16,
+                "DIRECT_DA": False,
+                "COMPUTE_DO": True,
+                "COMPUTE_DG": True,
+                "COMPUTE_DA": True,
+                "ALIGNED_8": True,
+                "K_DIV_BK": True,
+            },
+            {"num_warps": 4, "num_stages": 2},
+        ),
+    ]
+    for name, fn, sig, consts, opts in specs:
+        attrs = {(idx,): [["tt.divisibility", 16]] for idx, (_, v) in enumerate(sig.items()) if v.startswith("*")}
+        src = ASTSource(fn=fn, signature=sig, constexprs=consts, attrs=attrs)
+        compiled = triton.compile(src, target=target, options=opts)
+        with tempfile.NamedTemporaryFile(suffix=".cubin") as f:
+            f.write(compiled.asm["cubin"])
+            f.flush()
+            res = subprocess.check_output(["cuobjdump", "--dump-resource-usage", f.name], text=True)
+            sass = subprocess.check_output(["cuobjdump", "--dump-sass", f.name], text=True)
+        assert "STACK:0" in res and "LOCAL:0" in res, f"{name} spilled:\n{res}"
+        stl = sum(1 for ln in sass.splitlines() if " STL" in ln or "\tSTL" in ln)
+        ldl = sum(1 for ln in sass.splitlines() if " LDL" in ln or "\tLDL" in ln)
+        assert stl == 0 and ldl == 0, f"{name} spilled STL={stl} LDL={ldl}"
+        ldg128 = len(re.findall(r"LDG\.E(?:\.[A-Z0-9]+)*\.128|LDGSTS\.E(?:\.[A-Z0-9]+)*\.128", sass))
+        stg128 = len(re.findall(r"STG\.E(?:\.[A-Z0-9]+)*\.128", sass))
+        assert ldg128 > 0 and stg128 > 0, f"{name} missing 128-bit ops: ldg128={ldg128} stg128={stg128}"
+
+
+def test_sigmoid_gate_m1a_nvfp4_bwd_stacking(monkeypatch):
+    """Verify Iter 46 NVFP4 ``o_proj`` backward stacks cleanly with M1a forward at M>=4096 (BF16 at M=1024)."""
+    from halo.kernels.sm120_nvfp4_dense import DenseLowpWeightPair  # noqa: PLC0415
+    from halo.models.families import inkling2 as ink2  # noqa: PLC0415
+    from halo.trainers import cuda_graph_decoder as cgd  # noqa: PLC0415
+
+    monkeypatch.delenv("HALO_DENSE_NVFP4_PROJ", raising=False)
+    monkeypatch.delenv("HALO_DENSE_NVFP4_MIN_TOKENS", raising=False)
+    monkeypatch.delenv("HALO_DENSE_MXFP8", raising=False)
+    monkeypatch.delenv("HALO_DENSE_MXFP8_MIN_TOKENS", raising=False)
+    monkeypatch.setattr(cgd, "_dense_mxfp8_enabled", lambda: True)
+
+    calls: list[str] = []
+    fake_op_fwd = object()
+    fake_op_bwd = object()
+    fake_pair = DenseLowpWeightPair(
+        mode="mxfp8_fwd_nvfp4_bwd",
+        fwd_fmt="mxfp8",
+        bwd_fmt="nvfp4",
+        n_out=2048,
+        k_in=3072,
+        op_w_fwd=fake_op_fwd,
+        op_wt_bwd=fake_op_bwd,
+        n_pad=2048,
+    )
+
+    def _fake_get_pair(w, *, mode, min_free_vram_bytes):
+        calls.append(f"get_pair:{mode}")
+        return fake_pair
+
+    def _fake_m1a(o_2d, g_2d, lora_a_w, *, return_operand=False):
+        calls.append(f"m1a:{o_2d.shape[0]}:{return_operand}")
+        return object(), torch.zeros((o_2d.shape[0], lora_a_w.shape[0]), dtype=o_2d.dtype)
+
+    def _fake_mx_mm_from_op(op_x, op_w_t):
+        calls.append(f"mx_mm_from_op:{op_w_t is fake_op_fwd}")
+        return torch.zeros((4096, 2048), dtype=torch.bfloat16)
+
+    def _fake_nvfp4_bwd(dy_2d, pair):
+        calls.append(f"nvfp4_bwd:{pair.bwd_fmt}:{pair.op_wt_bwd is fake_op_bwd}")
+        return torch.zeros((dy_2d.shape[0], 3072), dtype=dy_2d.dtype)
+
+    monkeypatch.setattr(cgd, "get_dense_lowp_weight_pair", _fake_get_pair)
+    monkeypatch.setattr(cgd, "fused_sigmoid_mxfp8_quant_and_lora_a", _fake_m1a)
+    monkeypatch.setattr(cgd, "_dense_mxfp8_mm_from_operand", _fake_mx_mm_from_op)
+    monkeypatch.setattr(cgd, "dense_lowp_mm_bwd", _fake_nvfp4_bwd)
+
+    o_4k = torch.zeros((4096, 3072), dtype=torch.bfloat16)
+    g_4k = torch.zeros((4096, 3072), dtype=torch.bfloat16)
+    base_w = torch.zeros((2048, 3072), dtype=torch.bfloat16)
+    lora_a = torch.zeros((16, 3072), dtype=torch.bfloat16)
+    lora_b = torch.zeros((2048, 16), dtype=torch.bfloat16)
+
+    out, h, bwd_spec = cgd._sigmoid_gate_lora_mxfp8_fwd_raw(o_4k, g_4k, base_w, lora_a, lora_b, 2.0)
+    assert out.shape == (4096, 2048) and h.shape == (4096, 16)
+    assert bwd_spec is fake_pair
+    dx_base = cgd._sigmoid_gate_lora_mxfp8_bwd_dx_base(torch.zeros((4096, 2048), dtype=torch.bfloat16), base_w, bwd_spec)
+    assert dx_base.shape == (4096, 3072)
+    assert calls == [
+        "get_pair:mxfp8_fwd_nvfp4_bwd",
+        "m1a:4096:True",
+        "mx_mm_from_op:True",
+        "nvfp4_bwd:nvfp4:True",
+    ]
+
+    # M=1024 must stay on exact BF16 forward & BF16 backward (no lowp quant).
+    calls.clear()
+    monkeypatch.setattr(
+        ink2,
+        "_sigmoid_gate_lora_fwd_raw_bf16",
+        lambda o_2d, g_2d, bw, la, lb, sc: (
+            calls.append(f"bf16_fwd:{o_2d.shape[0]}")
+            or (torch.zeros((o_2d.shape[0], bw.shape[0]), dtype=o_2d.dtype), torch.zeros((o_2d.shape[0], la.shape[0]), dtype=o_2d.dtype), None)
+        ),
+    )
+    out_1k, h_1k, bwd_1k = cgd._sigmoid_gate_lora_mxfp8_fwd_raw(
+        torch.zeros((1024, 3072), dtype=torch.bfloat16),
+        torch.zeros((1024, 3072), dtype=torch.bfloat16),
+        base_w,
+        lora_a,
+        lora_b,
+        2.0,
+    )
+    assert out_1k.shape == (1024, 2048) and h_1k.shape == (1024, 16) and bwd_1k is None
+    dx_1k = cgd._sigmoid_gate_lora_mxfp8_bwd_dx_base(torch.zeros((1024, 2048), dtype=torch.bfloat16), base_w, bwd_1k)
+    assert dx_1k.shape == (1024, 3072)
+    assert calls == ["bf16_fwd:1024"]
+
+
 if __name__ == "__main__":
     raise SystemExit(pytest.main([__file__, "-v"]))
