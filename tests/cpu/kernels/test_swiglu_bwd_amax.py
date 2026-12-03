@@ -601,7 +601,7 @@ def test_tiny_qwen3_lora_swiglu_amax_bitwise_parity(monkeypatch, use_sr: bool):
         target_modules=["q_proj", "k_proj", "v_proj", "o_proj", "gate_proj", "up_proj", "down_proj"],
     )
     m_on = get_peft_model(copy.deepcopy(base), lora_cfg)
-    m_off = get_peft_model(copy.deepcopy(base), lora_cfg)
+    m_off = copy.deepcopy(m_on)
     with torch.no_grad():
         for (name, p_on), (_, p_off) in zip(m_on.named_parameters(), m_off.named_parameters(), strict=True):
             if "lora_B" in name:
@@ -687,13 +687,109 @@ def test_triton_kernels_have_no_spin_barriers_and_preserve_seed_order():
     assert "partial_amax_ptr" in swiglu_arg_names
     assert "EMIT_AMAX" in swiglu_arg_names
 
-    # Verify dgate_out / dup_out are cast to destination dtype before EMIT_AMAX reads them.
+    # Verify exact-IEEE sigmoid (tl.div_rn, zero tl.sigmoid) and post-cast EMIT_AMAX ordering.
     swiglu_src = ast.unparse(swiglu_fn)
+    assert "tl.div_rn(" in swiglu_src and "tl.sigmoid(" not in swiglu_src
     assert swiglu_src.index("dgate_out = dgate.to(dgate_ptr.dtype.element_ty)") < swiglu_src.index("if EMIT_AMAX:")
     assert swiglu_src.index("dup_out = dup.to(dup_ptr.dtype.element_ty)") < swiglu_src.index("if EMIT_AMAX:")
 
     reduce_arg_names = {arg.arg for arg in reduce_fn.args.args}
     assert {"partials_ptr", "pts_out_ptr", "seed_counter_ptr", "INC_SEED"} <= reduce_arg_names
+
+
+def test_qwen3_swiglu_amax_composes_with_retained_x_drops_and_exact_ieee(monkeypatch):
+    """End-to-end composition check: retained LoRA ``saved_x_drops`` (``need_act=False`` on frozen ``down_proj``)
+    and packed SwiGLU post-BF16 amax partials (``emit_amax=True``) compose simultaneously on Qwen3 LoRA with
+    ``lora_dropout=0.05`` and default ``HALO_SM120_DENSE_LOWP_SKIP_EDGE_LAYERS=0``, producing bitwise-identical
+    loss and gradients vs both toggles disabled."""
+    from halo.kernels import lora_triton  # noqa: PLC0415
+    from halo.kernels.fused_lora import patch_peft_lora_linear  # noqa: PLC0415
+
+    apply_qwen3_patches()
+    patch_peft_lora_linear()
+
+    base = _tiny_qwen3(seed=314).to(torch.bfloat16)
+    lora_cfg = LoraConfig(
+        r=8,
+        lora_alpha=16,
+        lora_dropout=0.05,
+        target_modules=["q_proj", "k_proj", "v_proj", "o_proj", "gate_proj", "up_proj", "down_proj"],
+    )
+    m_on = get_peft_model(copy.deepcopy(base), lora_cfg)
+    with torch.no_grad():
+        for name, p in m_on.named_parameters():
+            if "lora_B" in name:
+                p.normal_(0.0, 0.05)
+    m_off = copy.deepcopy(m_on)
+    ids = torch.randint(0, 192, (2, 16))
+
+    def _run_model(model, *, retain_drops: str, swiglu_amax: str):
+        clear_packed_weight_cache()
+        clear_sm120_dense_weight_cache()
+        swiglu_calls: list[tuple[bool, bool, bool]] = []
+        orig_swiglu_bwd = fused_transformer._swiglu_backward_recompute_2d
+        orig_philox_multi = lora_triton._philox_dropout_multi
+        philox_calls = {"count": 0}
+        # Pin a deterministic Philox dropout seed sequence across the ON/OFF pair.
+        seed_counter = {"val": 100}
+
+        def tracked_swiglu_bwd(gate, up, d_act, dgate, dup, *, need_act, emit_amax=False):
+            act, partials = orig_swiglu_bwd(gate, up, d_act, dgate, dup, need_act=need_act, emit_amax=emit_amax)
+            swiglu_calls.append((need_act, emit_amax, partials is not None))
+            return act, partials
+
+        def tracked_philox_multi(*args, **kwargs):
+            philox_calls["count"] += 1
+            return orig_philox_multi(*args, **kwargs)
+
+        def deterministic_seed(dev, *, use_dropout):
+            seed_counter["val"] += 1
+            return torch.tensor([seed_counter["val"]], dtype=torch.int32, device=dev), False
+
+        with (
+            _emulate_sm120_cpu_with_partial_tracking(monkeypatch, mode="hybrid", use_sr=True, seed=777) as (
+                records,
+                sr_counter,
+            ),
+            monkeypatch.context() as mp,
+            env_pinned("HALO_QWEN3_FUSED_OPS", "1"),
+            env_pinned("HALO_QWEN3_FUSED_WEIGHTS", "1"),
+            env_pinned("HALO_QWEN3_FUSED_LORA_DROPOUT", "1"),
+            env_pinned("HALO_LORA_RETAIN_DROPPED_OPERANDS", retain_drops),
+            env_pinned("HALO_SM120_SWIGLU_BWD_AMAX", swiglu_amax),
+            env_pinned("HALO_SM120_DENSE_LOWP", "hybrid"),
+            env_pinned("HALO_SM120_DENSE_LOWP_MIN_ROWS", "1"),
+            env_pinned("HALO_SM120_DENSE_LOWP_SKIP_EDGE_LAYERS", ""),
+        ):
+            mp.setattr(fused_transformer, "_swiglu_backward_recompute_2d", tracked_swiglu_bwd)
+            mp.setattr(lora_triton, "_philox_dropout_multi", tracked_philox_multi)
+            mp.setattr(lora_triton, "supports_fused_lora_triton", lambda *_a, **_k: True)
+            mp.setattr(fused_lora, "supports_fused_lora_triton", lambda *_a, **_k: True)
+            mp.setattr(fused_transformer, "supports_fused_lora_triton", lambda *_a, **_k: True)
+            mp.setattr(fused_lora, "resolve_lora_dropout_seed", deterministic_seed)
+            mp.setattr(fused_transformer, "resolve_lora_dropout_seed", deterministic_seed)
+
+            model.zero_grad(set_to_none=True)
+            loss = model(input_ids=ids, labels=ids).loss
+            loss.backward()
+            grads = {n: p.grad.detach().clone() for n, p in model.named_parameters() if p.requires_grad}
+            return loss.detach().clone(), grads, swiglu_calls, philox_calls["count"], records, int(sr_counter.item())
+
+    loss_on, grads_on, swiglu_on, philox_on, rec_on, sr_on = _run_model(m_on, retain_drops="1", swiglu_amax="1")
+    loss_off, grads_off, swiglu_off, philox_off, rec_off, sr_off = _run_model(m_off, retain_drops="0", swiglu_amax="0")
+
+    # With both active: every layer skips act recompute (need_act=False) AND emits amax partials (emit_amax=True).
+    assert swiglu_on == [(False, True, True), (False, True, True)]
+    assert swiglu_off == [(True, False, False), (True, False, False)]
+    # Retained x_drops eliminates backward Philox recomputation across all 2 layers x 4 projections (8 fwd vs 16 fwd+bwd).
+    assert philox_on == 8 and philox_off == 16
+    # Downstream gate_up NVFP4 dX consumes verified amax partials on all 2 layers.
+    assert sum(1 for r in rec_on if r["used_partials"]) == 2
+    assert sum(1 for r in rec_off if r["used_partials"]) == 0
+    assert sr_on == sr_off
+    assert torch.equal(loss_on, loss_off)
+    for name in grads_off:
+        assert torch.equal(grads_on[name], grads_off[name]), f"grad mismatch on {name}"
 
 
 # ---------------------------------------------------------------------------

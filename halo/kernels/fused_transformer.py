@@ -127,6 +127,11 @@ def _apply_rope_eager(x: torch.Tensor, cos: torch.Tensor, sin: torch.Tensor) -> 
 
 if _HAS_TRITON:
 
+    @triton.jit
+    def _ieee_rsqrt(x):
+        """Exact IEEE 754 reciprocal square root (``sqrt.rn`` + ``div.rn``, zero approx instructions)."""
+        return tl.div_rn(1.0, tl.sqrt_rn(x))
+
     @triton.jit(do_not_specialize=["n_rows"])
     def _rms_norm_fwd_single_kernel(
         x_ptr,
@@ -144,8 +149,9 @@ if _HAS_TRITON:
         base = row * hidden + cols
         x_raw = tl.load(x_ptr + base, mask=mask, other=0.0)
         x_f32 = x_raw.to(tl.float32)
-        var = tl.sum(x_f32 * x_f32, axis=0) / hidden
-        rstd = tl.rsqrt(var + eps)
+        hidden_f = tl.zeros((), dtype=tl.float32) + hidden
+        var = tl.div_rn(tl.sum(x_f32 * x_f32, axis=0), hidden_f)
+        rstd = _ieee_rsqrt(var + eps)
         tl.store(rstd_ptr + row, rstd)
         x_norm = (x_f32 * rstd).to(x_ptr.dtype.element_ty).to(tl.float32)
         w = tl.load(w_ptr + cols, mask=mask, other=0.0).to(tl.float32)
@@ -169,7 +175,8 @@ if _HAS_TRITON:
             cols = start + tl.arange(0, BLOCK_H)
             x_f32 = tl.load(x_ptr + base + cols, mask=cols < hidden, other=0.0).to(tl.float32)
             acc += x_f32 * x_f32
-        rstd = tl.rsqrt(tl.sum(acc, axis=0) / hidden + eps)
+        hidden_f = tl.zeros((), dtype=tl.float32) + hidden
+        rstd = _ieee_rsqrt(tl.div_rn(tl.sum(acc, axis=0), hidden_f) + eps)
         tl.store(rstd_ptr + row, rstd)
         for start in range(0, hidden, BLOCK_H):
             cols = start + tl.arange(0, BLOCK_H)
@@ -201,8 +208,9 @@ if _HAS_TRITON:
         s_typed = (r_f32 + h_f32).to(upd_res_ptr.dtype.element_ty)
         tl.store(upd_res_ptr + base, s_typed, mask=mask)
         s_f32 = s_typed.to(tl.float32)
-        var = tl.sum(s_f32 * s_f32, axis=0) / hidden
-        rstd = tl.rsqrt(var + eps)
+        hidden_f = tl.zeros((), dtype=tl.float32) + hidden
+        var = tl.div_rn(tl.sum(s_f32 * s_f32, axis=0), hidden_f)
+        rstd = _ieee_rsqrt(var + eps)
         tl.store(rstd_ptr + row, rstd)
         s_norm = (s_f32 * rstd).to(upd_res_ptr.dtype.element_ty).to(tl.float32)
         w = tl.load(w_ptr + cols, mask=mask, other=0.0).to(tl.float32)
@@ -233,7 +241,8 @@ if _HAS_TRITON:
             tl.store(upd_res_ptr + base + cols, s_typed, mask=mask)
             s_f32 = s_typed.to(tl.float32)
             acc += s_f32 * s_f32
-        rstd = tl.rsqrt(tl.sum(acc, axis=0) / hidden + eps)
+        hidden_f = tl.zeros((), dtype=tl.float32) + hidden
+        rstd = _ieee_rsqrt(tl.div_rn(tl.sum(acc, axis=0), hidden_f) + eps)
         tl.store(rstd_ptr + row, rstd)
         for start in range(0, hidden, BLOCK_H):
             cols = start + tl.arange(0, BLOCK_H)
@@ -265,7 +274,8 @@ if _HAS_TRITON:
         w = tl.load(w_ptr + cols, mask=mask, other=0.0).to(tl.float32)
         rstd = tl.load(rstd_ptr + row)
         m = dy * w
-        coeff = (rstd * rstd * rstd) * tl.sum(m * x, axis=0) / hidden
+        hidden_f = tl.zeros((), dtype=tl.float32) + hidden
+        coeff = (rstd * rstd * rstd) * tl.div_rn(tl.sum(m * x, axis=0), hidden_f)
         dx = m * rstd - x * coeff
         if HAS_DRES:
             dx = dx + tl.load(dres_ptr + base, mask=mask, other=0.0).to(tl.float32)
@@ -290,6 +300,7 @@ if _HAS_TRITON:
         cols = tl.arange(0, BLOCK_H)
         mask = cols < hidden
         w = tl.load(w_ptr + cols, mask=mask, other=0.0).to(tl.float32)
+        hidden_f = tl.zeros((), dtype=tl.float32) + hidden
         acc_dw = tl.zeros((BLOCK_H,), dtype=tl.float32)
         comp_dw = tl.zeros((BLOCK_H,), dtype=tl.float32)
         row = pid
@@ -305,7 +316,7 @@ if _HAS_TRITON:
             comp_dw = (total - acc_dw) - delta
             acc_dw = total
             m = dy * w
-            coeff = (rstd * rstd * rstd) * tl.sum(m * x, axis=0) / hidden
+            coeff = (rstd * rstd * rstd) * tl.div_rn(tl.sum(m * x, axis=0), hidden_f)
             dx = m * rstd - x * coeff
             if HAS_DRES:
                 dx = dx + tl.load(dres_ptr + base, mask=mask, other=0.0).to(tl.float32)
@@ -337,7 +348,8 @@ if _HAS_TRITON:
             x = tl.load(x_ptr + base + cols, mask=mask, other=0.0).to(tl.float32)
             w = tl.load(w_ptr + cols, mask=mask, other=0.0).to(tl.float32)
             dot += dy * w * x
-        coeff = (rstd * rstd * rstd) * tl.sum(dot, axis=0) / hidden
+        hidden_f = tl.zeros((), dtype=tl.float32) + hidden
+        coeff = (rstd * rstd * rstd) * tl.div_rn(tl.sum(dot, axis=0), hidden_f)
         for start in range(0, hidden, BLOCK_H):
             cols = start + tl.arange(0, BLOCK_H)
             mask = cols < hidden
@@ -442,6 +454,7 @@ if _HAS_TRITON:
             sin_hi = tl.load(sin_ptr + sin_base + half_d + offs, mask=mask, other=0.0).to(tl.float32)
             w_lo = tl.load(qw_ptr + offs, mask=mask, other=0.0).to(tl.float32)
             w_hi = tl.load(qw_ptr + half_d + offs, mask=mask, other=0.0).to(tl.float32)
+            head_dim_f = tl.zeros((), dtype=tl.float32) + head_dim
             h_start = tile_id * HEAD_TILE
             for h_off in tl.static_range(HEAD_TILE):
                 h = h_start + h_off
@@ -449,8 +462,8 @@ if _HAS_TRITON:
                     in_base = b * q_stride_b + s * q_stride_s + h * q_stride_h
                     x_lo = tl.load(q_ptr + in_base + offs, mask=mask, other=0.0).to(tl.float32)
                     x_hi = tl.load(q_ptr + in_base + half_d + offs, mask=mask, other=0.0).to(tl.float32)
-                    var = (tl.sum(x_lo * x_lo, axis=0) + tl.sum(x_hi * x_hi, axis=0)) / head_dim
-                    rstd = tl.rsqrt(var + eps)
+                    var = tl.div_rn(tl.sum(x_lo * x_lo, axis=0) + tl.sum(x_hi * x_hi, axis=0), head_dim_f)
+                    rstd = _ieee_rsqrt(var + eps)
                     tl.store(q_rstd_ptr + tok * num_q_heads + h, rstd)
                     y_lo = (
                         ((x_lo * rstd).to(q_ptr.dtype.element_ty).to(tl.float32) * w_lo)
@@ -474,6 +487,7 @@ if _HAS_TRITON:
             sin_hi = tl.load(sin_ptr + sin_base + half_d + offs, mask=mask, other=0.0).to(tl.float32)
             w_lo = tl.load(kw_ptr + offs, mask=mask, other=0.0).to(tl.float32)
             w_hi = tl.load(kw_ptr + half_d + offs, mask=mask, other=0.0).to(tl.float32)
+            head_dim_f = tl.zeros((), dtype=tl.float32) + head_dim
             h_start = (tile_id - num_q_tiles) * HEAD_TILE
             for h_off in tl.static_range(HEAD_TILE):
                 h = h_start + h_off
@@ -481,8 +495,8 @@ if _HAS_TRITON:
                     in_base = b * k_stride_b + s * k_stride_s + h * k_stride_h
                     x_lo = tl.load(k_ptr + in_base + offs, mask=mask, other=0.0).to(tl.float32)
                     x_hi = tl.load(k_ptr + in_base + half_d + offs, mask=mask, other=0.0).to(tl.float32)
-                    var = (tl.sum(x_lo * x_lo, axis=0) + tl.sum(x_hi * x_hi, axis=0)) / head_dim
-                    rstd = tl.rsqrt(var + eps)
+                    var = tl.div_rn(tl.sum(x_lo * x_lo, axis=0) + tl.sum(x_hi * x_hi, axis=0), head_dim_f)
+                    rstd = _ieee_rsqrt(var + eps)
                     tl.store(k_rstd_ptr + tok * num_kv_heads + h, rstd)
                     y_lo = (
                         ((x_lo * rstd).to(k_ptr.dtype.element_ty).to(tl.float32) * w_lo)
@@ -581,6 +595,7 @@ if _HAS_TRITON:
         if tile_id < num_q_tiles:
             w_lo = tl.load(qw_ptr + offs, mask=mask, other=0.0).to(tl.float32)
             w_hi = tl.load(qw_ptr + half_d + offs, mask=mask, other=0.0).to(tl.float32)
+            head_dim_f = tl.zeros((), dtype=tl.float32) + head_dim
             acc_dw_lo = tl.zeros((HALF_D_PAD,), dtype=tl.float32)
             acc_dw_hi = tl.zeros((HALF_D_PAD,), dtype=tl.float32)
             comp_dw_lo = tl.zeros((HALF_D_PAD,), dtype=tl.float32)
@@ -628,7 +643,7 @@ if _HAS_TRITON:
                         m_lo = dy_lo * w_lo
                         m_hi = dy_hi * w_hi
                         dot = tl.sum(m_lo * x_lo, axis=0) + tl.sum(m_hi * x_hi, axis=0)
-                        coeff = (rstd * rstd * rstd) * dot / head_dim
+                        coeff = (rstd * rstd * rstd) * tl.div_rn(dot, head_dim_f)
                         dx_lo = m_lo * rstd - x_lo * coeff
                         dx_hi = m_hi * rstd - x_hi * coeff
                         out_base = b * dq_sb + s * dq_ss + h * dq_sh
@@ -643,6 +658,7 @@ if _HAS_TRITON:
             k_tile = tile_id - num_q_tiles
             w_lo = tl.load(kw_ptr + offs, mask=mask, other=0.0).to(tl.float32)
             w_hi = tl.load(kw_ptr + half_d + offs, mask=mask, other=0.0).to(tl.float32)
+            head_dim_f = tl.zeros((), dtype=tl.float32) + head_dim
             acc_dw_lo = tl.zeros((HALF_D_PAD,), dtype=tl.float32)
             acc_dw_hi = tl.zeros((HALF_D_PAD,), dtype=tl.float32)
             comp_dw_lo = tl.zeros((HALF_D_PAD,), dtype=tl.float32)
@@ -690,7 +706,7 @@ if _HAS_TRITON:
                         m_lo = dy_lo * w_lo
                         m_hi = dy_hi * w_hi
                         dot = tl.sum(m_lo * x_lo, axis=0) + tl.sum(m_hi * x_hi, axis=0)
-                        coeff = (rstd * rstd * rstd) * dot / head_dim
+                        coeff = (rstd * rstd * rstd) * tl.div_rn(dot, head_dim_f)
                         dx_lo = m_lo * rstd - x_lo * coeff
                         dx_hi = m_hi * rstd - x_hi * coeff
                         out_base = b * dk_sb + s * dk_ss + h * dk_sh
@@ -738,7 +754,8 @@ if _HAS_TRITON:
             mask = col_mask & (row < n_rows)
             gate = tl.load(gate_ptr + row * stride_gate + cols, mask=mask, other=0.0).to(tl.float32)
             up = tl.load(up_ptr + row * stride_up + cols, mask=mask, other=0.0).to(tl.float32)
-            out = gate * tl.sigmoid(gate) * up
+            sig = tl.div_rn(1.0, 1.0 + tl.exp(-gate))
+            out = gate * sig * up
             tl.store(out_ptr + row * width + cols, out.to(out_ptr.dtype.element_ty), mask=mask)
 
     @triton.jit(do_not_specialize=["n_rows"])
@@ -774,7 +791,7 @@ if _HAS_TRITON:
             gate = tl.load(gate_ptr + row * stride_gate + cols, mask=mask, other=0.0).to(tl.float32)
             up = tl.load(up_ptr + row * stride_up + cols, mask=mask, other=0.0).to(tl.float32)
             dout = tl.load(dout_ptr + row * width + cols, mask=mask, other=0.0).to(tl.float32)
-            sig = tl.sigmoid(gate)
+            sig = tl.div_rn(1.0, 1.0 + tl.exp(-gate))
             activated = gate * sig
             dgate = dout * up * (sig * (1.0 + gate * (1.0 - sig)))
             dup = dout * activated

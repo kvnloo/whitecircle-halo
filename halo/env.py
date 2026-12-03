@@ -251,6 +251,12 @@ def sm120_dense_lowp_min_rows() -> int:
     return env_non_negative_int("HALO_SM120_DENSE_LOWP_MIN_ROWS", 128)
 
 
+def sm120_dense_lowp_skip_edge_layers() -> int:
+    """Leading and trailing decoder layer count kept on exact BF16 cuBLAS instead of SM120 low-precision
+    (``0`` quantizes all layers by default; ``1`` keeps layer 0 and the final layer in BF16 when interior layers exist)."""
+    return env_non_negative_int("HALO_SM120_DENSE_LOWP_SKIP_EDGE_LAYERS", 0)
+
+
 def coat_actcomp_mode() -> str:
     """Dynamic per-group FP8 saved-activation compression policy: ``auto`` (activates only when uncompressed
     training would require activation checkpointing or exceed the VRAM budget), ``on``, or ``off``."""

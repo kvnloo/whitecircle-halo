@@ -1,5 +1,5 @@
 #!/usr/bin/env python
-"""CPU parity and CUDA GPU-0 microbenchmark tests for WS10 cross-model Qwen3 / opt-hf optimizations:
+"""CPU parity and CUDA GPU-0 microbenchmark tests for cross-model Qwen3 / opt-hf optimizations:
 compacted chunked linear cross-entropy, fused PEFT LoRA linear fast path, Qwen3 native RMSNorm + default FLCE,
 and SM120 workstation Blackwell cuDNN SDPA selection."""
 
@@ -1013,4 +1013,4 @@ def test_gpu0_qwen3_compacted_loss_and_fused_lora_microbenchmark():
 
 
 if __name__ == "__main__":
-    raise SystemExit(pytest.main([__file__, "-v", "-s"]))
+    raise SystemExit(pytest.main([__file__, "-v"]))

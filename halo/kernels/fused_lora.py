@@ -1286,6 +1286,19 @@ def _find_frozen_lm_head_linear(model: nn.Module) -> nn.Linear | None:
     return None
 
 
+def _build_decoder_layer_index_map(model: nn.Module) -> tuple[dict[int, int], int]:
+    """Map every submodule ``id`` inside a decoder ``layers`` ModuleList to its 0-based layer index."""
+    for mod in model.modules():
+        layers = getattr(mod, "layers", None)
+        if isinstance(layers, nn.ModuleList) and len(layers) > 0:
+            layer_map: dict[int, int] = {}
+            for layer_idx, layer in enumerate(layers):
+                for sub in layer.modules():
+                    layer_map[id(sub)] = layer_idx
+            return layer_map, len(layers)
+    return {}, 0
+
+
 def warm_sm120_dense_lora_model(model: nn.Module) -> tuple[int, int]:
     """Pre-pack grouped frozen base weights (QKV, Gate+Up), pre-quantize all eligible frozen dense LoRA base weights
     and frozen ``lm_head`` into ``sm_120`` MXFP8/NVFP4 caches, offload exclusive BF16 base storages to CPU backups,
@@ -1295,6 +1308,8 @@ def warm_sm120_dense_lora_model(model: nn.Module) -> tuple[int, int]:
     offload_members: dict[int, list[tuple[nn.Linear, int, int]]] = {}
     on_offloaded: dict[int, Callable[[], None]] = {}
     grouped_weight_ids: set[int] = set()
+    module_layer_idx, num_decoder_layers = _build_decoder_layer_index_map(model)
+    weight_layer_indices: dict[int, int] = {}
     lora_triton_geoms: list[
         tuple[torch.device, torch.dtype, torch.dtype, int, int, int, tuple[int, ...], tuple[bool, ...], bool]
     ] = []
@@ -1366,6 +1381,9 @@ def warm_sm120_dense_lora_model(model: nn.Module) -> tuple[int, int]:
                 _record_lora_geom(children)
                 packed_w, packed_b = _cached_packed_weights(owner, group_key, weights, biases)
                 to_warm.append((packed_w, packed_b is not None))
+                owner_layer_idx = module_layer_idx.get(id(owner))
+                if owner_layer_idx is not None:
+                    weight_layer_indices[id(packed_w)] = owner_layer_idx
                 slices: list[tuple[nn.Linear, int, int]] = []
                 row_offset = 0
                 for base_lin in typed_bases:
@@ -1385,6 +1403,9 @@ def warm_sm120_dense_lora_model(model: nn.Module) -> tuple[int, int]:
         if isinstance(module, PeftLoraLinear):
             _record_lora_geom((module,))
         to_warm.append((base.weight, base.bias is not None))
+        base_layer_idx = module_layer_idx.get(id(base))
+        if base_layer_idx is not None:
+            weight_layer_indices[id(base.weight)] = base_layer_idx
         offload_members[id(base.weight)] = [(base, 0, int(base.weight.shape[0]))]
 
     cuda_bf16_supported = bool(torch.cuda.is_bf16_supported())
@@ -1428,6 +1449,8 @@ def warm_sm120_dense_lora_model(model: nn.Module) -> tuple[int, int]:
         offload_members=offload_members,
         storage_refcounts=storage_refcounts,
         on_offloaded=on_offloaded,
+        weight_layer_indices=weight_layer_indices or None,
+        num_layers=num_decoder_layers or None,
     )
 
     if zero_sync_ce_mxfp8_lm_head_enabled() and sm120_dense_lowp_mode() != "off":

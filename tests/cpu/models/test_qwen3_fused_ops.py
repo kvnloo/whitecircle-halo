@@ -1,5 +1,5 @@
 #!/usr/bin/env python
-"""CPU parity, edge-case, and CUDA-gated GPU/CUDAGraph tests for WS13 dense Qwen3 fused transformer ops:
+"""CPU parity, edge-case, and CUDA-gated GPU/CUDAGraph tests for dense Qwen3 fused transformer ops:
 fused RMSNorm, fused Residual-Add+RMSNorm, fused QK/QKV-RMSNorm+RoPE+Transpose, grouped frozen-base+LoRA
 projections (QKV and Gate+Up), and activation-recomputing SwiGLU+down_proj."""
 
@@ -153,6 +153,59 @@ def test_fused_rms_norm_and_add_rms_norm_empty_rows():
     y2, u2 = fused_add_rms_norm(r, x, w, 1e-6)
     (y2.sum() + u2.sum()).backward()
     assert y2.shape == (0, 4, 32) and u2.shape == (0, 4, 32)
+
+
+def test_fused_transformer_triton_kernels_use_exact_ieee_sqrt_div():
+    """All RMSNorm, Add+RMSNorm, QK/QKV-Norm+RoPE, and SwiGLU Triton kernels must use exact IEEE
+    ``sqrt_rn``/``div_rn`` with zero approximate ``tl.rsqrt``, ``tl.sigmoid``, or ``/ hidden`` / ``/ head_dim``."""
+    import ast  # noqa: PLC0415
+    import inspect  # noqa: PLC0415
+
+    import halo.kernels.fused_transformer as ft_mod  # noqa: PLC0415
+
+    tree = ast.parse(inspect.getsource(ft_mod))
+    approx_calls: list[tuple[str, int]] = []
+    div_rn_calls = 0
+    sqrt_rn_calls = 0
+    approx_dim_divs: list[tuple[str, int]] = []
+    norm_kernels = {
+        "_rms_norm_fwd_single_kernel",
+        "_rms_norm_fwd_loop_kernel",
+        "_add_rms_norm_fwd_single_kernel",
+        "_add_rms_norm_fwd_loop_kernel",
+        "_rms_norm_bwd_dx_single_kernel",
+        "_rms_norm_bwd_dx_dw_single_kernel",
+        "_rms_norm_bwd_dx_loop_kernel",
+        "_qk_norm_rope_fwd_kernel",
+        "_qk_norm_rope_bwd_kernel",
+    }
+
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute):
+            if (
+                node.func.attr in {"rsqrt", "sigmoid"}
+                and isinstance(node.func.value, ast.Name)
+                and node.func.value.id == "tl"
+            ):
+                approx_calls.append((node.func.attr, node.lineno))
+            elif node.func.attr == "div_rn":
+                div_rn_calls += 1
+            elif node.func.attr == "sqrt_rn":
+                sqrt_rn_calls += 1
+        elif isinstance(node, ast.FunctionDef) and node.name in norm_kernels:
+            for sub in ast.walk(node):
+                if (
+                    isinstance(sub, ast.BinOp)
+                    and isinstance(sub.op, ast.Div)
+                    and isinstance(sub.right, ast.Name)
+                    and sub.right.id in {"hidden", "head_dim"}
+                ):
+                    approx_dim_divs.append((node.name, sub.lineno))
+
+    assert approx_calls == [], f"Found approximate Triton calls in fused_transformer.py: {approx_calls}"
+    assert approx_dim_divs == [], f"Found approximate /hidden or /head_dim in norm kernels: {approx_dim_divs}"
+    assert sqrt_rn_calls >= 1
+    assert div_rn_calls >= 12
 
 
 # ---------------------------------------------------------------------------

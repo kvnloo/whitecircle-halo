@@ -21,6 +21,7 @@ from halo.env import (
     sm120_dense_lowp_min_rows,
     sm120_dense_lowp_mode,
     sm120_dense_lowp_offload_bf16_enabled,
+    sm120_dense_lowp_skip_edge_layers,
     sm120_fused_nvfp4_amax_enabled,
     sm120_swiglu_bwd_amax_enabled,
     zero_sync_ce_mxfp8_lm_head_enabled,
@@ -1448,6 +1449,32 @@ def _warm_sm120_dense_kernels(device: torch.device, fwd_fmt: str, bwd_fmt: str, 
     _warmed_gemm_variants.add(sig)
 
 
+def _select_edge_bf16_weight_ids(
+    weights: Sequence[tuple[torch.Tensor, bool]],
+    skip_edge_layers: int,
+    *,
+    weight_layer_indices: dict[int, int] | None = None,
+    num_layers: int | None = None,
+) -> set[int]:
+    """Identify weights in leading or trailing decoder layers (``layer_idx < k`` or ``layer_idx >= num_layers - k``)
+    to keep on exact BF16 cuBLAS. Requires at least one interior layer (``total_layers > 2 * k``)."""
+    if skip_edge_layers <= 0 or not weight_layer_indices:
+        return set()
+    total_layers = (
+        num_layers if (num_layers is not None and num_layers > 0) else (max(weight_layer_indices.values()) + 1)
+    )
+    if total_layers <= 2 * skip_edge_layers:
+        return set()
+    upper_start = total_layers - skip_edge_layers
+    edge_ids: set[int] = set()
+    for weight, _ in weights:
+        wid = id(weight)
+        layer_idx = weight_layer_indices.get(wid)
+        if layer_idx is not None and (layer_idx < skip_edge_layers or layer_idx >= upper_start):
+            edge_ids.add(wid)
+    return edge_ids
+
+
 def warm_sm120_dense_lowp_weights(
     weights: list[tuple[torch.Tensor, bool]],
     *,
@@ -1455,14 +1482,27 @@ def warm_sm120_dense_lowp_weights(
     offload_members: dict[int, Sequence[tuple[nn.Linear, int, int]]] | None = None,
     storage_refcounts: dict[int, int] | None = None,
     on_offloaded: dict[int, Callable[[], None]] | None = None,
+    weight_layer_indices: dict[int, int] | None = None,
+    num_layers: int | None = None,
 ) -> tuple[int, int]:
     """Pre-quantize frozen dense ``(weight, has_bias)`` pairs, optionally offload exclusive BF16 storages to CPU
-    backups layer-by-layer, and precompile SM120 kernels before training or capture.
-    Returns ``(newly_or_already_cached_count, total_cached_bytes)``."""
+    backups layer-by-layer, pin configured leading/trailing edge layers to exact BF16, and precompile SM120 kernels
+    before training or capture. Returns ``(newly_or_already_cached_count, total_cached_bytes)``."""
     formats = _resolve_formats(mode)
     if formats is None or not _HAS_TRITON or not _has_quack_blockscaled():
         return 0, 0
     fwd_fmt, bwd_fmt = formats
+    four_six = sm120_dense_lowp_four_six()
+    skip_bf16_ids = (
+        _select_edge_bf16_weight_ids(
+            weights,
+            sm120_dense_lowp_skip_edge_layers(),
+            weight_layer_indices=weight_layer_indices,
+            num_layers=num_layers,
+        )
+        if mode is None
+        else set()
+    )
     seen_ids: set[int] = set()
     cached_count = 0
     cached_bytes = 0
@@ -1474,6 +1514,12 @@ def warm_sm120_dense_lowp_weights(
             continue
         seen_ids.add(wid)
         if not supports_sm120_dense_lowp_weight(weight, mode=mode):
+            continue
+        if wid in skip_bf16_ids:
+            # Record an O(1) negative cache entry so edge layers stay on resident GPU BF16 cuBLAS with zero capture alloc.
+            fp = _weight_fingerprint(weight, fwd_fmt, bwd_fmt, four_six)
+            _dense_weight_cache[wid] = (fp, None)
+            weakref.finalize(weight, _dense_weight_cache.pop, wid, None)
             continue
         entry = get_or_build_sm120_dense_weight_cache(weight, mode=mode)
         if entry is not None:
