@@ -1014,22 +1014,39 @@ def test_w8_conv_and_l2clip_v2_sm120_sass_and_interpret_parity():
             assert torch.equal(dx_ref, dx_v2), f"frozen_sc bwd dx v2 mismatch (cm={use_cm})"
             assert torch.equal(dres_ref, dres_v2), f"frozen_sc bwd dres v2 mismatch (cm={use_cm})"
 
-        # 2) L2Clip v2 exactness for D=128 (BLOCK_R=8) & D=16 (BLOCK_R=16) with scale + log_scale
+        # 2) Direct L2Clip v2 kernel parity for D=128 (BLOCK_R=8) & D=16 (BLOCK_R=16) with scale + log_scale
         for d_dim in (16, 128):
             x_l = (torch.randn(2, 11, 4, d_dim, dtype=torch.bfloat16) * 2.5).requires_grad_(True)
             scale = (torch.ones(4, d_dim, dtype=torch.bfloat16) + 0.15 * torch.randn(4, d_dim, dtype=torch.bfloat16))
             pos = torch.linspace(0, 24000, 11).long().unsqueeze(0).expand(2, 11).contiguous()
             dout = torch.randn_like(x_l)
-            y_v2 = ea.apply_output_reused_l2_clip(x_l, scale, 8.0, pos, 0.1, 8192.0)
-            (y_v2.float() * dout.float()).sum().backward()
+            x_t, n_rows, s_len, h_heads, sxb, sxs, sxh = ea._canonicalize_4d_strides(x_l.detach(), h_heads=4, has_log=True)
+            s2d = scale.contiguous()
+            out_v2 = torch.empty((n_rows, d_dim), dtype=torch.bfloat16)
+            nrm_v2 = torch.empty((n_rows,), dtype=torch.float32)
+            br, nw = (8, 2) if d_dim >= 128 else (16, 1)
+            ea._output_reused_l2_clip_fwd_v2_kernel[(triton.cdiv(n_rows, br),)](
+                x_t, s2d, pos, out_v2, nrm_v2, n_rows, h_heads, s_len,
+                sxb // 8, sxs // 8, sxh // 8, s2d.stride(0) // 8, pos.stride(0), pos.stride(1),
+                8.0, 0.1, 8192.0, D=d_dim, BLOCK_R=br, HAS_SCALE=True, HAS_LOG_SCALE=True, VEC8=True, ACC_FP64=False,
+                num_warps=nw,
+            )
+            dt, _, _, _, sdob, sdos, sdoh = ea._canonicalize_4d_strides(dout, h_heads=4, has_log=True)
+            dx_v2 = torch.empty((n_rows, d_dim), dtype=torch.bfloat16)
+            ea._output_reused_l2_clip_bwd_v2_kernel[(triton.cdiv(n_rows, br),)](
+                out_v2, s2d, pos, dt, nrm_v2, dx_v2, n_rows, h_heads, s_len,
+                s2d.stride(0) // 8, sdob // 8, sdos // 8, sdoh // 8, pos.stride(0), pos.stride(1),
+                8.0, 0.1, 8192.0, D=d_dim, BLOCK_R=br, HAS_SCALE=True, HAS_LOG_SCALE=True, VEC8=True, ACC_FP64=False,
+                num_warps=nw,
+            )
             x_ref = x_l.detach().clone().requires_grad_(True)
             yf = x_ref.float() * scale.float()
             nrm = torch.linalg.vector_norm(yf, dim=-1, keepdim=True)
             lm = 1.0 + 0.1 * torch.log(((pos + 1).float() / 8192.0).clamp(min=1.0))
             y_ref = (yf * (8.0 / (nrm + 1e-6)).clamp(max=1.0) * lm[..., None, None]).to(torch.bfloat16)
             (y_ref.float() * dout.float()).sum().backward()
-            assert (y_v2.float() - y_ref.float()).abs().max().item() <= 1e-1, f"l2clip fwd D={d_dim}"
-            cos_dx = torch.nn.functional.cosine_similarity(x_l.grad.float().reshape(-1), x_ref.grad.float().reshape(-1), dim=0).item()
+            assert (out_v2.view_as(y_ref).float() - y_ref.float()).abs().max().item() <= 1e-1, f"l2clip fwd D={d_dim}"
+            cos_dx = torch.nn.functional.cosine_similarity(dx_v2.float().reshape(-1), x_ref.grad.float().reshape(-1), dim=0).item()
             assert cos_dx > 0.9999, f"l2clip bwd D={d_dim} cos={cos_dx}"
     """)
 

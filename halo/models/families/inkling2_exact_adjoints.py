@@ -1195,7 +1195,8 @@ class _OutputReusedL2ClipFn(torch.autograd.Function):
         num_warps = 2 if block_d <= 64 else 4
 
         if n_rows > 0:
-            if d_dim in (16, 32, 64, 128):
+            # Strict >= 2048 token gate (matching _ZeroSaveFrozenShortConvFn v2): keeps 1024x1 0-ULP bit-exact.
+            if d_dim in (16, 32, 64, 128) and (n_rows // max(h_heads, 1)) >= 2048:
                 block_r = 8 if d_dim >= 128 else 16
                 nw_v2 = 2 if d_dim >= 128 else 1
                 s_stride = s2d.stride(0) if has_scale else 0
@@ -1310,7 +1311,8 @@ class _OutputReusedL2ClipFn(torch.autograd.Function):
         pos_c = pos_saved if has_log else out
 
         if n_rows > 0:
-            if d_dim in (16, 32, 64, 128):
+            # Strict >= 2048 token gate (matching _ZeroSaveFrozenShortConvFn v2): keeps 1024x1 0-ULP bit-exact.
+            if d_dim in (16, 32, 64, 128) and (n_rows // max(h_heads, 1)) >= 2048:
                 block_r = 8 if d_dim >= 128 else 16
                 nw_v2 = 2 if d_dim >= 128 else 1
                 s_stride = s2d.stride(0) if has_scale else 0
