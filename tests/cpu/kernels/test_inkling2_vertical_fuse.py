@@ -358,6 +358,7 @@ def test_sm120_offline_zero_spill_exact_ieee_and_128bit():
 
     from halo.kernels.inkling2_vertical_fuse import (  # noqa: PLC0415
         _fused_bar_rmsnorm_bwd_kernel,
+        _fused_bar_rmsnorm_bwd_split1p_kernel,
         _fused_bar_rmsnorm_fwd_kernel,
     )
 
@@ -415,6 +416,7 @@ def test_sm120_offline_zero_spill_exact_ieee_and_128bit():
         "dps_ptr": "*fp32",
         "dpb_ptr": "*bf16",
         "dw_rms_part_ptr": "*fp32",
+        "gbs_ptr": "*bf16",
         "N": "i32",
         "K": "i32",
         "stride_bs_n": "i32",
@@ -424,6 +426,8 @@ def test_sm120_offline_zero_spill_exact_ieee_and_128bit():
         "stride_q_row": "i32",
         "stride_wrms_q": "i32",
         "stride_dout_n": "i32",
+        "stride_dout1_n": "i32",
+        "stride_dout2_n": "i32",
         "stride_dout_q": "i32",
         "stride_dres_n": "i32",
         "stride_ir_n": "i32",
@@ -437,6 +441,8 @@ def test_sm120_offline_zero_spill_exact_ieee_and_128bit():
         "stride_dpb_n": "i32",
         "stride_dwp_s": "i32",
         "stride_dwp_q": "i32",
+        "stride_gbs_n": "i32",
+        "stride_gbs_k": "i32",
         "scale": "fp32",
     }
     div16_keys = {
@@ -452,6 +458,8 @@ def test_sm120_offline_zero_spill_exact_ieee_and_128bit():
         "stride_out_q",
         "stride_ps_n",
         "stride_dout_n",
+        "stride_dout1_n",
+        "stride_dout2_n",
         "stride_dout_q",
         "stride_dres_n",
         "stride_dbs_n",
@@ -459,6 +467,8 @@ def test_sm120_offline_zero_spill_exact_ieee_and_128bit():
         "stride_deb_n",
         "stride_dps_n",
         "stride_dpb_n",
+        "stride_gbs_n",
+        "stride_gbs_k",
     }
     specs = [
         (
@@ -577,6 +587,58 @@ def test_sm120_offline_zero_spill_exact_ieee_and_128bit():
                 "ACCUM_DBS": False,
             },
             {"num_warps": 8},
+        ),
+        (
+            "bar_rms_bwd_split1p_Q1_accum",
+            _fused_bar_rmsnorm_bwd_split1p_kernel,
+            bwd_sig,
+            {
+                "H": 2304,
+                "H_LO": 2048,
+                "H_HI": 256,
+                "Q_VAL": 1,
+                "M_PAD": 8,
+                "HAS_RMSNORM": True,
+                "HAS_DRES": True,
+                "STORE_DA": False,
+                "COMPUTE_DBS": True,
+                "COMPUTE_DPS": True,
+                "COMPUTE_DW_RMS": False,
+                "SKIP_SLOT0": True,
+                "HAS_EXTRA_BLOCK": False,
+                "COMPUTE_DEB": False,
+                "HAS_SPLIT_DOUT": False,
+                "DUAL_DPS": True,
+                "ACCUM_DBS": True,
+                "ALIGNED_H8": True,
+            },
+            {"num_warps": 4},
+        ),
+        (
+            "bar_rms_bwd_split1p_Q3",
+            _fused_bar_rmsnorm_bwd_split1p_kernel,
+            bwd_sig,
+            {
+                "H": 2304,
+                "H_LO": 2048,
+                "H_HI": 256,
+                "Q_VAL": 3,
+                "M_PAD": 8,
+                "HAS_RMSNORM": True,
+                "HAS_DRES": False,
+                "STORE_DA": False,
+                "COMPUTE_DBS": True,
+                "COMPUTE_DPS": True,
+                "COMPUTE_DW_RMS": False,
+                "SKIP_SLOT0": True,
+                "HAS_EXTRA_BLOCK": False,
+                "COMPUTE_DEB": False,
+                "HAS_SPLIT_DOUT": True,
+                "DUAL_DPS": False,
+                "ACCUM_DBS": True,
+                "ALIGNED_H8": True,
+            },
+            {"num_warps": 4},
         ),
     ]
     for name, fn, sig, consts, opts in specs:
@@ -769,6 +831,8 @@ def test_sm120_sass_bar_accum_dbs():
         "stride_q_row",
         "stride_wrms_q",
         "stride_dout_n",
+        "stride_dout1_n",
+        "stride_dout2_n",
         "stride_dout_q",
         "stride_dres_n",
         "stride_dbs_n",
@@ -778,6 +842,8 @@ def test_sm120_sass_bar_accum_dbs():
         "stride_dpb_n",
         "stride_dwp_s",
         "stride_dwp_q",
+        "stride_gbs_n",
+        "stride_gbs_k",
     }
     bwd_sig = {
         "bs_ptr": "*bf16",
@@ -799,6 +865,7 @@ def test_sm120_sass_bar_accum_dbs():
         "dps_ptr": "*fp32",
         "dpb_ptr": "*bf16",
         "dw_rms_part_ptr": "*fp32",
+        "gbs_ptr": "*bf16",
         "N": "i32",
         "K": "i32",
         "stride_bs_n": "i32",
@@ -808,6 +875,8 @@ def test_sm120_sass_bar_accum_dbs():
         "stride_q_row": "i32",
         "stride_wrms_q": "i32",
         "stride_dout_n": "i32",
+        "stride_dout1_n": "i32",
+        "stride_dout2_n": "i32",
         "stride_dout_q": "i32",
         "stride_dres_n": "i32",
         "stride_ir_n": "i32",
@@ -821,6 +890,8 @@ def test_sm120_sass_bar_accum_dbs():
         "stride_dpb_n": "i32",
         "stride_dwp_s": "i32",
         "stride_dwp_q": "i32",
+        "stride_gbs_n": "i32",
+        "stride_gbs_k": "i32",
         "scale": "fp32",
     }
     specs = [
@@ -1030,7 +1101,7 @@ def test_bar_serial_chain_accum_dbs_and_dres_parity():
 
 
 def _body_bar_accum_dbs_storage_alias_safety():
-    """Verify ACCUM_DBS rejects in-place reuse when grad_bs_next aliases saved block_states (protects dq read)."""
+    """Verify ACCUM_DBS reads grad_bs_next strictly read-only without mutating saved block_states or incoming grads."""
     from halo.kernels.inkling2_vertical_fuse import fused_block_attn_res_rmsnorm  # noqa: PLC0415
 
     torch.manual_seed(97)
@@ -1052,13 +1123,10 @@ def _body_bar_accum_dbs_storage_alias_safety():
         grad_bs_next = bs.detach() if alias_saved_bs else bs0.clone()
         assert grad_bs_next._base is None
         dbs, dpa, dq, dw = torch.autograd.grad((out, bs_next), (bs, pa, q, w), grad_outputs=(g_out, grad_bs_next))
-        if alias_saved_bs:
-            # Saved block_states must never be overwritten before dq reads bs.float().
-            assert torch.equal(bs.detach(), bs0), "ACCUM_DBS mutated saved block_states in-place!"
-            assert dbs.untyped_storage().data_ptr() != bs.untyped_storage().data_ptr()
-        else:
-            # Unaliased owning buffer must still reuse storage in-place (zero hot-path overhead).
-            assert dbs.untyped_storage().data_ptr() == grad_bs_next.untyped_storage().data_ptr()
+        # Read-only gbs_ptr path must never mutate saved block_states or incoming grad_bs_next in-place.
+        assert torch.equal(bs.detach(), bs0), "ACCUM_DBS mutated saved block_states in-place!"
+        assert torch.equal(grad_bs_next, bs0), "ACCUM_DBS mutated incoming grad_bs_next in-place!"
+        assert dbs.untyped_storage().data_ptr() != grad_bs_next.untyped_storage().data_ptr()
         return dbs, dpa, dq, dw
 
     ref_grads = _run(alias_saved_bs=False)

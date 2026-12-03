@@ -51,8 +51,8 @@ def _audit_cubin(
     local = int(re.search(r"LOCAL:(\d+)", res_out).group(1))
     stl = len(re.findall(r"\bSTL\b", sass))
     ldl = len(re.findall(r"\bLDL\b", sass))
-    ldg128 = len(re.findall(r"\bLDG\.E\.128\b", sass))
-    stg128 = len(re.findall(r"\bSTG\.E\.128\b", sass))
+    ldg128 = len(re.findall(r"\bLDG\.E(?:\.[A-Z0-9]+)*\.128\b", sass))
+    stg128 = len(re.findall(r"\bSTG\.E(?:\.[A-Z0-9]+)*\.128\b", sass))
     lu16 = len(re.findall(r"\bLDG\.E\.U16\b", sass))
     return {
         "reg": reg,
@@ -1097,6 +1097,126 @@ print("SIMPLEX_ACCUM_DU_ALIAS_SAFETY_OK")
     proc = subprocess.run([sys.executable, "-c", script], env=env, capture_output=True, text=True, check=False)
     assert proc.returncode == 0, f"Subprocess failed:\nSTDOUT:\n{proc.stdout}\nSTDERR:\n{proc.stderr}"
     assert "SIMPLEX_ACCUM_DU_ALIAS_SAFETY_OK" in proc.stdout
+
+
+def test_sm120_sass_simplex_msg_gate_rmsnorm_bwd_rogu() -> None:
+    """Verify _simplex_msg_gate_rmsnorm_bwd_rogu_kernel compiles to sm_120 with STACK:0 approx:0."""
+    if not pathlib.Path("/usr/local/cuda/bin/cuobjdump").exists():
+        pytest.skip("cuobjdump unavailable")
+
+    sig_rogu = {
+        "fg_mg_ptr": "*bf16",
+        "h_ptr": "*fp32",
+        "u0_ptr": "*fp32",
+        "u1_ptr": "*fp32",
+        "alpha_ptr": "*fp32",
+        "rms_w_ptr": "*bf16",
+        "inv_r_ptr": "*fp32",
+        "dy0_ptr": "*bf16",
+        "dy1_ptr": "*bf16",
+        "dy2_ptr": "*bf16",
+        "gu0_ptr": "*fp32",
+        "gu1_ptr": "*fp32",
+        "dfg_mg_ptr": "*bf16",
+        "dh_epi_ptr": "*fp32",
+        "du0_ptr": "*fp32",
+        "du1_ptr": "*fp32",
+        "g_alpha_ptr": "*fp32",
+        "N": "i32",
+        "stride_h_g": "i32",
+        "stride_a_n": "i32",
+        "stride_a_g": "i32",
+        "stride_ir_g": "i32",
+        "stride_gu0_n": "i32",
+        "stride_gu1_n": "i32",
+        "stride_dh_g": "i32",
+    }
+    for g_val, h_shared, rw_shared in ((3, True, True), (3, False, False), (1, True, True)):
+        st = _audit_cubin(
+            sm._simplex_msg_gate_rmsnorm_bwd_rogu_kernel,
+            sig_rogu,
+            {
+                "H": 2304,
+                "G": g_val,
+                "H_SHARED": h_shared,
+                "RW_SHARED": rw_shared,
+                "BLOCK_H": 4096,
+                "HAS_DY0": True,
+                "HAS_DY1": g_val == 3,
+                "HAS_DY2": g_val == 3,
+                "ACC_FP64": False,
+                "ACCUM_DU": True,
+                "HAS_GU0": True,
+                "HAS_GU1": True,
+            },
+            ptr_count=17,
+            num_warps=8,
+        )
+        assert st["stack"] == 0 and st["local"] == 0 and st["stl"] == 0 and st["ldl"] == 0
+        assert st["ptx_approx"] == 0 and st["ldg128"] > 0 and st["stg128"] > 0
+
+
+def test_simplex_msg_gate_rmsnorm_rogu_interpret_parity() -> None:
+    """Verify _simplex_msg_gate_rmsnorm_bwd_rogu_kernel matches baseline bwd incl. read-only gu0/gu1 under TRITON_INTERPRET=1."""
+    script = r"""
+import torch
+from halo.models.families import inkling2_simplex_msg as sm
+
+torch.manual_seed(61)
+N, H, BLOCK_H = 3, 2304, 4096
+for G, h_shared, rw_shared in ((3, True, True), (3, False, False), (1, True, True)):
+    fg_mg = torch.randn(G, N, 2 * H, dtype=torch.bfloat16) * 0.5
+    h = (torch.randn(N, H, dtype=torch.float32) if h_shared else torch.randn(G, N, H, dtype=torch.float32)) * 0.5
+    u0 = torch.randn(N, H, dtype=torch.float32) * 0.5
+    u1 = torch.randn(N, H, dtype=torch.float32) * 0.5
+    alpha = torch.rand(N, G, dtype=torch.float32)
+    rms_w = (torch.randn(H, dtype=torch.bfloat16) if rw_shared else torch.randn(G, H, dtype=torch.bfloat16)) * 0.2 + 1.0
+    inv_r = torch.rand(G, N, dtype=torch.float32) + 0.5
+    dy0 = torch.randn(N, H, dtype=torch.bfloat16) * 0.4
+    dy1 = torch.randn(N, H, dtype=torch.bfloat16) * 0.4
+    dy2 = torch.randn(N, H, dtype=torch.bfloat16) * 0.4
+    gu0 = torch.randn(N, H, dtype=torch.float32) * 0.3
+    gu1 = torch.randn(N, H, dtype=torch.float32) * 0.3
+
+    dfg_ref = torch.empty_like(fg_mg)
+    dh_ref = torch.empty_like(h)
+    du0_ref = gu0.clone()
+    du1_ref = gu1.clone()
+    ga_ref = torch.empty(N, G, dtype=torch.float32)
+    sm._simplex_msg_gate_rmsnorm_bwd_kernel[(N,)](
+        fg_mg, h, u0, u1, alpha, rms_w, inv_r, dy0, dy1, dy2, dfg_ref, dh_ref, du0_ref, du1_ref, ga_ref,
+        N, alpha.stride(0), alpha.stride(1),
+        H=H, G=G, H_SHARED=h_shared, RW_SHARED=rw_shared, BLOCK_H=BLOCK_H,
+        HAS_DY0=True, HAS_DY1=G == 3, HAS_DY2=G == 3, ACC_FP64=False, ACCUM_DU=True, num_warps=8,
+    )
+
+    dfg_got = torch.empty_like(fg_mg)
+    dh_got = torch.empty_like(h)
+    du0_got = torch.empty_like(u0)
+    du1_got = torch.empty_like(u1)
+    ga_got = torch.empty(N, G, dtype=torch.float32)
+    sm._simplex_msg_gate_rmsnorm_bwd_rogu_kernel[(N,)](
+        fg_mg, h, u0, u1, alpha, rms_w, inv_r, dy0, dy1, dy2, gu0, gu1,
+        dfg_got, dh_got, du0_got, du1_got, ga_got,
+        N, 0 if h_shared else h.stride(0), alpha.stride(0), alpha.stride(1),
+        inv_r.stride(0), gu0.stride(0), gu1.stride(0), 0 if h_shared else dh_got.stride(0),
+        H=H, G=G, H_SHARED=h_shared, RW_SHARED=rw_shared, BLOCK_H=BLOCK_H,
+        HAS_DY0=True, HAS_DY1=G == 3, HAS_DY2=G == 3, ACC_FP64=False,
+        ACCUM_DU=True, HAS_GU0=True, HAS_GU1=True, num_warps=8,
+    )
+    for nm, r_t, g_t in zip(("dfg", "dh", "du0", "du1", "ga"), (dfg_ref, dh_ref, du0_ref, du1_ref, ga_ref), (dfg_got, dh_got, du0_got, du1_got, ga_got), strict=True):
+        assert torch.allclose(g_t.float(), r_t.float(), atol=1e-5, rtol=1e-5), f"ROGU {nm} diff={(g_t.float() - r_t.float()).abs().max().item()}"
+
+print("SIMPLEX_RMSNORM_BWD_ROGU_OK")
+"""
+    env = dict(os.environ)
+    env["TRITON_INTERPRET"] = "1"
+    env["CUDA_VISIBLE_DEVICES"] = ""
+    repo_root = str(pathlib.Path(__file__).resolve().parents[3])
+    env["PYTHONPATH"] = f"{repo_root}:{env.get('PYTHONPATH', '')}".rstrip(":")
+    proc = subprocess.run([sys.executable, "-c", script], env=env, capture_output=True, text=True, check=False)
+    assert proc.returncode == 0, f"Subprocess failed:\nSTDOUT:\n{proc.stdout}\nSTDERR:\n{proc.stderr}"
+    assert "SIMPLEX_RMSNORM_BWD_ROGU_OK" in proc.stdout
 
 
 if __name__ == "__main__":

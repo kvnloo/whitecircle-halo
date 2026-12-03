@@ -1176,7 +1176,7 @@ def _simplex_msg_gate_rmsnorm_fwd_kernel(
             inv_r = 1.0 / tl.sqrt(sum_sq / H + rms_eps)
         else:
             inv_r = tl.div_rn(1.0, tl.sqrt_rn(tl.div_rn(sum_sq, float(H)) + rms_eps))
-        tl.store(inv_r_ptr + g * n64 + n, inv_r)
+        tl.store(inv_r_ptr + g * n64 + n, inv_r, eviction_policy="evict_first")
         rw = tl.load(rms_w_ptr + rw_base + offs, mask=mask, other=0.0).to(acc_ty)
         y_val = ((x * inv_r) * rw).to(y0_ptr.dtype.element_ty)
         if G == 1:
@@ -1204,7 +1204,7 @@ def _simplex_msg_gate_rmsnorm_fwd_kernel(
             inv_r = 1.0 / tl.sqrt(sum_sq / H + rms_eps)
         else:
             inv_r = tl.div_rn(1.0, tl.sqrt_rn(tl.div_rn(sum_sq, float(H)) + rms_eps))
-        tl.store(inv_r_ptr + g * n64 + n, inv_r)
+        tl.store(inv_r_ptr + g * n64 + n, inv_r, eviction_policy="evict_first")
         for h_off in range(0, H, BLOCK_H):
             offs = h_off + tl.arange(0, BLOCK_H)
             mask = offs < H
@@ -1529,6 +1529,202 @@ def _simplex_msg_gate_rmsnorm_bwd_2pass_kernel(
     if G == 3:
         tl.store(g_alpha_ptr + n * G + 1, ga1)
         tl.store(g_alpha_ptr + n * G + 2, ga2)
+
+
+@triton.jit(
+    do_not_specialize=[
+        "N",
+        "stride_h_g",
+        "stride_a_n",
+        "stride_a_g",
+        "stride_ir_g",
+        "stride_gu0_n",
+        "stride_gu1_n",
+        "stride_dh_g",
+    ]
+)
+def _simplex_msg_gate_rmsnorm_bwd_rogu_kernel(
+    fg_mg_ptr,
+    h_ptr,
+    u0_ptr,
+    u1_ptr,
+    alpha_ptr,
+    rms_w_ptr,
+    inv_r_ptr,
+    dy0_ptr,
+    dy1_ptr,
+    dy2_ptr,
+    gu0_ptr,
+    gu1_ptr,
+    dfg_mg_ptr,
+    dh_epi_ptr,
+    du0_ptr,
+    du1_ptr,
+    g_alpha_ptr,
+    N,
+    stride_h_g,
+    stride_a_n,
+    stride_a_g,
+    stride_ir_g,
+    stride_gu0_n,
+    stride_gu1_n,
+    stride_dh_g,
+    H: tl.constexpr,
+    G: tl.constexpr,
+    H_SHARED: tl.constexpr,
+    RW_SHARED: tl.constexpr,
+    BLOCK_H: tl.constexpr,
+    HAS_DY0: tl.constexpr,
+    HAS_DY1: tl.constexpr,
+    HAS_DY2: tl.constexpr,
+    ACC_FP64: tl.constexpr,
+    ACCUM_DU: tl.constexpr = False,
+    HAS_GU0: tl.constexpr = False,
+    HAS_GU1: tl.constexpr = False,
+):
+    """Single-pass 128-bit ``BLOCK_H`` fused ``RMSNorm_bwd + SimplexMessageGate_bwd`` with read-only ``gu0/gu1`` & L2 hints."""
+    acc_ty = tl.float64 if ACC_FP64 else tl.float32
+    n = tl.program_id(0).to(tl.int64)
+    n64 = N.to(tl.int64)
+    nh = n * H
+    shg = stride_h_g.to(tl.int64)
+    sirg = stride_ir_g.to(tl.int64)
+    sdhg = stride_dh_g.to(tl.int64)
+    offs = tl.arange(0, BLOCK_H)
+    mask = offs < H
+    u0 = tl.load(u0_ptr + nh + offs, mask=mask, other=0.0, eviction_policy="evict_last").to(acc_ty)
+    u1 = tl.load(u1_ptr + nh + offs, mask=mask, other=0.0, eviction_policy="evict_last").to(acc_ty)
+    if H_SHARED:
+        h_val = tl.load(h_ptr + nh + offs, mask=mask, other=0.0, eviction_policy="evict_last").to(acc_ty)
+    if RW_SHARED:
+        rw = tl.load(rms_w_ptr + offs, mask=mask, other=0.0, eviction_policy="evict_last").to(acc_ty)
+
+    if G == 1:
+        dfg_b = dfg_mg_ptr + n * (2 * H)
+        if HAS_DY0:
+            a = tl.load(alpha_ptr + n * stride_a_n).to(acc_ty)
+            ir = tl.load(inv_r_ptr + n).to(acc_ty)
+            m_val = (1.0 - a) * u0 + a * u1
+            fg_b = fg_mg_ptr + n * (2 * H)
+            fg = _pure_tanh(tl.load(fg_b + offs, mask=mask, other=0.0, eviction_policy="evict_first").to(acc_ty))
+            mg = _pure_tanh(tl.load(fg_b + H + offs, mask=mask, other=0.0, eviction_policy="evict_first").to(acc_ty))
+            x = (1.0 - fg) * h_val + mg * m_val
+            dy = tl.load(dy0_ptr + nh + offs, mask=mask, other=0.0, eviction_policy="evict_first").to(acc_ty)
+            dy_w = dy * rw
+            dot = tl.sum(dy_w * x, axis=0)
+            c = ir * ir * (dot / H if ACC_FP64 else tl.div_rn(dot, float(H)))
+            dx = ir * (dy_w - c * x)
+            tl.store(
+                dfg_b + offs,
+                ((-dx * h_val) * (1.0 - fg * fg)).to(dfg_mg_ptr.dtype.element_ty),
+                mask=mask,
+                eviction_policy="evict_first",
+            )
+            tl.store(
+                dfg_b + H + offs,
+                ((dx * m_val) * (1.0 - mg * mg)).to(dfg_mg_ptr.dtype.element_ty),
+                mask=mask,
+                eviction_policy="evict_first",
+            )
+            tl.store(dh_epi_ptr + nh + offs, dx * (1.0 - fg), mask=mask, eviction_policy="evict_first")
+            gm = dx * mg
+            tl.store(g_alpha_ptr + n, tl.sum(gm * (u1 - u0), axis=0))
+            du0_val = (1.0 - a) * gm
+            du1_val = a * gm
+        else:
+            z_fg = tl.zeros((BLOCK_H,), dtype=dfg_mg_ptr.dtype.element_ty)
+            z_f = tl.zeros((BLOCK_H,), dtype=acc_ty)
+            tl.store(dfg_b + offs, z_fg, mask=mask, eviction_policy="evict_first")
+            tl.store(dfg_b + H + offs, z_fg, mask=mask, eviction_policy="evict_first")
+            tl.store(dh_epi_ptr + nh + offs, z_f, mask=mask, eviction_policy="evict_first")
+            tl.store(g_alpha_ptr + n, tl.zeros((), dtype=acc_ty))
+            du0_val = z_f
+            du1_val = z_f
+        if ACCUM_DU and HAS_GU0:
+            du0_val = du0_val + tl.load(
+                gu0_ptr + n * stride_gu0_n.to(tl.int64) + offs, mask=mask, other=0.0, eviction_policy="evict_first"
+            ).to(acc_ty)
+        tl.store(du0_ptr + nh + offs, du0_val, mask=mask, eviction_policy="evict_first")
+        if ACCUM_DU and HAS_GU1:
+            du1_val = du1_val + tl.load(
+                gu1_ptr + n * stride_gu1_n.to(tl.int64) + offs, mask=mask, other=0.0, eviction_policy="evict_first"
+            ).to(acc_ty)
+        tl.store(du1_ptr + nh + offs, du1_val, mask=mask, eviction_policy="evict_first")
+    else:
+        du0_acc = tl.zeros((BLOCK_H,), dtype=acc_ty)
+        du1_acc = tl.zeros((BLOCK_H,), dtype=acc_ty)
+        if H_SHARED:
+            dh_acc = tl.zeros((BLOCK_H,), dtype=acc_ty)
+        du_vec = u1 - u0
+        for g in tl.static_range(G):
+            has_dy = HAS_DY0 if g == 0 else (HAS_DY1 if g == 1 else HAS_DY2)
+            dfg_b = dfg_mg_ptr + (g * n64 + n) * (2 * H)
+            if has_dy:
+                a = tl.load(alpha_ptr + n * stride_a_n + g * stride_a_g).to(acc_ty)
+                ir = tl.load(inv_r_ptr + g * sirg + n).to(acc_ty)
+                m_val = (1.0 - a) * u0 + a * u1
+                if not H_SHARED:
+                    h_val = tl.load(h_ptr + g * shg + nh + offs, mask=mask, other=0.0, eviction_policy="evict_first").to(
+                        acc_ty
+                    )
+                if not RW_SHARED:
+                    rw = tl.load(rms_w_ptr + g * H + offs, mask=mask, other=0.0, eviction_policy="evict_last").to(acc_ty)
+                fg_b = fg_mg_ptr + (g * n64 + n) * (2 * H)
+                fg = _pure_tanh(tl.load(fg_b + offs, mask=mask, other=0.0, eviction_policy="evict_first").to(acc_ty))
+                mg = _pure_tanh(tl.load(fg_b + H + offs, mask=mask, other=0.0, eviction_policy="evict_first").to(acc_ty))
+                x = (1.0 - fg) * h_val + mg * m_val
+                dy_ptr = dy0_ptr if g == 0 else (dy1_ptr if g == 1 else dy2_ptr)
+                dy = tl.load(dy_ptr + nh + offs, mask=mask, other=0.0, eviction_policy="evict_first").to(acc_ty)
+                dy_w = dy * rw
+                dot = tl.sum(dy_w * x, axis=0)
+                c = ir * ir * (dot / H if ACC_FP64 else tl.div_rn(dot, float(H)))
+                dx = ir * (dy_w - c * x)
+                tl.store(
+                    dfg_b + offs,
+                    ((-dx * h_val) * (1.0 - fg * fg)).to(dfg_mg_ptr.dtype.element_ty),
+                    mask=mask,
+                    eviction_policy="evict_first",
+                )
+                tl.store(
+                    dfg_b + H + offs,
+                    ((dx * m_val) * (1.0 - mg * mg)).to(dfg_mg_ptr.dtype.element_ty),
+                    mask=mask,
+                    eviction_policy="evict_first",
+                )
+                dh_g = dx * (1.0 - fg)
+                if H_SHARED:
+                    dh_acc += dh_g
+                else:
+                    tl.store(dh_epi_ptr + g * sdhg + nh + offs, dh_g, mask=mask, eviction_policy="evict_first")
+                gm = dx * mg
+                du0_acc += (1.0 - a) * gm
+                du1_acc += a * gm
+                tl.store(g_alpha_ptr + n * G + g, tl.sum(gm * du_vec, axis=0))
+            else:
+                z_fg = tl.zeros((BLOCK_H,), dtype=dfg_mg_ptr.dtype.element_ty)
+                tl.store(dfg_b + offs, z_fg, mask=mask, eviction_policy="evict_first")
+                tl.store(dfg_b + H + offs, z_fg, mask=mask, eviction_policy="evict_first")
+                if not H_SHARED:
+                    tl.store(
+                        dh_epi_ptr + g * sdhg + nh + offs,
+                        tl.zeros((BLOCK_H,), dtype=acc_ty),
+                        mask=mask,
+                        eviction_policy="evict_first",
+                    )
+                tl.store(g_alpha_ptr + n * G + g, tl.zeros((), dtype=acc_ty))
+        if H_SHARED:
+            tl.store(dh_epi_ptr + nh + offs, dh_acc, mask=mask, eviction_policy="evict_first")
+        if ACCUM_DU and HAS_GU0:
+            du0_acc = du0_acc + tl.load(
+                gu0_ptr + n * stride_gu0_n.to(tl.int64) + offs, mask=mask, other=0.0, eviction_policy="evict_first"
+            ).to(acc_ty)
+        tl.store(du0_ptr + nh + offs, du0_acc, mask=mask, eviction_policy="evict_first")
+        if ACCUM_DU and HAS_GU1:
+            du1_acc = du1_acc + tl.load(
+                gu1_ptr + n * stride_gu1_n.to(tl.int64) + offs, mask=mask, other=0.0, eviction_policy="evict_first"
+            ).to(acc_ty)
+        tl.store(du1_ptr + nh + offs, du1_acc, mask=mask, eviction_policy="evict_first")
+
 
 
 # ---------------------------------------------------------------------------
@@ -1868,53 +2064,80 @@ class _SimplexMessagePrepFn(torch.autograd.Function):
 
 
 class _SimplexReentrantPackFn(torch.autograd.Function):
-    """Packs ``(u0, u1, alpha_l, ghm_l)`` into 1 tensor ONLY when a layer uses ``use_reentrant=True`` checkpointing."""
+    """Packs ``(u0, u1, alpha_l, ghm_l)`` into 1 zero-copy contiguous 2D tensor when ``use_reentrant=True``."""
 
     @staticmethod
     def forward(ctx, u0: torch.Tensor, u1: torch.Tensor, alpha_l: torch.Tensor, ghm_l: torch.Tensor) -> torch.Tensor:
         n_tok, h_dim = u0.shape
         rank = ghm_l.shape[-1]
-        ghm_flat = ghm_l.reshape(n_tok, 4 * rank).to(u0.dtype)
-        packed = torch.cat([u0, u1, alpha_l, ghm_flat], dim=-1).contiguous()
-        ctx.meta = (h_dim, rank, ghm_l.dtype)
+        total_w = 2 * h_dim + 4 + 4 * rank
+        packed = u0.new_empty((1, n_tok * total_w))
+        if n_tok > 0:
+            flat = packed[0]
+            nh = n_tok * h_dim
+            na = n_tok * 4
+            flat[:nh].copy_(u0.reshape(-1))
+            flat[nh : 2 * nh].copy_(u1.reshape(-1))
+            flat[2 * nh : 2 * nh + na].copy_(alpha_l.reshape(-1))
+            flat[2 * nh + na :].copy_(ghm_l.reshape(-1))
+        ctx.meta = (n_tok, h_dim, rank, ghm_l.dtype)
         return packed
 
     @staticmethod
     def backward(ctx, grad_packed: torch.Tensor):
-        h_dim, rank, ghm_dtype = ctx.meta
-        n_tok = grad_packed.shape[0]
-        gu0 = grad_packed[:, :h_dim].contiguous()
-        gu1 = grad_packed[:, h_dim : 2 * h_dim].contiguous()
-        ga = grad_packed[:, 2 * h_dim : 2 * h_dim + 4].contiguous()
-        gghm = grad_packed[:, 2 * h_dim + 4 :].reshape(n_tok, 4, rank).to(ghm_dtype).contiguous()
+        n_tok, h_dim, rank, ghm_dtype = ctx.meta
+        flat = grad_packed.reshape(-1)
+        nh = n_tok * h_dim
+        na = n_tok * 4
+        gu0 = flat[:nh].view(n_tok, h_dim)
+        gu1 = flat[nh : 2 * nh].view(n_tok, h_dim)
+        ga = flat[2 * nh : 2 * nh + na].view(n_tok, 4)
+        gghm = flat[2 * nh + na :].view(n_tok, 4, rank).to(ghm_dtype)
         return gu0, gu1, ga, gghm
 
 
 class _SimplexReentrantUnpackFn(torch.autograd.Function):
-    """Unpacks a single reentrant-checkpointed simplex tensor back into ``(u0, u1, alpha_l, ghm_l)``."""
+    """Unpacks a single reentrant-checkpointed simplex tensor back into zero-copy ``(u0, u1, alpha_l, ghm_l)``."""
 
     @staticmethod
     def forward(ctx, packed: torch.Tensor, h_dim: int, rank: int, ghm_dtype: torch.dtype):
-        n_tok = packed.shape[0]
-        u0 = packed[:, :h_dim].contiguous()
-        u1 = packed[:, h_dim : 2 * h_dim].contiguous()
-        alpha_l = packed[:, 2 * h_dim : 2 * h_dim + 4].contiguous()
-        ghm_l = packed[:, 2 * h_dim + 4 :].reshape(n_tok, 4, rank).to(ghm_dtype).contiguous()
-        ctx.meta = (n_tok, h_dim, rank, packed.dtype)
+        total_w = 2 * h_dim + 4 + 4 * rank
+        n_tok = packed.numel() // total_w
+        flat = packed.reshape(-1)
+        nh = n_tok * h_dim
+        na = n_tok * 4
+        u0 = flat[:nh].view(n_tok, h_dim)
+        u1 = flat[nh : 2 * nh].view(n_tok, h_dim)
+        alpha_l = flat[2 * nh : 2 * nh + na].view(n_tok, 4)
+        ghm_l = flat[2 * nh + na :].view(n_tok, 4, rank).to(ghm_dtype)
+        ctx.meta = (n_tok, h_dim, rank, packed.dtype, packed.device)
         return u0, u1, alpha_l, ghm_l
 
     @staticmethod
-    def backward(ctx, gu0: torch.Tensor, gu1: torch.Tensor, ga: torch.Tensor, gghm: torch.Tensor):
-        n_tok, h_dim, rank, p_dtype = ctx.meta
-        g_packed = torch.cat(
-            [
-                gu0.to(p_dtype),
-                gu1.to(p_dtype),
-                ga.to(p_dtype),
-                gghm.reshape(n_tok, 4 * rank).to(p_dtype),
-            ],
-            dim=-1,
-        )
+    def backward(ctx, gu0: torch.Tensor | None, gu1: torch.Tensor | None, ga: torch.Tensor | None, gghm: torch.Tensor | None):
+        n_tok, h_dim, rank, p_dtype, device = ctx.meta
+        total_w = 2 * h_dim + 4 + 4 * rank
+        g_packed = torch.empty((1, n_tok * total_w), device=device, dtype=p_dtype)
+        if n_tok > 0:
+            g_flat = g_packed[0]
+            nh = n_tok * h_dim
+            na = n_tok * 4
+            if gu0 is not None:
+                g_flat[:nh].copy_(gu0.reshape(-1))
+            else:
+                g_flat[:nh].zero_()
+            if gu1 is not None:
+                g_flat[nh : 2 * nh].copy_(gu1.reshape(-1))
+            else:
+                g_flat[nh : 2 * nh].zero_()
+            if ga is not None:
+                g_flat[2 * nh : 2 * nh + na].copy_(ga.reshape(-1))
+            else:
+                g_flat[2 * nh : 2 * nh + na].zero_()
+            if gghm is not None:
+                g_flat[2 * nh + na :].copy_(gghm.reshape(-1))
+            else:
+                g_flat[2 * nh + na :].zero_()
         return g_packed, None, None, None
 
 
@@ -2576,37 +2799,163 @@ class _SimplexMessageGateRMSNormFn(torch.autograd.Function):
         dy1 = dy_list[1] if has_dy1 else dy_valid
         dy2 = dy_list[2] if has_dy2 else dy_valid
 
-        fg_mg = (torch.mm(gate_h[0], w_fg).unsqueeze(0) if g_count == 1 else torch.bmm(gate_h, w_fg)).contiguous()
-        dfg_mg = torch.empty_like(fg_mg)
+        use_2pass = (bwd_block_h is not None) or (h_dim > 4096)
         dh_epi = torch.empty((n_tok, h_dim) if h_shared else (g_count, n_tok, h_dim), device=u0_c.device, dtype=acc_dt)
-        du0, du1, accum_du = _prepare_accum_du_buffers(
-            grad_u0_next,
-            grad_u1_next,
-            n_tok,
-            h_dim,
-            u0_c.device,
-            acc_dt,
-            read_tensors=(
-                gate_h,
-                h_c,
-                h_inv_r,
-                inv_r,
-                u0_c,
-                u1_c,
-                a_c,
-                w_down_h,
-                w_down_h_flat,
-                w_fg,
-                rms_w_c,
-                dy0,
-                dy1,
-                dy2,
-            ),
-        )
         g_alpha = torch.empty((n_tok, g_count), device=u0_c.device, dtype=acc_dt)
 
-        use_2pass = (bwd_block_h is not None) or (h_dim > 4096)
-        if use_2pass:
+        if not use_2pass:
+            bh_bwd = max(16, triton.next_power_of_2(h_dim))
+            nw_bwd = 8 if bh_bwd >= 2048 else 4
+            du0 = torch.empty((n_tok, h_dim), device=u0_c.device, dtype=acc_dt)
+            du1 = torch.empty((n_tok, h_dim), device=u0_c.device, dtype=acc_dt)
+            has_gu0 = grad_u0_next is not None
+            has_gu1 = grad_u1_next is not None
+            if has_gu0:
+                assert grad_u0_next is not None
+                gu0 = grad_u0_next.reshape(n_tok, h_dim)
+                if gu0.stride(-1) != 1:
+                    gu0 = gu0.contiguous()
+            else:
+                gu0 = u0_c
+            if has_gu1:
+                assert grad_u1_next is not None
+                gu1 = grad_u1_next.reshape(n_tok, h_dim)
+                if gu1.stride(-1) != 1:
+                    gu1 = gu1.contiguous()
+            else:
+                gu1 = u1_c
+            accum_du = has_gu0 or has_gu1
+
+            # L2-resident chunking when G=3 & N>=4096: keeps fg_buf + dfg_buf (~113 MB @ chunk=2048) inside L2!
+            chunk_n = 2048 if (g_count == 3 and n_tok >= 4096 and not acc_fp64 and u0_c.is_cuda and h_dim <= 4096) else n_tok
+            if chunk_n < n_tok:
+                fg_buf = torch.empty((g_count, chunk_n, 2 * h_dim), device=u0_c.device, dtype=w_fg.dtype)
+                dfg_buf = torch.empty_like(fg_buf)
+                d_gate_h = torch.empty((g_count, n_tok, rank), device=u0_c.device, dtype=w_fg.dtype)
+                w_fg_t = w_fg.transpose(1, 2)
+                for off in range(0, n_tok, chunk_n):
+                    cur = min(chunk_n, n_tok - off)
+                    fg_cur = fg_buf[:, :cur] if cur == chunk_n else fg_buf[:, :cur].contiguous()
+                    dfg_cur = dfg_buf[:, :cur] if cur == chunk_n else dfg_buf[:, :cur].contiguous()
+                    torch.bmm(gate_h[:, off : off + cur], w_fg, out=fg_cur)
+                    _simplex_msg_gate_rmsnorm_bwd_rogu_kernel[(cur,)](
+                        fg_cur,
+                        h_c[off : off + cur] if h_shared else h_c[:, off : off + cur],
+                        u0_c[off : off + cur],
+                        u1_c[off : off + cur],
+                        a_c[off : off + cur],
+                        rms_w_c,
+                        inv_r[:, off : off + cur],
+                        dy0[off : off + cur],
+                        dy1[off : off + cur],
+                        dy2[off : off + cur],
+                        gu0[off : off + cur] if has_gu0 else gu0,
+                        gu1[off : off + cur] if has_gu1 else gu1,
+                        dfg_cur,
+                        dh_epi[off : off + cur] if h_shared else dh_epi[:, off : off + cur],
+                        du0[off : off + cur],
+                        du1[off : off + cur],
+                        g_alpha[off : off + cur],
+                        cur,
+                        0 if h_shared else h_c.stride(0),
+                        a_c.stride(0),
+                        a_c.stride(1),
+                        inv_r.stride(0),
+                        gu0.stride(0) if has_gu0 else 0,
+                        gu1.stride(0) if has_gu1 else 0,
+                        0 if h_shared else dh_epi.stride(0),
+                        H=h_dim,
+                        G=g_count,
+                        H_SHARED=h_shared,
+                        RW_SHARED=rw_shared,
+                        BLOCK_H=bh_bwd,
+                        HAS_DY0=has_dy0,
+                        HAS_DY1=has_dy1,
+                        HAS_DY2=has_dy2,
+                        ACC_FP64=acc_fp64,
+                        ACCUM_DU=accum_du,
+                        HAS_GU0=has_gu0,
+                        HAS_GU1=has_gu1,
+                        num_warps=nw_bwd,
+                    )
+                    torch.bmm(dfg_cur, w_fg_t, out=d_gate_h[:, off : off + cur])
+                d_gate_h_ready = True
+            else:
+                fg_mg = torch.mm(gate_h[0], w_fg).unsqueeze(0) if g_count == 1 else torch.bmm(gate_h, w_fg)
+                if not fg_mg.is_contiguous():
+                    fg_mg = fg_mg.contiguous()
+                dfg_mg = torch.empty_like(fg_mg)
+                _simplex_msg_gate_rmsnorm_bwd_rogu_kernel[(n_tok,)](
+                    fg_mg,
+                    h_c,
+                    u0_c,
+                    u1_c,
+                    a_c,
+                    rms_w_c,
+                    inv_r,
+                    dy0,
+                    dy1,
+                    dy2,
+                    gu0,
+                    gu1,
+                    dfg_mg,
+                    dh_epi,
+                    du0,
+                    du1,
+                    g_alpha,
+                    n_tok,
+                    0 if h_shared else h_c.stride(0),
+                    a_c.stride(0),
+                    a_c.stride(1),
+                    inv_r.stride(0),
+                    gu0.stride(0) if has_gu0 else 0,
+                    gu1.stride(0) if has_gu1 else 0,
+                    0 if h_shared else dh_epi.stride(0),
+                    H=h_dim,
+                    G=g_count,
+                    H_SHARED=h_shared,
+                    RW_SHARED=rw_shared,
+                    BLOCK_H=bh_bwd,
+                    HAS_DY0=has_dy0,
+                    HAS_DY1=has_dy1,
+                    HAS_DY2=has_dy2,
+                    ACC_FP64=acc_fp64,
+                    ACCUM_DU=accum_du,
+                    HAS_GU0=has_gu0,
+                    HAS_GU1=has_gu1,
+                    num_warps=nw_bwd,
+                )
+                d_gate_h_ready = False
+            accum_du = True
+        else:
+            fg_mg = torch.mm(gate_h[0], w_fg).unsqueeze(0) if g_count == 1 else torch.bmm(gate_h, w_fg)
+            if not fg_mg.is_contiguous():
+                fg_mg = fg_mg.contiguous()
+            dfg_mg = torch.empty_like(fg_mg)
+            du0, du1, accum_du = _prepare_accum_du_buffers(
+                grad_u0_next,
+                grad_u1_next,
+                n_tok,
+                h_dim,
+                u0_c.device,
+                acc_dt,
+                read_tensors=(
+                    gate_h,
+                    h_c,
+                    h_inv_r,
+                    inv_r,
+                    u0_c,
+                    u1_c,
+                    a_c,
+                    w_down_h,
+                    w_down_h_flat,
+                    w_fg,
+                    rms_w_c,
+                    dy0,
+                    dy1,
+                    dy2,
+                ),
+            )
             bh_bwd = int(bwd_block_h) if bwd_block_h is not None else 1024
             _simplex_msg_gate_rmsnorm_bwd_2pass_kernel[(n_tok,)](
                 fg_mg,
@@ -2639,50 +2988,18 @@ class _SimplexMessageGateRMSNormFn(torch.autograd.Function):
                 ACCUM_DU=accum_du,
                 num_warps=4,
             )
-        else:
-            bh_bwd = max(16, triton.next_power_of_2(h_dim))
-            nw_bwd = 8 if bh_bwd >= 2048 else 4
-            _simplex_msg_gate_rmsnorm_bwd_kernel[(n_tok,)](
-                fg_mg,
-                h_c,
-                u0_c,
-                u1_c,
-                a_c,
-                rms_w_c,
-                inv_r,
-                dy0,
-                dy1,
-                dy2,
-                dfg_mg,
-                dh_epi,
-                du0,
-                du1,
-                g_alpha,
-                n_tok,
-                a_c.stride(0),
-                a_c.stride(1),
-                H=h_dim,
-                G=g_count,
-                H_SHARED=h_shared,
-                RW_SHARED=rw_shared,
-                BLOCK_H=bh_bwd,
-                HAS_DY0=has_dy0,
-                HAS_DY1=has_dy1,
-                HAS_DY2=has_dy2,
-                ACC_FP64=acc_fp64,
-                ACCUM_DU=accum_du,
-                num_warps=nw_bwd,
-            )
+            d_gate_h_ready = False
         if not accum_du:
             if grad_u0_next is not None:
                 du0 = du0 + grad_u0_next.to(acc_dt)
             if grad_u1_next is not None:
                 du1 = du1 + grad_u1_next.to(acc_dt)
 
-        if g_count == 1:
-            d_gate_h = torch.mm(dfg_mg[0], w_fg.t()).unsqueeze(0)
-        else:
-            d_gate_h = torch.bmm(dfg_mg, w_fg.transpose(1, 2))
+        if not d_gate_h_ready:
+            if g_count == 1:
+                d_gate_h = torch.mm(dfg_mg[0], w_fg.t()).unsqueeze(0)
+            else:
+                d_gate_h = torch.bmm(dfg_mg, w_fg.transpose(1, 2))
 
         dh_out = None
         if ctx.needs_input_grad[0]:
@@ -2730,7 +3047,7 @@ def prepare_simplex_messages_all(
     partial_block_states: torch.Tensor,
     pack: SimplexPassWeights,
     *,
-    reentrant_ckpt: bool = False,
+    reentrant_ckpt: bool | tuple[bool, ...] = False,
 ) -> list[tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor] | torch.Tensor]:
     """Run pass-level Theorem 1 prepare once at ``loop_layer_idx == 0`` for ``M_msg == 2``."""
     h12 = block_states[..., 0, :]
@@ -2748,6 +3065,15 @@ def prepare_simplex_messages_all(
     l_cnt = pack.num_loop_layers
     alpha_layers = res[2 : 2 + l_cnt]
     ghm_layers = res[2 + l_cnt : 2 + 2 * l_cnt]
+    if isinstance(reentrant_ckpt, tuple):
+        return [
+            (
+                _SimplexReentrantPackFn.apply(u0, u1, alpha_layers[i], ghm_layers[i])
+                if reentrant_ckpt[i]
+                else (u0, u1, alpha_layers[i], ghm_layers[i])
+            )
+            for i in range(l_cnt)
+        ]
     if reentrant_ckpt:
         return [_SimplexReentrantPackFn.apply(u0, u1, alpha_layers[i], ghm_layers[i]) for i in range(l_cnt)]
     return [(u0, u1, alpha_layers[i], ghm_layers[i]) for i in range(l_cnt)]

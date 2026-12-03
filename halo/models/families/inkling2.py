@@ -1420,15 +1420,16 @@ def _bar_rmsnorm_q1(
             skip_slot0=_dead_slot0_active(),
             chain_blocks=ret_cb,
             chain_partial=ret_cp,
+            squeeze_q1=True,
         )
         if not ret_cb and not ret_cp:
             if partial_b is not None:
                 out, residual = res
-                return out[..., 0, :], residual
-            return res[..., 0, :]
+                return out, residual
+            return res
         if partial_b is not None:
-            return res[0][..., 0, :], res[1], *res[2:]
-        return res[0][..., 0, :], *res[1:]
+            return res[0], res[1], *res[2:]
+        return res[0], *res[1:]
     if extra_block is not None:
         if partial_b is None:
             if ret_cb:
@@ -1514,10 +1515,11 @@ def _bar_fp32_q1(
             skip_slot0=_dead_slot0_active(),
             chain_blocks=chain_blocks,
             chain_partial=chain_partial,
+            squeeze_q1=True,
         )
         if not chain_blocks and not chain_partial:
-            return res[..., 0, :]
-        return res[0][..., 0, :], *res[1:]
+            return res
+        return res[0], *res[1:]
     out = bar(block_states, partial_a)[0]
     if not chain_blocks and not chain_partial:
         return out
@@ -1573,10 +1575,11 @@ def _bar_fp32_q1_extra(
             out_dtype=torch.float32,
             skip_slot0=_dead_slot0_active(),
             chain_blocks=chain_blocks,
+            squeeze_q1=True,
         )
         if chain_blocks:
-            return res[0][..., 0, :], res[1]
-        return res[..., 0, :]
+            return res[0], res[1]
+        return res
     cat_bs = torch.cat([block_states, extra_block.unsqueeze(-2)], dim=-2)
     out = bar(cat_bs, partial_a)[0]
     return (out, block_states) if chain_blocks else out
@@ -1601,10 +1604,11 @@ def _bar_add_fp32(
             out_dtype=torch.float32,
             skip_slot0=_dead_slot0_active(),
             chain_blocks=chain_blocks,
+            squeeze_q1=True,
         )
         if chain_blocks:
-            return res[0][..., 0, :], res[1], res[2]
-        return res[0][..., 0, :], res[1]
+            return res[0], res[1], res[2]
+        return res[0], res[1]
     residual = partial_a.float() + partial_b.float()
     out = bar(block_states, residual)[0]
     return (out, residual, block_states) if chain_blocks else (out, residual)
@@ -1648,8 +1652,9 @@ def _block_attention_residual_forward(self, block_states, partial_block_states):
             bar_eps=float(self.norm.eps),
             out_dtype=torch.float32,
             skip_slot0=_dead_slot0_active(),
+            squeeze_q1=True,
         )
-        return out.unbind(-2)
+        return (out,)
 
     stacked_states = torch.cat([block_states, partial_block_states.unsqueeze(-2)], dim=-2).float()
     stacked_states = self.norm(stacked_states)
@@ -4722,7 +4727,11 @@ def _activation_compressed_text_model_forward(upstream):
                     loop_layers = self.layers[loop_start:loop_end]
                     pack = get_simplex_pass_weights(self.message_input, loop_layers)
                     if pack is not None:
-                        reentrant_ckpt = any(_layer_uses_reentrant_ckpt(layer) for layer in loop_layers)
+                        reentrant_ckpt = tuple(
+                            _layer_uses_reentrant_ckpt(layer)
+                            and ((m := getattr(layer, "_halo_ckpt_pass_mask", None)) is None or any(m[1:]))
+                            for layer in loop_layers
+                        )
                         for idx, layer in enumerate(loop_layers):
                             layer._halo_simplex_layer_binding = (pack, idx)
                         _model_local.simplex_ctx = (id(self.message_input), pack, reentrant_ckpt)
