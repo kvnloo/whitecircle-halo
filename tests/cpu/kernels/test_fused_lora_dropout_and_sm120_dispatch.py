@@ -406,6 +406,7 @@ def test_philox_triton_kernel_uses_signed_int32_mix_literal():
     names = {fn.name for fn in jit_fns}
     assert "_philox_dropout_keep4x" in names
     assert "_philox_dropout_bwd_dx_fused_gemm_kernel" in names
+    assert "_pack_cast_2d_kernel" in names
     for fn in jit_fns:
         for node in ast.walk(fn):
             if isinstance(node, ast.Constant) and isinstance(node.value, int):
@@ -705,6 +706,128 @@ def test_saved_x_drops_skips_backward_recompute_and_respects_row_budget(monkeypa
             assert torch.equal(x2d.grad.detach(), gx_cached.reshape(m_small, k_dim))
 
 
+def test_packed_lora_b_equal_width_runs_parity_state_dict_and_cached_weights(monkeypatch):
+    """Equal-width packed LoRA-B / dH / dW_B / dW_A (``qkv`` ``(64, 32, 32)`` and ``gate_up`` ``(64, 64)``)
+    must match unfused per-branch math, preserve PEFT ``state_dict`` keys/tensors untouched, and reuse cached
+    forward ``W_A``/``W_B`` tensors in backward without redundant casts."""
+    assert lora_triton._equal_width_runs((4096, 1024, 1024), (2.0, 2.0, 2.0)) == [
+        (0, 1, 4096, 0, 2.0),
+        (1, 2, 1024, 4096, 2.0),
+    ]
+    assert lora_triton._equal_width_runs((9728, 9728), (2.0, 2.0)) == [(0, 2, 9728, 0, 2.0)]
+    assert lora_triton._equal_width_runs((4096, 4096, 4096), (2.0, 2.0, 2.0)) == [(0, 3, 4096, 0, 2.0)]
+    assert lora_triton._equal_width_runs((128, 128), (1.0, 2.0)) == [(0, 1, 128, 0, 1.0), (1, 1, 128, 128, 2.0)]
+
+    # End-to-end exact parity for both QKV-like (64, 32, 32) and Gate+Up-like (64, 64) groups, including bias
+    # and mixed fp32 weights under bf16 autocast-like lora_dtype.
+    for out_splits in ((64, 32, 32), (64, 64)):
+        torch.manual_seed(141 + len(out_splits))
+        n_b = len(out_splits)
+        m_rows, k_dim, rank = 12, 48, 8
+        scalings = tuple(2.0 for _ in range(n_b))
+        dropout_ps = tuple(0.05 for _ in range(n_b))
+
+        x = torch.randn((1, m_rows, k_dim), dtype=torch.float32)
+        packed_w = torch.randn((sum(out_splits), k_dim), dtype=torch.float32)
+        wa = [torch.randn((rank, k_dim), dtype=torch.float32) * 0.2 for _ in range(n_b)]
+        wb = [torch.randn((w, rank), dtype=torch.float32) * 0.2 for w in out_splits]
+        bb = [torch.randn((w,), dtype=torch.float32) * 0.1 for w in out_splits]
+        g_out = torch.randn((1, m_rows, sum(out_splits)), dtype=torch.float32)
+
+        # Reference unfused per-branch computation with identical Philox masks.
+        x_ref = x.clone().requires_grad_(True)
+        wa_ref = [w.clone().requires_grad_(True) for w in wa]
+        wb_ref = [w.clone().requires_grad_(True) for w in wb]
+        bb_ref = [b.clone().requires_grad_(True) for b in bb]
+        y_base = F.linear(x_ref, packed_w)
+        lora_parts = []
+        for idx in range(n_b):
+            mask = _cpu_philox_mask(2026 * 3 + idx, m_rows, k_dim, dropout_ps[idx], x_ref.device).view_as(x_ref)
+            h_i = F.linear(x_ref * mask, wa_ref[idx])
+            lora_parts.append((F.linear(h_i, wb_ref[idx], bb_ref[idx])) * scalings[idx])
+        y_ref = y_base + torch.cat(lora_parts, dim=-1)
+        y_ref.backward(g_out)
+
+        # Fused packed path with fixed seed 2026, verifying cached packed_wa & packed_wb_runs reach backward.
+        seen_dh_cached: list[bool] = []
+        seen_dx_cached: list[bool] = []
+        orig_dh = fused_lora.fused_grouped_lora_bwd_dh
+        orig_dx = fused_lora.fused_grouped_lora_bwd_dx_add
+
+        def _spy_dh(*args, **kwargs):
+            seen_dh_cached.append(kwargs.get("packed_wb_runs") is not None)
+            return orig_dh(*args, **kwargs)
+
+        def _spy_dx(*args, **kwargs):
+            seen_dx_cached.append(kwargs.get("packed_wa") is not None)
+            return orig_dx(*args, **kwargs)
+
+        with monkeypatch.context() as mp:
+            mp.setattr(fused_lora, "fused_grouped_lora_bwd_dh", _spy_dh)
+            mp.setattr(fused_lora, "fused_grouped_lora_bwd_dx_add", _spy_dx)
+            mp.setattr(
+                fused_lora,
+                "resolve_lora_dropout_seed",
+                lambda dev, *, use_dropout: (torch.tensor([2026], dtype=torch.int32, device=dev), False),
+            )
+            x_f = x.clone().requires_grad_(True)
+            wa_f = [w.clone().requires_grad_(True) for w in wa]
+            wb_f = [w.clone().requires_grad_(True) for w in wb]
+            bb_f = [b.clone().requires_grad_(True) for b in bb]
+            y_f = _FusedGroupedLoraLinearFunction.apply(
+                x_f,
+                packed_w,
+                None,
+                out_splits,
+                tuple(rank for _ in range(n_b)),
+                scalings,
+                tuple(True for _ in range(n_b)),
+                dropout_ps,
+                *wa_f,
+                *wb_f,
+                *bb_f,
+            )
+            y_f.backward(g_out)
+
+        assert seen_dh_cached == [True], "Backward dH must reuse cached packed_wb_runs"
+        assert seen_dx_cached == [True], "Backward dX must reuse cached packed_wa"
+        torch.testing.assert_close(y_f.detach(), y_ref.detach(), rtol=1e-5, atol=1e-5)
+        torch.testing.assert_close(x_f.grad, x_ref.grad, rtol=1e-5, atol=1e-5)
+        for a_f, a_r in zip(wa_f, wa_ref, strict=True):
+            torch.testing.assert_close(a_f.grad, a_r.grad, rtol=1e-5, atol=1e-5)
+        for b_f, b_r in zip(wb_f, wb_ref, strict=True):
+            torch.testing.assert_close(b_f.grad, b_r.grad, rtol=1e-5, atol=1e-5)
+        for bb_fi, bb_ri in zip(bb_f, bb_ref, strict=True):
+            torch.testing.assert_close(bb_fi.grad, bb_ri.grad, rtol=1e-5, atol=1e-5)
+
+    # Verify PEFT Qwen3 state_dict keys, shapes, and parameter identities stay 100% untouched.
+    base = _tiny_qwen3(seed=53, num_hidden_layers=1)
+    model = get_peft_model(
+        base,
+        LoraConfig(
+            r=8,
+            lora_alpha=16,
+            lora_dropout=0.05,
+            target_modules=["q_proj", "k_proj", "v_proj", "o_proj", "gate_proj", "up_proj", "down_proj"],
+        ),
+    )
+    keys_before = {k: (tuple(v.shape), v.dtype) for k, v in model.state_dict().items()}
+    lora_ptrs_before = {
+        n: p.data_ptr() for n, p in model.named_parameters() if "lora_A" in n or "lora_B" in n
+    }
+    apply_qwen3_patches()
+    inp = torch.randint(0, 192, (1, 16))
+    with env_pinned("HALO_QWEN3_FUSED_OPS", "1"), env_pinned("HALO_QWEN3_FUSED_WEIGHTS", "1"):
+        loss = model(input_ids=inp).logits.sum()
+        loss.backward()
+    keys_after = {k: (tuple(v.shape), v.dtype) for k, v in model.state_dict().items()}
+    lora_ptrs_after = {
+        n: p.data_ptr() for n, p in model.named_parameters() if "lora_A" in n or "lora_B" in n
+    }
+    assert keys_after == keys_before
+    assert lora_ptrs_after == lora_ptrs_before
+
+
 def test_warm_sm120_dense_lora_model_warms_bf16_triton_for_fp32_stored_weights(monkeypatch):
     """When both stored base and LoRA weights are fp32, ``warm_sm120_dense_lora_model`` must
     precompile both native ``(fp32, fp32)`` and bf16-autocast ``(bf16, bf16)`` Triton LoRA kernels."""
@@ -917,12 +1040,12 @@ def test_qwen3_attention_preserves_default_sdpa_priority_order(monkeypatch):
 
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA GPU required for Triton kernel verification")
-@pytest.mark.parametrize("n_branches", [1, 2, 3])
+@pytest.mark.parametrize("out_splits", [(256,), (256, 256), (256, 128, 128)])
 @pytest.mark.parametrize("dropout_p", [0.0, 0.05])
-def test_cuda_triton_fused_lora_and_graph_replay(n_branches, dropout_p):
+def test_cuda_triton_fused_lora_and_graph_replay(out_splits, dropout_p):
     device = torch.device("cuda")
+    n_branches = len(out_splits)
     m_rows, k_dim, rank = 128, 256, 64
-    out_splits = tuple(128 * (i + 1) for i in range(n_branches))
     total_out = sum(out_splits)
     scalings = tuple(2.0 for _ in range(n_branches))
     dropout_ps = tuple(dropout_p for _ in range(n_branches))
@@ -994,7 +1117,7 @@ def test_cuda_triton_fused_lora_and_graph_replay(n_branches, dropout_p):
 @pytest.mark.parametrize("weight_dtype", [torch.bfloat16, torch.float32])
 def test_cuda_fused_2d_dx_gemm_matches_cpu_philox_reference(n_branches, rank, weight_dtype):
     """Fused 2D Tensor Core ``_philox_dropout_bwd_dx_fused_gemm_kernel`` (K % 256 == 0, including
-    non-multiple-of-32 M and fp32 stored W_A) must match the exact CPU Philox reference."""
+    non-multiple-of-32 M, cached bf16 packed_wa, and raw fp32 W_A) must match the CPU Philox reference."""
     torch.manual_seed(707 + n_branches * 13 + rank)
     device = torch.device("cuda")
     m_rows, k_dim = 45, 512
@@ -1004,14 +1127,14 @@ def test_cuda_fused_2d_dx_gemm_matches_cpu_philox_reference(n_branches, rank, we
     wa_list = [torch.randn((rank, k_dim), dtype=weight_dtype) * 0.1 for _ in range(n_branches)]
     seed_cpu = torch.tensor([2025], dtype=torch.int32)
 
-    dx_gpu = dx_init.to(device=device)
-    lora_triton.fused_grouped_lora_bwd_dx_add(
-        dx_gpu,
-        dh_all.to(device=device),
-        [w.to(device=device) for w in wa_list],
-        dropout_ps,
-        seed_snap=seed_cpu.to(device=device),
+    wa_gpu = [w.to(device=device) for w in wa_list]
+    packed_wa = lora_triton._pack_and_cast_weights(wa_gpu, torch.bfloat16)
+    expected_packed = (
+        wa_gpu[0].to(torch.bfloat16)
+        if n_branches == 1
+        else torch.stack([w.to(torch.bfloat16) for w in wa_gpu], dim=0)
     )
+    assert torch.equal(packed_wa, expected_packed)
 
     dx_ref = dx_init.float()
     for idx in range(n_branches):
@@ -1019,10 +1142,21 @@ def test_cuda_fused_2d_dx_gemm_matches_cpu_philox_reference(n_branches, rank, we
         part = torch.mm(dh_b, wa_list[idx].to(torch.bfloat16).float())
         mask = _cpu_philox_mask(2025 * 3 + idx, m_rows, k_dim, dropout_ps[idx], torch.device("cpu"))
         dx_ref = dx_ref + part * mask
-    dx_gpu_f32 = dx_gpu.cpu().float()
-    torch.testing.assert_close(dx_gpu_f32, dx_ref, rtol=2e-2, atol=2e-2)
-    rel_l2 = (dx_gpu_f32 - dx_ref).norm() / dx_ref.norm().clamp(min=1e-8)
-    assert float(rel_l2) < 5e-3, f"Fused 2D dX rel_l2 too high: {float(rel_l2):.6f}"
+
+    for pass_packed in (None, packed_wa):
+        dx_gpu = dx_init.to(device=device)
+        lora_triton.fused_grouped_lora_bwd_dx_add(
+            dx_gpu,
+            dh_all.to(device=device),
+            wa_gpu,
+            dropout_ps,
+            seed_snap=seed_cpu.to(device=device),
+            packed_wa=pass_packed,
+        )
+        dx_gpu_f32 = dx_gpu.cpu().float()
+        torch.testing.assert_close(dx_gpu_f32, dx_ref, rtol=2e-2, atol=2e-2)
+        rel_l2 = (dx_gpu_f32 - dx_ref).norm() / dx_ref.norm().clamp(min=1e-8)
+        assert float(rel_l2) < 5e-3, f"Fused 2D dX rel_l2 too high: {float(rel_l2):.6f}"
 
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA GPU required for fused NVFP4 amax kernel")
