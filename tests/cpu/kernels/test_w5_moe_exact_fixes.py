@@ -48,6 +48,7 @@ def test_weighted_absmax_and_router_sm120_cuobjdump_zero_spill() -> None:
         num_stages: int,
         max_reg: int,
         require_ptx: str | None = None,
+        check_no_approx: bool = True,
     ) -> None:
         compiled = triton.compile(
             ASTSource(fn=fn, signature=sig, constexprs=consts),
@@ -55,7 +56,8 @@ def test_weighted_absmax_and_router_sm120_cuobjdump_zero_spill() -> None:
             options={"num_warps": num_warps, "num_stages": num_stages},
         )
         ptx = compiled.asm["ptx"]
-        assert not re.findall(r"rsqrt\.approx|sqrt\.approx|div\.approx", ptx), f"{tag}: unexpected approx instruction"
+        if check_no_approx:
+            assert not re.findall(r"rsqrt\.approx|sqrt\.approx|div\.approx", ptx), f"{tag}: unexpected approx instruction"
         if require_ptx is not None:
             assert require_ptx in ptx, f"{tag}: missing expected Tensor Core PTX '{require_ptx}'"
         with tempfile.NamedTemporaryFile(suffix=".cubin") as f:
@@ -171,6 +173,43 @@ def test_weighted_absmax_and_router_sm120_cuobjdump_zero_spill() -> None:
         max_reg=96,
         require_ptx="tanh.approx.f32",
     )
+
+    for use_hw_tanh in (False, True):
+        _audit(
+            f"softcapped_glu_fwd_nvfp4_hw{int(use_hw_tanh)}",
+            gmm._fused_softcapped_glu_varlen_nvfp4_kernel,
+            {
+                "gu_ptr": "*bf16",
+                "g_ratio_ptr": "*fp32",
+                "pts_a_out_ptr": "*fp32",
+                "qa_ptr": "*u8",
+                "sfa_ptr": "*fp8e4nv",
+                "gu_f8_ptr": "*fp8e4nv",
+                "gu_sc_ptr": "*fp16",
+                "offs_ptr": "*i32",
+                "fwd_to_bwd_row_ptr": "*i32",
+                "gate_cap": "fp32",
+                "up_cap": "fp32",
+            },
+            {
+                "K": 1152,
+                "NUM_EXPERTS": 128,
+                "NUM_PROGS": 752,
+                "USE_G_RATIO": True,
+                "USE_46": True,
+                "USE_RHT": False,
+                "SCALE_MODE": 1,
+                "SAVE_FP8_GU": True,
+                "PREPACK_BWD_MAP": False,
+                "USE_PTX": True,
+                "USE_HW_TANH": use_hw_tanh,
+            },
+            num_warps=8,
+            num_stages=2,
+            max_reg=128,
+            require_ptx="tanh.approx.f32" if use_hw_tanh else None,
+            check_no_approx=False,
+        )
 
 
 def test_weighted_absmax_and_exact_router_triton_interpret_parity() -> None:

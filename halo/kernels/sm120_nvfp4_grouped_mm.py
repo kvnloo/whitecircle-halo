@@ -15,6 +15,7 @@ import torch
 import torch.nn.functional as F
 import triton
 import triton.language as tl
+from triton.language.extra.libdevice import tanh
 
 from halo.env import env_flag, env_float, env_int, env_non_negative_int, env_str
 
@@ -1292,6 +1293,7 @@ def _fused_softcapped_glu_varlen_nvfp4_kernel(
     SAVE_FP8_GU: tl.constexpr,
     PREPACK_BWD_MAP: tl.constexpr = False,
     USE_PTX: tl.constexpr = True,
+    USE_HW_TANH: tl.constexpr = False,
 ):
     """SonicMoE fused SoftcappedSwiGLU -> Quartet II 4/6 NVFP4 + sm_120 blocked-SF (+ optional FP8 ``gate_up`` save)."""
     pid = tl.program_id(0)
@@ -1358,8 +1360,12 @@ def _fused_softcapped_glu_varlen_nvfp4_kernel(
                             gu_f8_ptr + dst_row_safe[:, None] * TWO_K + cols[None, :], g_f8, mask=pack_mask[:, None]
                         )
                         tl.store(gu_sc_ptr + dst_row_safe * TWO_RK + rk_idx, g_sc, mask=pack_mask)
-                    tg_fwd = _hw_tanh_f32(gate * inv_gate_cap, USE_PTX)
-                    act = (gate_cap * tg_fwd) * (0.5 + 0.5 * _hw_tanh_f32(gate * 0.5, USE_PTX))
+                    if USE_HW_TANH:
+                        tg_fwd = _hw_tanh_f32(gate * inv_gate_cap, USE_PTX)
+                        act = (gate_cap * tg_fwd) * (0.5 + 0.5 * _hw_tanh_f32(gate * 0.5, USE_PTX))
+                    else:
+                        tg_fwd = tanh(gate * inv_gate_cap) if USE_PTX else _fast_tanh_f32(gate * inv_gate_cap)
+                        act = (gate_cap * tg_fwd) * tl.sigmoid(gate)
 
                     up = tl.load(gu_ptr + row_base + K + cols[None, :], mask=m_mask[:, None], other=0.0).to(tl.float32)
                     if SAVE_FP8_GU:
@@ -1371,7 +1377,10 @@ def _fused_softcapped_glu_varlen_nvfp4_kernel(
                             gu_f8_ptr + dst_row_safe[:, None] * TWO_K + K + cols[None, :], u_f8, mask=pack_mask[:, None]
                         )
                         tl.store(gu_sc_ptr + dst_row_safe * TWO_RK + RK + rk_idx, u_sc, mask=pack_mask)
-                    tu_fwd = _hw_tanh_f32(up * inv_up_cap, USE_PTX)
+                    if USE_HW_TANH:
+                        tu_fwd = _hw_tanh_f32(up * inv_up_cap, USE_PTX)
+                    else:
+                        tu_fwd = tanh(up * inv_up_cap) if USE_PTX else _fast_tanh_f32(up * inv_up_cap)
                     x = act * (up_cap * tu_fwd)
                     if USE_G_RATIO:
                         x = x * g_ratio
@@ -2583,6 +2592,7 @@ def _run_sonicmoe_glu_down_fwd(
         SCALE_MODE=scale_mode,
         SAVE_FP8_GU=save_fp8_gu,
         PREPACK_BWD_MAP=prepack_bwd,
+        USE_HW_TANH=(total_m >= 16384),
         num_warps=8,
         num_stages=2,
     )
