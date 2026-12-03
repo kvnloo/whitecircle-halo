@@ -87,7 +87,7 @@ _W8A8_ALIGN = 128
 _SONICMOE_FFN_MIN_M = 8192
 _SONICMOE_SERIALIZE_ONCE_MIN_M = 32768
 _ALGEBRAIC_DW_AUTO_MIN_M = 8192
-_SCATTER_EPILOGUE_AUTO_FWD_MIN_M = 16384
+_SCATTER_EPILOGUE_AUTO_FWD_MIN_M = 131072
 
 # Weakref-finalized per-bank caches keyed by id(bank.data) so frozen dataclasses stay immutable.
 _w4a4_fwd_cache: dict[int, tuple[torch.Tensor, torch.Tensor, torch.Tensor]] = {}
