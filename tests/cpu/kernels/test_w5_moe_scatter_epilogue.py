@@ -15,7 +15,7 @@ import halo.kernels.sm120_nvfp4_grouped_mm as gmm
 
 
 def test_scatter_epilogue_env_gating(monkeypatch: pytest.MonkeyPatch) -> None:
-    """Verify HALO_MOE_SCATTER_EPILOGUE modes (auto/both/bwd/off) and auto M >= 131072 fwd threshold."""
+    """Verify HALO_MOE_SCATTER_EPILOGUE modes (auto/both/bwd/off) and auto bwd M>=16384 / fwd M>=131072 thresholds."""
     monkeypatch.setattr(gmm, "_is_sm120_cuda_device", lambda _dev=None: True)
 
     monkeypatch.delenv("HALO_MOE_SCATTER_EPILOGUE", raising=False)
@@ -26,17 +26,19 @@ def test_scatter_epilogue_env_gating(monkeypatch: pytest.MonkeyPatch) -> None:
     assert gmm.moe_scatter_epilogue_fwd_enabled(None, 131072)
     assert gmm.moe_scatter_epilogue_fwd_enabled(None, 262144)
     assert gmm.moe_scatter_epilogue_bwd_enabled(None)
+    assert not gmm.moe_scatter_epilogue_bwd_enabled(None, 8192)
+    assert gmm.moe_scatter_epilogue_bwd_enabled(None, 16384)
 
     monkeypatch.setenv("HALO_MOE_SCATTER_EPILOGUE", "bwd")
     assert gmm.moe_scatter_epilogue_mode() == "bwd"
     assert not gmm.moe_scatter_epilogue_fwd_enabled(None, 65536)
-    assert gmm.moe_scatter_epilogue_bwd_enabled(None)
+    assert gmm.moe_scatter_epilogue_bwd_enabled(None, 8192)
 
     monkeypatch.setenv("HALO_MOE_SCATTER_EPILOGUE", "both")
     assert gmm.moe_scatter_epilogue_mode() == "both"
     assert gmm.moe_scatter_epilogue_fwd_enabled(None, 8192)
     assert not gmm.moe_scatter_epilogue_fwd_enabled(None, 0)
-    assert gmm.moe_scatter_epilogue_bwd_enabled(None)
+    assert gmm.moe_scatter_epilogue_bwd_enabled(None, 8192)
 
     monkeypatch.setenv("HALO_MOE_SCATTER_EPILOGUE", "off")
     assert gmm.moe_scatter_epilogue_mode() == "off"

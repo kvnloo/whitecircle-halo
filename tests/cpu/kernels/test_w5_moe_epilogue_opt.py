@@ -32,7 +32,7 @@ from halo.kernels.sm120_nvfp4_grouped_mm import (
 def test_env_gating_algebraic_dw_and_fused_wabs(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.delenv("HALO_MOE_ALGEBRAIC_DW", raising=False)
     assert not moe_algebraic_dw_enabled(4096)
-    assert moe_algebraic_dw_enabled(8192)
+    assert not moe_algebraic_dw_enabled(8192)
     assert moe_algebraic_dw_enabled(16384)
     assert moe_algebraic_dw_enabled(65536)
 

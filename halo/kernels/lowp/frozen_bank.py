@@ -836,7 +836,7 @@ class _FrozenBankSonicMoEFFN(Function):
             bwd_fwd_row_idx is None
             and needs_tokens
             and grad_out.dtype == torch.bfloat16
-            and moe_scatter_epilogue_bwd_enabled(grad_out.device)
+            and moe_scatter_epilogue_bwd_enabled(grad_out.device, d_mid.shape[0])
         )
         if bwd_fwd_row_idx is not None:
             d_tokens_sorted = sm120_ht_vjp_bwd_glu_gate_up(
