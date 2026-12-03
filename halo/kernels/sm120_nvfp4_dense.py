@@ -786,6 +786,21 @@ def dense_lowp_mm_bwd(
     return _run_blockscaled_dense_gemm(op_dy, pair.op_wt_bwd, out_dtype=dy_2d.dtype, colfax_cfg=colfax_cfg)
 
 
+def dense_lowp_mm_bwd_mxfp8_prequant(
+    q_f8: torch.Tensor,
+    sf_u8: torch.Tensor,
+    pair: DenseLowpWeightPair,
+    *,
+    out_dtype: torch.dtype = torch.bfloat16,
+    colfax_cfg: ColfaxDenseConfig | None = None,
+) -> torch.Tensor:
+    """Compute ``dy_2d @ w`` from pre-quantized SM120 MXFP8 ``(q_f8, sf_u8)`` without materializing BF16 ``dy_2d``."""
+    if not _HAS_QUACK_BLOCKSCALED:
+        raise RuntimeError("quack blockscaled is required for dense_lowp_mm_bwd_mxfp8_prequant")
+    op_dy = _QuackBlockScaledOperand(q_f8, sf_u8.view(torch.float8_e8m0fnu), _QUACK_MXFP8_E4M3)
+    return _run_blockscaled_dense_gemm(op_dy, pair.op_wt_bwd, out_dtype=out_dtype, colfax_cfg=colfax_cfg)
+
+
 class _DenseLowpLinearFn(torch.autograd.Function):
     @staticmethod
     def forward(

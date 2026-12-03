@@ -30,6 +30,7 @@ from halo.kernels.inkling2_qkv_post_fuse import (
 from halo.kernels.inkling2_vertical_fuse import fused_block_attn_res_rmsnorm
 from halo.kernels.sm120_nvfp4_dense import (
     dense_lowp_mm_bwd,
+    dense_lowp_mm_bwd_mxfp8_prequant,
     dense_lowp_mm_fwd,
     get_lm_head_lowp_weight_pair,
 )
@@ -2518,6 +2519,143 @@ def _softcap_ce_inplace_kernel(
             tl.store(row_ptr + offs, dx, mask=mask)
 
 
+@triton.jit
+def _e8m0_rceil_scale_and_inv(amax_f32):
+    """OCP MX RCEIL E8M0 scale matching ``quack.to_mx(scaling_mode='rceil')`` and exact ``inv_scale``."""
+    ratio_i32 = (amax_f32 * (1.0 / 448.0)).to(tl.int32, bitcast=True)
+    exp_biased = (ratio_i32 >> 23) & 0xFF
+    has_frac = (ratio_i32 & 0x7FFFFF) != 0
+    raw_code = tl.minimum(exp_biased + has_frac.to(tl.int32), 254)
+    is_zero = amax_f32 == 0.0
+    code = tl.where(is_zero, 0, tl.maximum(raw_code, 1))
+    safe_code = tl.minimum(tl.maximum(code, 1), 253)
+    inv_scale = tl.where(is_zero, 0.0, ((254 - safe_code) << 23).to(tl.float32, bitcast=True))
+    return code.to(tl.uint8), inv_scale
+
+
+@triton.jit(do_not_specialize=["n_rows", "n_cols", "rk_total"])
+def _softcap_ce_to_mxfp8_kernel(
+    x_ptr,
+    y_ptr,
+    loss_ptr,
+    hit_ptr,
+    q_ptr,
+    sf_ptr,
+    stride_x_row,
+    n_rows,
+    n_cols,
+    n_cols_load,
+    n_cols_pad,
+    rk_total,
+    inv_denom,
+    softcap,
+    HAS_SOFTCAP: tl.constexpr,
+    RETURN_HITS: tl.constexpr,
+    BLOCK_SIZE: tl.constexpr,
+):
+    """Fused 2-pass Softcap CE -> direct SM120 MXFP8 ``(q_f8, sf_blocked[RM, RK, 32, 4, 4])`` writer.
+
+    Eliminates BF16 ``d_logits`` HBM writeback + re-read + ``_quantize_2d_mxfp8_blocked_kernel`` launch.
+    Requires ``n_cols <= n_cols_load <= min(stride_x_row, n_cols_pad)``, ``stride_x_row % 16 == 0``,
+    ``n_cols_load % 16 == 0``, and ``n_cols_pad % 128 == 0`` so all BF16 loads emit ``LDG.E.128`` and
+    FP8 stores emit ``STG.E.128``. Grid is ``(RM * 128,)`` so trailing padded rows ``[n_rows, RM * 128)``
+    deterministically zero their blocked SF slots without a separate memset kernel.
+    """
+    row = tl.program_id(0).to(tl.int64)
+    rm_idx = row // 128
+    r_in_128 = row % 128
+    r4 = r_in_128 // 32
+    r32 = r_in_128 % 32
+    rk_tot = rk_total.to(tl.int64)
+    v_load = tl.multiple_of(n_cols_load, 16)
+    v_pad = tl.multiple_of(n_cols_pad, 16)
+    v_pad64 = v_pad.to(tl.int64)
+
+    N_BLKS_32: tl.constexpr = BLOCK_SIZE // 32
+    N_RK_128: tl.constexpr = BLOCK_SIZE // 128
+    offs_blk = tl.arange(0, BLOCK_SIZE)
+    offs_rk = tl.arange(0, N_RK_128).to(tl.int64)
+    offs_k4 = tl.arange(0, 4).to(tl.int64)
+    sf_row_off = tl.multiple_of(r4 * 4 + r32 * 16, 4)
+
+    if row >= n_rows:
+        zero_sf = tl.zeros((N_RK_128, 4), dtype=tl.uint8)
+        for col0 in range(0, v_pad, BLOCK_SIZE):
+            rk_base = (col0 // 128) + offs_rk
+            rk_mask = rk_base < rk_tot
+            sf_ptrs = sf_ptr + (rm_idx * rk_tot + rk_base[:, None]) * 512 + sf_row_off + offs_k4[None, :]
+            tl.store(sf_ptrs, zero_sf, mask=rk_mask[:, None])
+        return
+
+    s_row = tl.multiple_of(stride_x_row, 16).to(tl.int64)
+    row_ptr = x_ptr + row * s_row
+    y = tl.load(y_ptr + row).to(tl.int64)
+
+    target_val = tl.load(row_ptr + y).to(tl.float32)
+    if HAS_SOFTCAP:  # noqa: SIM108
+        target_logit = softcap * _pure_tanh(target_val / softcap)
+    else:
+        target_logit = target_val
+
+    m = float("-inf")
+    d = 0.0
+    argmax_idx = tl.zeros((), dtype=tl.int64)
+    for col0 in range(0, v_load, BLOCK_SIZE):
+        offs = tl.max_contiguous(tl.multiple_of(col0 + offs_blk, 16), BLOCK_SIZE)
+        load_col = offs < v_load
+        valid_col = offs < n_cols
+        x = tl.load(row_ptr + offs, mask=load_col, other=0.0).to(tl.float32)
+        if HAS_SOFTCAP:
+            x = softcap * _pure_tanh(x / softcap)
+        x = tl.where(valid_col, x, float("-inf"))
+        block_max = tl.max(x, axis=0)
+        if RETURN_HITS:
+            is_max = x == block_max
+            first_idx = tl.min(tl.where(is_max, offs, n_cols), axis=0).to(tl.int64)
+            argmax_idx = tl.where(block_max > m, first_idx, argmax_idx)
+        m_new = tl.maximum(m, block_max)
+        d = d * tl.exp(m - m_new) + tl.sum(tl.exp(x - m_new), axis=0)
+        m = m_new
+
+    lse = m + tl.log(d)
+    tl.store(loss_ptr + row, lse - target_logit)
+    if RETURN_HITS:
+        tl.store(hit_ptr + row, (argmax_idx == y).to(tl.float32))
+
+    q_row_ptr = q_ptr + row * v_pad64
+    for col0 in range(0, v_pad, BLOCK_SIZE):
+        offs = tl.max_contiguous(tl.multiple_of(col0 + offs_blk, 16), BLOCK_SIZE)
+        load_col = offs < v_load
+        pad_col = offs < v_pad
+        valid_col = offs < n_cols
+        x_raw = tl.load(row_ptr + offs, mask=load_col, other=0.0).to(tl.float32)
+        if HAS_SOFTCAP:
+            t = _pure_tanh(x_raw / softcap)
+            logit = softcap * t
+        else:
+            t = 0.0
+            logit = x_raw
+        prob = tl.exp(logit - lse)
+        dx = tl.where(offs.to(tl.int64) == y, prob - 1.0, prob) * inv_denom
+        if HAS_SOFTCAP:
+            dx = dx * (1.0 - t * t)
+        dx = tl.where(valid_col, dx, 0.0)
+
+        dx_blk = tl.reshape(dx, [N_BLKS_32, 32])
+        amax = tl.max(tl.abs(dx_blk), axis=1)
+        code_u8, inv_scale = _e8m0_rceil_scale_and_inv(amax)
+        q_f8 = tl.reshape(
+            tl.minimum(tl.maximum(dx_blk * inv_scale[:, None], -448.0), 448.0),
+            [BLOCK_SIZE],
+        ).to(tl.float8e4nv)
+        tl.store(q_row_ptr + offs, q_f8, mask=pad_col)
+
+        rk_base = (col0 // 128) + offs_rk
+        rk_mask = rk_base < rk_tot
+        sf_ptrs = sf_ptr + (rm_idx * rk_tot + rk_base[:, None]) * 512 + sf_row_off + offs_k4[None, :]
+        tl.store(sf_ptrs, tl.reshape(code_u8, [N_RK_128, 4]), mask=rk_mask[:, None])
+
+
 class _CompactedChunkedSoftcapCE(torch.autograd.Function):
     """Exact-FP32 chunked lm_head + softcap + CE over active (non-ignored) tokens. Peak logits VRAM is bounded by
     ``chunk_rows * vocab_size * 2`` bytes (~206 MiB at V=201k, chunk_rows=512) regardless of sequence length."""
@@ -2561,6 +2699,16 @@ class _CompactedChunkedSoftcapCE(torch.autograd.Function):
             if (not need_dw and bias is None)
             else (None, chunk_rows)
         )
+        vocab_pad = ((vocab_size + 127) // 128) * 128
+        rk_total = vocab_pad // 128
+        can_fuse_ce_mxfp8 = (
+            lm_pair is not None
+            and lm_pair.bwd_fmt == "mxfp8"
+            and need_dh
+            and not need_dw
+            and not need_db
+            and block_size >= 128
+        )
 
         for start in range(0, n_active, eff_chunk_rows):
             end = min(start + eff_chunk_rows, n_active)
@@ -2575,12 +2723,48 @@ class _CompactedChunkedSoftcapCE(torch.autograd.Function):
             loss_1d = torch.empty((m_rows,), device=device, dtype=torch.float32)
             hit_1d = torch.empty((m_rows,), device=device, dtype=torch.float32) if return_token_accuracy else loss_1d
 
+            raw_stride0 = raw.stride(0)
+            n_cols_load = min(raw_stride0, vocab_pad)
+            if can_fuse_ce_mxfp8 and raw_stride0 % 16 == 0 and n_cols_load >= vocab_size and n_cols_load % 16 == 0:
+                rm = (m_rows + 127) // 128
+                q_f8 = torch.empty((m_rows, vocab_pad), device=device, dtype=torch.float8_e4m3fn)
+                sf_u8 = torch.empty((rm, rk_total, 32, 4, 4), device=device, dtype=torch.uint8)
+                _softcap_ce_to_mxfp8_kernel[(rm * 128,)](
+                    raw,
+                    y_c,
+                    loss_1d,
+                    hit_1d,
+                    q_f8,
+                    sf_u8,
+                    raw_stride0,
+                    m_rows,
+                    vocab_size,
+                    n_cols_load,
+                    vocab_pad,
+                    rk_total,
+                    inv_denom,
+                    softcap_f,
+                    HAS_SOFTCAP=has_softcap,
+                    RETURN_HITS=return_token_accuracy,
+                    BLOCK_SIZE=block_size,
+                    num_warps=num_warps,
+                    num_stages=1,
+                )
+                del raw
+                total_loss = total_loss + loss_1d.sum()
+                if return_token_accuracy:
+                    total_hits = total_hits + hit_1d.sum()
+                dh_c = dense_lowp_mm_bwd_mxfp8_prequant(q_f8, sf_u8, lm_pair, out_dtype=grad_hidden.dtype)
+                del q_f8, sf_u8
+                grad_hidden[start:end] = dh_c
+                continue
+
             _softcap_ce_inplace_kernel[(m_rows,)](
                 raw,
                 y_c,
                 loss_1d,
                 hit_1d,
-                raw.stride(0),
+                raw_stride0,
                 m_rows,
                 vocab_size,
                 inv_denom,
