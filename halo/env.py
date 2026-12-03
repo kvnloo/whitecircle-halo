@@ -243,6 +243,18 @@ def zero_sync_ce_mxfp8_lm_head_enabled() -> bool:
     return env_flag("HALO_ZERO_SYNC_CE_MXFP8_LM_HEAD", default=False)
 
 
+def lm_head_bf16_fwd_mxfp8_bwd_enabled() -> bool:
+    """Keep frozen ``lm_head`` forward logits in exact BF16 cuBLAS while running backward ``dHidden``
+    (``dLogits @ W``) through fused CE-to-MXFP8 quantization and ``sm_120`` QuACK MXFP8 Tensor Cores."""
+    return env_flag("HALO_LM_HEAD_BF16_FWD_MXFP8_BWD", default=True)
+
+
+def lm_head_bf16_fwd_mxfp8_bwd_min_tokens() -> int:
+    """Minimum flattened token row count ``M`` for ``HALO_LM_HEAD_BF16_FWD_MXFP8_BWD`` on frozen ``lm_head``
+    (``2048`` keeps ``1024x1`` exact BF16 both ways while ``1024x4`` and ``8k+`` run MXFP8 backward ``dHidden``)."""
+    return env_non_negative_int("HALO_LM_HEAD_BF16_FWD_MXFP8_BWD_MIN_TOKENS", 2048)
+
+
 def sm120_dense_lowp_offload_bf16_enabled() -> bool:
     """Offload exclusive (non-tied) frozen BF16 base weight storages to CPU once cached in SM120 block-scaled format."""
     return env_flag("HALO_SM120_DENSE_LOWP_OFFLOAD_BF16", default=True)

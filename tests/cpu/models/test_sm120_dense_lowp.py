@@ -669,11 +669,11 @@ def test_warm_sm120_dense_lora_model_packs_qwen3_without_duplication(monkeypatch
     model = get_peft_model(base, lora_cfg)
 
     seen_shapes: list[tuple[int, int]] = []
-    seen_lm_head_shapes: list[tuple[int, int]] = []
+    seen_lm_head_modes: list[tuple[str, tuple[int, int], bool]] = []
 
-    def fake_warm_weights(weights, *, mode=None, **_kw):
-        if mode == "mxfp8":
-            seen_lm_head_shapes.extend(tuple(w.shape) for w, _ in weights)
+    def fake_warm_weights(weights, *, mode=None, offload_members=None, **_kw):
+        if mode in ("mxfp8", "bf16_fwd_mxfp8_bwd"):
+            seen_lm_head_modes.extend((mode, tuple(w.shape), offload_members is not None) for w, _ in weights)
             return 0, 0
         seen_shapes.extend(tuple(w.shape) for w, _ in weights)
         return len(weights), sum(w.numel() for w, _ in weights)
@@ -683,6 +683,7 @@ def test_warm_sm120_dense_lora_model_packs_qwen3_without_duplication(monkeypatch
         env_pinned("HALO_QWEN3_FUSED_OPS", "1"),
         env_pinned("HALO_QWEN3_FUSED_WEIGHTS", "1"),
         env_pinned("HALO_ZERO_SYNC_CE_MXFP8_LM_HEAD", "0"),
+        env_pinned("HALO_LM_HEAD_BF16_FWD_MXFP8_BWD", "1"),
     ):
         count, _ = warm_sm120_dense_lora_model(model)
 
@@ -692,10 +693,21 @@ def test_warm_sm120_dense_lora_model_packs_qwen3_without_duplication(monkeypatch
     assert seen_shapes.count((1024, 256)) == 2
     assert seen_shapes.count((256, 256)) == 2
     assert seen_shapes.count((256, 512)) == 2
-    # Default keeps lm_head on exact device-predicated BF16 (no MXFP8 lm_head warmup).
-    assert seen_lm_head_shapes == []
+    # Default pre-caches only transposed W^T MXFP8 for frozen lm_head with zero BF16 offload.
+    assert seen_lm_head_modes == [("bf16_fwd_mxfp8_bwd", (192, 256), False)]
 
-    # Opt-in HALO_ZERO_SYNC_CE_MXFP8_LM_HEAD=1 offers frozen lm_head to the MXFP8 cache pass.
+    # Disabling HALO_LM_HEAD_BF16_FWD_MXFP8_BWD skips lm_head MXFP8 warmup completely.
+    seen_lm_head_modes.clear()
+    with (
+        env_pinned("HALO_QWEN3_FUSED_OPS", "1"),
+        env_pinned("HALO_QWEN3_FUSED_WEIGHTS", "1"),
+        env_pinned("HALO_ZERO_SYNC_CE_MXFP8_LM_HEAD", "0"),
+        env_pinned("HALO_LM_HEAD_BF16_FWD_MXFP8_BWD", "0"),
+    ):
+        warm_sm120_dense_lora_model(model)
+    assert seen_lm_head_modes == []
+
+    # Opt-in HALO_ZERO_SYNC_CE_MXFP8_LM_HEAD=1 takes precedence and offers frozen lm_head to full MXFP8 warmup.
     seen_shapes.clear()
     with (
         env_pinned("HALO_QWEN3_FUSED_OPS", "1"),
@@ -703,7 +715,22 @@ def test_warm_sm120_dense_lora_model_packs_qwen3_without_duplication(monkeypatch
         env_pinned("HALO_ZERO_SYNC_CE_MXFP8_LM_HEAD", "1"),
     ):
         warm_sm120_dense_lora_model(model)
-    assert seen_lm_head_shapes == [(192, 256)]
+    assert seen_lm_head_modes == [("mxfp8", (192, 256), True)]
+
+    # Trainable lm_head (full SFT) must NEVER be pre-packed into MXFP8.
+    seen_lm_head_modes.clear()
+    model.base_model.model.lm_head.weight.requires_grad_(True)
+    try:
+        with (
+            env_pinned("HALO_QWEN3_FUSED_OPS", "1"),
+            env_pinned("HALO_QWEN3_FUSED_WEIGHTS", "1"),
+            env_pinned("HALO_ZERO_SYNC_CE_MXFP8_LM_HEAD", "0"),
+            env_pinned("HALO_LM_HEAD_BF16_FWD_MXFP8_BWD", "1"),
+        ):
+            warm_sm120_dense_lora_model(model)
+        assert seen_lm_head_modes == []
+    finally:
+        model.base_model.model.lm_head.weight.requires_grad_(False)
 
     # Non-Qwen3 dense model must NOT pack qkv/gate_up; it caches each projection individually.
     class _GenericMLP(nn.Module):

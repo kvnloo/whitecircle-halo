@@ -15,6 +15,8 @@ import torch.nn as nn
 import torch.nn.functional as F
 
 from halo.env import (
+    lm_head_bf16_fwd_mxfp8_bwd_enabled,
+    lm_head_bf16_fwd_mxfp8_bwd_min_tokens,
     sm120_dense_lowp_bwd_sr,
     sm120_dense_lowp_down_min_tokens,
     sm120_dense_lowp_four_six,
@@ -66,6 +68,7 @@ _MODE_FORMATS: dict[str, tuple[str, str]] = {
     "hybrid": ("mxfp8", "nvfp4"),
     "mxfp8": ("mxfp8", "mxfp8"),
     "nvfp4": ("nvfp4", "nvfp4"),
+    "bf16_fwd_mxfp8_bwd": ("bf16", "mxfp8"),
 }
 
 # Weakref-finalized frozen weight caches keyed by id(weight) -> (fingerprint, entry_or_none); never alters state_dict.
@@ -317,6 +320,11 @@ def _is_fwd_gated_to_bf16(x_2d: torch.Tensor, weight: torch.Tensor) -> bool:
     return False
 
 
+def resolve_lm_head_mxfp8_vocab_pad(vocab_size: int) -> int:
+    """Round ``vocab_size`` up to the 128-column ``sm_120`` MXFP8 K-tile alignment."""
+    return ((int(vocab_size) + _MXFP8_K_ALIGN - 1) // _MXFP8_K_ALIGN) * _MXFP8_K_ALIGN
+
+
 def supports_sm120_dense_lowp_weight(weight: torch.Tensor, *, mode: str | None = None) -> bool:
     """Whether frozen dense ``weight [N, K]`` qualifies for native ``sm_120`` block-scaled caching."""
     formats = _resolve_formats(mode)
@@ -338,7 +346,12 @@ def supports_sm120_dense_lowp_weight(weight: torch.Tensor, *, mode: str | None =
     out_features, in_features = weight.shape
     if out_features == 0 or in_features == 0:
         return False
-    if out_features % _OUT_ALIGN != 0 or in_features % _OUT_ALIGN != 0:
+    if in_features % _OUT_ALIGN != 0:
+        return False
+    if fwd_fmt == "bf16":
+        # Backward-only lm_head pads vocab (out_features) to 128 on W^T; output hidden_size (in_features) is 128-aligned.
+        return True
+    if out_features % _OUT_ALIGN != 0:
         return False
     return (
         in_features % _min_k_align(fwd_fmt) == 0
@@ -710,6 +723,23 @@ def sm120_dense_linear_bwd_dx_ref(
     else:
         raise ValueError(f"Unsupported SM120 dense quant_format={quant_format!r}")
     return dx.to(grad_out_2d.dtype)
+
+
+def sm120_lm_head_bf16_fwd_mxfp8_bwd_ref(d_logits_2d: torch.Tensor, weight: torch.Tensor) -> torch.Tensor:
+    """Exact CPU/CUDA numerical reference matching ``sm_120`` MXFP8 ``lm_head`` backward ``dLogits @ W``
+    (zero-padding non-128-multiple vocab widths to ``resolve_lm_head_mxfp8_vocab_pad(V)``)."""
+    vocab_size = weight.shape[0]
+    vocab_pad = resolve_lm_head_mxfp8_vocab_pad(vocab_size)
+    if vocab_pad > vocab_size:
+        d_pad = F.pad(d_logits_2d, (0, vocab_pad - vocab_size))
+        wt_pad = F.pad(weight.t().contiguous(), (0, vocab_pad - vocab_size))
+    else:
+        d_pad = d_logits_2d
+        wt_pad = weight.t().contiguous()
+    qdy, sfdy = quantize_mxfp8_blocked_ref(d_pad)
+    qwt, sfwt = quantize_mxfp8_blocked_ref(wt_pad)
+    dx = torch.mm(dequantize_mxfp8_blocked_ref(qdy, sfdy), dequantize_mxfp8_blocked_ref(qwt, sfwt).t())
+    return dx.to(d_logits_2d.dtype)
 
 
 # ---------------------------------------------------------------------------
@@ -1421,8 +1451,10 @@ def _estimated_cache_bytes(
             return rows * cols + ((rows + 127) // 128) * (cols // 128) * 512
         return rows * (cols // 2) + ((rows + 127) // 128) * (cols // 64) * 512 + 4
 
-    fwd_bytes = 0 if exclude_fwd else _matrix_bytes(out_features, in_features, fwd_fmt)
-    return fwd_bytes + _matrix_bytes(in_features, out_features, bwd_fmt)
+    skip_fwd = exclude_fwd or fwd_fmt == "bf16"
+    fwd_bytes = 0 if skip_fwd else _matrix_bytes(out_features, in_features, fwd_fmt)
+    bwd_cols = resolve_lm_head_mxfp8_vocab_pad(out_features) if (fwd_fmt == "bf16" and bwd_fmt == "mxfp8") else out_features
+    return fwd_bytes + _matrix_bytes(in_features, bwd_cols, bwd_fmt)
 
 
 def get_or_build_sm120_dense_weight_cache(
@@ -1439,7 +1471,7 @@ def get_or_build_sm120_dense_weight_cache(
         return None
     fwd_fmt, bwd_fmt = formats
     four_six = sm120_dense_lowp_four_six()
-    exclude_fwd = mode is None and _is_weight_fwd_excluded(weight)
+    exclude_fwd = (fwd_fmt == "bf16") or (mode is None and _is_weight_fwd_excluded(weight))
     key = id(weight)
     fp = _weight_fingerprint(weight, fwd_fmt, bwd_fmt, four_six, exclude_fwd=exclude_fwd)
     record = _dense_weight_cache.get(key)
@@ -1470,6 +1502,9 @@ def get_or_build_sm120_dense_weight_cache(
             else _quantize_2d_cuda(weight.detach(), fwd_fmt, use_sr=False, use_four_six=four_six)
         )
         wt_bf16 = weight.detach().t().contiguous()
+        if bwd_fmt == "mxfp8" and (wt_bf16.shape[1] % _MXFP8_K_ALIGN) != 0:
+            v_pad = resolve_lm_head_mxfp8_vocab_pad(wt_bf16.shape[1])
+            wt_bf16 = F.pad(wt_bf16, (0, v_pad - wt_bf16.shape[1]))
         w_bwd_t = _quantize_2d_cuda(wt_bf16, bwd_fmt, use_sr=False, use_four_six=four_six)
         del wt_bf16
     entry = _CachedDenseWeight(fingerprint=fp, fwd=w_fwd, bwd_t=w_bwd_t)
@@ -1492,6 +1527,29 @@ def get_or_build_sm120_mxfp8_weight(weight: torch.Tensor) -> _CachedDenseWeight 
     if not zero_sync_ce_mxfp8_lm_head_enabled() or sm120_dense_lowp_mode() == "off":
         return None
     return get_or_build_sm120_dense_weight_cache(weight, mode="mxfp8")
+
+
+def supports_sm120_lm_head_bf16_fwd_mxfp8_bwd_weight(weight: torch.Tensor) -> bool:
+    """Whether frozen BF16 ``lm_head`` weight qualifies for exact BF16 forward + ``sm_120`` QuACK MXFP8 backward."""
+    if not lm_head_bf16_fwd_mxfp8_bwd_enabled() or sm120_dense_lowp_mode() == "off":
+        return False
+    return supports_sm120_dense_lowp_weight(weight, mode="bf16_fwd_mxfp8_bwd")
+
+
+def supports_sm120_lm_head_bf16_fwd_mxfp8_bwd(x_2d: torch.Tensor, weight: torch.Tensor) -> bool:
+    """Whether frozen BF16 ``lm_head`` call at ``x_2d`` qualifies for exact BF16 forward + ``sm_120`` MXFP8 backward."""
+    if x_2d.ndim != 2 or not x_2d.is_cuda or x_2d.dtype != torch.bfloat16:
+        return False
+    if x_2d.shape[0] < lm_head_bf16_fwd_mxfp8_bwd_min_tokens():
+        return False
+    return supports_sm120_lm_head_bf16_fwd_mxfp8_bwd_weight(weight)
+
+
+def get_or_build_sm120_lm_head_bwd_mxfp8_weight(weight: torch.Tensor) -> _CachedDenseWeight | None:
+    """Return cached backward-only ``W^T`` MXFP8 entry for frozen ``lm_head`` (O(1) hit, never offloads BF16 ``W``)."""
+    if not lm_head_bf16_fwd_mxfp8_bwd_enabled() or sm120_dense_lowp_mode() == "off":
+        return None
+    return get_or_build_sm120_dense_weight_cache(weight, mode="bf16_fwd_mxfp8_bwd")
 
 
 def clear_sm120_dense_weight_cache(weight: torch.Tensor | None = None) -> None:
@@ -1540,6 +1598,27 @@ def _quack_blockscaled_mm(
     bias_c = None if bias is None else bias.contiguous()
     # tuned=False selects SM120 (128, 128) pingpong dynamic-persistent directly: shape-polymorphic, zero autotune sync.
     return gi.gemm(op_a, op_b, bias=bias_c, out_dtype=out_dtype, tuned=False)
+
+
+def sm120_mxfp8_prequant_bwd_dx(
+    q_f8: torch.Tensor,
+    sf_u8: torch.Tensor,
+    cached_weight: _CachedDenseWeight,
+    *,
+    out_dtype: torch.dtype = torch.bfloat16,
+) -> torch.Tensor:
+    """Compute ``dLogits @ W`` on ``sm_120`` QuACK MXFP8 Tensor Cores from pre-quantized ``(q_f8, sf_u8)``."""
+    dy_q = _QuantizedMatrix(qdata=q_f8, scale=sf_u8.view(torch.float8_e8m0fnu), quant_format="mxfp8")
+    return _quack_blockscaled_mm(dy_q, cached_weight.bwd_t, out_dtype=out_dtype)
+
+
+def sm120_mxfp8_bwd_dx(d_logits_2d: torch.Tensor, cached_weight: _CachedDenseWeight) -> torch.Tensor:
+    """Quantize BF16 ``d_logits_2d`` into MXFP8 (padding cols to 128 if needed) and compute ``dLogits @ W``."""
+    cols = d_logits_2d.shape[1]
+    k_pad = cached_weight.bwd_t.qdata.shape[1]
+    src = F.pad(d_logits_2d, (0, k_pad - cols)) if k_pad > cols else d_logits_2d
+    dy_q = _quantize_2d_cuda(src, "mxfp8", use_sr=False, use_four_six=False)
+    return _quack_blockscaled_mm(dy_q, cached_weight.bwd_t, out_dtype=d_logits_2d.dtype)
 
 
 def sm120_dense_linear_fwd(
@@ -1644,9 +1723,10 @@ def _warm_sm120_dense_kernels(device: torch.device, fwd_fmt: str, bwd_fmt: str, 
         x = torch.randn((_SF_ROW_TILE, _OUT_ALIGN), dtype=torch.bfloat16, device=device)
         w = torch.randn((_OUT_ALIGN, _OUT_ALIGN), dtype=torch.bfloat16, device=device)
         b = torch.zeros((_OUT_ALIGN,), dtype=torch.bfloat16, device=device) if has_bias else None
-        a_q = _quantize_2d_cuda(x, fwd_fmt, use_sr=False, use_four_six=four_six)
-        w_q = _quantize_2d_cuda(w, fwd_fmt, use_sr=False, use_four_six=four_six)
-        _quack_blockscaled_mm(a_q, w_q, out_dtype=torch.bfloat16, bias=b)
+        if fwd_fmt != "bf16":
+            a_q = _quantize_2d_cuda(x, fwd_fmt, use_sr=False, use_four_six=four_six)
+            w_q = _quantize_2d_cuda(w, fwd_fmt, use_sr=False, use_four_six=four_six)
+            _quack_blockscaled_mm(a_q, w_q, out_dtype=torch.bfloat16, bias=b)
         dy_q = _quantize_2d_cuda(x, bwd_fmt, use_sr=use_sr, use_four_six=(not use_sr and four_six))
         wt_q = _quantize_2d_cuda(w, bwd_fmt, use_sr=False, use_four_six=four_six)
         _quack_blockscaled_mm(dy_q, wt_q, out_dtype=torch.bfloat16, bias=None)
