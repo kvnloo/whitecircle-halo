@@ -187,7 +187,7 @@ def test_padded_out_features_and_lmhead_defaults(monkeypatch):
     monkeypatch.delenv("HALO_LM_HEAD_LOWP_MIN_TOKENS", raising=False)
     assert m.dense_lowp_mode() == "off"
     assert m.lm_head_lowp_mode() == "mxfp8"
-    assert m.lm_head_lowp_min_tokens() == 1024
+    assert m.lm_head_lowp_min_tokens() == 512
 
     assert m._padded_out_features(200058, 64) == 200064
     assert m._padded_out_features(200058, 1) is None

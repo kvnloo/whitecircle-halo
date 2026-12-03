@@ -15,19 +15,27 @@ import triton
 from triton.backends.compiler import GPUTarget
 
 from halo.kernels.sm120_nvfp4_grouped_mm import (
+    _SONICMOE_FFN_MIN_M,
+    _SONICMOE_SERIALIZE_ONCE_MIN_M,
     _fused_softcapped_glu_bwd_dw_rkloop_kernel,
     _reduce_f32_amax_to_i32_kernel,
     can_use_sm120_algebraic_dw,
     moe_algebraic_dw_enabled,
     moe_fused_wabs_enabled,
+    supports_sm120_sonicmoe_ffn,
 )
 
 
 def test_env_gating_algebraic_dw_and_fused_wabs(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.delenv("HALO_MOE_ALGEBRAIC_DW", raising=False)
-    assert not moe_algebraic_dw_enabled(8192)
+    assert not moe_algebraic_dw_enabled(4096)
+    assert moe_algebraic_dw_enabled(8192)
     assert moe_algebraic_dw_enabled(16384)
     assert moe_algebraic_dw_enabled(65536)
+
+    # Reverse SonicMoE FFN unlocks at M >= 8192 while keeping forward gate_up Serialize-Once at M >= 32768.
+    assert _SONICMOE_FFN_MIN_M == 8192
+    assert _SONICMOE_SERIALIZE_ONCE_MIN_M == 32768
 
     monkeypatch.setenv("HALO_MOE_ALGEBRAIC_DW", "off")
     assert not moe_algebraic_dw_enabled(65536)
@@ -43,16 +51,17 @@ def test_env_gating_algebraic_dw_and_fused_wabs(monkeypatch: pytest.MonkeyPatch)
     monkeypatch.setenv("HALO_MOE_FUSED_WABS", "off")
     assert not moe_fused_wabs_enabled(torch.device("cpu"))
 
-    # can_use_sm120_algebraic_dw rejects non-NVFP4, misaligned shapes, and below-threshold total_m.
+    # can_use_sm120_algebraic_dw & supports_sm120_sonicmoe_ffn reject non-NVFP4, misaligned, and below-threshold total_m.
     monkeypatch.delenv("HALO_MOE_ALGEBRAIC_DW", raising=False)
     toks = torch.empty((16, 2304), dtype=torch.bfloat16)
     offs = torch.tensor([8, 16], dtype=torch.int32)
-    gu_nv = SimpleNamespace(quant_format="nvfp4", out_features=2304, in_features=2304)
-    dn_nv = SimpleNamespace(quant_format="nvfp4", out_features=2304, in_features=1152)
-    dn_fp8 = SimpleNamespace(quant_format="mxfp8", out_features=2304, in_features=1152)
-    assert not can_use_sm120_algebraic_dw(toks, offs, gu_nv, dn_nv, 8192)
+    gu_nv = SimpleNamespace(quant_format="nvfp4", out_features=2304, in_features=2304, global_scale=torch.ones(2))
+    dn_nv = SimpleNamespace(quant_format="nvfp4", out_features=2304, in_features=1152, global_scale=torch.ones(2))
+    dn_fp8 = SimpleNamespace(quant_format="mxfp8", out_features=2304, in_features=1152, global_scale=None)
+    assert not can_use_sm120_algebraic_dw(toks, offs, gu_nv, dn_nv, 4096)
     assert not can_use_sm120_algebraic_dw(toks, offs, gu_nv, dn_fp8, 65536)
     assert not can_use_sm120_algebraic_dw(toks, None, gu_nv, dn_nv, 65536)
+    assert not supports_sm120_sonicmoe_ffn(toks, offs, gu_nv, dn_nv, total_m=4096)
 
 
 def test_glu_bwd_dw_rkloop_and_reduce_triton_interpret_parity() -> None:

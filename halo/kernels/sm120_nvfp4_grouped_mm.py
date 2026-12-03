@@ -84,8 +84,9 @@ _BLOCK_ALIGN = 64
 _W4A4_OUT_ALIGN = 128
 _W4A4_IN_ALIGN = 64
 _W8A8_ALIGN = 128
+_SONICMOE_FFN_MIN_M = 8192
 _SONICMOE_SERIALIZE_ONCE_MIN_M = 32768
-_ALGEBRAIC_DW_AUTO_MIN_M = 16384
+_ALGEBRAIC_DW_AUTO_MIN_M = 8192
 _SCATTER_EPILOGUE_AUTO_FWD_MIN_M = 16384
 
 # Weakref-finalized per-bank caches keyed by id(bank.data) so frozen dataclasses stay immutable.
@@ -3030,7 +3031,7 @@ def supports_sm120_sonicmoe_ffn(
     """Whether the fused SonicMoE FFN (fwd + Reverse SonicMoE bwd) handles ``(gate_up_bank, down_bank)``."""
     if not _sonicmoe_epilogue_enabled() or offs is None:
         return False
-    if total_m is not None and total_m < _SONICMOE_SERIALIZE_ONCE_MIN_M:
+    if total_m is not None and total_m < _SONICMOE_FFN_MIN_M:
         return False
     if gate_up_bank.quant_format != "nvfp4" or down_bank.quant_format != "nvfp4":
         return False
