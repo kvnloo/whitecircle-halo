@@ -153,6 +153,39 @@ def _fast_trainable_zero_grad(model, trainer):
         yield
 
 
+@contextlib.contextmanager
+def _fast_idempotent_train(model):
+    """Avoid recursively walking thousands of submodules in ``model.train(True)`` on every microbatch.
+
+    HF's ``Trainer.training_step`` calls ``model.train()`` unconditionally on every microbatch (~9 ms/step on a
+    3,200-submodule 48L Inkling2Loop model while the GPU is idle after step-end sync). The first ``train(True)``
+    walks the full module tree; subsequent ``train(True)`` calls return ``model`` in O(1) while ``model.training``
+    (and any wrapped ``model.module.training``) remains True. Any ``train(False)`` / ``eval()`` or non-bool call
+    delegates to the original ``train`` and invalidates the cache so the next ``train(True)`` re-walks the tree.
+    """
+    orig_train = model.train
+    in_train_mode = False
+
+    def _train(mode: bool = True):
+        nonlocal in_train_mode
+        if not isinstance(mode, bool):
+            in_train_mode = False
+            return orig_train(mode)
+        if mode:
+            inner = getattr(model, "module", None)
+            if in_train_mode and model.training and (inner is None or getattr(inner, "training", True)):
+                return model
+            out = orig_train(True)
+            inner = getattr(model, "module", None)
+            in_train_mode = bool(model.training and (inner is None or getattr(inner, "training", True)))
+            return out
+        in_train_mode = False
+        return orig_train(False)
+
+    with _instance_override(model, "train", _train):
+        yield
+
+
 class DataParallelLoaderMixin:
     def dp_shard_geometry(self) -> tuple[int, int]:
         """``(size, rank)`` across DP replicas; ``(1, 0)`` for a pre-sharded dataset, already this rank's slice."""
@@ -247,7 +280,7 @@ class DataParallelLoaderMixin:
     def _run_epoch(self, model, epoch, train_dataloader, *args, **kwargs):
         """Stamp ``epoch`` onto the whole sampler chain, which the base's own probes can miss on a resumed chain."""
         set_sampler_epoch(train_dataloader, epoch)
-        with _fast_trainable_zero_grad(model, self):
+        with _fast_trainable_zero_grad(model, self), _fast_idempotent_train(model):
             return super()._run_epoch(model, epoch, train_dataloader, *args, **kwargs)
 
     def _needs_custom_dataloader(self) -> bool:

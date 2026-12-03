@@ -1908,6 +1908,7 @@ def install_inkling2_decoder_cuda_graphs(
     orig_forward = backbone.forward
     # key -> int (eager warmup count) | _CapturedEntry | _FAILED
     _graph_cache: dict[tuple, Any] = {}
+    _arange_pos_cache: dict[tuple[int, torch.device], torch.Tensor] = {}
     _last_ckpt_state: list[tuple[Any, str | None] | None] = [None]
     # Lazily cached ONLY after a CUDA Graph capture succeeds so steady-state replay checks ~240 trainable
     # parameters in ~0.02 ms instead of walking all ~3,146 submodules via `self.parameters()` (~4.3-5.3 ms/step).
@@ -1916,6 +1917,7 @@ def install_inkling2_decoder_cuda_graphs(
     def _release_captured_graphs() -> None:
         had_captured = any(isinstance(v, _CapturedEntry) for v in _graph_cache.values())
         _graph_cache.clear()
+        _arange_pos_cache.clear()
         _cached_trainable[0] = None
         clear_capture_bounds_cache()
         _clear_capture_batch_caches()
@@ -2202,7 +2204,12 @@ def install_inkling2_decoder_cuda_graphs(
 
         pos_was_none = position_ids is None
         if pos_was_none:
-            position_ids = torch.arange(graph_inputs_embeds.shape[1], device=graph_inputs_embeds.device).unsqueeze(0)
+            pos_key = (graph_inputs_embeds.shape[1], graph_inputs_embeds.device)
+            position_ids = _arange_pos_cache.get(pos_key)
+            if position_ids is None:
+                position_ids = torch.arange(pos_key[0], device=pos_key[1]).unsqueeze(0)
+                if len(_arange_pos_cache) < 8:
+                    _arange_pos_cache[pos_key] = position_ids
 
         # When batched zero-sync convs are installed, BOTH B == 1 and B > 1 compute document boundaries purely on GPU
         # with ZERO `positions_restart` D2H syncs. Only fall back to the host restart check if regional convs are off.
