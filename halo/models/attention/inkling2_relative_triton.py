@@ -15,6 +15,11 @@ import triton.language as tl
 
 from halo.env import env_flag, env_str
 from halo.hardware import is_sm120_gpu
+from halo.models.attention.sm120_warpspec_fwd import (
+    can_use_sm120_warpspec_fwd,
+    launch_sm120_warpspec_fwd,
+    warm_sm120_warpspec_fwd,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -1311,6 +1316,7 @@ def warm_inkling2_relative_triton_kernels(calls, *, dtype: torch.dtype, device: 
     mode = _factored_bias_mode()
     warm_factored = mode in ("1", "true", "on", "yes", "auto")
     warm_standard = mode not in ("1", "true", "on", "yes")
+    warmed_warpspec: set[tuple[int, int]] = set()
     for call in sorted(calls, key=str):
         if call.head_dim not in _SUPPORTED_HEAD_DIMS or call.heads % call.kv_heads != 0:
             continue
@@ -1331,6 +1337,15 @@ def warm_inkling2_relative_triton_kernels(calls, *, dtype: torch.dtype, device: 
                 q, k, v, rel_states, proj, sinks, call.scaling, sliding_window=call.extent, position_ids=position_ids
             )
             out.sum().backward()
+            ws_key = (call.head_dim, call.heads // call.kv_heads)
+            if ws_key not in warmed_warpspec:
+                warmed_warpspec.add(ws_key)
+                warm_sm120_warpspec_fwd(
+                    dtype=dtype,
+                    head_dim=call.head_dim,
+                    gqa_groups=call.heads // call.kv_heads,
+                    device=device,
+                )
     logger.info(f"Compiled SM120 Triton kernels for {len(calls)} inkling2_relative_flex signature(s) (factored_mode={mode})")
 
 
@@ -2133,38 +2148,66 @@ class _Inkling2RelativeTritonFactoredFn(torch.autograd.Function):
             rel_c = rel_states if rel_states.is_contiguous() else rel_states.contiguous()
             bias_bsh = torch.empty((B, S, H, E), device=query.device, dtype=rel_states.dtype)
             _launch_causal_panel_bias_prod(rel_c, proj_c, bias_bsh, first_k, ring_mode=active_ring)
-            bias = bias_bsh.transpose(1, 2)
-            fwd_extra = {"maxnreg": 168} if (bm, bn, nw, ns) == DEFAULT_SM120_FWD_SLIDING_CFG else {}
-            _inkling2_attn_fwd_kernel[(triton.cdiv(S, bm), B * H)](
-                query, key, value, bias, sinks_3d, out, lse,
-                first_k, valid_buf,
-                query.stride(0), query.stride(1), query.stride(2), query.stride(3),
-                key.stride(0), key.stride(1), key.stride(2), key.stride(3),
-                value.stride(0), value.stride(1), value.stride(2), value.stride(3),
-                bias.stride(0), bias.stride(1), bias.stride(2), bias.stride(3),
-                sinks_3d.stride(0), sinks_3d.stride(1), sinks_3d.stride(2),
-                out.stride(0), out.stride(1), out.stride(2), out.stride(3),
-                lse.stride(0), lse.stride(1), lse.stride(2),
-                first_k.stride(0), first_k.stride(1),
-                valid_buf.stride(0), valid_buf.stride(1),
-                S, E,
-                scaling,
-                H=H,
-                GQA_GROUPS=gqa_groups,
-                HEAD_DIM=D,
-                HAS_VALID_MASK=has_valid,
-                WINDOW_FITS_EXTENT=window_fits_extent,
-                BIAS_CONTIG_E=True,
-                BLOCK_M=bm,
-                BLOCK_N=bn,
-                RING_BIAS=use_ring,
-                num_warps=nw,
-                num_stages=ns,
-                **fwd_extra,
-            )
+            if can_use_sm120_warpspec_fwd(
+                query,
+                key,
+                value,
+                bias_bsh,
+                sinks_3d,
+                first_k,
+                valid,
+                out,
+                lse,
+                use_ring=use_ring,
+                window_fits_extent=window_fits_extent,
+            ):
+                launch_sm120_warpspec_fwd(
+                    query,
+                    key,
+                    value,
+                    bias_bsh,
+                    sinks_3d,
+                    first_k,
+                    valid,
+                    out,
+                    lse,
+                    scaling,
+                    window_fits_extent=window_fits_extent,
+                )
+            else:
+                bias = bias_bsh.transpose(1, 2)
+                fwd_extra = {"maxnreg": 168} if (bm, bn, nw, ns) == DEFAULT_SM120_FWD_SLIDING_CFG else {}
+                _inkling2_attn_fwd_kernel[(triton.cdiv(S, bm), B * H)](
+                    query, key, value, bias, sinks_3d, out, lse,
+                    first_k, valid_buf,
+                    query.stride(0), query.stride(1), query.stride(2), query.stride(3),
+                    key.stride(0), key.stride(1), key.stride(2), key.stride(3),
+                    value.stride(0), value.stride(1), value.stride(2), value.stride(3),
+                    bias.stride(0), bias.stride(1), bias.stride(2), bias.stride(3),
+                    sinks_3d.stride(0), sinks_3d.stride(1), sinks_3d.stride(2),
+                    out.stride(0), out.stride(1), out.stride(2), out.stride(3),
+                    lse.stride(0), lse.stride(1), lse.stride(2),
+                    first_k.stride(0), first_k.stride(1),
+                    valid_buf.stride(0), valid_buf.stride(1),
+                    S, E,
+                    scaling,
+                    H=H,
+                    GQA_GROUPS=gqa_groups,
+                    HEAD_DIM=D,
+                    HAS_VALID_MASK=has_valid,
+                    WINDOW_FITS_EXTENT=window_fits_extent,
+                    BIAS_CONTIG_E=True,
+                    BLOCK_M=bm,
+                    BLOCK_N=bn,
+                    RING_BIAS=use_ring,
+                    num_warps=nw,
+                    num_stages=ns,
+                    **fwd_extra,
+                )
+                del bias
             if bias_bytes <= _FACTORED_SAVE_BIAS_MAX_BYTES:
                 saved_bias = bias_bsh
-            del bias_bsh, bias
+            del bias_bsh
         else:
             bm, bn, nw, ns = fwd_cfg
             slice_w = triton.next_power_of_2(bm + bn - 1)
