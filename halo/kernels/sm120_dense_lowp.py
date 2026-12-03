@@ -835,12 +835,11 @@ if _HAS_TRITON:
         Writes every byte of the blocked SF buffer including M-padding rows so callers allocate with ``torch.empty``."""
         pid_m = tl.program_id(0).to(tl.int64)
         rk_idx = tl.program_id(1).to(tl.int64)
-        m_i64 = tl.zeros((), dtype=tl.int64) + M
-        k_raw = tl.zeros((), dtype=tl.int64) + K
-        rk_i64 = tl.zeros((), dtype=tl.int64) + RK
-        sxm_raw = tl.zeros((), dtype=tl.int64) + stride_xm
-        k_lim = tl.multiple_of(k_raw, 8) if ALIGNED_K8 else k_raw
-        sxm = tl.multiple_of(sxm_raw, 8) if ALIGNED_XM else sxm_raw
+        m_i64 = M.to(tl.int64)
+        # Attach tt.divisibility directly on arith.extsi (never `0 + x`, which MLIR folds away with the attr).
+        k_lim = tl.multiple_of(K.to(tl.int64), 8) if ALIGNED_K8 else K.to(tl.int64)
+        rk_i64 = RK.to(tl.int64)
+        sxm = tl.multiple_of(stride_xm.to(tl.int64), 8) if ALIGNED_XM else stride_xm.to(tl.int64)
         k_half_i64 = rk_i64 * 32
 
         inv_pts = 1.0 / tl.load(pts_ptr).to(tl.float32)
@@ -947,17 +946,15 @@ if _HAS_TRITON:
         ``LDG.E.128`` vectorized loads and L2-coherent last-CTA finalization so ``done_counter`` self-resets to 0
         for static CUDA Graph replay with zero memset."""
         pid = tl.program_id(0).to(tl.int64)
-        numel_raw = tl.zeros((), dtype=tl.int64) + numel
-        numel_i64 = tl.multiple_of(numel_raw, 8) if ALIGNED_N8 else numel_raw
-        num_ctas_i64 = tl.zeros((), dtype=tl.int64) + num_ctas
-        stride_i64 = num_ctas_i64 * BLOCK_SIZE
+        # Attach tt.divisibility directly on arith.extsi so mask constancy preserves LDG.E.128 vectorization.
+        numel_i64 = tl.multiple_of(numel.to(tl.int64), 8) if ALIGNED_N8 else numel.to(tl.int64)
+        stride_i64 = num_ctas.to(tl.int64) * BLOCK_SIZE
 
         local_max_vec = tl.zeros((BLOCK_SIZE,), dtype=tl.float32)
         offs_blk = tl.arange(0, BLOCK_SIZE)
-        offs_blk_i64 = offs_blk.to(tl.int64)
         base_idx = pid * BLOCK_SIZE
         while base_idx < numel_i64:
-            idx = base_idx + offs_blk_i64
+            idx = base_idx + offs_blk.to(tl.int64)
             mask = idx < numel_i64
             vals = tl.load((x_ptr + base_idx) + offs_blk, mask=mask, other=0.0).to(tl.float32)
             val_abs = tl.abs(vals)
@@ -1000,7 +997,7 @@ if _HAS_TRITON:
     ):
         """Single-CTA reduction of pre-collected per-CTA post-BF16 amax partials into ``per_tensor_scale``
         (plus optional SR seed advance at the original scale/seed point). Zero grid barriers, zero atomics."""
-        n_i64 = tl.zeros((), dtype=tl.int64) + n_partials
+        n_i64 = n_partials.to(tl.int64)
         offs = tl.arange(0, BLOCK_SIZE).to(tl.int64)
         local_max = tl.zeros((), dtype=tl.float32)
         local_nan = tl.zeros((), dtype=tl.int32)
@@ -1120,6 +1117,7 @@ def compute_nvfp4_per_tensor_scale(
             and x_c.element_size() in (2, 4)
             and (x_c.data_ptr() % 16 == 0)
             and (numel % 8 == 0)
+            and (numel < (1 << 31))
         )
         _fused_nvfp4_amax_pts_kernel[(num_ctas,)](
             x_c,
@@ -1195,8 +1193,9 @@ def _quantize_2d_cuda(
             and (x_c.stride(1) == 1)
             and (x_c.data_ptr() % 16 == 0)
             and (x_c.stride(0) % 8 == 0)
+            and (x_c.stride(0) < (1 << 31))
         )
-        aligned_k8 = use_fast and x_c.element_size() in (2, 4) and ((cols % 8) == 0)
+        aligned_k8 = use_fast and x_c.element_size() in (2, 4) and ((cols % 8) == 0) and (cols < (1 << 31))
         aligned_k64 = (cols % _NVFP4_K_ALIGN) == 0
         _quantize_2d_nvfp4_blocked_kernel[(rm * 4, rk)](
             x_c,

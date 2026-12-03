@@ -579,15 +579,53 @@ def test_cache_skips_allocation_during_cuda_graph_capture_and_invalidates_on_mut
 
 
 def test_triton_quantize_kernels_avoid_scalar_int_to_calls():
-    """Triton ``equal_to_1`` specialization binds scalar ``RK=1`` (e.g. ``K=128``) as a Python ``int``, which
-    has no ``.to()`` method; verify both blocked-SF quantizers widen ``K`` and ``RK`` via ``tl.zeros``."""
+    """Triton ``equal_to_1`` specialization binds specialized scalar args (e.g. ``RK=1`` at ``K=128``) as Python
+    ``int``, which has no ``.to()`` method. Verify that every ``@triton.jit`` kernel calling ``<param>.to(...)``
+    lists ``<param>`` in ``do_not_specialize``, while specialized kernels widen ``K``/``RK`` via ``tl.zeros``."""
+    import ast  # noqa: PLC0415
     import inspect  # noqa: PLC0415
 
     src = inspect.getsource(sm120_dense_lowp)
-    assert "K.to(" not in src
-    assert "RK.to(" not in src
-    assert "tl.zeros((), dtype=tl.int64) + K" in src
-    assert "tl.zeros((), dtype=tl.int64) + RK" in src
+    tree = ast.parse(src)
+    checked_kernels = 0
+    for node in ast.walk(tree):
+        if not isinstance(node, ast.FunctionDef):
+            continue
+        jit_dec = None
+        for dec in node.decorator_list:
+            if (isinstance(dec, ast.Attribute) and dec.attr == "jit") or (
+                isinstance(dec, ast.Call) and isinstance(dec.func, ast.Attribute) and dec.func.attr == "jit"
+            ):
+                jit_dec = dec
+        if jit_dec is None:
+            continue
+        checked_kernels += 1
+        do_not_spec: set[str] = set()
+        if isinstance(jit_dec, ast.Call):
+            for kw in jit_dec.keywords:
+                if kw.arg == "do_not_specialize" and isinstance(kw.value, (ast.List, ast.Tuple)):
+                    for elt in kw.value.elts:
+                        if isinstance(elt, ast.Constant) and isinstance(elt.value, str):
+                            do_not_spec.add(elt.value)
+        param_names = {arg.arg for arg in node.args.args}
+        for sub in ast.walk(node):
+            if (
+                isinstance(sub, ast.Call)
+                and isinstance(sub.func, ast.Attribute)
+                and sub.func.attr == "to"
+                and isinstance(sub.func.value, ast.Name)
+                and sub.func.value.id in param_names
+            ):
+                pname = sub.func.value.id
+                assert pname in do_not_spec, (
+                    f"{node.name} calls `{pname}.to(...)` without listing `{pname}` in do_not_specialize"
+                )
+        if node.name == "_quantize_2d_mxfp8_blocked_kernel":
+            fn_src = ast.unparse(node)
+            assert "K.to(" not in fn_src and "RK.to(" not in fn_src
+            assert "tl.zeros((), dtype=tl.int64) + K" in fn_src
+            assert "tl.zeros((), dtype=tl.int64) + RK" in fn_src
+    assert checked_kernels >= 4
 
 
 def test_cache_vram_headroom_guard_respects_min_free_gb(monkeypatch):
@@ -1821,10 +1859,9 @@ def test_cuda_sm120_philox4x_ldg128_parity_tails_and_cuobjdump_sass():
             "stride_xm": "i32",
         }
         attrs_q = {(i,): [["tt.divisibility", 16]] for i, (_, v) in enumerate(sig_q.items()) if v.startswith("*")}
-        comp_q = triton.compile(
-            ASTSource(
-                sm120_dense_lowp._quantize_2d_nvfp4_blocked_kernel,
-                sig_q,
+        for variant_name, consts_q in (
+            (
+                "bwd_sr_k64",
                 {
                     "USE_SR": True,
                     "USE_FOUR_SIX": False,
@@ -1833,20 +1870,55 @@ def test_cuda_sm120_philox4x_ldg128_parity_tails_and_cuobjdump_sass():
                     "ALIGNED_K8": True,
                     "ALIGNED_K64": True,
                 },
-                attrs_q,
             ),
-            target=target,
-            options={"num_warps": 4, "num_stages": 2},
-        )
-        with tempfile.NamedTemporaryFile(suffix=".cubin") as f:
-            f.write(comp_q.asm["cubin"])
-            f.flush()
-            res = subprocess.check_output(["cuobjdump", "--dump-resource-usage", f.name], text=True)
-            sass = subprocess.check_output(["cuobjdump", "--dump-sass", f.name], text=True)
-        assert "STACK:0" in res and "LOCAL:0" in res, f"nvfp4 bwd quantizer spilled:\n{res}"
-        assert len(re.findall(r"LDG\.E(?:\.[A-Z0-9]+)*\.128", sass)) >= 2, "nvfp4 quantizer missing LDG.E.128"
-        assert len(re.findall(r"LDG\.E(?:\.[A-Z0-9]+)*\.U16", sass)) == 0, "nvfp4 quantizer emitted scalar LDG.E.U16"
-        assert len(re.findall(r"STG\.E(?:\.[A-Z0-9]+)*\.(?:64|128)", sass)) >= 1, "nvfp4 quantizer missing STG.E.64/128"
+            (
+                "bwd_sr_k8_tail",
+                {
+                    "USE_SR": True,
+                    "USE_FOUR_SIX": False,
+                    "USE_PHILOX4X": True,
+                    "ALIGNED_XM": True,
+                    "ALIGNED_K8": True,
+                    "ALIGNED_K64": False,
+                },
+            ),
+            (
+                "fwd_46_k64",
+                {
+                    "USE_SR": False,
+                    "USE_FOUR_SIX": True,
+                    "USE_PHILOX4X": True,
+                    "ALIGNED_XM": True,
+                    "ALIGNED_K8": True,
+                    "ALIGNED_K64": True,
+                },
+            ),
+        ):
+            comp_q = triton.compile(
+                ASTSource(
+                    sm120_dense_lowp._quantize_2d_nvfp4_blocked_kernel,
+                    sig_q,
+                    consts_q,
+                    attrs_q,
+                ),
+                target=target,
+                options={"num_warps": 4, "num_stages": 2},
+            )
+            with tempfile.NamedTemporaryFile(suffix=".cubin") as f:
+                f.write(comp_q.asm["cubin"])
+                f.flush()
+                res = subprocess.check_output(["cuobjdump", "--dump-resource-usage", f.name], text=True)
+                sass = subprocess.check_output(["cuobjdump", "--dump-sass", f.name], text=True)
+            assert "STACK:0" in res and "LOCAL:0" in res, f"nvfp4 {variant_name} spilled:\n{res}"
+            assert len(re.findall(r"LDG\.E(?:\.[A-Z0-9]+)*\.128", sass)) >= 2, (
+                f"nvfp4 {variant_name} missing LDG.E.128"
+            )
+            assert len(re.findall(r"LDG\.E(?:\.[A-Z0-9]+)*\.U16", sass)) == 0, (
+                f"nvfp4 {variant_name} emitted scalar LDG.E.U16"
+            )
+            assert len(re.findall(r"STG\.E(?:\.[A-Z0-9]+)*\.(?:64|128)", sass)) >= 1, (
+                f"nvfp4 {variant_name} missing STG.E.64/128"
+            )
 
         sig_a = {
             "x_ptr": "*bf16",
@@ -1878,6 +1950,50 @@ def test_cuda_sm120_philox4x_ldg128_parity_tails_and_cuobjdump_sass():
         assert "STACK:0" in res and "LOCAL:0" in res, f"fused_nvfp4_amax spilled:\n{res}"
         assert len(re.findall(r"LDG\.E(?:\.[A-Z0-9]+)*\.128", sass)) >= 2, "fused_nvfp4_amax missing LDG.E.128"
         assert len(re.findall(r"LDG\.E(?:\.[A-Z0-9]+)*\.U16", sass)) == 0, "fused_nvfp4_amax emitted scalar LDG.E.U16"
+
+
+def test_sm120_nvfp4_multiple_of_attaches_to_extsi_not_zero_add():
+    """Guard against MLIR ``0 + x`` folding stripping ``tt.divisibility`` from ``tl.multiple_of`` in SM120 NVFP4
+    Triton kernels (which causes ``LDG.E.128`` to silently regress to 16 scalar ``LDG.E.U16`` loads)."""
+    import ast  # noqa: PLC0415
+    import inspect  # noqa: PLC0415
+
+    src = inspect.getsource(sm120_dense_lowp)
+    tree = ast.parse(src)
+    targets = {
+        "_quantize_2d_nvfp4_blocked_kernel": {"K", "stride_xm"},
+        "_fused_nvfp4_amax_pts_kernel": {"numel"},
+    }
+    found: dict[str, set[str]] = {name: set() for name in targets}
+
+    for node in ast.walk(tree):
+        if not isinstance(node, ast.FunctionDef) or node.name not in targets:
+            continue
+        for sub in ast.walk(node):
+            if (
+                isinstance(sub, ast.Call)
+                and isinstance(sub.func, ast.Attribute)
+                and sub.func.attr == "multiple_of"
+                and isinstance(sub.func.value, ast.Name)
+                and sub.func.value.id == "tl"
+            ):
+                arg0 = sub.args[0]
+                assert (
+                    isinstance(arg0, ast.Call)
+                    and isinstance(arg0.func, ast.Attribute)
+                    and arg0.func.attr == "to"
+                    and isinstance(arg0.func.value, ast.Name)
+                    and len(arg0.args) == 1
+                    and isinstance(arg0.args[0], ast.Attribute)
+                    and arg0.args[0].attr == "int64"
+                ), (
+                    f"{node.name} must pass `<arg>.to(tl.int64)` directly to tl.multiple_of "
+                    f"(so tt.divisibility attaches to arith.extsi and survives MLIR folding), "
+                    f"got {ast.unparse(sub)}"
+                )
+                found[node.name].add(arg0.func.value.id)
+
+    assert found == targets, f"Expected tl.multiple_of(<arg>.to(tl.int64), 8) hints {targets}, got {found}"
 
 
 # ---------------------------------------------------------------------------
