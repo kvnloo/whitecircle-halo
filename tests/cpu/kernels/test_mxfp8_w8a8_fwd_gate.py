@@ -17,17 +17,53 @@ def _install_minimal_triton_stub() -> dict[str, Any]:
     """Install a minimal Triton module stub when running on hosts without Triton (e.g. macOS CPU)."""
     if "triton" in sys.modules:
         return {}
-    saved = {k: sys.modules.get(k) for k in ("triton", "triton.language", "triton.language.extra", "triton.language.extra.libdevice")}
+    stub_names = (
+        "triton",
+        "triton.language",
+        "triton.language.extra",
+        "triton.language.extra.libdevice",
+        "triton.runtime",
+        "triton.runtime.jit",
+        "triton.backends",
+        "triton.backends.compiler",
+        "triton.compiler",
+        "triton.compiler.compiler",
+    )
+    saved = {k: sys.modules.get(k) for k in stub_names}
     triton_mod = types.ModuleType("triton")
     tl_mod = types.ModuleType("triton.language")
     extra_mod = types.ModuleType("triton.language.extra")
     libdev_mod = types.ModuleType("triton.language.extra.libdevice")
+    runtime_mod = types.ModuleType("triton.runtime")
+    jit_mod = types.ModuleType("triton.runtime.jit")
+    backends_mod = types.ModuleType("triton.backends")
+    backends_compiler_mod = types.ModuleType("triton.backends.compiler")
+    compiler_mod = types.ModuleType("triton.compiler")
+    compiler_compiler_mod = types.ModuleType("triton.compiler.compiler")
 
-    tl_mod.constexpr = Any
+    class _JITFunction:
+        pass
+
+    class _TritonDtype:
+        pass
+
+    class _Constexpr:
+        def __init__(self, value: Any = None) -> None:
+            self.value = value
+
+    tl_mod.constexpr = _Constexpr
+    tl_mod.dtype = _TritonDtype
     libdev_mod.tanh = lambda x: x
     extra_mod.libdevice = libdev_mod
     tl_mod.extra = extra_mod
+    jit_mod.JITFunction = _JITFunction
+    runtime_mod.jit = jit_mod
+    backends_mod.compiler = backends_compiler_mod
+    compiler_mod.compiler = compiler_compiler_mod
     triton_mod.language = tl_mod
+    triton_mod.runtime = runtime_mod
+    triton_mod.backends = backends_mod
+    triton_mod.compiler = compiler_mod
     triton_mod.jit = lambda fn=None, **_kw: fn if fn is not None else (lambda f: f)
     triton_mod.cdiv = lambda x, y: (x + y - 1) // y
     triton_mod.next_power_of_2 = lambda n: 1 << (n - 1).bit_length() if n > 1 else 1
@@ -36,6 +72,12 @@ def _install_minimal_triton_stub() -> dict[str, Any]:
     sys.modules["triton.language"] = tl_mod
     sys.modules["triton.language.extra"] = extra_mod
     sys.modules["triton.language.extra.libdevice"] = libdev_mod
+    sys.modules["triton.runtime"] = runtime_mod
+    sys.modules["triton.runtime.jit"] = jit_mod
+    sys.modules["triton.backends"] = backends_mod
+    sys.modules["triton.backends.compiler"] = backends_compiler_mod
+    sys.modules["triton.compiler"] = compiler_mod
+    sys.modules["triton.compiler.compiler"] = compiler_compiler_mod
     return saved
 
 

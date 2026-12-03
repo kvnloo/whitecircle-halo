@@ -12,7 +12,7 @@ import torch
 
 from halo.env import env_str
 from halo.hardware import is_sm120_gpu
-from halo.kernels.jit_cache import ensure_fa4_kernel_cache_env
+from halo.kernels.jit_cache import ensure_fa4_kernel_cache_env, load_or_compile_cute_dsl
 
 logger = logging.getLogger(__name__)
 
@@ -497,73 +497,83 @@ def compile_sm120_cute_dq_dr(
     if not torch.cuda.is_available():
         os.environ.setdefault("CUTE_DSL_ARCH", "sm_120")
 
-    import cutlass  # noqa: PLC0415
-    import cutlass.cute as cute  # noqa: PLC0415
+    def _compile() -> Any:
+        import cutlass  # noqa: PLC0415
+        import cutlass.cute as cute  # noqa: PLC0415
 
-    kernel_cls = _get_kernel_class()
-    cutlass_dt = _torch_to_cutlass_dtype(dtype)
-    op = kernel_cls(
-        dtype=cutlass_dt,
-        num_heads=num_heads,
-        gqa_groups=gqa_groups,
-        head_dim=head_dim,
-        d_rel=d_rel,
-        bm=CUTE_DQ_DR_BM,
-        bn=CUTE_DQ_DR_BN,
-        num_stages=CUTE_DQ_DR_NUM_STAGES,
-    )
+        kernel_cls = _get_kernel_class()
+        cutlass_dt = _torch_to_cutlass_dtype(dtype)
+        op = kernel_cls(
+            dtype=cutlass_dt,
+            num_heads=num_heads,
+            gqa_groups=gqa_groups,
+            head_dim=head_dim,
+            d_rel=d_rel,
+            bm=CUTE_DQ_DR_BM,
+            bn=CUTE_DQ_DR_BN,
+            num_stages=CUTE_DQ_DR_NUM_STAGES,
+        )
 
-    sym_b = cute.sym_int32()
-    sym_s = cute.sym_int32()
-    sym_e = cute.sym_int32(divisibility=CUTE_DQ_DR_BN)
-    h_kv = num_heads // gqa_groups
+        sym_b = cute.sym_int32()
+        sym_s = cute.sym_int32()
+        sym_e = cute.sym_int32(divisibility=CUTE_DQ_DR_BN)
+        h_kv = num_heads // gqa_groups
 
-    def _s32() -> Any:
-        return cute.sym_int32(divisibility=8)
+        def _s32() -> Any:
+            return cute.sym_int32(divisibility=8)
 
-    mDS = cute.runtime.make_fake_tensor(
-        cutlass_dt, (sym_b, num_heads, sym_s, sym_e), stride=(_s32(), _s32(), _s32(), 1), assumed_align=16
-    )
-    mK = cute.runtime.make_fake_tensor(
-        cutlass_dt, (sym_b, h_kv, sym_s, head_dim), stride=(_s32(), _s32(), _s32(), 1), assumed_align=16
-    )
-    mP = cute.runtime.make_fake_tensor(
-        cutlass_dt, (d_rel, sym_e), stride=(_s32(), 1), assumed_align=16
-    )
-    mDQ = cute.runtime.make_fake_tensor(
-        cutlass_dt, (sym_b, num_heads, sym_s, head_dim), stride=(_s32(), _s32(), head_dim, 1), assumed_align=16
-    )
-    mDR = cute.runtime.make_fake_tensor(
-        cutlass_dt, (sym_b, sym_s, num_heads, d_rel), stride=(_s32(), num_heads * d_rel, d_rel, 1), assumed_align=16
-    )
-    mFirstK = cute.runtime.make_fake_tensor(
-        cutlass.Int32, (sym_b, sym_s), stride=(cute.sym_int32(), 1), assumed_align=4
-    )
+        mDS = cute.runtime.make_fake_tensor(
+            cutlass_dt, (sym_b, num_heads, sym_s, sym_e), stride=(_s32(), _s32(), _s32(), 1), assumed_align=16
+        )
+        mK = cute.runtime.make_fake_tensor(
+            cutlass_dt, (sym_b, h_kv, sym_s, head_dim), stride=(_s32(), _s32(), _s32(), 1), assumed_align=16
+        )
+        mP = cute.runtime.make_fake_tensor(
+            cutlass_dt, (d_rel, sym_e), stride=(_s32(), 1), assumed_align=16
+        )
+        mDQ = cute.runtime.make_fake_tensor(
+            cutlass_dt, (sym_b, num_heads, sym_s, head_dim), stride=(_s32(), _s32(), head_dim, 1), assumed_align=16
+        )
+        mDR = cute.runtime.make_fake_tensor(
+            cutlass_dt, (sym_b, sym_s, num_heads, d_rel), stride=(_s32(), num_heads * d_rel, d_rel, 1), assumed_align=16
+        )
+        mFirstK = cute.runtime.make_fake_tensor(
+            cutlass.Int32, (sym_b, sym_s), stride=(cute.sym_int32(), 1), assumed_align=4
+        )
 
-    opts = "--enable-tvm-ffi"
-    if not torch.cuda.is_available() and "--gpu-arch" not in extra_options:
-        opts = f"{opts} --gpu-arch sm_120"
+        opts = "--enable-tvm-ffi"
+        if not torch.cuda.is_available() and "--gpu-arch" not in extra_options:
+            opts = f"{opts} --gpu-arch sm_120"
+        if extra_options:
+            opts = f"{opts} {extra_options}"
+
+        return cute.compile(
+            op,
+            mDS,
+            mK,
+            mP,
+            mDQ,
+            mDR,
+            mFirstK,
+            cutlass.Int32(1024),
+            cutlass.Int32(1024),
+            cutlass.Float32(0.088388),
+            cutlass.Int32(32),
+            cutlass.Int32(8 * num_heads),
+            cute.runtime.make_fake_stream(use_tvm_ffi_env_stream=True),
+            options=opts,
+        )
+
     if extra_options:
-        opts = f"{opts} {extra_options}"
-
-    compiled = cute.compile(
-        op,
-        mDS,
-        mK,
-        mP,
-        mDQ,
-        mDR,
-        mFirstK,
-        cutlass.Int32(1024),
-        cutlass.Int32(1024),
-        cutlass.Float32(0.088388),
-        cutlass.Int32(32),
-        cutlass.Int32(8 * num_heads),
-        cute.runtime.make_fake_stream(use_tvm_ffi_env_stream=True),
-        options=opts,
+        return _compile()
+    ensure_fa4_kernel_cache_env()
+    compiled = load_or_compile_cute_dsl(
+        "sm120_cute_dq_dr",
+        (str(dtype), head_dim, d_rel, num_heads, gqa_groups),
+        [__file__],
+        _compile,
     )
-    if not extra_options:
-        _dq_dr_compile_cache[key] = compiled
+    _dq_dr_compile_cache[key] = compiled
     return compiled
 
 

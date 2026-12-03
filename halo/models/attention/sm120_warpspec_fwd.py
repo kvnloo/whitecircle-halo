@@ -13,7 +13,7 @@ import torch
 
 from halo.env import env_str
 from halo.hardware import is_sm120_gpu
-from halo.kernels.jit_cache import ensure_fa4_kernel_cache_env
+from halo.kernels.jit_cache import ensure_fa4_kernel_cache_env, load_or_compile_cute_dsl
 
 logger = logging.getLogger(__name__)
 
@@ -762,68 +762,78 @@ def compile_sm120_warpspec_fwd(
     if not torch.cuda.is_available():
         os.environ.setdefault("CUTE_DSL_ARCH", "sm_120a")
 
-    import cutlass  # noqa: PLC0415
-    import cutlass.cute as cute  # noqa: PLC0415
-    from cutlass import Float32  # noqa: PLC0415
-    from quack.compile_utils import make_fake_stream, make_fake_tensor  # noqa: PLC0415
+    def _compile() -> Any:
+        import cutlass  # noqa: PLC0415
+        import cutlass.cute as cute  # noqa: PLC0415
+        from cutlass import Float32  # noqa: PLC0415
+        from quack.compile_utils import make_fake_stream, make_fake_tensor  # noqa: PLC0415
 
-    kernel_cls = _get_kernel_class()
-    cutlass_dt = _torch_to_cutlass_dtype(dtype)
-    fa = kernel_cls(
-        dtype=cutlass_dt,
-        head_dim=head_dim,
-        qhead_per_kvhead=gqa_groups,
-        tile_m=WARPSPEC_FWD_TILE_M,
-        tile_n=WARPSPEC_FWD_TILE_N,
-        num_stages=2,
-        has_valid_mask=has_valid_mask,
-        window_fits_extent=window_fits_extent,
-    )
+        kernel_cls = _get_kernel_class()
+        cutlass_dt = _torch_to_cutlass_dtype(dtype)
+        fa = kernel_cls(
+            dtype=cutlass_dt,
+            head_dim=head_dim,
+            qhead_per_kvhead=gqa_groups,
+            tile_m=WARPSPEC_FWD_TILE_M,
+            tile_n=WARPSPEC_FWD_TILE_N,
+            num_stages=2,
+            has_valid_mask=has_valid_mask,
+            window_fits_extent=window_fits_extent,
+        )
 
-    sym_b = cute.sym_int32()
-    sym_h = cute.sym_int32()
-    sym_hkv = cute.sym_int32()
-    sym_s = cute.sym_int32()
-    sym_e = cute.sym_int32(divisibility=WARPSPEC_FWD_TILE_N)
+        sym_b = cute.sym_int32()
+        sym_h = cute.sym_int32()
+        sym_hkv = cute.sym_int32()
+        sym_s = cute.sym_int32()
+        sym_e = cute.sym_int32(divisibility=WARPSPEC_FWD_TILE_N)
 
-    mQ = make_fake_tensor(cutlass_dt, (sym_b, sym_h, sym_s, head_dim), divisibility=8)
-    mK = make_fake_tensor(cutlass_dt, (sym_b, sym_hkv, sym_s, head_dim), divisibility=8)
-    mV = make_fake_tensor(cutlass_dt, (sym_b, sym_hkv, sym_s, head_dim), divisibility=8)
-    mBias = make_fake_tensor(cutlass_dt, (sym_b, sym_s, sym_h, sym_e), divisibility=8)
-    # mSinks may be contiguous [B, H, S] OR transposed [B, S, H].transpose(1, 2) -> fully dynamic strides!
-    mSinks = make_fake_tensor(cutlass_dt, (sym_b, sym_h, sym_s), divisibility=1, leading_dim=None)
-    mFirstK = make_fake_tensor(cutlass.Int32, (sym_b, sym_s), divisibility=1, leading_dim=None)
-    mValid = (
-        make_fake_tensor(cutlass.Int8, (sym_b, sym_s), divisibility=1, leading_dim=None)
-        if has_valid_mask
-        else None
-    )
-    mO = make_fake_tensor(cutlass_dt, (sym_b, sym_s, sym_h, head_dim), divisibility=8)
-    mLSE = make_fake_tensor(cutlass.Float32, (sym_b, sym_h, sym_s), divisibility=1)
+        mQ = make_fake_tensor(cutlass_dt, (sym_b, sym_h, sym_s, head_dim), divisibility=8)
+        mK = make_fake_tensor(cutlass_dt, (sym_b, sym_hkv, sym_s, head_dim), divisibility=8)
+        mV = make_fake_tensor(cutlass_dt, (sym_b, sym_hkv, sym_s, head_dim), divisibility=8)
+        mBias = make_fake_tensor(cutlass_dt, (sym_b, sym_s, sym_h, sym_e), divisibility=8)
+        # mSinks may be contiguous [B, H, S] OR transposed [B, S, H].transpose(1, 2) -> fully dynamic strides!
+        mSinks = make_fake_tensor(cutlass_dt, (sym_b, sym_h, sym_s), divisibility=1, leading_dim=None)
+        mFirstK = make_fake_tensor(cutlass.Int32, (sym_b, sym_s), divisibility=1, leading_dim=None)
+        mValid = (
+            make_fake_tensor(cutlass.Int8, (sym_b, sym_s), divisibility=1, leading_dim=None)
+            if has_valid_mask
+            else None
+        )
+        mO = make_fake_tensor(cutlass_dt, (sym_b, sym_s, sym_h, head_dim), divisibility=8)
+        mLSE = make_fake_tensor(cutlass.Float32, (sym_b, sym_h, sym_s), divisibility=1)
 
-    opts = "--enable-tvm-ffi"
-    if not torch.cuda.is_available() and "--gpu-arch" not in extra_options:
-        opts = f"{opts} --gpu-arch sm_120a"
+        opts = "--enable-tvm-ffi"
+        if not torch.cuda.is_available() and "--gpu-arch" not in extra_options:
+            opts = f"{opts} --gpu-arch sm_120a"
+        if extra_options:
+            opts = f"{opts} {extra_options}"
+
+        return cute.compile(
+            fa,
+            mQ,
+            mK,
+            mV,
+            mBias,
+            mSinks,
+            mFirstK,
+            mValid,
+            mO,
+            mLSE,
+            Float32(1.0 / math.sqrt(head_dim)),
+            make_fake_stream(),
+            options=opts,
+        )
+
     if extra_options:
-        opts = f"{opts} {extra_options}"
-
-    compiled = cute.compile(
-        fa,
-        mQ,
-        mK,
-        mV,
-        mBias,
-        mSinks,
-        mFirstK,
-        mValid,
-        mO,
-        mLSE,
-        Float32(1.0 / math.sqrt(head_dim)),
-        make_fake_stream(),
-        options=opts,
+        return _compile()
+    ensure_fa4_kernel_cache_env()
+    compiled = load_or_compile_cute_dsl(
+        "sm120_warpspec_fwd",
+        (str(dtype), head_dim, gqa_groups, window_fits_extent, has_valid_mask),
+        [__file__],
+        _compile,
     )
-    if not extra_options:
-        _fwd_compile_cache[key] = compiled
+    _fwd_compile_cache[key] = compiled
     return compiled
 
 

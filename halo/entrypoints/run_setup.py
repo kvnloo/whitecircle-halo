@@ -20,7 +20,7 @@ from halo.checkpoint.format import REFERENCE_CACHE_DIR_NAME, RUN_PLAN_FILE
 from halo.checkpoint.parallel.resume_source import resolve_resume_checkpoint, resolve_resume_weights_source
 from halo.configs.parser import is_true_string
 from halo.data.pipeline.coordinated_map import ensure_cache_dir
-from halo.kernels.jit_cache import anchor_jit_cache_dir, ensure_fa4_kernel_cache_env
+from halo.kernels.jit_cache import anchor_jit_cache_dir, ensure_fa4_kernel_cache_env, ensure_persistent_jit_cache_env
 from halo.log import KEY_PREVIEW_COUNT, RUN_LOG_DIR_NAME, RUN_LOG_FILE
 from halo.model_loading.dtype import configure_float32_matmul_precision
 from halo.runtime.collectives import barrier, broadcast_from_rank0
@@ -106,6 +106,7 @@ def configure_training_run(args, training_config, script_name: str, *, overwrite
     # per packed-row width (fla keys on ceil(tokens/1024)) while every peer waits in the next collective.
     ensure_fa4_kernel_cache_env()
     anchor_jit_cache_dir("TRITON_CACHE_DIR", "triton_cache")
+    ensure_persistent_jit_cache_env()
 
     # Process-global: the embedding script's SentenceTransformer branch skips load_distributed_model, and the image's
     # TF32 default collapses adjacent RoPE positions past 2048 tokens.

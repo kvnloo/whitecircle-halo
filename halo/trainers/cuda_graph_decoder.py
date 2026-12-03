@@ -23,6 +23,7 @@ from transformers.modeling_outputs import MoeModelOutputWithPast
 
 from halo.env import env_flag, env_int
 from halo.hardware import is_sm120_gpu
+from halo.kernels.jit_cache import cached_free_vram_bytes, invalidate_vram_free_cache
 from halo.kernels.logprobs import lookup_cpu_mask_all_ones
 from halo.kernels.lorafusion_attn import (
     fused_lora_bwd_da_dx,
@@ -210,7 +211,7 @@ def _get_dense_mxfp8_weight_ops(w: torch.Tensor):
         return cached[1], cached[2]
     if torch.cuda.is_current_stream_capturing():
         return None
-    free_bytes, _ = torch.cuda.mem_get_info(w.device)
+    free_bytes = cached_free_vram_bytes(w.device, min_free_bytes=_DENSE_MXFP8_MIN_FREE_VRAM_BYTES)
     if free_bytes < _DENSE_MXFP8_MIN_FREE_VRAM_BYTES:
         return None
     try:
@@ -2113,6 +2114,7 @@ def install_inkling2_decoder_cuda_graphs(
             gc.collect()
             torch.cuda.synchronize()
             torch.cuda.empty_cache()
+            invalidate_vram_free_cache()
 
     def _capture_entry(
         inputs_embeds: torch.Tensor,
@@ -2292,6 +2294,7 @@ def install_inkling2_decoder_cuda_graphs(
                     f"({total_bytes / 2**30:.2f} GiB total)"
                 )
 
+        invalidate_vram_free_cache(device)
         full_grads: list[torch.Tensor | None] = [None] * total_slots
         for slot, g in zip(target_slots, raw_grads, strict=True):
             full_grads[slot] = g

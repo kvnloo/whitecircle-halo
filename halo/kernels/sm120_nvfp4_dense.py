@@ -15,6 +15,7 @@ import triton
 import triton.language as tl
 
 from halo.env import env_int, env_str
+from halo.kernels.jit_cache import cached_free_vram_bytes
 from halo.kernels.sm120_nvfp4_grouped_mm import (
     _device_sm_info,
     _e4m3_ceil_positive,
@@ -676,7 +677,7 @@ def get_dense_lowp_weight_pair(
         return cached[1]
     if torch.cuda.is_current_stream_capturing():
         return None
-    free_bytes, _ = torch.cuda.mem_get_info(w.device)
+    free_bytes = cached_free_vram_bytes(w.device, min_free_bytes=min_free_vram_bytes)
     if free_bytes < min_free_vram_bytes:
         return None
     fwd_fmt, bwd_fmt = _split_mode(mode)
@@ -882,7 +883,7 @@ def get_lm_head_lowp_weight_pair(
     if pair is None:
         return None, base_chunk_rows
     free_bytes = (
-        torch.cuda.mem_get_info(w.device)[0]
+        cached_free_vram_bytes(w.device, min_free_bytes=_DENSE_LOWP_MIN_FREE_VRAM_BYTES)
         if (n_active > base_chunk_rows and w.is_cuda and not torch.cuda.is_current_stream_capturing())
         else None
     )

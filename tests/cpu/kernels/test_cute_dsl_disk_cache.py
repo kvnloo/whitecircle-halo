@@ -1,0 +1,174 @@
+"""Unit tests for persistent JIT disk caches, CuTe-DSL AOT `.o` caching, and cached VRAM headroom checks."""
+
+from __future__ import annotations
+
+import os
+from pathlib import Path
+from unittest import mock
+
+import pytest
+import torch
+
+from halo.kernels import jit_cache
+from halo.kernels.jit_cache import (
+    cached_free_vram_bytes,
+    ensure_persistent_jit_cache_env,
+    invalidate_vram_free_cache,
+    load_or_compile_cute_dsl,
+)
+
+
+def test_ensure_persistent_jit_cache_env_anchors_on_hf_home(monkeypatch, tmp_path):
+    hf_home = tmp_path / "hf"
+    hf_home.mkdir()
+    monkeypatch.setenv("HF_HOME", str(hf_home))
+    vars_to_subdirs = {
+        "TORCHINDUCTOR_CACHE_DIR": "inductor_cache",
+        "TRITON_CACHE_DIR": "triton_cache",
+        "QUACK_CACHE_DIR": "quack_cache",
+        "TVM_FFI_CACHE_DIR": "tvm_ffi_cache",
+        "CUDA_CACHE_PATH": "cuda_compute_cache",
+        "FLASH_ATTENTION_CUTE_DSL_CACHE_DIR": "flash_attn_cute_dsl_cache",
+        "HALO_CUTE_DSL_CACHE_DIR": "halo_cute_dsl_cache",
+    }
+    for var in (
+        *vars_to_subdirs,
+        "TORCHINDUCTOR_FX_GRAPH_CACHE",
+        "TORCHINDUCTOR_AUTOGRAD_CACHE",
+        "QUACK_CACHE_ENABLED",
+    ):
+        monkeypatch.delenv(var, raising=False)
+
+    ensure_persistent_jit_cache_env()
+
+    for var, subdir in vars_to_subdirs.items():
+        assert os.environ[var] == str(hf_home / subdir)
+    assert os.environ["TORCHINDUCTOR_FX_GRAPH_CACHE"] == "1"
+    assert os.environ["TORCHINDUCTOR_AUTOGRAD_CACHE"] == "1"
+    assert os.environ["QUACK_CACHE_ENABLED"] == "1"
+
+
+def test_load_or_compile_cute_dsl_hits_disk_and_invalidates_on_source_or_key(monkeypatch, tmp_path):
+    cache_dir = tmp_path / "cute_cache"
+    src_file = tmp_path / "kernel_src.py"
+    src_file.write_text("TILE = 64\n", encoding="utf-8")
+
+    monkeypatch.setenv("HALO_CUTE_DSL_CACHE", "1")
+    monkeypatch.setenv("HALO_CUTE_DSL_CACHE_DIR", str(cache_dir))
+    jit_cache._hash_source_paths.cache_clear()
+    jit_cache._cute_dsl_runtime_stamp.cache_clear()
+
+    compile_calls = 0
+
+    class _FakeCompiled:
+        def __init__(self, tag: str):
+            self.tag = tag
+
+        def export_to_c(self, *, object_file_path: str, function_name: str) -> None:
+            Path(object_file_path).write_text(f"{function_name}:{self.tag}", encoding="utf-8")
+
+    def _fake_compile():
+        nonlocal compile_calls
+        compile_calls += 1
+        return _FakeCompiled(f"v{compile_calls}")
+
+    def _fake_load(o_path: Path):
+        text = o_path.read_text(encoding="utf-8")
+        if text == "CORRUPT":
+            raise RuntimeError("corrupt object")
+        return ("loaded", text)
+
+    with (
+        mock.patch.object(jit_cache, "_cute_dsl_runtime_stamp", return_value=("sm_120", "13.0", "4.6", "0.1", "3.12")),
+        mock.patch.object(jit_cache, "_load_cute_dsl_object", side_effect=_fake_load),
+    ):
+        first = load_or_compile_cute_dsl("test_k", ("bf16", 128), [src_file], _fake_compile)
+        assert compile_calls == 1
+        assert isinstance(first, _FakeCompiled)
+
+        # Warm hit skips compile_fn and loads from .o on disk.
+        second = load_or_compile_cute_dsl("test_k", ("bf16", 128), [src_file], _fake_compile)
+        assert compile_calls == 1
+        assert second == ("loaded", "func:v1")
+
+        # Parameter key change misses and recompiles.
+        third = load_or_compile_cute_dsl("test_k", ("fp16", 128), [src_file], _fake_compile)
+        assert compile_calls == 2
+        assert isinstance(third, _FakeCompiled)
+
+        # Source change misses and recompiles.
+        src_file.write_text("TILE = 128\n", encoding="utf-8")
+        jit_cache._hash_source_paths.cache_clear()
+        fourth = load_or_compile_cute_dsl("test_k", ("bf16", 128), [src_file], _fake_compile)
+        assert compile_calls == 3
+        assert isinstance(fourth, _FakeCompiled)
+
+        # Corrupt .o recovers cleanly by deleting and recompiling.
+        for o_file in cache_dir.glob("*.o"):
+            o_file.write_text("CORRUPT", encoding="utf-8")
+        fifth = load_or_compile_cute_dsl("test_k", ("bf16", 128), [src_file], _fake_compile)
+        assert compile_calls == 4
+        assert isinstance(fifth, _FakeCompiled)
+
+        # Disabled flag bypasses disk cache.
+        monkeypatch.setenv("HALO_CUTE_DSL_CACHE", "0")
+        sixth = load_or_compile_cute_dsl("test_k", ("bf16", 128), [src_file], _fake_compile)
+        assert compile_calls == 5
+        assert isinstance(sixth, _FakeCompiled)
+
+        # CUTE_DSL_KEEP_CUBIN / CUTE_DSL_DUMP_DIR also bypasses .o cache so cubins are emitted.
+        monkeypatch.delenv("HALO_CUTE_DSL_CACHE")
+        monkeypatch.setenv("CUTE_DSL_KEEP_CUBIN", "1")
+        seventh = load_or_compile_cute_dsl("test_k", ("bf16", 128), [src_file], _fake_compile)
+        assert compile_calls == 6
+        assert isinstance(seventh, _FakeCompiled)
+        monkeypatch.delenv("CUTE_DSL_KEEP_CUBIN")
+        monkeypatch.setenv("CUTE_DSL_DUMP_DIR", str(tmp_path))
+        eighth = load_or_compile_cute_dsl("test_k", ("bf16", 128), [src_file], _fake_compile)
+        assert compile_calls == 7
+        assert isinstance(eighth, _FakeCompiled)
+
+
+def test_cached_free_vram_bytes_avoids_redundant_queries():
+    invalidate_vram_free_cache()
+    gib = 1024**3
+    reserved = 30 * gib
+    driver_free = 60 * gib
+    mem_calls = 0
+
+    def _mem_get_info(_dev):
+        nonlocal mem_calls
+        mem_calls += 1
+        return (driver_free, 100 * gib)
+
+    dev = torch.device("cuda:0")
+    with (
+        mock.patch.object(torch.cuda, "memory_reserved", side_effect=lambda _d: reserved),
+        mock.patch.object(torch.cuda, "mem_get_info", side_effect=_mem_get_info),
+    ):
+        # First call queries driver.
+        assert cached_free_vram_bytes(dev, 1 * gib, 18 * gib) == 60 * gib
+        assert mem_calls == 1
+
+        # Subsequent call with ample headroom reuses cached snapshot without calling mem_get_info.
+        reserved = 31 * gib
+        assert cached_free_vram_bytes(dev, 1 * gib, 18 * gib) == 59 * gib
+        assert mem_calls == 1
+
+        # Drop in reserved (e.g. empty_cache) forces refresh.
+        reserved = 25 * gib
+        driver_free = 65 * gib
+        assert cached_free_vram_bytes(dev, 1 * gib, 18 * gib) == 65 * gib
+        assert mem_calls == 2
+
+        # Tight headroom within 2 GiB safety margin forces exact refresh.
+        reserved = 70 * gib  # est_free = 65 - 45 = 20 GiB; 20 - 1 < 18 + 2 -> refresh
+        driver_free = 20 * gib
+        assert cached_free_vram_bytes(dev, 1 * gib, 18 * gib) == 20 * gib
+        assert mem_calls == 3
+
+    invalidate_vram_free_cache()
+
+
+if __name__ == "__main__":
+    raise SystemExit(pytest.main([__file__, "-v"]))

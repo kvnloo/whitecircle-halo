@@ -9,7 +9,9 @@ from __future__ import annotations
 
 import functools
 import math
+import os
 import weakref
+from pathlib import Path
 from typing import NamedTuple, Optional
 
 import torch
@@ -19,8 +21,14 @@ import triton.language as tl
 from triton.language.extra.libdevice import tanh
 
 from halo.env import env_flag, env_float, env_int, env_non_negative_int, env_str
+from halo.kernels.jit_cache import cached_free_vram_bytes, ensure_persistent_jit_cache_env, load_or_compile_cute_dsl
+from halo.kernels.lowp.dequant_triton import _e2m1
+from halo.kernels.lowp.fake_quant_triton import mul_rn
+
+ensure_persistent_jit_cache_env()
 
 try:
+    import quack.cache as _quack_cache
     import quack.gemm as _quack_gemm
     from quack.blockscaled.operand import (
         MXFP8_E4M3 as _QUACK_MXFP8_E4M3,
@@ -30,8 +38,11 @@ try:
     )
     from quack.blockscaled.quantize import pack_scale_2d_to_blocked_contig as _quack_pack_scale_2d_to_blocked_contig
 
+    if not _quack_cache.CACHE_DIR and os.environ.get("QUACK_CACHE_DIR"):
+        _quack_cache.CACHE_DIR = os.environ["QUACK_CACHE_DIR"]
     _HAS_QUACK_BLOCKSCALED = True
 except Exception:
+    _quack_cache = None
     _quack_gemm = None
     _QUACK_MXFP8_E4M3 = None
     _QUACK_NVFP4 = None
@@ -1922,6 +1933,13 @@ if _HAS_QUACK_SM120_EPI:
         pass
 
 
+def _quack_source_paths() -> list[Path]:
+    paths = [Path(__file__)]
+    if _quack_gemm is not None and getattr(_quack_gemm, "__file__", None):
+        paths.append(Path(_quack_gemm.__file__).resolve().parent)
+    return paths
+
+
 def _get_or_compile_weighted_amax_nvfp4_sm120(is_dynamic_persistent: bool = True):
     """Compile and cache ``_GemmWeightedAmaxSm120`` once with symbolic dims (safe against stream capture)."""
     if not _HAS_QUACK_SM120_EPI:
@@ -1931,51 +1949,60 @@ def _get_or_compile_weighted_amax_nvfp4_sm120(is_dynamic_persistent: bool = True
         return cached
     if torch.cuda.is_available() and torch.cuda.is_current_stream_capturing():
         return None
-    mA, mB, mD, mC, m, _n, _k, l_dim = _quack_make_fake_gemm_tensors(
-        cutlass.Float4E2M1FN,
-        cutlass.Float4E2M1FN,
-        cutlass.BFloat16,
-        None,
-        "k",
-        "k",
-        "n",
-        None,
-        varlen_m=True,
-        varlen_k=False,
-        gather_A=False,
-        batched=True,
-        b_kn=False,
-    )
-    n_tiles = cute.sym_int()
-    epi_args = _GemmWeightedAmaxSm120.EpilogueArguments(
-        alpha=make_ptr(Float32, 0, cute.AddressSpace.gmem, assumed_align=4),
-        mRowWeights=_quack_fake_tensor(Float32, (m,), 1),
-        mRowAmax=_quack_fake_tensor(Float32, (m, n_tiles), 1, leading_dim=0),
-    )
-    sched_args = _quack_make_fake_scheduler_args(False, False, l_dim, has_ag=False)
-    varlen_args = _quack_make_fake_varlen_args(True, False, False, m)
-    mSFA = _quack_make_fake_sf_tensor(cutlass.Float8E4M3FN, 1)
-    mSFB = _quack_make_fake_sf_tensor(cutlass.Float8E4M3FN, l_dim)
-    compiled = _quack_compile_gemm_kernel(
-        _GemmWeightedAmaxSm120,
-        cutlass.Float4E2M1FN,
-        (128, 128),
-        (1, 1, 1),
-        True,
-        True,
-        False,
-        is_dynamic_persistent,
-        (12, 0),
-        mA,
-        mB,
-        mD,
-        mC,
-        epi_args,
-        sched_args,
-        varlen_args,
-        mSFA=mSFA,
-        mSFB=mSFB,
-        sf_vec_size=16,
+
+    def _compile():
+        mA, mB, mD, mC, m, _n, _k, l_dim = _quack_make_fake_gemm_tensors(
+            cutlass.Float4E2M1FN,
+            cutlass.Float4E2M1FN,
+            cutlass.BFloat16,
+            None,
+            "k",
+            "k",
+            "n",
+            None,
+            varlen_m=True,
+            varlen_k=False,
+            gather_A=False,
+            batched=True,
+            b_kn=False,
+        )
+        n_tiles = cute.sym_int()
+        epi_args = _GemmWeightedAmaxSm120.EpilogueArguments(
+            alpha=make_ptr(Float32, 0, cute.AddressSpace.gmem, assumed_align=4),
+            mRowWeights=_quack_fake_tensor(Float32, (m,), 1),
+            mRowAmax=_quack_fake_tensor(Float32, (m, n_tiles), 1, leading_dim=0),
+        )
+        sched_args = _quack_make_fake_scheduler_args(False, False, l_dim, has_ag=False)
+        varlen_args = _quack_make_fake_varlen_args(True, False, False, m)
+        mSFA = _quack_make_fake_sf_tensor(cutlass.Float8E4M3FN, 1)
+        mSFB = _quack_make_fake_sf_tensor(cutlass.Float8E4M3FN, l_dim)
+        return _quack_compile_gemm_kernel(
+            _GemmWeightedAmaxSm120,
+            cutlass.Float4E2M1FN,
+            (128, 128),
+            (1, 1, 1),
+            True,
+            True,
+            False,
+            is_dynamic_persistent,
+            (12, 0),
+            mA,
+            mB,
+            mD,
+            mC,
+            epi_args,
+            sched_args,
+            varlen_args,
+            mSFA=mSFA,
+            mSFB=mSFB,
+            sf_vec_size=16,
+        )
+
+    compiled = load_or_compile_cute_dsl(
+        "sm120_w4a4_weighted_amax",
+        (is_dynamic_persistent,),
+        _quack_source_paths(),
+        _compile,
     )
     _w4a4_weighted_amax_cache[is_dynamic_persistent] = compiled
     return compiled
@@ -2134,55 +2161,64 @@ def _get_or_compile_scatter_bf16_nvfp4_sm120(has_rw: bool, is_dynamic_persistent
         return cached
     if torch.cuda.is_available() and torch.cuda.is_current_stream_capturing():
         return None
-    mA, mB, _, mC, m, n, _k, l_dim = _quack_make_fake_gemm_tensors(
-        cutlass.Float4E2M1FN,
-        cutlass.Float4E2M1FN,
-        None,
-        None,
-        "k",
-        "k",
-        "n",
-        None,
-        varlen_m=True,
-        varlen_k=False,
-        gather_A=False,
-        batched=True,
-        b_kn=False,
-    )
-    n_tok = cute.sym_int()
-    mOut = _quack_fake_tensor(BFloat16, (n_tok, n), 8, leading_dim=1)
-    mTokIdx = _quack_fake_tensor(Int64, (m,), 1)
-    mRW = _quack_fake_tensor(Float32, (m,), 1) if has_rw else None
-    epi_args = _GemmScatterAddBf16Sm120.EpilogueArguments(
-        alpha=make_ptr(Float32, 0, cute.AddressSpace.gmem, assumed_align=4),
-        mRowWeights=mRW,
-        mTokIdx=mTokIdx,
-        mOut=mOut,
-    )
-    sched_args = _quack_make_fake_scheduler_args(False, False, l_dim, has_ag=False)
-    varlen_args = _quack_make_fake_varlen_args(True, False, False, m)
-    mSFA = _quack_make_fake_sf_tensor(cutlass.Float8E4M3FN, 1)
-    mSFB = _quack_make_fake_sf_tensor(cutlass.Float8E4M3FN, l_dim)
-    compiled = _quack_compile_gemm_kernel(
-        _GemmScatterAddBf16Sm120,
-        cutlass.Float4E2M1FN,
-        (128, 128),
-        (1, 1, 1),
-        True,
-        True,
-        False,
-        is_dynamic_persistent,
-        (12, 0),
-        mA,
-        mB,
-        None,
-        mC,
-        epi_args,
-        sched_args,
-        varlen_args,
-        mSFA=mSFA,
-        mSFB=mSFB,
-        sf_vec_size=16,
+
+    def _compile():
+        mA, mB, _, mC, m, n, _k, l_dim = _quack_make_fake_gemm_tensors(
+            cutlass.Float4E2M1FN,
+            cutlass.Float4E2M1FN,
+            None,
+            None,
+            "k",
+            "k",
+            "n",
+            None,
+            varlen_m=True,
+            varlen_k=False,
+            gather_A=False,
+            batched=True,
+            b_kn=False,
+        )
+        n_tok = cute.sym_int()
+        mOut = _quack_fake_tensor(BFloat16, (n_tok, n), 8, leading_dim=1)
+        mTokIdx = _quack_fake_tensor(Int64, (m,), 1)
+        mRW = _quack_fake_tensor(Float32, (m,), 1) if has_rw else None
+        epi_args = _GemmScatterAddBf16Sm120.EpilogueArguments(
+            alpha=make_ptr(Float32, 0, cute.AddressSpace.gmem, assumed_align=4),
+            mRowWeights=mRW,
+            mTokIdx=mTokIdx,
+            mOut=mOut,
+        )
+        sched_args = _quack_make_fake_scheduler_args(False, False, l_dim, has_ag=False)
+        varlen_args = _quack_make_fake_varlen_args(True, False, False, m)
+        mSFA = _quack_make_fake_sf_tensor(cutlass.Float8E4M3FN, 1)
+        mSFB = _quack_make_fake_sf_tensor(cutlass.Float8E4M3FN, l_dim)
+        return _quack_compile_gemm_kernel(
+            _GemmScatterAddBf16Sm120,
+            cutlass.Float4E2M1FN,
+            (128, 128),
+            (1, 1, 1),
+            True,
+            True,
+            False,
+            is_dynamic_persistent,
+            (12, 0),
+            mA,
+            mB,
+            None,
+            mC,
+            epi_args,
+            sched_args,
+            varlen_args,
+            mSFA=mSFA,
+            mSFB=mSFB,
+            sf_vec_size=16,
+        )
+
+    compiled = load_or_compile_cute_dsl(
+        "sm120_w4a4_scatter_bf16",
+        (has_rw, is_dynamic_persistent),
+        _quack_source_paths(),
+        _compile,
     )
     _w4a4_scatter_cache[key] = compiled
     return compiled
@@ -3073,8 +3109,9 @@ def get_or_build_nvfp4_to_w8a8_fwd_cache(bank) -> tuple[torch.Tensor, torch.Tens
     out_features = bank.out_features
     in_features = bank.in_features
     needed_bytes = num_experts * out_features * (in_features + in_features // 32)
-    free_bytes, _ = torch.cuda.mem_get_info(device)
-    if free_bytes - needed_bytes < _min_free_bytes_for_cache():
+    min_free = _min_free_bytes_for_cache()
+    free_bytes = cached_free_vram_bytes(device, needed_bytes, min_free)
+    if free_bytes - needed_bytes < min_free:
         _nvfp4_to_w8a8_fwd_cache[key] = None
         weakref.finalize(bank.data, _nvfp4_to_w8a8_fwd_cache.pop, key, None)
         return None
@@ -3146,8 +3183,9 @@ def get_or_build_w4a4_rht_fwd_cache(
     out_features = bank.out_features
     in_features = bank.in_features
     needed_bytes = num_experts * out_features * (in_features // 2 + in_features // 16)
-    free_bytes, _ = torch.cuda.mem_get_info(device)
-    if free_bytes - needed_bytes < _min_free_bytes_for_cache():
+    min_free = _min_free_bytes_for_cache()
+    free_bytes = cached_free_vram_bytes(device, needed_bytes, min_free)
+    if free_bytes - needed_bytes < min_free:
         _w4a4_rht_fwd_cache[key] = None
         weakref.finalize(bank.data, _w4a4_rht_fwd_cache.pop, key, None)
         return None
@@ -3321,6 +3359,36 @@ def build_mxfp8_to_nvfp4_bwd_tensors(
     return wt_data, sfb_t, wt_g_max, wt_g_ratio
 
 
+@triton.jit
+def _nvfp4_expert_amax_kernel(
+    w_ptr,
+    sc_ptr,
+    global_ptr,
+    amax_i32_ptr,
+    N: tl.constexpr,
+    K: tl.constexpr,
+    BLOCK_N: tl.constexpr = 32,
+):
+    """Compute per-expert absmax into ``amax_i32_ptr[e]`` directly from NVFP4 ``(w_u8, sc_fp8, global_scale)``."""
+    e = tl.program_id(0).to(tl.int64)
+    pid_n = tl.program_id(1)
+    rk_idx = tl.program_id(2).to(tl.int64)
+
+    K_HALF: tl.constexpr = K // 2
+    S_K: tl.constexpr = K // 16
+    offs_n = (pid_n * BLOCK_N + tl.arange(0, BLOCK_N)).to(tl.int64)
+    offs_pk = (rk_idx * 32 + tl.arange(0, 32)).to(tl.int64)
+    offs_sk = (rk_idx * 4 + tl.arange(0, 4)).to(tl.int64)
+
+    packed = tl.load(w_ptr + (e * N + offs_n[:, None]) * K_HALF + offs_pk[None, :]).to(tl.int32)
+    elements = tl.reshape(tl.join(_e2m1(packed & 0x0F), _e2m1(packed >> 4)), [BLOCK_N, 4, 16])
+    g_e = tl.load(global_ptr + e).to(tl.float32)
+    sc = mul_rn(tl.load(sc_ptr + (e * N + offs_n[:, None]) * S_K + offs_sk[None, :]).to(tl.float32), g_e)
+    deq = mul_rn(elements, sc[:, :, None]).to(tl.bfloat16).to(tl.float32)
+    local_max = tl.max(tl.abs(deq))
+    tl.atomic_max(amax_i32_ptr + e, local_max.to(tl.int32, bitcast=True))
+
+
 def get_or_build_w4a4_bwd_cache(
     bank,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor] | None:
@@ -3339,12 +3407,13 @@ def get_or_build_w4a4_bwd_cache(
     evicted_w8a8 = False
     if bank.quant_format == "mxfp8" and key in _w8a8_bwd_cache:
         evicted_w8a8 = _w8a8_bwd_cache.pop(key, None) is not None
-    free_bytes, _ = torch.cuda.mem_get_info(device)
-    if free_bytes - needed_bytes < _min_free_bytes_for_cache():
+    min_free = _min_free_bytes_for_cache()
+    free_bytes = cached_free_vram_bytes(device, needed_bytes, min_free)
+    if free_bytes - needed_bytes < min_free:
         if evicted_w8a8:
             torch.cuda.empty_cache()
-            free_bytes, _ = torch.cuda.mem_get_info(device)
-        if free_bytes - needed_bytes < _min_free_bytes_for_cache():
+            free_bytes = cached_free_vram_bytes(device, needed_bytes, min_free, force_refresh=True)
+        if free_bytes - needed_bytes < min_free:
             _w4a4_bwd_cache[key] = None
             weakref.finalize(bank.data, _w4a4_bwd_cache.pop, key, None)
             return None
@@ -3358,6 +3427,59 @@ def get_or_build_w4a4_bwd_cache(
         and bank.data.dtype == torch.float8_e4m3fn
     ):
         entry = build_mxfp8_to_nvfp4_bwd_tensors(bank.data, bank.scales, use_ptx=bank.data.is_cuda)
+    elif (
+        bank.quant_format == "nvfp4"
+        and bank.global_scale is not None
+        and in_features % 128 == 0
+        and out_features % 64 == 0
+        and bank.data.dtype == torch.uint8
+        and bank.data.is_cuda
+    ):
+        g_div = 448.0 * (4.0 if use_46 else 6.0)
+        with torch.no_grad():
+            amax_i32 = torch.zeros((num_experts,), dtype=torch.int32, device=device)
+            _nvfp4_expert_amax_kernel[(num_experts, out_features // 32, in_features // 64)](
+                bank.data.contiguous(),
+                bank.scales.contiguous(),
+                bank.global_scale.float().contiguous(),
+                amax_i32,
+                N=out_features,
+                K=in_features,
+                BLOCK_N=32,
+                num_warps=4,
+                num_stages=2,
+            )
+            wt_g_all = (amax_i32.view(torch.float32) / g_div).clamp(min=1e-12).contiguous()
+            wt_g_max = wt_g_all.max().clamp(min=1e-12).reshape(1).contiguous()
+            wt_g_ratio = (wt_g_all / wt_g_max).contiguous()
+
+            wt_data = torch.empty((num_experts, in_features, out_features // 2), dtype=torch.uint8, device=device)
+            sfb_t = torch.empty(
+                (num_experts, in_features // 128, out_features // 64, 32, 4, 4),
+                dtype=torch.float8_e4m3fn,
+                device=device,
+            )
+            chunk = 64 if (free_bytes - needed_bytes >= min_free + 2 * (1024**3)) else 16
+            for lo in range(0, num_experts, chunk):
+                hi = min(lo + chunk, num_experts)
+                c = hi - lo
+                w_bf16 = bank.dequantize_linear(lo, hi)
+                wt_bf16 = w_bf16.transpose(1, 2).contiguous()
+                del w_bf16
+                _quantize_3d_nvfp4_blocked_kernel[(c, in_features // 32, out_features // 64)](
+                    wt_bf16,
+                    wt_g_all[lo:hi],
+                    wt_data[lo:hi],
+                    sfb_t[lo:hi],
+                    M=in_features,
+                    K=out_features,
+                    USE_46=use_46,
+                    USE_RHT=False,
+                    num_warps=4,
+                    num_stages=2,
+                )
+                del wt_bf16
+        entry = (wt_data, sfb_t, wt_g_max, wt_g_ratio)
     else:
         g_div = 448.0 * (4.0 if use_46 else 6.0)
         with torch.no_grad():
@@ -3429,8 +3551,9 @@ def get_or_build_w8a8_bwd_cache(bank) -> tuple[torch.Tensor, torch.Tensor] | Non
     out_features = bank.out_features
     in_features = bank.in_features
     needed_bytes = num_experts * in_features * (out_features + out_features // 32)
-    free_bytes, _ = torch.cuda.mem_get_info(device)
-    if free_bytes - needed_bytes < _min_free_bytes_for_cache():
+    min_free = _min_free_bytes_for_cache()
+    free_bytes = cached_free_vram_bytes(device, needed_bytes, min_free)
+    if free_bytes - needed_bytes < min_free:
         _w8a8_bwd_cache[key] = None
         weakref.finalize(bank.data, _w8a8_bwd_cache.pop, key, None)
         return None
