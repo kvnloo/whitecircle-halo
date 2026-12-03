@@ -2,6 +2,7 @@
 Whole, the fp32 upcast and the ``log_softmax`` output saved for backward are two fp32 planes, ~26 GB at ``V=201088``,
 ``S=8192``. The hidden-state form is :mod:`halo.kernels.head_logprobs`."""
 
+import weakref
 from collections.abc import Callable, Iterator
 
 import torch
@@ -13,6 +14,88 @@ from torch.utils.checkpoint import checkpoint
 LOGIT_CHUNK_ELEMENTS = 128 * 1024 * 1024
 
 LABEL_IGNORE_INDEX = -100
+
+_CPU_PRECOMPACTED_MAX_ENTRIES = 16
+_cpu_precompacted_labels: dict[int, tuple[weakref.ref[torch.Tensor], tuple[int, ...], torch.Tensor | None, int, bool]] = {}
+_cpu_scalar_shadow: dict[int, tuple[weakref.ref[torch.Tensor], float]] = {}
+_cpu_mask_all_ones: dict[int, tuple[weakref.ref[torch.Tensor], tuple[int, ...], bool]] = {}
+
+
+def register_cpu_precompacted_labels(
+    labels: torch.Tensor,
+    valid_idx: torch.Tensor | None,
+    n_active: int,
+    all_valid: bool,
+) -> None:
+    """Record CPU-computed compaction metadata for ``labels`` so compacted CE avoids CUDA ``nonzero``."""
+    if len(_cpu_precompacted_labels) >= _CPU_PRECOMPACTED_MAX_ENTRIES:
+        dead = [k for k, v in _cpu_precompacted_labels.items() if v[0]() is None]
+        for k in dead:
+            _cpu_precompacted_labels.pop(k, None)
+        if len(_cpu_precompacted_labels) >= _CPU_PRECOMPACTED_MAX_ENTRIES:
+            _cpu_precompacted_labels.clear()
+    _cpu_precompacted_labels[id(labels)] = (
+        weakref.ref(labels),
+        tuple(labels.shape),
+        valid_idx,
+        int(n_active),
+        bool(all_valid),
+    )
+
+
+def lookup_cpu_precompacted_labels(labels: torch.Tensor) -> tuple[torch.Tensor | None, int, bool] | None:
+    entry = _cpu_precompacted_labels.get(id(labels))
+    if entry is None:
+        return None
+    ref, expected_shape, valid_idx, n_active, all_valid = entry
+    if ref() is not labels or tuple(labels.shape) != expected_shape:
+        _cpu_precompacted_labels.pop(id(labels), None)
+        return None
+    return valid_idx, n_active, all_valid
+
+
+def register_cpu_scalar_shadow(tensor: torch.Tensor, value: float) -> None:
+    """Record the exact host float value of a 0-d device scalar so callers avoid a synchronizing ``.item()`` read."""
+    if len(_cpu_scalar_shadow) >= _CPU_PRECOMPACTED_MAX_ENTRIES:
+        dead = [k for k, v in _cpu_scalar_shadow.items() if v[0]() is None]
+        for k in dead:
+            _cpu_scalar_shadow.pop(k, None)
+        if len(_cpu_scalar_shadow) >= _CPU_PRECOMPACTED_MAX_ENTRIES:
+            _cpu_scalar_shadow.clear()
+    _cpu_scalar_shadow[id(tensor)] = (weakref.ref(tensor), float(value))
+
+
+def lookup_cpu_scalar_shadow(tensor: torch.Tensor) -> float | None:
+    entry = _cpu_scalar_shadow.get(id(tensor))
+    if entry is None:
+        return None
+    ref, value = entry
+    if ref() is not tensor or tensor.numel() != 1:
+        _cpu_scalar_shadow.pop(id(tensor), None)
+        return None
+    return value
+
+
+def register_cpu_mask_all_ones(mask: torch.Tensor, all_ones: bool) -> None:
+    """Record whether a device ``attention_mask`` is all-ones (computed on CPU before H2D) to skip CUDA ``.all()``."""
+    if len(_cpu_mask_all_ones) >= _CPU_PRECOMPACTED_MAX_ENTRIES:
+        dead = [k for k, v in _cpu_mask_all_ones.items() if v[0]() is None]
+        for k in dead:
+            _cpu_mask_all_ones.pop(k, None)
+        if len(_cpu_mask_all_ones) >= _CPU_PRECOMPACTED_MAX_ENTRIES:
+            _cpu_mask_all_ones.clear()
+    _cpu_mask_all_ones[id(mask)] = (weakref.ref(mask), tuple(mask.shape), bool(all_ones))
+
+
+def lookup_cpu_mask_all_ones(mask: torch.Tensor) -> bool | None:
+    entry = _cpu_mask_all_ones.get(id(mask))
+    if entry is None:
+        return None
+    ref, expected_shape, all_ones = entry
+    if ref() is not mask or tuple(mask.shape) != expected_shape:
+        _cpu_mask_all_ones.pop(id(mask), None)
+        return None
+    return all_ones
 
 
 def logit_chunk_rows(vocab_size: int) -> int:

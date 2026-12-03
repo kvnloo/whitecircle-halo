@@ -8,6 +8,7 @@ import pytest
 import torch
 import torch.nn as nn
 
+from halo.trainers.cuda_graph_decoder import _resolve_cached_trainable_params
 from halo.trainers.loop.dataloaders import _fast_trainable_zero_grad
 from halo.trainers.parallelism.grad_clipping import GradientClippingMixin
 
@@ -124,6 +125,66 @@ def test_fast_trainable_zero_grad_skips_frozen_walk_and_restores():
     assert "zero_grad" not in model.__dict__
     model.zero_grad()
     assert model.orig_zero_grad_calls == 4
+
+
+def test_mid_run_unfreeze_without_param_group_change_invalidates_all_three_caches():
+    """Unfreezing a previously frozen parameter mid-run invalidates clip, zero_grad, and decoder-graph caches."""
+    # 1. GradientClippingMixin._cached_trainable_params
+    model = _CountingModel(n_frozen=20, n_train=4)
+    trainer = _ClipHarness(model)
+    for p in model.trainable.parameters():
+        p.grad = torch.ones_like(p)
+    trainer._clip_grad_norm(model)
+    assert model.param_walks == 1
+    trainer._clip_grad_norm(model)
+    assert model.param_walks == 1
+
+    extra = next(model.frozen.parameters())
+    extra.requires_grad_(True)
+    extra.grad = torch.ones_like(extra) * 3.0
+    trainer._clip_grad_norm(model)
+    assert model.param_walks == 2
+    assert id(extra) in {id(p) for p in trainer.clip_inputs[-1]}
+
+    # Steady state after rebuild does not re-walk.
+    trainer._clip_grad_norm(model)
+    assert model.param_walks == 2
+
+    # 2. _fast_trainable_zero_grad falls back to orig_zero_grad when a frozen param is unfrozen mid-epoch.
+    model2 = _CountingModel(n_frozen=20, n_train=4)
+    trainer2 = _ClipHarness(model2)
+    with _fast_trainable_zero_grad(model2, trainer2):
+        model2.zero_grad()
+        assert model2.orig_zero_grad_calls == 1
+        model2.zero_grad()
+        assert model2.orig_zero_grad_calls == 1
+
+        unfrozen_p = next(model2.frozen.parameters())
+        unfrozen_p.requires_grad_(True)
+        unfrozen_p.grad = torch.ones_like(unfrozen_p)
+        model2.zero_grad()
+        assert unfrozen_p.grad is None
+        assert model2.orig_zero_grad_calls == 2
+
+    # 3. cuda_graph_decoder._resolve_cached_trainable_params invalidates on unfreeze AND on freeze.
+    model3 = _CountingModel(n_frozen=20, n_train=4)
+    cached_slot = [None]
+    t1, f1, sig1 = _resolve_cached_trainable_params(model3, cached_slot)
+    cached_slot[0] = (t1, f1, sig1)
+    assert model3.param_walks == 1
+
+    # Steady-state hit avoids walking model.parameters().
+    t2, f2, sig2 = _resolve_cached_trainable_params(model3, cached_slot)
+    assert model3.param_walks == 1
+    assert sig2 == sig1 and t2 == t1 and f2 == f1
+
+    # Unfreezing a frozen parameter invalidates cached_slot and updates param_sig immediately.
+    extra3 = next(model3.frozen.parameters())
+    extra3.requires_grad_(True)
+    t3, f3, sig3 = _resolve_cached_trainable_params(model3, cached_slot)
+    assert model3.param_walks == 2
+    assert cached_slot[0] is None
+    assert id(extra3) in sig3 and len(t3) == len(t1) + 1
 
 
 if __name__ == "__main__":

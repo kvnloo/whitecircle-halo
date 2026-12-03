@@ -3,6 +3,8 @@ metrics, folded across the world once per log."""
 
 import inspect
 import logging
+import weakref
+from collections.abc import Mapping
 from functools import cached_property
 from typing import ClassVar
 
@@ -18,7 +20,12 @@ from halo.callbacks.gradient_checkpointing_plan import (
 )
 from halo.distributed.context_parallel.sequence_chunks import cp_local_targets, cp_shift_against_full_labels
 from halo.env import env_flag
-from halo.kernels.logprobs import LABEL_IGNORE_INDEX
+from halo.kernels.logprobs import (
+    LABEL_IGNORE_INDEX,
+    register_cpu_mask_all_ones,
+    register_cpu_precompacted_labels,
+    register_cpu_scalar_shadow,
+)
 from halo.kernels.sm120_nvfp4_grouped_mm import register_frozen_banks_order
 from halo.model_loading.tokenizer_setup import resolve_tokenizer
 from halo.models.attention.tree_plan import TREE_ATTENTION_KEY
@@ -33,6 +40,7 @@ from halo.trainers.construction.ctor_slots import get_ctor_arg, get_ctor_config,
 from halo.trainers.construction.trainer_rules import reject_cp_packed_collator, reject_multi_document_collator
 from halo.trainers.distributed_trainer import DistributedTrainerMixin
 from halo.trainers.metrics import world_metrics as _world_metrics_mod
+from halo.trainers.metrics.token_metrics import _CpuBatchMeta, count_attended_tokens
 from halo.trainers.metrics.world_metrics import WorldMetrics
 
 _ORIG_WORLD_STATES = _world_metrics_mod._world_states
@@ -82,7 +90,14 @@ def _replace_chunked_nll_loss_type(training_args) -> None:
 
 @torch.no_grad()
 def _record_loss_metrics(
-    metrics: WorldMetrics, outputs, inputs, labels, cp_shard: tuple[int, int] | None, *, training: bool
+    metrics: WorldMetrics,
+    outputs,
+    inputs,
+    labels,
+    cp_shard: tuple[int, int] | None,
+    *,
+    training: bool,
+    attended_override: int | None = None,
 ) -> None:
     """No collective and no host read. ``cp_shard`` is ``(cp_rank, cp_size)`` when the forward covers its chunk alone;
     a non-final rank's last position then predicts the next chunk's first token, as in the loss."""
@@ -97,18 +112,35 @@ def _record_loss_metrics(
         tokens = mask.sum()
         metrics.fraction("mean_token_accuracy", ((shift_logits.argmax(dim=-1) == shift_labels) & mask).sum(), tokens)
         metrics.fraction("entropy", (entropy_from_logits(shift_logits) * mask).sum(), tokens)
-    elif labels is not None and getattr(outputs, "token_accuracy", None) is not None:
+    elif (labels is not None or inputs.get("shift_labels") is not None) and getattr(
+        outputs, "token_accuracy", None
+    ) is not None:
         precomputed_tokens = getattr(outputs, "_num_valid_tokens", None) if cp_shard is None else None
         if precomputed_tokens is not None:
             tokens = precomputed_tokens
+            if isinstance(tokens, int):
+                accuracy = outputs.token_accuracy
+                weighted = accuracy * tokens if tokens > 0 else (accuracy * 0 if torch.is_tensor(accuracy) else 0.0)
+            else:
+                accuracy = torch.as_tensor(outputs.token_accuracy, device=tokens.device)
+                weighted = torch.where(tokens > 0, accuracy * tokens, accuracy.new_zeros(()))
         else:
-            targets = labels[:, 1:] if cp_shard is None else cp_local_targets(labels, *cp_shard)
+            if labels is not None:
+                targets = labels[:, 1:] if cp_shard is None else cp_local_targets(labels, *cp_shard)
+            else:
+                targets = inputs["shift_labels"]
             tokens = (targets != LABEL_IGNORE_INDEX).sum()
-        metrics.fraction("mean_token_accuracy", outputs.token_accuracy * tokens, tokens)
+            accuracy = torch.as_tensor(outputs.token_accuracy, device=tokens.device)
+            # where, not a bare product: an all-ignored micro-batch (tokens == 0) must never turn a NaN accuracy into NaN.
+            weighted = torch.where(tokens > 0, accuracy * tokens, accuracy.new_zeros(()))
+        metrics.fraction("mean_token_accuracy", weighted, tokens)
     # The whole batch on every rank, padding-free rows by their length: the flush divides the world sum by the ranks
     # sharing a batch. Only train advances the run's counter; eval contributes a structural zero.
-    attention_mask = inputs.get("attention_mask")
-    attended = attention_mask.sum() if attention_mask is not None else inputs["input_ids"].numel()
+    if attended_override is not None:
+        attended: torch.Tensor | int = attended_override
+    else:
+        attention_mask = inputs.get("attention_mask")
+        attended = attention_mask.sum() if attention_mask is not None else inputs["input_ids"].numel()
     metrics.sum("attended_tokens", attended * int(training))
 
     aux_loss = getattr(outputs, "aux_loss", None)
@@ -293,9 +325,164 @@ class DistributedSFTTrainer(DistributedTrainerMixin, SFTTrainer):
             loss = self._weigh_router_aux_loss(model, loss, outputs, num_items_in_batch)
         training = self.model.training
         _record_loss_metrics(
-            self._loss_metrics["train" if training else "eval"], outputs, inputs, labels, cp_shard, training=training
+            self._loss_metrics["train" if training else "eval"],
+            outputs,
+            inputs,
+            labels,
+            cp_shard,
+            training=training,
+            attended_override=self._lookup_cpu_mask_attended(inputs) if training and cp_shard is None else None,
         )
         return (loss, outputs) if return_outputs else loss
+
+    def get_train_dataloader(self):
+        """Keep single-GPU CUDA SFT batches on pinned host memory until ``_prepare_inputs`` so token/mask/compaction
+        metadata runs on CPU before async H2D transfer instead of triggering per-step CUDA syncs."""
+        loader = super().get_train_dataloader()
+        if (
+            self.parallelism_config.world_size == 1
+            and not self._needs_custom_dataloader()
+            and not self.is_deepspeed_enabled
+            and torch.cuda.is_available()
+            and not getattr(self.args, "use_cpu", False)
+            and getattr(self.args, "n_gpu", 1) <= 1
+            and getattr(loader, "device", None) is not None
+        ):
+            loader.device = None
+        return loader
+
+    def _prepare_input(self, data):
+        """Transfer single-GPU host batch tensors asynchronously via pinned memory when targeting CUDA."""
+        if isinstance(data, torch.Tensor):
+            device = self.args.device
+            if not self.is_deepspeed_enabled and getattr(device, "type", None) == "cuda" and not data.is_cuda:
+                if data.is_pinned():
+                    return data.to(device=device, non_blocking=True)
+                if data.numel() * data.element_size() <= 4 * 1024 * 1024:
+                    return data.pin_memory().to(device=device, non_blocking=True)
+                return data.to(device=device, non_blocking=True)
+            return super()._prepare_input(data)
+        return super()._prepare_input(data)
+
+    def _get_num_items_in_batch(self, batch_samples: list, device: torch.device) -> torch.Tensor | int | None:
+        """Compute single-GPU ``num_items_in_batch`` on CPU and register its host shadow so compacted CE skips ``.item()``."""
+        if (
+            self._has_compacted_fp32_ce
+            and self.args.world_size == 1
+            and self.args.n_gpu <= 1
+            and (self.get_tp_size() * self.get_cp_size() * self.get_sp_size() == 1)
+            and len(batch_samples) > 0
+            and isinstance(batch_samples[0], Mapping)
+            and "labels" in batch_samples[0]
+            and (self.model_accepts_loss_kwargs or self.compute_loss_func is not None)
+        ):
+            try:
+                labels_for_count = [
+                    batch["shift_labels"]
+                    if "shift_labels" in batch
+                    else batch["labels"][..., 1:]
+                    if self._loss_shifts_labels
+                    else batch["labels"]
+                    for batch in batch_samples
+                ]
+                if all(isinstance(lbl, torch.Tensor) and not lbl.is_cuda for lbl in labels_for_count):
+                    total_cpu = sum(int(lbl.ne(LABEL_IGNORE_INDEX).sum().item()) for lbl in labels_for_count)
+                    out = torch.tensor(total_cpu, dtype=torch.long)
+                    out = out.pin_memory().to(device, non_blocking=True) if device.type == "cuda" else out.to(device)
+                    register_cpu_scalar_shadow(out, float(total_cpu))
+                    return out
+            except (TypeError, AttributeError):
+                pass
+        return super()._get_num_items_in_batch(batch_samples, device)
+
+    def _prepare_inputs(self, inputs):
+        """Precompute single-GPU token/attention metadata and label compaction on CPU before H2D transfer."""
+        cpu_precompute = (
+            getattr(self.model, "training", False)
+            and isinstance(inputs, Mapping)
+            and self.parallelism_config.world_size == 1
+            and not self.parallelism_config.is_cp_mode
+            and isinstance(inputs.get("input_ids"), torch.Tensor)
+            and not inputs["input_ids"].is_cuda
+        )
+        if not cpu_precompute:
+            return super()._prepare_inputs(inputs)
+
+        attended_raw = count_attended_tokens(inputs)
+        attended_tokens = int(attended_raw.item()) if isinstance(attended_raw, torch.Tensor) else int(attended_raw)
+        mask = inputs.get("attention_mask")
+        mask_all_ones: bool | None = None
+        if mask is not None and isinstance(mask, torch.Tensor) and not mask.is_cuda:
+            if mask.shape == inputs["input_ids"].shape and sum(
+                1 for k, v in inputs.items() if k.endswith("input_ids") and isinstance(v, torch.Tensor)
+            ) == 1:
+                mask_attended = attended_tokens
+                mask_all_ones = bool((mask == 1).all().item())
+            else:
+                mask_attended = int(mask.sum().item())
+                mask_all_ones = bool((mask == 1).all().item())
+        elif mask is None:
+            mask_attended = inputs["input_ids"].numel()
+        else:
+            mask_attended = None
+
+        out_cnt = self._extract_output_token_count(inputs)
+        output_tokens = int(out_cnt.item()) if isinstance(out_cnt, torch.Tensor) else out_cnt
+        tree_lengths = self._tree_node_lengths(inputs)
+        doc_lengths = None if tree_lengths is not None else self._extract_document_lengths(inputs)
+
+        compacted_cpu: tuple[torch.Tensor | None, int, bool] | None = None
+        labels_cpu = inputs.get("labels")
+        if (
+            self._has_compacted_fp32_ce
+            and "shift_labels" not in inputs
+            and isinstance(labels_cpu, torch.Tensor)
+            and not labels_cpu.is_cuda
+            and labels_cpu.ndim >= 2
+        ):
+            shift_valid = labels_cpu[..., 1:] != LABEL_IGNORE_INDEX
+            n_active = int(shift_valid.sum().item())
+            all_valid = n_active == shift_valid.numel()
+            valid_idx_cpu = None if all_valid else torch.nonzero(shift_valid.reshape(-1), as_tuple=False).squeeze(-1)
+            compacted_cpu = (valid_idx_cpu, n_active, all_valid)
+
+        prepared = super()._prepare_inputs(inputs)
+        if isinstance(prepared, Mapping):
+            prep_ids = prepared.get("input_ids")
+            if isinstance(prep_ids, torch.Tensor):
+                self._cpu_batch_meta = _CpuBatchMeta(
+                    input_ids_ref=weakref.ref(prep_ids),
+                    attended_tokens=attended_tokens,
+                    output_tokens=output_tokens,
+                    doc_lengths=doc_lengths,
+                    tree_lengths=tree_lengths,
+                )
+                self._cpu_mask_attended = (weakref.ref(prep_ids), mask_attended)
+            if mask_all_ones is not None:
+                prep_mask = prepared.get("attention_mask")
+                if isinstance(prep_mask, torch.Tensor):
+                    register_cpu_mask_all_ones(prep_mask, mask_all_ones)
+            if compacted_cpu is not None:
+                prep_labels = prepared.get("labels")
+                if isinstance(prep_labels, torch.Tensor):
+                    valid_idx_cpu, n_active, all_valid = compacted_cpu
+                    if valid_idx_cpu is not None and prep_labels.is_cuda:
+                        valid_idx_dev = valid_idx_cpu.pin_memory().to(prep_labels.device, non_blocking=True)
+                    elif valid_idx_cpu is not None:
+                        valid_idx_dev = valid_idx_cpu.to(prep_labels.device)
+                    else:
+                        valid_idx_dev = None
+                    register_cpu_precompacted_labels(prep_labels, valid_idx_dev, n_active, all_valid)
+        return prepared
+
+    def _lookup_cpu_mask_attended(self, inputs) -> int | None:
+        cached = getattr(self, "_cpu_mask_attended", None)
+        if cached is None or not isinstance(inputs, Mapping):
+            return None
+        ref, val = cached
+        if val is None or ref() is not inputs.get("input_ids"):
+            return None
+        return val
 
     @property
     def _has_compacted_fp32_ce(self) -> bool:
@@ -384,7 +571,8 @@ class DistributedSFTTrainer(DistributedTrainerMixin, SFTTrainer):
 
     def log(self, logs: dict[str, float], start_time: float | None = None):
         """Fold the deferred loss-metric sums into ``_metrics`` before the base trainer averages them."""
-        self._drain_loss_metrics()
+        if not getattr(self, "_emitting_deferred_log", False):
+            self._drain_loss_metrics()
         super().log(logs, start_time)
 
     def _drain_loss_metrics(self):

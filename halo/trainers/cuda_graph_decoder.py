@@ -9,6 +9,7 @@ import functools
 import gc
 import logging
 import math
+import operator
 import types
 import weakref
 from typing import Any
@@ -22,6 +23,7 @@ from transformers.modeling_outputs import MoeModelOutputWithPast
 
 from halo.env import env_flag, env_int
 from halo.hardware import is_sm120_gpu
+from halo.kernels.logprobs import lookup_cpu_mask_all_ones
 from halo.kernels.lorafusion_attn import (
     fused_lora_bwd_da_dx,
     fused_lora_bwd_dy_dh_db_packed,
@@ -223,6 +225,11 @@ def _get_dense_mxfp8_weight_ops(w: torch.Tensor):
 
 
 _FUSED_MXFP8_LORA_A_MIN_TOKENS = 6144
+
+
+def _lorafusion_bwd_min_tokens() -> int:
+    """Minimum token count ``M`` for Triton LoRAFusion backward kernels (below 2048, cuBLAS ``addmm`` is faster)."""
+    return env_int("HALO_LORAFUSION_BWD_MIN_TOKENS", 2048)
 
 
 def _dense_mxfp8_mm_from_operand(op_x, op_w_t) -> torch.Tensor:
@@ -790,7 +797,13 @@ class _FusedLoraLinearFn(torch.autograd.Function):
         dx = None
         if need_da or need_dx:
             d_h = torch.mm(dy, lora_b_w)
-            if need_da and need_dx and x_2d.is_cuda and x_2d.dtype == d_h.dtype == lora_a_w.dtype:
+            if (
+                need_da
+                and need_dx
+                and x_2d.is_cuda
+                and x_2d.shape[0] >= _lorafusion_bwd_min_tokens()
+                and x_2d.dtype == d_h.dtype == lora_a_w.dtype
+            ):
                 dx_base = _dense_base_bwd_mm(dy, base_w, op_wt_bwd)
                 d_lora_a, dx_2d = fused_lora_bwd_da_dx(
                     x_2d, dx_base, d_h, lora_a_w, scaling, inplace=True, compute_da=True, compute_dx=True
@@ -931,6 +944,7 @@ def _packed_base_and_lora_mxfp8_bwd_from_dy(
         if (
             n_lora >= 2
             and dy_all.is_cuda
+            and dy_all.shape[0] >= _lorafusion_bwd_min_tokens()
             and dy_all.dtype == x_2d.dtype == h_all.dtype
             and all(a.dtype == x_2d.dtype for a in a_ws)
             and all(b.dtype == dy_all.dtype for b in b_ws)
@@ -1978,8 +1992,13 @@ def _build_causal_mask_mapping(
         and attention_mask.shape[1] >= seq_len
     ):
         mask_2d = attention_mask[:, -seq_len:]
-        if b_size == 1 and bool(torch.all(mask_2d == 1)):
-            return {"full_attention": None, "sliding_attention": None, "linear_attention": None}
+        if b_size == 1:
+            cached_all_ones = (
+                lookup_cpu_mask_all_ones(attention_mask) if attention_mask.shape[1] == seq_len else None
+            )
+            all_ones = cached_all_ones if cached_all_ones is not None else bool(torch.all(mask_2d == 1))
+            if all_ones:
+                return {"full_attention": None, "sliding_attention": None, "linear_attention": None}
         mask_2d = mask_2d.contiguous()
         return {"full_attention": mask_2d, "sliding_attention": mask_2d, "linear_attention": mask_2d}
 
@@ -2024,6 +2043,35 @@ def _clear_pos_caches(pos: torch.Tensor) -> None:
             tbl.pop(tid, None)
 
 
+_GET_REQUIRES_GRAD = operator.attrgetter("requires_grad")
+
+
+def _resolve_cached_trainable_params(
+    model: nn.Module,
+    cached_slot: list[tuple[tuple[torch.Tensor, ...], tuple[torch.Tensor, ...], tuple[int, ...]] | None],
+) -> tuple[tuple[torch.Tensor, ...], tuple[torch.Tensor, ...], tuple[int, ...]]:
+    """Return ``(trainable_params, frozen_params, param_sig)`` using ``cached_slot`` when valid.
+
+    Validates BOTH that every cached trainable param still has ``requires_grad=True`` AND that no cached frozen
+    param flipped ``requires_grad=True`` mid-run (checked in C via ``map(_GET_REQUIRES_GRAD, ...)``). Invalidates
+    ``cached_slot[0]`` and re-walks ``model.parameters()`` on any mismatch.
+    """
+    cached_t = cached_slot[0]
+    if (
+        cached_t is not None
+        and all(map(_GET_REQUIRES_GRAD, cached_t[0]))
+        and not any(map(_GET_REQUIRES_GRAD, cached_t[1]))
+    ):
+        return cached_t
+    all_params = tuple(model.parameters())
+    trainable_params = tuple(p for p in all_params if p.requires_grad)
+    frozen_params = tuple(p for p in all_params if not p.requires_grad)
+    param_sig = tuple(id(p) for p in trainable_params)
+    if cached_t is not None:
+        cached_slot[0] = None
+    return trainable_params, frozen_params, param_sig
+
+
 def install_inkling2_decoder_cuda_graphs(
     model: nn.Module,
     *,
@@ -2050,9 +2098,9 @@ def install_inkling2_decoder_cuda_graphs(
     _graph_cache: dict[tuple, Any] = {}
     _arange_pos_cache: dict[tuple[int, torch.device], torch.Tensor] = {}
     _last_ckpt_state: list[tuple[Any, str | None] | None] = [None]
-    # Lazily cached ONLY after a CUDA Graph capture succeeds so steady-state replay checks ~240 trainable
-    # parameters in ~0.02 ms instead of walking all ~3,146 submodules via `self.parameters()` (~4.3-5.3 ms/step).
-    _cached_trainable: list[tuple[tuple[torch.Tensor, ...], tuple[int, ...]] | None] = [None]
+    # Lazily cached ONLY after a CUDA Graph capture succeeds so steady-state replay checks cached trainable/frozen
+    # tuples in C (~0.03 ms) instead of walking all ~3,146 submodules via `self.parameters()` (~4.3-5.3 ms/step).
+    _cached_trainable: list[tuple[tuple[torch.Tensor, ...], tuple[torch.Tensor, ...], tuple[int, ...]] | None] = [None]
 
     def _release_captured_graphs() -> None:
         had_captured = any(isinstance(v, _CapturedEntry) for v in _graph_cache.values())
@@ -2386,14 +2434,7 @@ def install_inkling2_decoder_cuda_graphs(
                 **kwargs,
             )
 
-        cached_t = _cached_trainable[0]
-        if cached_t is not None and all(p.requires_grad for p in cached_t[0]):
-            trainable_params, param_sig = cached_t
-        else:
-            trainable_params = tuple(p for p in self.parameters() if p.requires_grad)
-            param_sig = tuple(id(p) for p in trainable_params)
-            if cached_t is not None:
-                _cached_trainable[0] = None
+        trainable_params, frozen_params, param_sig = _resolve_cached_trainable_params(self, _cached_trainable)
 
         key = (
             tuple(graph_inputs_embeds.shape),
@@ -2463,7 +2504,7 @@ def install_inkling2_decoder_cuda_graphs(
                     trainable_params=trainable_params,
                 )
                 _graph_cache[key] = entry
-                _cached_trainable[0] = (trainable_params, param_sig)
+                _cached_trainable[0] = (trainable_params, frozen_params, param_sig)
                 ckpt_phys = sum(1 for flag, _ in ckpt_mask if flag)
                 logger.info(
                     f"✓ Captured 48L Inkling2LoopTextModel CUDA Graph for shape={tuple(graph_inputs_embeds.shape)} "

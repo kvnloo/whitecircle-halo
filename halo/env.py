@@ -181,3 +181,8 @@ def is_accelerate_fsdp_launch() -> bool:
 def is_accelerate_launch() -> bool:
     """``accelerate launch`` sets ``ACCELERATE_MIXED_PRECISION`` for every config; torchrun never does."""
     return env_str("ACCELERATE_MIXED_PRECISION") is not None or is_accelerate_fsdp_launch()
+
+
+def deferred_metric_logging_enabled() -> bool:
+    """1-step deferred pinned async D2H scalar logging for single-GPU SFT (eliminates per-step ``.item()`` syncs)."""
+    return env_flag("HALO_DEFERRED_METRIC_LOGGING", default=True)

@@ -2,6 +2,7 @@
 module."""
 
 import logging
+import math
 from collections.abc import Mapping
 from typing import Any, ClassVar, Literal
 
@@ -59,6 +60,7 @@ from halo.runtime.filesystem import verify_output_filesystem_sharing
 from halo.runtime.ranks import (
     get_global_rank,
     is_global_main_process,
+    is_multi_rank_run,
 )
 from halo.trainers.construction.accelerator import AcceleratorMixin, accelerate_manages_ddp, accelerate_manages_fsdp
 from halo.trainers.construction.ctor_slots import get_ctor_model_and_config
@@ -86,7 +88,10 @@ from halo.trainers.loop.checkpointing import CheckpointingMixin
 from halo.trainers.loop.dataloaders import DataParallelLoaderMixin
 from halo.trainers.loop.evaluation import EvaluationMixin
 from halo.trainers.loop.step_guard import NonFiniteStepGuardMixin
+from halo.trainers.metrics import world_metrics as _world_metrics_mod
+from halo.trainers.metrics.deferred_logger import DeferredScalarLogger
 from halo.trainers.metrics.token_metrics import TokenMetricsMixin
+from halo.trainers.metrics.world_metrics import WorldMetrics
 from halo.trainers.parallelism.adapter_rules import (
     reject_expert_lora_peft_conflicts,
     reject_lora_under_tp,
@@ -104,6 +109,9 @@ from halo.trainers.parallelism.mode_setup import ModeSetupMixin, reject_unsynced
 from halo.trainers.parallelism.pipeline_rules import reject_pp_named_optimizer
 from halo.trainers.parallelism.pipeline_trainer import PipelineTrainerMixin
 from halo.trainers.parallelism.tp_leader import TPLeaderBroadcastMixin
+
+_ORIG_WORLD_STATES = _world_metrics_mod._world_states
+_DEFERRABLE_SFT_METRIC_KEYS = frozenset({"mean_token_accuracy", "attended_tokens"})
 
 logger = logging.getLogger(__name__)
 
@@ -624,11 +632,194 @@ class DistributedTrainerMixin(
                     mode_metrics["num_attended_tokens_seen"] = mode_metrics.pop("num_tokens")
         if hasattr(self, "state") and self.state.global_step != 0:
             logs.update(_parallelism_log_fields(self.parallelism_config, self._ep_config, bool(self._ep_layers())))
-            self._drain_token_counts()
+            if not getattr(self, "_emitting_deferred_log", False):
+                self._drain_token_counts()
             total_output_tokens = getattr(self, "_cumulative_unmasked_output_tokens", None)
             if total_output_tokens is not None:
                 logs["num_unmasked_output_tokens_seen"] = total_output_tokens
         super().log(logs, start_time)
+
+    def _get_deferred_scalar_logger(self) -> DeferredScalarLogger:
+        deferred = getattr(self, "_deferred_scalar_logger", None)
+        if deferred is None:
+            deferred = DeferredScalarLogger()
+            self._deferred_scalar_logger = deferred
+        return deferred
+
+    def _emit_deferred_log(self, payload: dict[str, Any]) -> None:
+        settle = payload["settle_verdict"]
+        if settle is not None:
+            step, opt = settle
+            grad_norm = payload["grad_norm"]
+            skipped = grad_norm is not None and not math.isfinite(grad_norm)
+            opt.settle_step(skipped=skipped)
+            if grad_norm is not None:
+                self._record_verdict(step, grad_norm)
+
+        window = max(int(payload["window_steps"]), 1)
+        applied = window - self._window_steps_skipped
+        self._window_loss_scale = window / applied if applied else math.nan
+
+        logs: dict[str, float] = {"loss": payload["tr_loss_scalar"] / window}
+        if payload["grad_norm"] is not None:
+            logs["grad_norm"] = payload["grad_norm"]
+        if payload["learning_rate"] is not None:
+            logs["learning_rate"] = payload["learning_rate"]
+
+        self._total_loss_scalar += payload["tr_loss_scalar"]
+        self.state.num_input_tokens_seen += payload["input_tokens_delta"]
+        self.state.total_flos += payload["flos_delta"]
+        if payload["output_tokens_delta"] > 0 or getattr(self, "_cumulative_unmasked_output_tokens", None) is not None:
+            self._cumulative_unmasked_output_tokens = (
+                getattr(self, "_cumulative_unmasked_output_tokens", None) or 0
+            ) + payload["output_tokens_delta"]
+
+        if hasattr(self, "_total_train_tokens") and hasattr(self, "_metrics"):
+            self._total_train_tokens += payload["attended_tokens"]
+            self._metrics["train"]["num_attended_tokens_seen"] = [self._total_train_tokens]
+            if payload["mean_token_accuracy"] is not None:
+                self._metrics["train"]["mean_token_accuracy"].append(payload["mean_token_accuracy"])
+
+        saved_step = self.state.global_step
+        saved_epoch = self.state.epoch
+        self.state.global_step = payload["step"]
+        self.state.epoch = payload["epoch"]
+        self._emitting_deferred_log = True
+        try:
+            self.log(logs, payload["start_time"])
+        finally:
+            self._emitting_deferred_log = False
+            self.state.global_step = saved_step
+            self.state.epoch = saved_epoch
+            self._window_loss_scale = 1.0
+            self._window_steps_skipped = 0
+
+    def _flush_deferred_logs(self, *, ready_only: bool = False, if_full: bool = False, all_pending: bool = False) -> int:
+        deferred = getattr(self, "_deferred_scalar_logger", None)
+        if deferred is None or deferred.pending_count == 0:
+            return 0
+        if ready_only:
+            return deferred.flush_ready(self._emit_deferred_log)
+        if if_full:
+            return deferred.flush_if_full(self._emit_deferred_log)
+        if all_pending:
+            return deferred.flush_all(self._emit_deferred_log)
+        return 0
+
+    def _extract_deferrable_sft_loss_metrics(
+        self,
+    ) -> tuple[torch.Tensor | float | None, torch.Tensor | float | None, int] | None:
+        """Return ``(acc_num, acc_den, attended_tokens)`` from ``_loss_metrics['train']`` when single-GPU SFT can
+        defer its log read by one step with zero host syncs; otherwise ``None``."""
+        if self.parallelism_config.world_size != 1 or is_multi_rank_run():
+            return None
+        if not getattr(self.model, "training", False) or not hasattr(self, "_loss_metrics"):
+            return None
+        if _world_metrics_mod._world_states is not _ORIG_WORLD_STATES:
+            return None
+        metrics = self._loss_metrics["train"]
+        if type(metrics) is not WorldMetrics:
+            return None
+        records = metrics._records
+        if not records or not set(records).issubset(_DEFERRABLE_SFT_METRIC_KEYS):
+            return None
+        attended_entry = records.get("attended_tokens")
+        if attended_entry is None or attended_entry[0] != "sum" or len(attended_entry[1]) != 1:
+            return None
+        attended_val = attended_entry[1][0][0]
+        if torch.is_tensor(attended_val):
+            return None
+        acc_num: torch.Tensor | float | None = None
+        acc_den: torch.Tensor | float | None = None
+        acc_entry = records.get("mean_token_accuracy")
+        if acc_entry is not None:
+            if acc_entry[0] != "fraction" or len(acc_entry[1]) != 1:
+                return None
+            acc_num, acc_den = acc_entry[1][0]
+            if (torch.is_tensor(acc_num) and acc_num.numel() != 1) or (
+                torch.is_tensor(acc_den) and acc_den.numel() != 1
+            ):
+                return None
+        return acc_num, acc_den, int(attended_val)
+
+    def _snapshot_token_deltas_no_sync(self) -> tuple[int | torch.Tensor, int | torch.Tensor | None, float]:
+        unsummed = getattr(self, "_unsummed_input_tokens", 0)
+        self._unsummed_input_tokens = 0
+        accum = getattr(self, "_local_unmasked_token_accum", None)
+        self._local_unmasked_token_accum = None
+        flos_delta = float(getattr(self, "current_flos", 0.0))
+        self.current_flos = 0
+        return unsummed, accum, flos_delta
+
+    def _get_grad_norm(self, model, grad_norm=None):
+        self._flush_deferred_logs(all_pending=True)
+        return super()._get_grad_norm(model, grad_norm=grad_norm)
+
+    def _maybe_log_save_evaluate(
+        self,
+        tr_loss,
+        grad_norm,
+        model,
+        trial,
+        epoch,
+        ignore_keys_for_eval,
+        start_time,
+        learning_rate=None,
+    ):
+        control = self.control
+        should_log_now = control.should_log and self.state.global_step > self._globalstep_last_logged
+        if (
+            should_log_now
+            and isinstance(tr_loss, torch.Tensor)
+            and tr_loss.is_cuda
+            and self._get_deferred_scalar_logger().can_defer(self, tr_loss)
+        ):
+            sft_deferred = self._extract_deferrable_sft_loss_metrics()
+            if sft_deferred is not None:
+                self._loss_metrics["train"]._records = {}
+                acc_num, acc_den, attended_tokens = sft_deferred
+                self._flush_deferred_logs(if_full=True)
+                unread_verdict = getattr(self, "_unread_verdict", None)
+                if unread_verdict is not None:
+                    self._unread_verdict = None
+                input_delta, output_delta, flos_delta = self._snapshot_token_deltas_no_sync()
+                lr = learning_rate if learning_rate is not None else self._get_learning_rate()
+                self._get_deferred_scalar_logger().enqueue(
+                    tr_loss=tr_loss,
+                    grad_norm=grad_norm,
+                    token_acc_num=acc_num,
+                    token_acc_den=acc_den,
+                    step=self.state.global_step,
+                    epoch=epoch,
+                    window_steps=self.state.global_step - self._globalstep_last_logged,
+                    learning_rate=lr,
+                    start_time=start_time,
+                    attended_tokens=attended_tokens,
+                    input_tokens_delta=input_delta,
+                    output_tokens_delta=output_delta,
+                    flos_delta=flos_delta,
+                    settle_verdict=unread_verdict,
+                )
+                self._globalstep_last_logged = self.state.global_step
+                return
+
+        if should_log_now or control.should_evaluate or control.should_save or control.should_training_stop:
+            self._flush_deferred_logs(all_pending=True)
+
+        super()._maybe_log_save_evaluate(
+            tr_loss,
+            grad_norm,
+            model,
+            trial,
+            epoch,
+            ignore_keys_for_eval,
+            start_time,
+            learning_rate=learning_rate,
+        )
+
+    def _finalize_training(self, *args, **kwargs):
+        self._flush_deferred_logs(all_pending=True)
+        return super()._finalize_training(*args, **kwargs)
 
     def training_step(self, model, inputs, num_items_in_batch=None):
         """Arm FSDP2's per-window toggles and complete its post-backward after the inherited step. COLLECTIVE once a
@@ -650,18 +841,25 @@ class DistributedTrainerMixin(
             self._accumulate_attention_flops(inputs)
             metric_inputs = None
         self._warn_once_on_thin_memory_margin()
+        # Flush any already-completed deferred log with zero blocking before launching the next step.
+        self._flush_deferred_logs(ready_only=True)
         # HF sets sync_gradients before every training_step, so this is the window's last microbatch.
         self._set_window_end(self.accelerator.sync_gradients)
         try:
             loss = super().training_step(model, inputs, num_items_in_batch)
-        except torch.OutOfMemoryError as e:
-            # The peers die on launch failures in whatever kernel is on-stream (DeepEP combine, cuBLAS; Xid 43),
-            # which read like a compute bug, so the rank that ran out of memory says so, whichever rank it is.
-            logger.error(
-                f"RANK {get_global_rank()}: torch.OutOfMemoryError in training_step — THIS RANK IS THE PRIMARY "
-                f"FAILURE. Peer ranks will report DeepEP/NCCL/cuBLAS launch failures (Xid 43) as collateral of this "
-                f"context tearing down; diagnose this OOM, not those. {e}"
-            )
+        except BaseException as e:
+            if isinstance(e, torch.OutOfMemoryError):
+                # The peers die on launch failures in whatever kernel is on-stream (DeepEP combine, cuBLAS; Xid 43),
+                # which read like a compute bug, so the rank that ran out of memory says so, whichever rank it is.
+                logger.error(
+                    f"RANK {get_global_rank()}: torch.OutOfMemoryError in training_step — THIS RANK IS THE PRIMARY "
+                    f"FAILURE. Peer ranks will report DeepEP/NCCL/cuBLAS launch failures (Xid 43) as collateral of this "
+                    f"context tearing down; diagnose this OOM, not those. {e}"
+                )
+            try:
+                self._flush_deferred_logs(all_pending=True)
+            except Exception as flush_exc:
+                logger.warning(f"Failed to flush deferred scalar logs after training_step error: {flush_exc}")
             raise
         if defer_token_metrics:
             self._accumulate_unmasked_output_tokens(self._extract_output_token_count(metric_inputs))

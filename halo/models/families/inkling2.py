@@ -28,6 +28,7 @@ from halo.kernels.inkling2_qkv_post_fuse import (
     fused_short_conv_norm_fwd,
 )
 from halo.kernels.inkling2_vertical_fuse import fused_block_attn_res_rmsnorm
+from halo.kernels.logprobs import lookup_cpu_precompacted_labels, lookup_cpu_scalar_shadow
 from halo.kernels.lorafusion_attn import (
     fused_lora_da_dx_sigmoid_bwd,
     fused_lora_fwd_b_add_inplace_packed,
@@ -3031,12 +3032,11 @@ def _prepare_compacted_targets(
     device: torch.device,
     ignore_index: int,
     num_items_in_batch: torch.Tensor | int | float | None,
-) -> tuple[torch.Tensor, torch.Tensor, int, float, tuple[int, ...] | int, bool] | None:
+) -> tuple[torch.Tensor | None, torch.Tensor, int, float, tuple[int, ...] | int, bool] | None:
     """Precompute active target indices and ``inv_denom`` BEFORE ``self.model(...)`` runs.
 
-    Eliminates the post-``fwd_graph`` ``cudaStreamSynchronize`` inside boolean indexing (``flat_hidden[valid_mask]``)
-    and removes a duplicate ``nonzero`` pass so CPU can enqueue ``index_select`` -> ``lm_head`` -> ``softcap_ce`` ->
-    ``bwd_graph`` -> ``clip_grad_norm`` -> ``optimizer.step`` completely overlapped with ``fwd_graph``!
+    Consumes CPU-precomputed label compaction metadata when available (zero CUDA ``nonzero`` sync and zero
+    ``index_select`` when all shifted targets are active), falling back to device ``nonzero`` otherwise.
     """
     if shift_labels is not None:
         flat_labels = shift_labels.reshape(-1)
@@ -3051,11 +3051,30 @@ def _prepare_compacted_targets(
 
     if flat_labels.device != device:
         flat_labels = flat_labels.to(device)
-    valid_idx = torch.nonzero(flat_labels != ignore_index, as_tuple=False).squeeze(-1)
-    n_active = int(valid_idx.shape[0])
-    active_labels = flat_labels.index_select(0, valid_idx) if n_active > 0 else flat_labels[:0]
+
+    cached = (
+        lookup_cpu_precompacted_labels(labels)
+        if (not is_shift and labels is not None and ignore_index == -100)
+        else None
+    )
+    if cached is not None and (cached[0] is None or cached[0].device == device):
+        valid_idx, n_active, all_valid = cached
+        if all_valid:
+            valid_idx = None
+            active_labels = flat_labels.contiguous()
+        else:
+            active_labels = flat_labels.index_select(0, valid_idx) if n_active > 0 else flat_labels[:0]
+    else:
+        valid_idx = torch.nonzero(flat_labels != ignore_index, as_tuple=False).squeeze(-1)
+        n_active = int(valid_idx.shape[0])
+        active_labels = flat_labels.index_select(0, valid_idx) if n_active > 0 else flat_labels[:0]
+
     if num_items_in_batch is not None:
-        denom = float(num_items_in_batch.item() if isinstance(num_items_in_batch, torch.Tensor) else num_items_in_batch)
+        if isinstance(num_items_in_batch, torch.Tensor):
+            shadow = lookup_cpu_scalar_shadow(num_items_in_batch)
+            denom = shadow if shadow is not None else float(num_items_in_batch.item())
+        else:
+            denom = float(num_items_in_batch)
     else:
         denom = float(n_active)
     inv_denom = 1.0 / max(denom, 1.0)
@@ -3073,25 +3092,28 @@ def _compacted_chunked_softcap_ce(
     num_items_in_batch: torch.Tensor | int | float | None = None,
     return_token_accuracy: bool = False,
     chunk_rows: int = _COMPACTED_CE_CHUNK_ROWS,
-    precomputed_targets: tuple[torch.Tensor, torch.Tensor, int, float, tuple[int, ...] | int, bool] | None = None,
+    precomputed_targets: tuple[torch.Tensor | None, torch.Tensor, int, float, tuple[int, ...] | int, bool] | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor | None]:
     hidden_size = lm_head.weight.shape[-1]
     use_precomputed = False
     if precomputed_targets is not None:
         valid_idx, active_labels, n_active, inv_denom, expected, is_shift = precomputed_targets
+        dev_ok = (valid_idx is None or valid_idx.device == hidden_states.device) and (
+            active_labels.device == hidden_states.device
+        )
         if is_shift:
             flat_hidden = hidden_states.reshape(-1, hidden_size)
-            use_precomputed = flat_hidden.shape[0] == expected and valid_idx.device == flat_hidden.device
+            use_precomputed = flat_hidden.shape[0] == expected and dev_ok
         elif hidden_states.dim() >= 3 and tuple(hidden_states.shape[:-1]) == expected:
             flat_hidden = hidden_states[..., :-1, :].reshape(-1, hidden_size)
-            use_precomputed = valid_idx.device == flat_hidden.device
+            use_precomputed = dev_ok
 
     if use_precomputed:
         if n_active == 0:
             zero_loss = hidden_states.sum().float() * 0.0
             zero_acc = hidden_states.new_zeros((), dtype=torch.float32) if return_token_accuracy else None
             return zero_loss, zero_acc
-        active_hidden = flat_hidden.index_select(0, valid_idx)
+        active_hidden = flat_hidden.contiguous() if valid_idx is None else flat_hidden.index_select(0, valid_idx)
     else:
         if shift_labels is None:
             if labels is None:

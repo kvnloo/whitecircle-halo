@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import contextlib
 import logging
+import operator
 from collections.abc import Sequence
 from functools import partial
 from typing import Any
@@ -122,28 +123,41 @@ def uses_dp_sharded_loader(parallelism_config, dataset_presharded: bool) -> bool
     return parallelism_config.non_dp_replication_factor > 1 or dataset_presharded
 
 
+_GET_REQUIRES_GRAD = operator.attrgetter("requires_grad")
+
+
+def _optimizer_param_sig(trainer) -> tuple[int, ...] | None:
+    optimizer = getattr(trainer, "optimizer", None)
+    optimizer = getattr(optimizer, "optimizer", optimizer)
+    if optimizer is None:
+        return None
+    return tuple(len(group["params"]) for group in optimizer.param_groups)
+
+
 @contextlib.contextmanager
 def _fast_trainable_zero_grad(model, trainer):
-    """Avoid walking thousands of frozen modules in ``model.zero_grad()`` on LoRA/adapter runs."""
-    all_params = list(model.parameters())
-    trainable = [p for p in all_params if p.requires_grad]
+    """Avoid walking thousands of frozen modules in ``model.zero_grad()`` on LoRA/adapter runs.
+
+    Falls back to ``orig_zero_grad`` whenever ``set_to_none=False``, optimizer param groups change, or any
+    previously frozen parameter flips ``requires_grad=True`` mid-epoch.
+    """
+    all_params = tuple(model.parameters())
+    trainable = tuple(p for p in all_params if p.requires_grad)
+    frozen = tuple(p for p in all_params if not p.requires_grad)
     if not trainable or len(trainable) * 2 >= len(all_params):
         yield
         return
     orig_zero_grad = model.zero_grad
-    optimizer = getattr(trainer, "optimizer", None)
-    optimizer = getattr(optimizer, "optimizer", optimizer)
-    init_groups = len(optimizer.param_groups) if optimizer is not None else -1
+    init_sig = _optimizer_param_sig(trainer)
     cleared_once = False
 
     def _zero_grad(set_to_none: bool = True) -> None:
         nonlocal cleared_once
-        cur_opt = getattr(trainer, "optimizer", None)
-        cur_opt = getattr(cur_opt, "optimizer", cur_opt)
-        cur_groups = len(cur_opt.param_groups) if cur_opt is not None else -1
-        if not set_to_none or not cleared_once or cur_groups != init_groups:
+        cur_sig = _optimizer_param_sig(trainer)
+        unfrozen = any(map(_GET_REQUIRES_GRAD, frozen))
+        if not set_to_none or not cleared_once or cur_sig != init_sig or unfrozen:
             orig_zero_grad(set_to_none=set_to_none)
-            if set_to_none and cur_groups == init_groups:
+            if set_to_none and cur_sig == init_sig and not unfrozen:
                 cleared_once = True
             return
         for p in trainable:

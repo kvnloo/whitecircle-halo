@@ -5,8 +5,9 @@ from __future__ import annotations
 
 import logging
 import time
+import weakref
 from collections.abc import Callable, Iterator, Mapping
-from typing import Any
+from typing import Any, NamedTuple
 
 import torch
 
@@ -70,6 +71,26 @@ class _TimedIterator:
             self._report(time.perf_counter() - start)
 
 
+class _CpuBatchMeta(NamedTuple):
+    input_ids_ref: weakref.ref[torch.Tensor]
+    attended_tokens: int
+    output_tokens: int | None
+    doc_lengths: torch.Tensor | None
+    tree_lengths: tuple[torch.Tensor, torch.Tensor] | None
+
+
+def _lookup_cpu_batch_meta(owner: Any, inputs: Any) -> _CpuBatchMeta | None:
+    if owner is None or not isinstance(inputs, Mapping):
+        return None
+    meta = getattr(owner, "_cpu_batch_meta", None)
+    if meta is None:
+        return None
+    input_ids = inputs.get("input_ids")
+    if input_ids is None or meta.input_ids_ref() is not input_ids:
+        return None
+    return meta
+
+
 class TokenMetricsMixin:
     # Set by the first ``training_step``: the efficiency callback binds here and hands over the layout.
     _attention_work_bound: bool = False
@@ -80,6 +101,8 @@ class TokenMetricsMixin:
     _unsummed_input_tokens: int | torch.Tensor = 0
     # Seconds this rank blocked fetching batches since the last :meth:`drain_step_work`.
     _data_wait_seconds: float = 0.0
+    # Latest CPU-computed per-batch token/attention metadata keyed weakly by the device ``input_ids`` tensor.
+    _cpu_batch_meta: _CpuBatchMeta | None = None
 
     def _track_num_input_tokens(self, inputs) -> None:
         """In HF's ``"all"`` mode each micro-batch adds its attended tokens (:func:`count_attended_tokens`), padding
@@ -90,7 +113,9 @@ class TokenMetricsMixin:
             return
         # Environmental GRPO's epoch hands rollout rows, not a tensor batch: they hold no token group to count yet.
         if isinstance(inputs, Mapping):
-            self._unsummed_input_tokens = self._unsummed_input_tokens + count_attended_tokens(inputs)
+            meta = _lookup_cpu_batch_meta(self, inputs)
+            attended = meta.attended_tokens if meta is not None else count_attended_tokens(inputs)
+            self._unsummed_input_tokens = self._unsummed_input_tokens + attended
 
     def time_batch_fetches(self, epoch_iterator: Iterator) -> Iterator:
         """``epoch_iterator`` with each ``next`` timed into the step's data wait. Host clock only: a device sync would
@@ -175,15 +200,24 @@ class TokenMetricsMixin:
                     self._attention_layout = bind(self)
         if self._attention_layout is None:
             return
-        nodes = self._tree_node_lengths(inputs)
-        lengths, own_tokens = nodes if nodes is not None else (self._extract_document_lengths(inputs), None)
+        meta = _lookup_cpu_batch_meta(self, inputs)
+        if meta is not None and (meta.tree_lengths is not None or meta.doc_lengths is not None):
+            lengths, own_tokens = meta.tree_lengths if meta.tree_lengths is not None else (meta.doc_lengths, None)
+        else:
+            nodes = self._tree_node_lengths(inputs)
+            lengths, own_tokens = nodes if nodes is not None else (self._extract_document_lengths(inputs), None)
         if lengths is None:
             return
         lengths = lengths.detach()
         flops = self._attention_layout.flops_for_documents(lengths, own_tokens)
         step = torch.stack((flops, (lengths > 0).sum().to(flops)))
         prev = getattr(self, "_local_attention_work_accum", None)
-        self._local_attention_work_accum = step if prev is None else prev + step
+        if prev is None:
+            self._local_attention_work_accum = step
+        else:
+            if prev.device != step.device:
+                step = step.to(prev.device)
+            self._local_attention_work_accum = prev + step
 
     def drain_step_work(self) -> tuple[float, int, float]:
         """COLLECTIVE in HF's ``"all"`` mode, once per optimizer step: ``(attention FLOPs, documents, data-wait
@@ -206,6 +240,9 @@ class TokenMetricsMixin:
         token-level loss mask."""
         if not isinstance(inputs, Mapping):  # dict or transformers BatchEncoding (UserDict)
             return None
+        meta = _lookup_cpu_batch_meta(self, inputs)
+        if meta is not None:
+            return None if meta.output_tokens is None else torch.tensor(meta.output_tokens, dtype=torch.long)
         labels, input_ids = inputs.get("labels"), inputs.get("input_ids")
         if labels is not None and input_ids is not None and labels.shape == input_ids.shape:
             return (labels != LABEL_IGNORE_INDEX).sum()
@@ -220,7 +257,12 @@ class TokenMetricsMixin:
         # int64: a float accumulator would round a long window's count.
         local = local_count.detach().long()
         prev = getattr(self, "_local_unmasked_token_accum", None)
-        self._local_unmasked_token_accum = local if prev is None else prev + local
+        if prev is None:
+            self._local_unmasked_token_accum = local
+        else:
+            if prev.device != local.device:
+                local = local.to(prev.device)
+            self._local_unmasked_token_accum = prev + local
 
     def _drain_token_counts(self):
         """COLLECTIVE. One all-reduce read back once, and all three reset. The loss-token total stays unset until some

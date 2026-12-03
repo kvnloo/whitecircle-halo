@@ -4,6 +4,7 @@ EP/TP/FSDP/PP shards, and the primitives every clip path shares."""
 from __future__ import annotations
 
 import math
+import operator
 from collections.abc import Callable
 
 import torch
@@ -14,6 +15,8 @@ from torch.distributed.tensor import DTensor
 from halo.distributed.mesh import MeshDim, dp_group, mesh_dim_names, tp_group
 from halo.hardware import current_device
 from halo.trainers.parallelism.ep_layers import require_ep_config
+
+_GET_REQUIRES_GRAD = operator.attrgetter("requires_grad")
 
 
 def require_l2(norm_type, path: str) -> None:
@@ -43,6 +46,18 @@ def is_clipping_enabled(max_norm) -> bool:
 def local_grad_shards(params) -> list[torch.Tensor]:
     """``_foreach`` ops refuse DTensors and plain tensors together."""
     return [g.to_local() if isinstance(g, DTensor) else g for g in (p.grad for p in params) if g is not None]
+
+
+def local_grad_norm(shards: list[torch.Tensor], *, device) -> torch.Tensor:
+    """This rank's L2 gradient norm, 0-dim fp32 on ``device``.
+
+    Reduces the per-tensor fp32 norms in fp64 via ``torch.linalg.vector_norm`` so finite norms above
+    ``~1.8e19`` never overflow to ``inf`` when combined across tensors.
+    """
+    if not shards:
+        return torch.zeros((), device=device, dtype=torch.float32)
+    norms = torch._foreach_norm(shards, dtype=torch.float32)
+    return torch.linalg.vector_norm(torch.stack(norms).double()).float().to(device)
 
 
 def local_grad_norm_sq(shards: list[torch.Tensor], *, device) -> torch.Tensor:
@@ -84,22 +99,60 @@ def pp_clip_grad_norm(parameters, max_norm, norm_type=2) -> torch.Tensor:
 
 class GradientClippingMixin:
     def _cached_trainable_params(self, model: nn.Module) -> list[nn.Parameter]:
-        """Cache ``model``'s trainable parameters to avoid walking thousands of frozen modules every step."""
+        """Cache ``model``'s trainable parameters to avoid walking thousands of frozen modules every step.
+
+        Tracks both trainable and frozen parameter tuples so any mid-run unfreeze (a previously frozen parameter
+        flipping ``requires_grad=True``) invalidates the cache immediately in C via ``map(_GET_REQUIRES_GRAD, ...)``.
+        """
         optimizer = getattr(self, "optimizer", None)
         optimizer = getattr(optimizer, "optimizer", optimizer)
-        opt_groups = len(optimizer.param_groups) if optimizer is not None else -1
+        opt_sig = tuple(len(g["params"]) for g in optimizer.param_groups) if optimizer is not None else None
         cached = getattr(self, "_trainable_params_cache", None)
-        if cached is not None and cached[0] is model and cached[1] == opt_groups:
+        if (
+            cached is not None
+            and cached[0] is model
+            and cached[1] == opt_sig
+            and not any(map(_GET_REQUIRES_GRAD, cached[3]))
+        ):
             return [p for p in cached[2] if p.requires_grad]
-        params = [p for p in model.parameters() if p.requires_grad]
-        self._trainable_params_cache = (model, opt_groups, params)
-        return params
+        all_params = tuple(model.parameters())
+        trainable = tuple(p for p in all_params if p.requires_grad)
+        frozen = tuple(p for p in all_params if not p.requires_grad)
+        self._trainable_params_cache = (model, opt_sig, trainable, frozen)
+        return list(trainable)
 
     def _clip_grad_norm(self, model: nn.Module) -> torch.Tensor:
-        """Override HF's ``_clip_grad_norm`` to pass cached trainable params instead of walking ``model.parameters()``."""
+        """Override HF's ``_clip_grad_norm`` to pass cached trainable params instead of walking ``model.parameters()``.
+
+        On single-GPU non-FP16 runs whose optimizer supports ``defer_grad_scale`` (``AdamWBF16``) and whose
+        ``accelerator.clip_grad_norm_`` was not replaced by an EP/TP/QLoRA/test hook, compute the exact L2 norm
+        and defer scaling into the fused optimizer kernel (skipping the full ``_foreach_mul_`` pass over all grads).
+        """
         if getattr(self.args, "fp16", False) or self._has_mixed_mesh_grads(model):
             return super()._clip_grad_norm(model)
-        return self.accelerator.clip_grad_norm_(self._cached_trainable_params(model), self.args.max_grad_norm)
+        params = self._cached_trainable_params(model)
+        pc = getattr(self, "parallelism_config", None)
+        accel = getattr(self, "accelerator", None)
+        if (
+            pc is not None
+            and pc.world_size == 1
+            and not pc.is_tp_mode
+            and not pc.is_pp_mode
+            and getattr(self, "_ep_config", None) is None
+            and not getattr(self, "_fsdp_wrapped", False)
+            and accel is not None
+            and "clip_grad_norm_" not in getattr(accel, "__dict__", {})
+        ):
+            deferred = self._grad_scale_deferring_optimizer(params)
+            if deferred is not None:
+                grads = [p.grad for p in params if p.grad is not None]
+                device = grads[0].device if grads else current_device()
+                global_norm = local_grad_norm(grads, device=device)
+                max_norm = getattr(self.args, "max_grad_norm", None)
+                if is_clipping_enabled(max_norm):
+                    deferred.defer_grad_scale(clip_coefficient(float(max_norm), global_norm))
+                return global_norm
+        return self.accelerator.clip_grad_norm_(params, self.args.max_grad_norm)
 
     def _install_ep_clip(self) -> None:
         """A model without EP layers here skipped EP patching and its experts would drift apart silently, so it raises
