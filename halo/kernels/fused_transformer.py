@@ -17,9 +17,11 @@ from halo.kernels.lora_triton import (
     fused_grouped_lora_bwd_db,
     fused_grouped_lora_bwd_dh,
     fused_grouped_lora_bwd_dx_add,
+    fused_grouped_lora_bwd_dy_dh_db,
     resolve_lora_dropout_seed,
     should_save_lora_x_drops,
     supports_fused_lora_triton,
+    supports_lorafusion_bwd_dy_dh_db,
 )
 from halo.kernels.sm120_dense_lowp import (
     attach_amax_partials,
@@ -1633,15 +1635,47 @@ def _down_proj_backward_dact(
     grad_w_b = None
     grad_b_b = None
     if has_lora:
+        need_dh = need_dact or need_w_a
         if use_fused_triton:
-            if need_dact or need_w_a:
-                grad_h = fused_grouped_lora_bwd_dh(
-                    g_base, (lora_b_weight,), (out_features,), (scaling,), lora_dtype=lora_dtype
+            if (
+                need_dh
+                and need_w_b
+                and h is not None
+                and lora_b_dtype is not None
+                and supports_lorafusion_bwd_dy_dh_db(
+                    g_base,
+                    h,
+                    (lora_b_weight,),
+                    (out_features,),
+                    (scaling,),
+                    (lora_b_dtype,),
+                    (True,),
+                    lora_dtype=lora_dtype,
+                    compute_dh=True,
                 )
-            if need_w_b and h is not None and lora_b_dtype is not None:
-                grad_w_b = fused_grouped_lora_bwd_db(
-                    g_base, h, (out_features,), (scaling,), (lora_b_dtype,), (True,)
-                )[0]
+            ):
+                grad_h, grad_w_b_pair = fused_grouped_lora_bwd_dy_dh_db(
+                    g_base,
+                    h,
+                    (lora_b_weight,),
+                    (out_features,),
+                    (scaling,),
+                    (lora_b_dtype,),
+                    (True,),
+                    lora_dtype=lora_dtype,
+                    compute_dh=True,
+                    return_batched_dh=False,
+                )
+                grad_w_b = grad_w_b_pair[0]
+            else:
+                if need_dh:
+                    grad_h = fused_grouped_lora_bwd_dh(
+                        g_base, (lora_b_weight,), (out_features,), (scaling,), lora_dtype=lora_dtype
+                    )
+                if need_w_b and h is not None and lora_b_dtype is not None:
+                    grad_w_b = fused_grouped_lora_bwd_db(
+                        g_base, h, (out_features,), (scaling,), (lora_b_dtype,), (True,)
+                    )[0]
             if lora_b_bias_dtype is not None and need_b_b:
                 g_lora = g_base if base_dtype == lora_dtype else grad_out_2d.to(lora_dtype)
                 grad_b_b = g_lora.sum(dim=0)
@@ -1656,15 +1690,47 @@ def _down_proj_backward_dact(
                 else (grad_out_2d if grad_out_2d.dtype == lora_dtype else grad_out_2d.to(lora_dtype))
             )
             w_b = lora_b_weight if lora_b_weight.dtype == lora_dtype else lora_b_weight.to(lora_dtype)
-            if need_dact or need_w_a:
-                grad_h = torch.mm(g_lora, w_b)
-                if scaling != 1.0:
-                    grad_h.mul_(scaling)
-            if need_w_b:
-                h_scaled = h if scaling == 1.0 else h * scaling
-                grad_w_b = torch.mm(g_lora.t(), h_scaled)
-                if grad_w_b.dtype != lora_b_dtype:
-                    grad_w_b = grad_w_b.to(lora_b_dtype)
+            if (
+                need_dh
+                and need_w_b
+                and h is not None
+                and lora_b_dtype is not None
+                and supports_lorafusion_bwd_dy_dh_db(
+                    g_lora,
+                    h,
+                    (w_b,),
+                    (out_features,),
+                    (scaling,),
+                    (lora_b_dtype,),
+                    (True,),
+                    lora_dtype=lora_dtype,
+                    compute_dh=True,
+                )
+            ):
+                grad_h, grad_w_b_pair = fused_grouped_lora_bwd_dy_dh_db(
+                    g_lora,
+                    h,
+                    (w_b,),
+                    (out_features,),
+                    (scaling,),
+                    (lora_b_dtype,),
+                    (True,),
+                    lora_dtype=lora_dtype,
+                    compute_dh=True,
+                    packed_wb_runs=(w_b,),
+                    return_batched_dh=False,
+                )
+                grad_w_b = grad_w_b_pair[0]
+            else:
+                if need_dh:
+                    grad_h = torch.mm(g_lora, w_b)
+                    if scaling != 1.0:
+                        grad_h.mul_(scaling)
+                if need_w_b:
+                    h_scaled = h if scaling == 1.0 else h * scaling
+                    grad_w_b = torch.mm(g_lora.t(), h_scaled)
+                    if grad_w_b.dtype != lora_b_dtype:
+                        grad_w_b = grad_w_b.to(lora_b_dtype)
             if lora_b_bias_dtype is not None and need_b_b:
                 grad_b_b = g_lora.sum(dim=0)
                 if scaling != 1.0:

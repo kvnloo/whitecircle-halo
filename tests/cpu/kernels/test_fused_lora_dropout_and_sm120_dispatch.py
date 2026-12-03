@@ -5,6 +5,8 @@ from __future__ import annotations
 
 import ast
 import inspect
+import math
+import pathlib
 from types import SimpleNamespace
 
 import pytest
@@ -1709,6 +1711,845 @@ def test_cuda_fused_nvfp4_amax_pts_parity_and_graph_replay():
     expected_448 = (x.abs().amax().float() / (448.0 * 6.0)).clamp(min=1e-12).reshape(1)
     torch.testing.assert_close(pts_buf, expected_448, rtol=1e-6, atol=1e-7)
     assert int(done_counter.item()) == 0
+
+
+# ---------------------------------------------------------------------------
+# 128-bit Vectorized LoRAFusion Backward (single-read dY->dH/dB + aligned dA/dX + BLOCK_C=32 + LDG16=0 Philox)
+# ---------------------------------------------------------------------------
+
+
+def test_qwen3_lorafusion_bwd_env_toggle():
+    """Verify ``HALO_QWEN3_LORAFUSION_BWD`` defaults to True and supports 1-flag A/B disable."""
+    from halo.env import qwen3_lorafusion_bwd_enabled  # noqa: PLC0415
+
+    with env_pinned("HALO_QWEN3_LORAFUSION_BWD", ""):
+        assert qwen3_lorafusion_bwd_enabled() is True
+    with env_pinned("HALO_QWEN3_LORAFUSION_BWD", "0"):
+        assert qwen3_lorafusion_bwd_enabled() is False
+    with env_pinned("HALO_QWEN3_LORAFUSION_BWD", "1"):
+        assert qwen3_lorafusion_bwd_enabled() is True
+    with env_pinned("HALO_QWEN3_LORAFUSION_BWD", "invalid"):
+        assert qwen3_lorafusion_bwd_enabled() is True
+
+
+@pytest.mark.parametrize(
+    "out_splits,h_batched,return_batched_dh",
+    [
+        ((64,), False, False),
+        ((64, 64), True, True),
+        ((64, 64), False, False),
+        ((96, 32, 32), True, True),
+        ((96, 32, 32), False, False),
+    ],
+)
+@pytest.mark.parametrize("act_dtype,weight_dtype", [(torch.float32, torch.float32), (torch.bfloat16, torch.float32)])
+def test_lorafusion_bwd_dy_dh_db_cpu_exact_parity(out_splits, h_batched, return_batched_dh, act_dtype, weight_dtype):
+    """CPU fallback of ``fused_grouped_lora_bwd_dy_dh_db`` matches fp64 ground truth across single/grouped geometries,
+    2D/3D ``h_all``, mixed ``bf16``/``fp32`` weights, cached ``packed_wb_runs``, and partial ``need_w_b``."""
+    torch.manual_seed(4410 + len(out_splits) * 17)
+    m_rows, rank = 24, 16
+    n_branches = len(out_splits)
+    total_out = sum(out_splits)
+    scalings = tuple(2.0 for _ in range(n_branches))
+
+    dy = torch.randn((m_rows, total_out), dtype=act_dtype)
+    if n_branches == 1:
+        h_all = torch.randn((m_rows, rank), dtype=act_dtype)
+    elif h_batched:
+        h_all = torch.randn((n_branches, m_rows, rank), dtype=act_dtype)
+    else:
+        h_all = torch.randn((m_rows, n_branches * rank), dtype=act_dtype)
+    wb_list = [torch.randn((w, rank), dtype=weight_dtype) * 0.1 for w in out_splits]
+    wb_dtypes = tuple(weight_dtype for _ in range(n_branches))
+    all_true = tuple(True for _ in range(n_branches))
+
+    dh_out, db_list = lora_triton.fused_grouped_lora_bwd_dy_dh_db(
+        dy,
+        h_all,
+        wb_list,
+        out_splits,
+        scalings,
+        wb_dtypes,
+        all_true,
+        lora_dtype=act_dtype,
+        compute_dh=True,
+        return_batched_dh=return_batched_dh,
+    )
+    assert dh_out is not None
+    expected_dh_shape = (
+        (m_rows, rank)
+        if n_branches == 1
+        else ((n_branches, m_rows, rank) if return_batched_dh else (m_rows, n_branches * rank))
+    )
+    assert dh_out.shape == expected_dh_shape and dh_out.dtype == act_dtype
+
+    tol = {"rtol": 1e-4, "atol": 1e-4} if act_dtype == torch.float32 else {"rtol": 3e-2, "atol": 3e-2}
+    col = 0
+    for idx, width in enumerate(out_splits):
+        dy_i = dy[:, col : col + width].double()
+        col += width
+        if n_branches == 1:
+            h_i = h_all.double()
+            dh_i = dh_out
+        elif h_batched:
+            h_i = h_all[idx].double()
+            dh_i = dh_out[idx] if return_batched_dh else dh_out[:, idx * rank : (idx + 1) * rank]
+        else:
+            h_i = h_all[:, idx * rank : (idx + 1) * rank].double()
+            dh_i = dh_out[idx] if return_batched_dh else dh_out[:, idx * rank : (idx + 1) * rank]
+        dh_ref = (dy_i @ wb_list[idx].double()) * scalings[idx]
+        db_ref = (dy_i.t() @ h_i) * scalings[idx]
+        torch.testing.assert_close(dh_i.double(), dh_ref, **tol)
+        assert db_list[idx] is not None and db_list[idx].dtype == weight_dtype
+        torch.testing.assert_close(db_list[idx].double(), db_ref, **tol)
+
+
+@pytest.mark.parametrize("r_tot", [16, 64, 96])
+@pytest.mark.parametrize("inplace", [False, True])
+@pytest.mark.parametrize("dtype", [torch.float32, torch.bfloat16])
+def test_lorafusion_bwd_da_dx_cpu_exact_parity(r_tot, inplace, dtype):
+    """Verify ``fused_lora_bwd_da_dx`` matches fp64 ground truth across ``R <= 64`` and ``R > 64``, in-place vs
+    out-of-place, mixed ``da_dtype``, partial flags, and empty ``M=0``."""
+    torch.manual_seed(4420 + r_tot)
+    m_rows, k_dim = 20, 64
+    scaling = 1.5
+    x = torch.randn((m_rows, k_dim), dtype=dtype)
+    dx_base = torch.randn((m_rows, k_dim), dtype=dtype)
+    dx_orig = dx_base.clone()
+    dh = torch.randn((m_rows, r_tot), dtype=dtype)
+    w_a = torch.randn((r_tot, k_dim), dtype=torch.float32) * 0.1
+
+    da, dx = lora_triton.fused_lora_bwd_da_dx(
+        x, dx_base, dh, w_a, scaling, inplace=inplace, compute_da=True, compute_dx=True, da_dtype=torch.float32
+    )
+    assert da is not None and dx is not None
+    assert da.dtype == torch.float32 and dx.dtype == dtype
+    if inplace:
+        assert dx.data_ptr() == dx_base.data_ptr()
+    else:
+        assert dx.data_ptr() != dx_base.data_ptr()
+
+    da_ref = (dh.double().t() @ x.double()) * scaling
+    dx_ref = dx_orig.double() + scaling * (dh.double() @ w_a.double())
+    tol = {"rtol": 1e-4, "atol": 1e-4} if dtype == torch.float32 else {"rtol": 3e-2, "atol": 3e-2}
+    torch.testing.assert_close(da.double(), da_ref, **tol)
+    torch.testing.assert_close(dx.double(), dx_ref, **tol)
+
+    # Partial compute flags + empty M=0 guard.
+    da_only, dx_none = lora_triton.fused_lora_bwd_da_dx(x, None, dh, None, scaling, compute_da=True, compute_dx=False)
+    assert da_only is not None and dx_none is None
+    da_none, dx_only = lora_triton.fused_lora_bwd_da_dx(
+        x, dx_orig.clone(), dh, w_a, scaling, compute_da=False, compute_dx=True
+    )
+    assert da_none is None and dx_only is not None
+
+    da_empty, dx_empty = lora_triton.fused_lora_bwd_da_dx(
+        torch.empty((0, k_dim), dtype=dtype),
+        torch.empty((0, k_dim), dtype=dtype),
+        torch.empty((0, r_tot), dtype=dtype),
+        w_a,
+        scaling,
+    )
+    assert da_empty is not None and da_empty.shape == (r_tot, k_dim) and da_empty.abs().max().item() == 0.0
+    assert dx_empty is not None and dx_empty.shape == (0, k_dim)
+
+
+def test_lorafusion_bwd_mock_cuda_dispatch_ldg128_block_c32_and_capture_safety(monkeypatch):
+    """Mock-CUDA dispatch verification of vectorized LoRA backward kernels:
+    - Single & packed wide-dY ``dY -> (dH, dW_B)`` with ``ALIGNED_DYM/BN/COLS/N8/R8``, zero ``W_B`` concat, capture
+      safety, and 512 MB ``dh_part`` VRAM cap at 32k;
+    - Aligned ``dA/dX`` with ``BLOCK_K=64/128``, ``max_splits``, ``BLOCK_C=32`` split reduction, and ``R>64`` chunking;
+    - 128-bit ``ALIGNED_N8/K8/R8`` Philox-dropout fwd/bwd kernels and 1-flag ``HALO_QWEN3_LORAFUSION_BWD=0`` A/B."""
+    single_b2_calls: list[dict] = []
+    packed_b2_calls: list[dict] = []
+    reduce_b2_calls: list[dict] = []
+    b3_calls: list[dict] = []
+    reduce_2d_calls: list[dict] = []
+    philox_fwd_calls: list[dict] = []
+    philox_dx_gemm_calls: list[dict] = []
+    philox_dx_add_calls: list[dict] = []
+
+    class _FakeKernel:
+        def __init__(self, sink: list[dict]):
+            self._sink = sink
+
+        def __getitem__(self, grid):
+            def _launch(*args, **kwargs):
+                self._sink.append({"grid": grid, "args": args, "kwargs": kwargs})
+
+            return _launch
+
+    class _FakeCudaTensor:
+        def __init__(self, t: torch.Tensor, *, ptr: int = 4096):
+            self._t = t
+            self._ptr = ptr
+            self.shape = t.shape
+            self.ndim = t.ndim
+            self.dtype = t.dtype
+            self.device = torch.device("cpu")
+            self.is_cuda = True
+
+        def contiguous(self):
+            return self
+
+        def is_contiguous(self) -> bool:
+            return self._t.is_contiguous()
+
+        def numel(self) -> int:
+            return self._t.numel()
+
+        def element_size(self) -> int:
+            return self._t.element_size()
+
+        def data_ptr(self) -> int:
+            return self._ptr
+
+        def stride(self, dim: int | None = None):
+            return self._t.stride() if dim is None else self._t.stride(dim)
+
+        def to(self, dtype):
+            if dtype == self.dtype:
+                return self
+            return _FakeCudaTensor(self._t.to(dtype), ptr=self._ptr)
+
+        def __getitem__(self, idx):
+            sub = self._t[idx]
+            return _FakeCudaTensor(sub, ptr=self._ptr + sub.storage_offset() * sub.element_size())
+
+    capturing = {"active": False}
+    monkeypatch.setattr(lora_triton, "_HAS_TRITON", True)
+    monkeypatch.setattr(lora_triton, "_lora_bwd_dy_dh_db_single_kernel", _FakeKernel(single_b2_calls), raising=False)
+    monkeypatch.setattr(lora_triton, "_lora_bwd_dy_dh_db_packed_kernel", _FakeKernel(packed_b2_calls), raising=False)
+    monkeypatch.setattr(lora_triton, "_reduce_dh_db_fused_kernel", _FakeKernel(reduce_b2_calls), raising=False)
+    monkeypatch.setattr(lora_triton, "_lora_bwd_da_dx_kernel", _FakeKernel(b3_calls), raising=False)
+    monkeypatch.setattr(lora_triton, "_reduce_splits_2d_kernel", _FakeKernel(reduce_2d_calls), raising=False)
+    monkeypatch.setattr(lora_triton, "_philox_dropout_multi_fwd_kernel", _FakeKernel(philox_fwd_calls), raising=False)
+    monkeypatch.setattr(
+        lora_triton, "_philox_dropout_bwd_dx_fused_gemm_kernel", _FakeKernel(philox_dx_gemm_calls), raising=False
+    )
+    monkeypatch.setattr(lora_triton, "_philox_dropout_bwd_dx_add_kernel", _FakeKernel(philox_dx_add_calls), raising=False)
+    monkeypatch.setattr(torch.cuda, "is_current_stream_capturing", lambda: capturing["active"])
+    lora_triton._packed_bwd_tile_meta_cache.clear()
+
+    # 1. Single-branch wide-dY fusion (o_proj / down_proj: M=1024, N_out=2560, R=64).
+    dy_s = _FakeCudaTensor(torch.zeros((1024, 2560), dtype=torch.bfloat16), ptr=4096)
+    h_s = _FakeCudaTensor(torch.zeros((1024, 64), dtype=torch.bfloat16), ptr=8192)
+    wb_s = _FakeCudaTensor(torch.zeros((2560, 64), dtype=torch.bfloat16), ptr=16384)
+    with env_pinned("HALO_QWEN3_LORAFUSION_BWD", "1"):
+        dh_s, db_s = lora_triton.fused_grouped_lora_bwd_dy_dh_db(
+            dy_s,
+            h_s,
+            (wb_s,),
+            (2560,),
+            (2.0,),
+            (torch.float32,),
+            (True,),
+            lora_dtype=torch.bfloat16,
+            compute_dh=True,
+            packed_wb_runs=(wb_s,),
+            return_batched_dh=False,
+        )
+    assert len(single_b2_calls) == 1 and len(reduce_b2_calls) == 1
+    skw = single_b2_calls[-1]["kwargs"]
+    assert skw["ALIGNED_DYM"] is True and skw["ALIGNED_BN"] is True
+    assert skw["ALIGNED_N8"] is True and skw["ALIGNED_R8"] is True
+    assert skw["G_N"] == 2 and skw["R_PAD"] == 64
+    assert dh_s is not None and dh_s.shape == (1024, 64)
+    assert db_s[0] is not None and db_s[0].shape == (2560, 64) and db_s[0].dtype == torch.float32
+
+    # 2. Packed 3-branch wide-dY fusion (QKV: (4096, 1024, 1024), R=64) reusing cached packed_wb_runs with zero concat!
+    dy_qkv = _FakeCudaTensor(torch.zeros((1024, 6144), dtype=torch.bfloat16), ptr=4096)
+    h_qkv = _FakeCudaTensor(torch.zeros((3, 1024, 64), dtype=torch.bfloat16), ptr=8192)
+    wb_q = _FakeCudaTensor(torch.zeros((4096, 64), dtype=torch.bfloat16), ptr=16384)
+    wb_kv = _FakeCudaTensor(torch.zeros((2, 1024, 64), dtype=torch.bfloat16), ptr=65536)
+    with env_pinned("HALO_QWEN3_LORAFUSION_BWD", "1"):
+        dh_qkv, db_qkv = lora_triton.fused_grouped_lora_bwd_dy_dh_db(
+            dy_qkv,
+            h_qkv,
+            (wb_q, wb_kv[0], wb_kv[1]),
+            (4096, 1024, 1024),
+            (2.0, 2.0, 2.0),
+            (torch.float32, torch.float32, torch.float32),
+            (True, True, True),
+            lora_dtype=torch.bfloat16,
+            compute_dh=True,
+            packed_wb_runs=(wb_q, wb_kv),
+            return_batched_dh=True,
+        )
+    assert len(packed_b2_calls) == 1
+    pkw = packed_b2_calls[-1]["kwargs"]
+    assert pkw["N_LORA"] == 3 and pkw["H_BATCHED"] is True and pkw["G_N"] == 2
+    assert pkw["ALIGNED_COLS"] is True and pkw["ALIGNED_DYM"] is True
+    assert pkw["ALIGNED_BN"] is True and pkw["ALIGNED_R8"] is True
+    assert packed_b2_calls[-1]["args"][2] is wb_q
+    assert packed_b2_calls[-1]["args"][3].data_ptr() == wb_kv[0].data_ptr()
+    assert packed_b2_calls[-1]["args"][4].data_ptr() == wb_kv[1].data_ptr()
+    assert reduce_b2_calls[-1]["kwargs"]["RETURN_BATCHED_DH"] is True
+    assert dh_qkv is not None and dh_qkv.shape == (3, 1024, 64)
+    assert [t.shape for t in db_qkv] == [(4096, 64), (1024, 64), (1024, 64)]
+
+    # 3. Capture safety + 32k dh_part VRAM cap + toggle OFF.
+    lora_triton._packed_bwd_tile_meta_cache.clear()
+    capturing["active"] = True
+    with env_pinned("HALO_QWEN3_LORAFUSION_BWD", "1"):
+        assert (
+            lora_triton.supports_lorafusion_bwd_dy_dh_db(
+                dy_qkv,
+                h_qkv,
+                (wb_q, wb_kv[0], wb_kv[1]),
+                (4096, 1024, 1024),
+                (2.0, 2.0, 2.0),
+                (torch.float32, torch.float32, torch.float32),
+                (True, True, True),
+                lora_dtype=torch.bfloat16,
+            )
+            is False
+        )
+    capturing["active"] = False
+    lora_triton._warm_packed_bwd_tile_meta((4096, 1024, 1024), 64, torch.device("cpu"))
+    capturing["active"] = True
+    with env_pinned("HALO_QWEN3_LORAFUSION_BWD", "1"):
+        assert (
+            lora_triton.supports_lorafusion_bwd_dy_dh_db(
+                dy_qkv,
+                h_qkv,
+                (wb_q, wb_kv[0], wb_kv[1]),
+                (4096, 1024, 1024),
+                (2.0, 2.0, 2.0),
+                (torch.float32, torch.float32, torch.float32),
+                (True, True, True),
+                lora_dtype=torch.bfloat16,
+            )
+            is True
+        )
+    capturing["active"] = False
+
+    dy_32k = _FakeCudaTensor(torch.empty((32768, 1), dtype=torch.bfloat16), ptr=4096)
+    wb_gu = _FakeCudaTensor(torch.empty((9728, 64), dtype=torch.bfloat16), ptr=16384)
+    with env_pinned("HALO_QWEN3_LORAFUSION_BWD", "1"):
+        assert (
+            lora_triton.supports_lorafusion_bwd_dy_dh_db(
+                dy_32k,
+                h_qkv,
+                (wb_gu, wb_gu),
+                (9728, 9728),
+                (2.0, 2.0),
+                (torch.float32, torch.float32),
+                (True, True),
+                lora_dtype=torch.bfloat16,
+            )
+            is False
+        )
+    with env_pinned("HALO_QWEN3_LORAFUSION_BWD", "0"):
+        assert (
+            lora_triton.supports_lorafusion_bwd_dy_dh_db(
+                dy_qkv,
+                h_qkv,
+                (wb_q, wb_kv[0], wb_kv[1]),
+                (4096, 1024, 1024),
+                (2.0, 2.0, 2.0),
+                (torch.float32, torch.float32, torch.float32),
+                (True, True, True),
+                lora_dtype=torch.bfloat16,
+            )
+            is False
+        )
+
+    # 4. Aligned wide-x/dX_base fusion + BLOCK_C=32 split reduction (M=1024 -> BLOCK_K=64 and M=2048 -> BLOCK_K=128).
+    for m_rows, expected_bk in ((1024, 64), (2048, 128)):
+        x_b3 = _FakeCudaTensor(torch.zeros((m_rows, 2560), dtype=torch.bfloat16), ptr=4096)
+        dx_b3 = _FakeCudaTensor(torch.zeros((m_rows, 2560), dtype=torch.bfloat16), ptr=8192)
+        dh_b3 = _FakeCudaTensor(torch.zeros((m_rows, 64), dtype=torch.bfloat16), ptr=16384)
+        wa_b3 = _FakeCudaTensor(torch.zeros((64, 2560), dtype=torch.bfloat16), ptr=32768)
+        with env_pinned("HALO_QWEN3_LORAFUSION_BWD", "1"):
+            da_b3, dx_out = lora_triton.fused_lora_bwd_da_dx(
+                x_b3, dx_b3, dh_b3, wa_b3, 1.0, inplace=True, da_dtype=torch.float32
+            )
+        assert da_b3 is not None and da_b3.shape == (64, 2560) and da_b3.dtype == torch.float32
+        assert dx_out is dx_b3
+        assert b3_calls[-1]["kwargs"]["BLOCK_K"] == expected_bk
+        assert b3_calls[-1]["kwargs"]["ALIGNED_K8"] is True
+        assert b3_calls[-1]["kwargs"]["ALIGNED_R8"] is True
+        assert reduce_2d_calls[-1]["kwargs"]["BLOCK_C"] == 32
+
+    # 5. 128-bit Philox-dropout fwd + fused dX GEMM alignment hints and 1-flag A/B toggle.
+    x_p = _FakeCudaTensor(torch.zeros((128, 2560), dtype=torch.bfloat16), ptr=4096)
+    seed_t = torch.tensor([7], dtype=torch.int32)
+    with env_pinned("HALO_QWEN3_LORAFUSION_BWD", "1"):
+        lora_triton._philox_dropout_multi(
+            x_p, (0.05, 0.05), out_dtype=torch.bfloat16, seed_source=seed_t, save_seed_snap=True
+        )
+    assert philox_fwd_calls[-1]["kwargs"]["ALIGNED_N8"] is True
+    with env_pinned("HALO_QWEN3_LORAFUSION_BWD", "0"):
+        lora_triton._philox_dropout_multi(
+            x_p, (0.05, 0.05), out_dtype=torch.bfloat16, seed_source=seed_t, save_seed_snap=True
+        )
+    assert philox_fwd_calls[-1]["kwargs"]["ALIGNED_N8"] is False
+
+    dh_p = _FakeCudaTensor(torch.zeros((2, 128, 64), dtype=torch.bfloat16), ptr=8192)
+    wa_p = _FakeCudaTensor(torch.zeros((2, 64, 2560), dtype=torch.bfloat16), ptr=16384)
+    with env_pinned("HALO_QWEN3_LORAFUSION_BWD", "1"):
+        lora_triton.fused_grouped_lora_bwd_dx_add(
+            x_p, dh_p, (wa_p[0], wa_p[1]), (0.05, 0.05), seed_snap=seed_t, packed_wa=wa_p
+        )
+    assert philox_dx_gemm_calls[-1]["kwargs"]["ALIGNED_K8"] is True
+    assert philox_dx_gemm_calls[-1]["kwargs"]["ALIGNED_R8"] is True
+    assert philox_dx_gemm_calls[-1]["kwargs"]["num_warps"] == 8
+    with env_pinned("HALO_QWEN3_LORAFUSION_BWD", "0"):
+        lora_triton.fused_grouped_lora_bwd_dx_add(
+            x_p, dh_p, (wa_p[0], wa_p[1]), (0.05, 0.05), seed_snap=seed_t, packed_wa=wa_p
+        )
+    assert philox_dx_gemm_calls[-1]["kwargs"]["ALIGNED_K8"] is False
+    assert philox_dx_gemm_calls[-1]["kwargs"]["ALIGNED_R8"] is False
+    assert philox_dx_gemm_calls[-1]["kwargs"]["num_warps"] == 4
+
+
+def test_lora_triton_kernels_multiple_of_on_extsi_and_do_not_specialize_contract():
+    """Guard against MLIR ``0 + x`` folding stripping ``tt.divisibility`` from ``tl.multiple_of`` and against
+    Triton ``equal_to_1`` specialization errors on ``<param>.to(...)`` across all ``lora_triton`` JIT kernels."""
+    src = inspect.getsource(lora_triton)
+    tree = ast.parse(src)
+    multiple_of_count = 0
+    checked_kernels = 0
+
+    for node in ast.walk(tree):
+        if not isinstance(node, ast.FunctionDef):
+            continue
+        jit_dec = None
+        for dec in node.decorator_list:
+            if (isinstance(dec, ast.Attribute) and dec.attr == "jit") or (
+                isinstance(dec, ast.Call) and isinstance(dec.func, ast.Attribute) and dec.func.attr == "jit"
+            ):
+                jit_dec = dec
+        if jit_dec is None:
+            continue
+        checked_kernels += 1
+        do_not_spec: set[str] = set()
+        if isinstance(jit_dec, ast.Call):
+            for kw in jit_dec.keywords:
+                if kw.arg == "do_not_specialize" and isinstance(kw.value, (ast.List, ast.Tuple)):
+                    for elt in kw.value.elts:
+                        if isinstance(elt, ast.Constant) and isinstance(elt.value, str):
+                            do_not_spec.add(elt.value)
+        param_names = {arg.arg for arg in node.args.args}
+        for sub in ast.walk(node):
+            if (
+                isinstance(sub, ast.Call)
+                and isinstance(sub.func, ast.Attribute)
+                and sub.func.attr == "to"
+                and isinstance(sub.func.value, ast.Name)
+                and sub.func.value.id in param_names
+            ):
+                pname = sub.func.value.id
+                assert pname in do_not_spec, (
+                    f"{node.name} calls `{pname}.to(...)` without listing `{pname}` in do_not_specialize"
+                )
+            if (
+                isinstance(sub, ast.Call)
+                and isinstance(sub.func, ast.Attribute)
+                and sub.func.attr == "multiple_of"
+                and isinstance(sub.func.value, ast.Name)
+                and sub.func.value.id == "tl"
+            ):
+                multiple_of_count += 1
+                arg0 = sub.args[0]
+                assert (
+                    isinstance(arg0, ast.Call)
+                    and isinstance(arg0.func, ast.Attribute)
+                    and arg0.func.attr == "to"
+                    and isinstance(arg0.func.value, ast.Name)
+                    and len(arg0.args) == 1
+                    and isinstance(arg0.args[0], ast.Attribute)
+                    and arg0.args[0].attr == "int64"
+                ), f"{node.name} must pass `<var>.to(tl.int64)` directly to tl.multiple_of, got {ast.unparse(sub)}"
+
+    assert checked_kernels >= 10
+    assert multiple_of_count >= 18
+    assert lora_triton._LORAFUSION_REDUCE_BLOCK_C == 32
+
+
+def test_warm_fused_lora_triton_kernels_covers_reachable_block_k_split_m_and_rank(monkeypatch):
+    """Load-time warmup must key its cache by compile-time ``(rank, BLOCK_K, SPLIT_M, dtype, device)`` parameters
+    and precompile every reachable ``M < 2048`` (``BLOCK_K=64``) and ``M >= 2048`` (``BLOCK_K=128``) plus split-M
+    reduction specialization before CUDA Graph capture."""
+    dy_single_calls: list[dict] = []
+    dy_packed_calls: list[dict] = []
+    reduce_dy_calls: list[dict] = []
+    da_dx_calls: list[dict] = []
+    reduce_2d_calls: list[dict] = []
+
+    class _FakeKernel:
+        def __init__(self, sink: list[dict]):
+            self._sink = sink
+
+        def __getitem__(self, grid):
+            def _launch(*args, **kwargs):
+                self._sink.append({"grid": grid, "args": args, "kwargs": kwargs})
+
+            return _launch
+
+    class _FakeCudaDevice:
+        type = "cuda"
+        index = 0
+
+        def __eq__(self, other: object) -> bool:
+            return isinstance(other, _FakeCudaDevice) and other.index == self.index
+
+        def __hash__(self) -> int:
+            return hash((self.type, self.index))
+
+    fake_dev = _FakeCudaDevice()
+    orig_zeros = torch.zeros
+    orig_empty = torch.empty
+    orig_tensor = torch.tensor
+    orig_cat = torch.cat
+    orig_mm = torch.mm
+    orig_bmm = torch.bmm
+
+    class _FakeCudaTensor:
+        def __init__(self, t: torch.Tensor, *, ptr: int = 4096):
+            self._t = t
+            self._ptr = ptr
+            self.shape = t.shape
+            self.ndim = t.ndim
+            self.dtype = t.dtype
+            self.device = fake_dev
+            self.is_cuda = True
+
+        def contiguous(self):
+            return self
+
+        def is_contiguous(self) -> bool:
+            return self._t.is_contiguous()
+
+        def numel(self) -> int:
+            return self._t.numel()
+
+        def element_size(self) -> int:
+            return self._t.element_size()
+
+        def data_ptr(self) -> int:
+            return self._ptr
+
+        def stride(self, dim: int | None = None):
+            return self._t.stride() if dim is None else self._t.stride(dim)
+
+        def to(self, dtype):
+            if dtype == self.dtype:
+                return self
+            return _FakeCudaTensor(self._t.to(dtype), ptr=self._ptr)
+
+        def clone(self):
+            return _FakeCudaTensor(self._t.clone(), ptr=self._ptr)
+
+        def __getitem__(self, idx):
+            sub = self._t[idx]
+            return _FakeCudaTensor(sub, ptr=self._ptr + sub.storage_offset() * sub.element_size())
+
+    def _fake_zeros(shape, *, dtype=torch.float32, device=None):
+        return _FakeCudaTensor(orig_zeros(shape, dtype=dtype), ptr=4096)
+
+    def _fake_empty(shape, *, dtype=torch.float32, device=None):
+        return _FakeCudaTensor(orig_empty(shape, dtype=dtype), ptr=8192)
+
+    def _fake_tensor(data, *, dtype=None, device=None):
+        return _FakeCudaTensor(orig_tensor(data, dtype=dtype), ptr=16384)
+
+    def _fake_cat(tensors, dim=0):
+        raw = [t._t if isinstance(t, _FakeCudaTensor) else t for t in tensors]
+        return _FakeCudaTensor(orig_cat(raw, dim=dim), ptr=32768)
+
+    def _fake_mm(a, b, *, out=None):
+        at = a._t if isinstance(a, _FakeCudaTensor) else a
+        bt = b._t if isinstance(b, _FakeCudaTensor) else b
+        res = orig_mm(at, bt)
+        return _FakeCudaTensor(res, ptr=4096)
+
+    def _fake_bmm(a, b, *, out=None):
+        at = a._t if isinstance(a, _FakeCudaTensor) else a
+        bt = b._t if isinstance(b, _FakeCudaTensor) else b
+        res = orig_bmm(at, bt)
+        return _FakeCudaTensor(res, ptr=4096)
+
+    def _fake_split(self_t, split_size_or_sections, dim=0):
+        parts = self_t._t.split(split_size_or_sections, dim=dim)
+        return tuple(_FakeCudaTensor(p, ptr=self_t._ptr) for p in parts)
+
+    _FakeCudaTensor.split = _fake_split  # type: ignore[attr-defined]
+    _FakeCudaTensor.t = lambda self: _FakeCudaTensor(self._t.t(), ptr=self._ptr)  # type: ignore[attr-defined]
+    _FakeCudaTensor.transpose = lambda self, d0, d1: _FakeCudaTensor(self._t.transpose(d0, d1), ptr=self._ptr)  # type: ignore[attr-defined]
+    _FakeCudaTensor.reshape = lambda self, *s: _FakeCudaTensor(self._t.reshape(*s), ptr=self._ptr)  # type: ignore[attr-defined]
+    _FakeCudaTensor.unflatten = lambda self, d, s: _FakeCudaTensor(self._t.unflatten(d, s), ptr=self._ptr)  # type: ignore[attr-defined]
+    _FakeCudaTensor.addmm_ = lambda self, m1, m2, *, beta=1.0, alpha=1.0: self  # type: ignore[attr-defined]
+    _FakeCudaTensor.baddbmm_ = lambda self, m1, m2, *, beta=1.0, alpha=1.0: self  # type: ignore[attr-defined]
+    _FakeCudaTensor.add_ = lambda self, other, *, alpha=1.0: self  # type: ignore[attr-defined]
+    _FakeCudaTensor.copy_ = lambda self, other: self  # type: ignore[attr-defined]
+
+    saved_sigs = set(lora_triton._warmed_lora_triton_sigs)
+    saved_meta = dict(lora_triton._packed_bwd_tile_meta_cache)
+    lora_triton._warmed_lora_triton_sigs.clear()
+    lora_triton._packed_bwd_tile_meta_cache.clear()
+    try:
+        monkeypatch.setattr(lora_triton, "_HAS_TRITON", True)
+        monkeypatch.setattr(torch.cuda, "is_current_stream_capturing", lambda: False)
+        monkeypatch.setattr(torch, "zeros", _fake_zeros)
+        monkeypatch.setattr(torch, "empty", _fake_empty)
+        monkeypatch.setattr(torch, "tensor", _fake_tensor)
+        monkeypatch.setattr(torch, "cat", _fake_cat)
+        monkeypatch.setattr(torch, "mm", _fake_mm)
+        monkeypatch.setattr(torch, "bmm", _fake_bmm)
+        monkeypatch.setattr(lora_triton, "_lora_bwd_dy_dh_db_single_kernel", _FakeKernel(dy_single_calls), raising=False)
+        monkeypatch.setattr(lora_triton, "_lora_bwd_dy_dh_db_packed_kernel", _FakeKernel(dy_packed_calls), raising=False)
+        monkeypatch.setattr(lora_triton, "_reduce_dh_db_fused_kernel", _FakeKernel(reduce_dy_calls), raising=False)
+        monkeypatch.setattr(lora_triton, "_lora_bwd_da_dx_kernel", _FakeKernel(da_dx_calls), raising=False)
+        monkeypatch.setattr(lora_triton, "_reduce_splits_2d_kernel", _FakeKernel(reduce_2d_calls), raising=False)
+        monkeypatch.setattr(lora_triton, "_pack_cast_2d_kernel", _FakeKernel([]), raising=False)
+        monkeypatch.setattr(lora_triton, "_philox_dropout_multi_fwd_kernel", _FakeKernel([]), raising=False)
+        monkeypatch.setattr(lora_triton, "_philox_dropout_bwd_dx_fused_gemm_kernel", _FakeKernel([]), raising=False)
+        monkeypatch.setattr(lora_triton, "_get_lora_dropout_seed_counter", lambda dev: _fake_tensor([1], dtype=torch.int32))
+
+        dev = fake_dev
+        with env_pinned("HALO_QWEN3_FUSED_LORA_DROPOUT", "1"), env_pinned("HALO_QWEN3_LORAFUSION_BWD", "1"):
+            # 1. Qwen3-4B QKV geometry (in_features=2560, out_splits=(4096, 1024, 1024), rank=64, dropout=False).
+            dy_spec_64, da_variants_64 = lora_triton._reachable_lorafusion_bwd_specs(
+                2560, (4096, 1024, 1024), 64, use_dropout=False
+            )
+            expected_dy_splits = set(dy_spec_64[5])
+            expected_da_specs = {(bk, rc, rp, sm) for bk, rc, rp, sm in da_variants_64}
+            assert {bk for bk, _, _, _ in expected_da_specs} == {64, 128}
+            assert 1 in expected_dy_splits and any(sm > 1 for sm in expected_dy_splits)
+
+            assert lora_triton.warm_fused_lora_triton_kernels(
+                device=dev,
+                base_dtype=torch.bfloat16,
+                lora_dtype=torch.bfloat16,
+                weight_dtype=torch.float32,
+                rank=64,
+                n_branches=3,
+                in_features=2560,
+                out_splits=(4096, 1024, 1024),
+                has_b_biases=(False, False, False),
+                use_dropout=False,
+            )
+
+            warmed_dy_splits = {c["grid"][0] for c in dy_packed_calls}
+            assert expected_dy_splits.issubset(warmed_dy_splits), (
+                f"Missing wide-dY SPLIT_M warmup: expected {expected_dy_splits}, got {warmed_dy_splits}"
+            )
+            # Intermediate M=1920 produces split_m=10 for QKV (total_g=24); verify it is warmed at load time.
+            sm_1920, _ = lora_triton._choose_split_m(
+                1920, lora_triton._LORAFUSION_BLOCK_M, 24, target_ctas=288, max_splits=24
+            )
+            assert sm_1920 == 10 and sm_1920 in warmed_dy_splits
+            warmed_da_specs = {
+                (c["kwargs"]["BLOCK_K"], c["args"][9], c["kwargs"]["R_PAD"], c["grid"][0]) for c in da_dx_calls
+            }
+            assert expected_da_specs.issubset(warmed_da_specs), (
+                f"Missing (BLOCK_K, rank, R_PAD, SPLIT_M) warmup: expected {expected_da_specs}, got {warmed_da_specs}"
+            )
+            warmed_reduce_splits = {c["args"][4] for c in reduce_2d_calls}
+            expected_reduce_splits = {sm for _, _, _, sm in expected_da_specs if sm > 1}
+            assert expected_reduce_splits.issubset(warmed_reduce_splits)
+            assert all(c["kwargs"]["BLOCK_C"] == 32 for c in reduce_2d_calls)
+
+            # 2. Identical layer geometry hits cache in O(1) with zero extra launches.
+            n_dy_before, n_da_before = len(dy_packed_calls), len(da_dx_calls)
+            assert lora_triton.warm_fused_lora_triton_kernels(
+                device=dev,
+                base_dtype=torch.bfloat16,
+                lora_dtype=torch.bfloat16,
+                weight_dtype=torch.float32,
+                rank=64,
+                n_branches=3,
+                in_features=2560,
+                out_splits=(4096, 1024, 1024),
+                has_b_biases=(False, False, False),
+                use_dropout=False,
+            )
+            assert len(dy_packed_calls) == n_dy_before and len(da_dx_calls) == n_da_before
+
+            # 3. Different rank (16 vs 64) must NOT collide with rank=64 cache entry and must warm rank=16 variants!
+            assert lora_triton.warm_fused_lora_triton_kernels(
+                device=dev,
+                base_dtype=torch.bfloat16,
+                lora_dtype=torch.bfloat16,
+                weight_dtype=torch.float32,
+                rank=16,
+                n_branches=3,
+                in_features=2560,
+                out_splits=(4096, 1024, 1024),
+                has_b_biases=(False, False, False),
+                use_dropout=False,
+            )
+            assert len(dy_packed_calls) > n_dy_before
+            assert any(c["kwargs"]["R_PAD"] == 16 for c in dy_packed_calls[n_dy_before:])
+            assert any(c["args"][9] == 48 and c["kwargs"]["BLOCK_K"] == 128 for c in da_dx_calls[n_da_before:])
+
+            # 4. Different in_features (down_proj K=9728 vs o_proj K=2560) changes reachable SPLIT_M and warms both!
+            n_single_before = len(dy_single_calls)
+            assert lora_triton.warm_fused_lora_triton_kernels(
+                device=dev,
+                base_dtype=torch.bfloat16,
+                lora_dtype=torch.bfloat16,
+                weight_dtype=torch.float32,
+                rank=64,
+                n_branches=1,
+                in_features=2560,
+                out_splits=(2560,),
+                has_b_biases=(False,),
+                use_dropout=False,
+            )
+            n_da_after_2560 = len(da_dx_calls)
+            assert lora_triton.warm_fused_lora_triton_kernels(
+                device=dev,
+                base_dtype=torch.bfloat16,
+                lora_dtype=torch.bfloat16,
+                weight_dtype=torch.float32,
+                rank=64,
+                n_branches=1,
+                in_features=9728,
+                out_splits=(2560,),
+                has_b_biases=(False,),
+                use_dropout=False,
+            )
+            assert len(dy_single_calls) > n_single_before
+            assert len(da_dx_calls) > n_da_after_2560
+            # in_features=9728 with BLOCK_K=128 gives n_k_blocks=76 -> SPLIT_M=4 (distinct from K=2560's SPLIT_M=8).
+            assert any(
+                c["kwargs"]["BLOCK_K"] == 128 and c["grid"][0] == 4 for c in da_dx_calls[n_da_after_2560:]
+            )
+
+            # 5. use_dropout=True must not collide with use_dropout=False and must warm wide-dY SPLIT_M variants.
+            n_dy_before_drop = len(dy_packed_calls)
+            n_red_before_drop = len(reduce_dy_calls)
+            assert lora_triton.warm_fused_lora_triton_kernels(
+                device=dev,
+                base_dtype=torch.bfloat16,
+                lora_dtype=torch.bfloat16,
+                weight_dtype=torch.float32,
+                rank=64,
+                n_branches=3,
+                in_features=2560,
+                out_splits=(4096, 1024, 1024),
+                has_b_biases=(False, False, False),
+                use_dropout=True,
+            )
+            drop_dy_splits = {c["grid"][0] for c in dy_packed_calls[n_dy_before_drop:]}
+            assert expected_dy_splits.issubset(drop_dy_splits)
+            assert any(c["kwargs"]["RETURN_BATCHED_DH"] is True for c in reduce_dy_calls[n_red_before_drop:])
+
+            # 6. Single-branch width=192, rank=64 must preserve BOTH G_N=2 and DIRECT_DH=True during warmup.
+            n_single_before_192 = len(dy_single_calls)
+            assert lora_triton.warm_fused_lora_triton_kernels(
+                device=dev,
+                base_dtype=torch.bfloat16,
+                lora_dtype=torch.bfloat16,
+                weight_dtype=torch.float32,
+                rank=64,
+                n_branches=1,
+                in_features=2560,
+                out_splits=(192,),
+                has_b_biases=(False,),
+                use_dropout=False,
+            )
+            calls_192 = dy_single_calls[n_single_before_192:]
+            assert calls_192
+            assert all(c["kwargs"]["G_N"] == 2 and c["kwargs"]["DIRECT_DH"] is True for c in calls_192)
+    finally:
+        lora_triton._warmed_lora_triton_sigs.clear()
+        lora_triton._warmed_lora_triton_sigs.update(saved_sigs)
+        lora_triton._packed_bwd_tile_meta_cache.clear()
+        lora_triton._packed_bwd_tile_meta_cache.update(saved_meta)
+
+
+def test_reachable_lorafusion_bwd_specs_covers_every_m_1_to_32768():
+    """Every row count M in 1..32768 (including intermediate values such as M=1920) must produce a wide-dY SPLIT_M
+    and dropout-free dA/dX (BLOCK_K, r_chunk, R_PAD, SPLIT_M) specialization contained in the load-time warmed set."""
+    geometries = (
+        (2560, (4096, 1024, 1024), 64),  # Qwen3-4B QKV
+        (2560, (4096, 1024, 1024), 16),  # QKV low-rank
+        (2560, (9728, 9728), 64),        # Gate/Up
+        (4096, (2560,), 64),             # O_proj
+        (9728, (2560,), 64),             # Down_proj
+        (2560, (128,), 32),              # Single-group DIRECT_DH
+    )
+    block_m = lora_triton._LORAFUSION_BLOCK_M
+    for in_features, out_splits, rank in geometries:
+        dy_spec, da_variants = lora_triton._reachable_lorafusion_bwd_specs(
+            in_features, out_splits, rank, use_dropout=False
+        )
+        warmed_dy_splits = set(dy_spec[5])
+        warmed_da_specs = set(da_variants)
+
+        r_single = min(max(rank, 1), lora_triton._LORAFUSION_MAX_RANK)
+        r_pad_dy = max(16, lora_triton._next_power_of_2(r_single))
+        _, group_n = lora_triton._resolve_dy_group_n(r_pad_dy, out_splits)
+        total_g = sum(math.ceil(w / group_n) for w in out_splits)
+        n_branches = len(out_splits)
+        target_dy = 256 if n_branches == 1 else 288
+        max_splits_dy = 32 if n_branches == 1 else 24
+
+        r_tot = n_branches * rank
+        chunk_ranks = tuple(
+            sorted(
+                {
+                    min(lora_triton._LORAFUSION_MAX_RANK, r_tot - r0)
+                    for r0 in range(0, r_tot, lora_triton._LORAFUSION_MAX_RANK)
+                }
+            )
+        )
+
+        # Sweep every single integer M from 1..32768 (including M=1920).
+        observed_dy_splits: set[int] = set()
+        observed_da_specs: set[tuple[int, int, int, int]] = set()
+        for m in range(1, 32769):
+            sm_dy, _ = lora_triton._choose_split_m(
+                m, block_m, total_g, target_ctas=target_dy, max_splits=max_splits_dy
+            )
+            observed_dy_splits.add(sm_dy)
+
+            block_k = 128 if m >= 2048 else 64
+            n_k_blocks = math.ceil(in_features / block_k)
+            for r_chunk in chunk_ranks:
+                r_pad = max(16, lora_triton._next_power_of_2(r_chunk))
+                max_splits_da = 12 if r_pad <= 32 else 8
+                sm_da, _ = lora_triton._choose_split_m(
+                    m, block_m, n_k_blocks, target_ctas=288, max_splits=max_splits_da
+                )
+                observed_da_specs.add((block_k, r_chunk, r_pad, sm_da))
+
+        missing_dy = observed_dy_splits - warmed_dy_splits
+        missing_da = observed_da_specs - warmed_da_specs
+        assert not missing_dy, (
+            f"Unwarmed wide-dY SPLIT_M for K={in_features}, splits={out_splits}, r={rank}: {missing_dy}"
+        )
+        assert not missing_da, (
+            f"Unwarmed dA/dX specs for K={in_features}, splits={out_splits}, r={rank}: {missing_da}"
+        )
+
+    # Confirm reduction loop bounds remain runtime (non-constexpr) and excluded from Triton integer specialization.
+    src = pathlib.Path(lora_triton.__file__).read_text()
+    tree = ast.parse(src)
+    checked = {}
+    for node in ast.walk(tree):
+        if isinstance(node, ast.FunctionDef) and node.name in (
+            "_reduce_dh_db_fused_kernel",
+            "_reduce_splits_2d_kernel",
+        ):
+            constexprs = {
+                a.arg for a in node.args.args if a.annotation is not None and "constexpr" in ast.unparse(a.annotation)
+            }
+            dns: set[str] = set()
+            for dec in node.decorator_list:
+                if isinstance(dec, ast.Call):
+                    for kw in dec.keywords:
+                        if kw.arg == "do_not_specialize":
+                            dns.update(ast.literal_eval(kw.value))
+            checked[node.name] = (constexprs, dns)
+    assert "SPLIT_M" not in checked["_reduce_dh_db_fused_kernel"][0]
+    assert "SPLIT_M" in checked["_reduce_dh_db_fused_kernel"][1]
+    assert "SPLITS" not in checked["_reduce_splits_2d_kernel"][0]
+    assert "SPLITS" in checked["_reduce_splits_2d_kernel"][1]
 
 
 if __name__ == "__main__":

@@ -185,6 +185,12 @@ def qwen3_fused_lora_dropout_enabled() -> bool:
     return env_flag("HALO_QWEN3_FUSED_LORA_DROPOUT", default=True)
 
 
+def qwen3_lorafusion_bwd_enabled() -> bool:
+    """128-bit vectorized single-read wide-dY ``dH/dB`` fusion, aligned ``dA/dX`` with ``BLOCK_C=32`` split reduction,
+    and 128-bit Philox-dropout LoRA backward vectorization on dense layers."""
+    return env_flag("HALO_QWEN3_LORAFUSION_BWD", default=True)
+
+
 def lora_retain_dropped_operands_enabled() -> bool:
     """Retain forward LoRA-A dropped operands for backward ``dW_A`` on frozen, uncompressed layers up to 8192 rows."""
     return env_flag("HALO_LORA_RETAIN_DROPPED_OPERANDS", default=True)
