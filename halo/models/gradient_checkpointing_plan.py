@@ -20,9 +20,20 @@ CHECKPOINTING_OFF = 0
 # step, so an EP group plans with more headroom than its measured step showed.
 DENSE_BUDGET_FRACTION = 0.85
 EP_BUDGET_FRACTION = 0.75
-# Single-GPU runtime relaxation budget: admits ~86 GiB on a 96 GiB device while keeping >= 6 GiB free headroom.
+# Single-GPU runtime relaxation budget: additive fragmentation cap preserving >= 5.5 GiB (and >= 6%) free headroom.
 DYNAMIC_SINGLE_GPU_BUDGET_FRACTION = 0.93
 DYNAMIC_SINGLE_GPU_MIN_FREE_BYTES = 6 * 2**30
+_DYNAMIC_ADDITIVE_BUDGET_FRACTION = 0.94
+_DYNAMIC_ADDITIVE_MIN_FREE_BYTES = int(5.5 * 2**30)
+# Compute-per-byte priority weight for O(S^2) full-attention layers in hybrid sliding+full models.
+_FULL_ATTN_RECOMPUTE_WEIGHT = 2.5
+_LAYER_TYPE_ATTRS = ("layer_type", "attention_type", "block_type")
+# Closed-loop Step-3 calibration clamps and conservative safety buffer above empirical activation scale.
+_STEP3_SCALE_MIN = 0.55
+_STEP3_SCALE_MAX = 1.0
+_STEP3_SCALE_BUFFER = 0.05
+# Conservative per-call saved-activation delta when disabling MoE expert_replay (~232 MiB/call at N=16384).
+_REPLAY_OFF_BYTES_PER_TOKEN_CALL = int(14.5 * 1024)
 PLAN_OFF_REMEDY = (
     "Set gradient_checkpointing_plan: off (with gradient_checkpointing_kwargs.every_n_layers for a fixed policy)"
 )
@@ -198,16 +209,65 @@ def plan_budget_bytes(step: StepMemory, total_device_bytes: int, ep_group_size: 
 
 
 def dynamic_budget_bytes(step: StepMemory, total_device_bytes: int, ep_group_size: int) -> int:
-    """VRAM budget for runtime dynamic checkpointing relaxation on a single GPU, preserving at least
-    ``DYNAMIC_SINGLE_GPU_MIN_FREE_BYTES`` (or ``1 - DYNAMIC_SINGLE_GPU_BUDGET_FRACTION``) free headroom."""
+    """VRAM budget for runtime dynamic checkpointing relaxation on a single GPU.
+
+    Uses an additive allocator fragmentation gap ``max(reserved_peak - peak, 0)`` (accurate under
+    ``expandable_segments:True`` where reserved overhead is a bounded slab rather than proportional to total GPU
+    capacity) while preserving at least ``5.5 GiB`` and ``6%`` of total device VRAM free.
+    """
     if ep_group_size > 1:
         return plan_budget_bytes(step, total_device_bytes, ep_group_size)
-    device_share = min(
-        int(total_device_bytes * DYNAMIC_SINGLE_GPU_BUDGET_FRACTION),
-        total_device_bytes - DYNAMIC_SINGLE_GPU_MIN_FREE_BYTES,
-    ) - step.non_torch_bytes
-    device_share = max(device_share, 0)
-    return device_share * step.peak // max(step.reserved_peak, step.peak)
+    device_cap = min(
+        int(total_device_bytes * _DYNAMIC_ADDITIVE_BUDGET_FRACTION),
+        total_device_bytes - _DYNAMIC_ADDITIVE_MIN_FREE_BYTES,
+    )
+    reserve_gap = max(step.reserved_peak - step.peak, 0)
+    return max(device_cap - step.non_torch_bytes - reserve_gap, 0)
+
+
+def full_attention_layer_indices(model: torch.nn.Module) -> frozenset[int]:
+    """Return physical layer indices using global ``full_attention`` on hybrid sliding+full models.
+
+    Returns an empty set for uniform models (all-full or all-sliding) so non-hybrid architectures stay neutral.
+    """
+    layers = plan_layers(model)
+    if len(layers) < 2:
+        return frozenset()
+
+    full_indices: list[int] = []
+    non_full_seen = False
+    for idx, layer in enumerate(layers):
+        ltype = None
+        for attr in _LAYER_TYPE_ATTRS:
+            val = getattr(layer, attr, None)
+            if isinstance(val, str):
+                ltype = val
+                break
+        if ltype is not None:
+            if ltype == "full_attention":
+                full_indices.append(idx)
+            else:
+                non_full_seen = True
+            continue
+        attn = getattr(layer, "self_attn", None)
+        if attn is not None and hasattr(attn, "sliding_window"):
+            if getattr(attn, "sliding_window", None) is None:
+                full_indices.append(idx)
+            else:
+                non_full_seen = True
+
+    if full_indices and non_full_seen:
+        return frozenset(full_indices)
+
+    base = base_transformers_model(model)
+    cfg = getattr(base, "config", None)
+    text_cfg = cfg.get_text_config() if cfg is not None and hasattr(cfg, "get_text_config") else cfg
+    layer_types = getattr(text_cfg, "layer_types", None)
+    if isinstance(layer_types, Sequence) and not isinstance(layer_types, str) and len(layer_types) == len(layers):
+        full_cfg = frozenset(i for i, t in enumerate(layer_types) if t == "full_attention")
+        if 0 < len(full_cfg) < len(layers):
+            return full_cfg
+    return frozenset()
 
 
 def resolve_policy(
@@ -319,6 +379,8 @@ def _resolved_per_call_costs(
 def predict_peak_for_pass_mask(
     step: StepMemory,
     pass_mask: Sequence[Sequence[bool]],
+    *,
+    scale: float = 1.0,
 ) -> int:
     """Predict peak allocated bytes for a pass-aware ``(phys_layer, pass_idx)`` checkpointing mask."""
     passes = tuple(len(layer_flags) for layer_flags in pass_mask)
@@ -330,9 +392,11 @@ def predict_peak_for_pass_mask(
             if is_ckpt:
                 any_ckpt = True
             else:
-                extra += max(call_bytes - step.layer_input_bytes, 0)
+                net = max(call_bytes - step.layer_input_bytes, 0)
+                extra += net if scale == 1.0 else int(net * scale)
     head_phase = step.head_phase_peak + extra
-    backward = step.backward_peak + extra - (0 if any_ckpt else step.layer_recompute_bytes)
+    recompute_drop = step.layer_recompute_bytes if scale == 1.0 else int(step.layer_recompute_bytes * scale)
+    backward = step.backward_peak + extra - (0 if any_ckpt else recompute_drop)
     return max(head_phase, backward, step.peak)
 
 
@@ -341,11 +405,14 @@ def resolve_pass_mask(
     num_layers: int,
     budget_bytes: int,
     passes_per_layer: Sequence[int] | None = None,
+    *,
+    full_attn_layers: frozenset[int] = frozenset(),
+    scale: float = 1.0,
 ) -> tuple[tuple[tuple[bool, ...], ...], int]:
-    """Greedy pass-aware ``(phys_layer, pass_idx)`` checkpointing schedule maximizing uncheckpointed calls.
+    """Greedy pass-aware ``(phys_layer, pass_idx)`` checkpointing schedule maximizing recompute saved per byte.
 
-    Per the Z3 Pass-Aware Theorem, Pass 1 & Pass 2 of looped layers carry ~1.7x more activations than Pass 0,
-    so checkpointing Pass 1/2 before Pass 0 strictly dominates monolithic physical-layer checkpointing.
+    On hybrid sliding+full models, ``full_attn_layers`` receive higher recompute compute weight so ``O(S^2)`` full
+    attention invocations are uncheckpointed first; among equal-weight calls, Pass 0 (lighter) precedes Pass 1/2.
     """
     if num_layers <= 0:
         return (), step.peak
@@ -355,30 +422,114 @@ def resolve_pass_mask(
         else (1,) * num_layers
     )
     all_off = tuple((False,) * p for p in passes)
-    pred_off = predict_peak_for_pass_mask(step, all_off)
+    pred_off = predict_peak_for_pass_mask(step, all_off, scale=scale)
     if pred_off <= budget_bytes:
         return all_off, pred_off
 
     call_costs = _resolved_per_call_costs(step, passes)
-    # Sort effective invocations by ascending activation cost, breaking ties by earlier pass (Pass 0 first!)
-    # so Pass 0 is ALWAYS uncheckpointed before Pass 1 & Pass 2 (i.e. Pass 1 & 2 checkpointed before Pass 0).
-    calls = [
-        (call_costs[i][p], p, i)
-        for i in range(num_layers)
-        for p in range(passes[i])
-    ]
+    calls: list[tuple[float, int, int]] = []
+    for i in range(num_layers):
+        weight = _FULL_ATTN_RECOMPUTE_WEIGHT if i in full_attn_layers else 1.0
+        for p in range(passes[i]):
+            net = max(call_costs[i][p] - step.layer_input_bytes, 0) if full_attn_layers else call_costs[i][p]
+            calls.append((net / weight, p, i))
     calls.sort()
 
     mask = [[True] * p for p in passes]
-    current_pred = predict_peak_for_pass_mask(step, mask)
+    current_pred = predict_peak_for_pass_mask(step, mask, scale=scale)
     for _, pass_idx, layer_idx in calls:
         mask[layer_idx][pass_idx] = False
-        pred = predict_peak_for_pass_mask(step, mask)
+        pred = predict_peak_for_pass_mask(step, mask, scale=scale)
         if pred <= budget_bytes:
             current_pred = pred
         else:
             mask[layer_idx][pass_idx] = True
     return tuple(tuple(row) for row in mask), current_pred
+
+
+def calibrate_step3_activation_scale(
+    *,
+    full_ckpt_peak: int,
+    step2_predicted_peak: int,
+    step3_actual_alloc_peak: int,
+) -> float:
+    """Estimate empirical Step-3 / Step-2 activation scale (clamped with a conservative buffer)."""
+    pred_delta = step2_predicted_peak - full_ckpt_peak
+    if pred_delta <= 0:
+        return 1.0
+    actual_delta = max(step3_actual_alloc_peak - full_ckpt_peak, 0)
+    raw = actual_delta / pred_delta
+    if raw >= 0.92:
+        return 1.0
+    return max(_STEP3_SCALE_MIN, min(_STEP3_SCALE_MAX, raw + _STEP3_SCALE_BUFFER))
+
+
+def resolve_step3_zero_ckpt_pareto(
+    step: StepMemory,
+    *,
+    step3_reserved_peak: int,
+    total_device_bytes: int,
+    current_comp_override: str | None,
+    compress_mode: str | None,
+    num_tokens: int,
+    total_calls: int,
+    replay_active: bool,
+    replay_auto: bool,
+) -> tuple[bool | None, str | None]:
+    """Closed-loop Step-3 Pareto refinement for ``0/N`` ckpt using measured Step-3 reserved VRAM.
+
+    Returns ``(new_replay_override, new_comp_override)`` where ``new_replay_override=False`` disables MoE
+    expert-only replay (~6–15 ms/GiB, strictly ahead of BF16 COAT skip ~4.3 ms/GiB) and ``new_comp_override``
+    relaxes COAT (e.g. ``fp32_only -> "off"`` once true Step-3 headroom confirms safety).
+    """
+    usable_dev = max(total_device_bytes - step.non_torch_bytes, 0)
+    safe_reserved = min(
+        int(usable_dev * _DYNAMIC_ADDITIVE_BUDGET_FRACTION),
+        usable_dev - _DYNAMIC_ADDITIVE_MIN_FREE_BYTES,
+    )
+    if step3_reserved_peak >= safe_reserved:
+        return (None, current_comp_override)
+
+    # 1. If Step 3 ran with expert_replay=True under auto mode, check if disabling replay beats current bf16_skip.
+    if replay_active and replay_auto and num_tokens >= 16384 and total_calls > 0:
+        cur_skip_bytes = 0
+        if (
+            isinstance(current_comp_override, str)
+            and current_comp_override.startswith("bf16_skip:")
+            and current_comp_override[10:].isdigit()
+        ):
+            cur_skip_bytes = int(int(current_comp_override[10:]) * _COAT_MEASURED_PEAK_COINCIDENCE)
+        elif current_comp_override == "fp32_only":
+            cur_skip_bytes = int(step.coat_bf16_saved_bytes * _COAT_MEASURED_PEAK_COINCIDENCE)
+
+        base_reserved = max(step3_reserved_peak - cur_skip_bytes, step.reserved_peak)
+        replay_off_cost = total_calls * num_tokens * _REPLAY_OFF_BYTES_PER_TOKEN_CALL
+        if base_reserved + replay_off_cost <= safe_reserved:
+            rem = safe_reserved - (base_reserved + replay_off_cost)
+            new_comp: str | None = None
+            extra_bf16 = int(step.coat_bf16_saved_bytes * _COAT_MEASURED_PEAK_COINCIDENCE)
+            extra_fp32 = int(step.coat_fp32_saved_bytes * _COAT_MEASURED_PEAK_COINCIDENCE)
+            if compress_mode is None:
+                new_comp = current_comp_override
+            elif rem >= extra_bf16 + extra_fp32:
+                new_comp = "off"
+            elif extra_bf16 > 0 and rem >= extra_bf16:
+                new_comp = "fp32_only"
+            elif rem >= _COAT_BF16_SKIP_MIN_BYTES:
+                skip_b = int(rem / _COAT_MEASURED_PEAK_COINCIDENCE)
+                if step.coat_bf16_saved_bytes > 0:
+                    skip_b = min(skip_b, step.coat_bf16_saved_bytes - 1)
+                if skip_b >= _COAT_BF16_SKIP_MIN_BYTES:
+                    new_comp = f"bf16_skip:{skip_b}"
+            return (False, new_comp)
+
+    # 2. Otherwise (e.g. 2048x5 on fp32_only), check if true Step-3 reserved peak comfortably fits COAT "off".
+    if compress_mode is not None and current_comp_override == "fp32_only":
+        extra_fp32 = int(step.coat_fp32_saved_bytes * _COAT_MEASURED_PEAK_COINCIDENCE)
+        if extra_fp32 > 0 and step3_reserved_peak + extra_fp32 <= safe_reserved:
+            return (None, "off")
+
+    return (None, current_comp_override)
 
 
 def resolve_runtime_compression_override(

@@ -45,6 +45,7 @@ _ht_unregistered_bank_ids: dict[int, int] = {}
 _ht_next_unregistered_id: list[int] = [0]
 _ht_recompute_scope_provider: list[Callable[[], Any]] = []
 _moe_memory_probe_active: list[int] = [0]
+_runtime_moe_expert_replay_override: list[bool | None] = [None]
 _ht_step_local = threading.local()
 _warned_invalid_head: set[tuple[int, int, int]] = set()
 _warned_invalid_k_bwd: set[str] = set()
@@ -102,8 +103,28 @@ def moe_expert_replay_min_tokens() -> int:
     return max(val, 0)
 
 
+def set_runtime_moe_expert_replay_override(enabled: bool | None) -> None:
+    """Set runtime expert-replay override (used by Step-3 planner when ``HALO_MOE_EXPERT_REPLAY`` is ``auto``)."""
+    _runtime_moe_expert_replay_override[0] = enabled
+
+
+def get_runtime_moe_expert_replay_override() -> bool | None:
+    """Return active runtime expert-replay override (``None`` means default policy)."""
+    return _runtime_moe_expert_replay_override[0]
+
+
+def moe_expert_replay_is_auto() -> bool:
+    """Whether ``HALO_MOE_EXPERT_REPLAY`` is unset or explicitly ``auto`` (allowing runtime Pareto relaxation)."""
+    raw = (env_str("HALO_MOE_EXPERT_REPLAY") or "auto").strip().lower()
+    return raw == "auto"
+
+
 def should_use_moe_expert_replay(n_tokens: int) -> bool:
     """Whether sub-layer MoE expert-only replay should activate at ``n_tokens`` (never on ``0/48`` ckpt shapes)."""
+    if moe_expert_replay_is_auto():
+        override = _runtime_moe_expert_replay_override[0]
+        if override is not None:
+            return override and n_tokens >= _AUTO_EXPERT_REPLAY_MIN_TOKENS
     min_tokens = moe_expert_replay_min_tokens()
     return min_tokens > 0 and n_tokens >= min_tokens
 

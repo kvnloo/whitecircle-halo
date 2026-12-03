@@ -29,6 +29,7 @@ from halo.kernels.lorafusion_attn import (
     fused_mxfp8_quant_and_lora_a,
     fused_sigmoid_mxfp8_quant_and_lora_a,
 )
+from halo.kernels.sm120_ht_vjp_moe import get_runtime_moe_expert_replay_override
 from halo.kernels.sm120_nvfp4_dense import (
     DenseLowpWeightPair,
     dense_lowp_mm_bwd,
@@ -2271,9 +2272,10 @@ def install_inkling2_decoder_cuda_graphs(
         ckpt_mask = _layer_checkpoint_mask(self)
         any_ckpt = any(flag for flag, _ in ckpt_mask)
         comp_override = getattr(self, "_halo_act_compress_override", None)
-        ckpt_state = (ckpt_mask, comp_override)
+        replay_override = get_runtime_moe_expert_replay_override()
+        ckpt_state = (ckpt_mask, comp_override, replay_override)
         if _last_ckpt_state[0] is not None and ckpt_state != _last_ckpt_state[0]:
-            # Dynamic checkpointing or COAT override changed: release old graph pool immediately.
+            # Dynamic checkpointing, COAT, or expert-replay override changed: release old graph pool immediately.
             _release_captured_graphs()
         _last_ckpt_state[0] = ckpt_state
 
@@ -2402,6 +2404,7 @@ def install_inkling2_decoder_cuda_graphs(
             seed_bgt1_nonpacked,
             ckpt_mask,
             comp_override,
+            replay_override,
             param_sig,
             tuple(full_mask.shape) if full_mask is not None else None,
             sliding_mask is full_mask,

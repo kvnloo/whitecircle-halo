@@ -22,7 +22,13 @@ from halo.checkpoint.format import RUN_PLAN_FILE
 from halo.distributed.parallelism_config import ParallelismConfig
 from halo.env import env_flag
 from halo.hardware import detect_gpu_model
-from halo.kernels.sm120_ht_vjp_moe import set_moe_memory_probe_active
+from halo.kernels.sm120_ht_vjp_moe import (
+    get_runtime_moe_expert_replay_override,
+    moe_expert_replay_is_auto,
+    set_moe_memory_probe_active,
+    set_runtime_moe_expert_replay_override,
+    should_use_moe_expert_replay,
+)
 from halo.models.activation_compression import (
     estimate_compressed_bytes,
     invalidate_static_storage_ptrs,
@@ -42,9 +48,11 @@ from halo.models.gradient_checkpointing_plan import (
     apply_checkpointing_mask,
     apply_checkpointing_policy,
     apply_pass_checkpointing_mask,
+    calibrate_step3_activation_scale,
     candidate_policies,
     dynamic_budget_bytes,
     fingerprint_mismatches,
+    full_attention_layer_indices,
     plan_budget_bytes,
     plan_layers,
     recompute_floor_index,
@@ -54,6 +62,7 @@ from halo.models.gradient_checkpointing_plan import (
     resolve_pass_mask,
     resolve_policy,
     resolve_runtime_compression_override,
+    resolve_step3_zero_ckpt_pareto,
 )
 from halo.models.introspection.loops import is_looped, layer_passes
 from halo.runtime.consensus import (
@@ -466,6 +475,9 @@ class DynamicCheckpointingControllerCallback(TrainerCallback):
         self._pass_mask: tuple[tuple[bool, ...], ...] | None = None
         self._has_mixed_pass_ckpt: bool = False
         self._pass_aware: bool = any(p > 1 for p in self.layer_passes) and env_flag("HALO_PASS_AWARE_CKPT", True)
+        self._full_attn_layers: frozenset[int] = frozenset()
+        self._step2_predicted: int = 0
+        self._step3_calibrated: bool = False
         self._measured_tokens: int = 0
         self._tightened_for_tokens: int = 0
 
@@ -489,11 +501,16 @@ class DynamicCheckpointingControllerCallback(TrainerCallback):
                 tuple(int(b * scale) for b in row) for row in self._reading.per_call_recompute_bytes
             ),
         )
-        # Always revert any COAT relaxation when a micro-batch grows beyond the Step-2 measured token count.
+        # Always revert any COAT or expert-replay relaxation when a micro-batch grows beyond the measured token count.
         set_runtime_compression_override(model, None)
+        set_runtime_moe_expert_replay_override(None)
         if self._pass_mask is not None:
             new_pm, _ = resolve_pass_mask(
-                scaled, self.num_layers, self._budget_bytes, passes_per_layer=self.layer_passes
+                scaled,
+                self.num_layers,
+                self._budget_bytes,
+                passes_per_layer=self.layer_passes,
+                full_attn_layers=self._full_attn_layers,
             )
             tightened_pm = tuple(
                 tuple(old or new for old, new in zip(old_row, new_row, strict=True))
@@ -529,6 +546,16 @@ class DynamicCheckpointingControllerCallback(TrainerCallback):
                 if self.reader is CUDA_MEMORY and torch.cuda.is_available():
                     torch.cuda.empty_cache()
                 self._probe = StepMemoryProbe(model, self.reader)
+        elif (
+            self._steps_begun == MEASURE_STEP + 1
+            and self._reading is not None
+            and not self._step3_calibrated
+        ):
+            # Reset peak stats before Step 3 (eager warmup of Step-2's relaxed plan) so on_step_end reads Step 3's
+            # true steady-state allocated & reserved peak before Step-4 CUDA Graph capture.
+            if self.reader is CUDA_MEMORY and torch.cuda.is_available():
+                torch.cuda.empty_cache()
+            self.reader.reset_peak()
 
     def on_pre_optimizer_step(self, args, state, control, **kwargs):
         if self._probe is not None:
@@ -540,10 +567,15 @@ class DynamicCheckpointingControllerCallback(TrainerCallback):
             if reading is None or model is None:
                 return
             self._reading = reading
+            self._full_attn_layers = full_attention_layer_indices(model)
             self._budget_bytes = dynamic_budget_bytes(reading, self.total_device_bytes, self.ep_group_size)
             if self._pass_aware:
                 pass_mask, predicted = resolve_pass_mask(
-                    reading, self.num_layers, self._budget_bytes, passes_per_layer=self.layer_passes
+                    reading,
+                    self.num_layers,
+                    self._budget_bytes,
+                    passes_per_layer=self.layer_passes,
+                    full_attn_layers=self._full_attn_layers,
                 )
                 self._pass_mask = pass_mask
                 self._mask = tuple(any(row) for row in pass_mask)
@@ -560,6 +592,7 @@ class DynamicCheckpointingControllerCallback(TrainerCallback):
                 ckpt_calls = sum(p for flag, p in zip(mask, self.layer_passes, strict=True) if flag)
                 any_ckpt = any(mask)
                 all_ckpt = all(mask)
+            self._step2_predicted = predicted
 
             sac_layers = 0
             compress_mode = resolve_compression_mode(self._measured_tokens) if self._measured_tokens > 0 else None
@@ -616,76 +649,175 @@ class DynamicCheckpointingControllerCallback(TrainerCallback):
                 )
             return
 
-        # Runtime safety guard on steps 3+: if reserved memory approaches device capacity, first revert any
-        # relaxed COAT override (off / fp32_only / bf16_skip:<bytes>) back to full COAT while keeping current
-        # checkpointing intact; only if a subsequent step still exceeds ceiling at full COAT, tighten checkpointing.
+        # Step-3 closed-loop calibration (runs once before Step-4 CUDA Graph capture): corrects Step-2's reentrant
+        # recompute over-prediction using measured Step-3 allocated & reserved peaks, unlocking spare VRAM via
+        # global-first uncheckpointing (tight regimes) or joint expert_replay=False / COAT "off" Pareto relaxation.
         if model is None or (self._mask is None and self._pass_mask is None):
             return
         active_override = getattr(model, "_halo_act_compress_override", None)
+        replay_override = get_runtime_moe_expert_replay_override()
+        any_currently_ckpt = (
+            any(any(row) for row in self._pass_mask) if self._pass_mask is not None else any(self._mask or ())
+        )
         all_currently_ckpt = (
             all(all(row) for row in self._pass_mask) if self._pass_mask is not None else all(self._mask or ())
         )
-        if not all_currently_ckpt or active_override is not None:
-            reserved_peak = self.reader.reserved_peak()
-            ceiling = int(self.total_device_bytes * _RUNTIME_TIGHTEN_RESERVED_FRACTION)
-            if reserved_peak > ceiling:
-                if active_override is not None:
-                    set_runtime_compression_override(model, None)
+        reserved_peak = self.reader.reserved_peak()
+        ceiling = int(self.total_device_bytes * _RUNTIME_TIGHTEN_RESERVED_FRACTION)
+
+        if (
+            self._steps_begun == MEASURE_STEP + 1
+            and not self._step3_calibrated
+            and self._reading is not None
+            and self.ep_group_size <= 1
+            and reserved_peak <= ceiling
+        ):
+            self._step3_calibrated = True
+            step3_alloc = self.reader.peak()
+            gib = 2**30
+            if any_currently_ckpt and self._pass_mask is not None:
+                scale = calibrate_step3_activation_scale(
+                    full_ckpt_peak=self._reading.peak,
+                    step2_predicted_peak=self._step2_predicted,
+                    step3_actual_alloc_peak=step3_alloc,
+                )
+                if scale < 1.0:
+                    step3_gap = max(reserved_peak - step3_alloc, 0)
+                    step3_reading = replace(self._reading, reserved_peak=self._reading.peak + step3_gap)
+                    step3_budget = dynamic_budget_bytes(step3_reading, self.total_device_bytes, self.ep_group_size)
+                    new_pm, new_pred = resolve_pass_mask(
+                        self._reading,
+                        self.num_layers,
+                        step3_budget,
+                        passes_per_layer=self.layer_passes,
+                        full_attn_layers=self._full_attn_layers,
+                        scale=scale,
+                    )
+                    old_calls = sum(sum(row) for row in self._pass_mask)
+                    new_calls = sum(sum(row) for row in new_pm)
+                    if new_calls < old_calls:
+                        self._budget_bytes = step3_budget
+                        self._pass_mask = new_pm
+                        self._mask = tuple(any(row) for row in new_pm)
+                        self._has_mixed_pass_ckpt = any(any(row) and not all(row) for row in new_pm)
+                        apply_pass_checkpointing_mask(model, new_pm)
+                        if is_global_main_process():
+                            logger.info(
+                                f"Step-3 closed-loop calibration (scale={scale:.3f}, actual "
+                                f"{step3_alloc / gib:.2f}/{reserved_peak / gib:.2f} GiB): relaxed checkpointing "
+                                f"{old_calls}->{new_calls}/{sum(self.layer_passes)} calls "
+                                f"(pred {new_pred / gib:.2f} vs {step3_budget / gib:.2f} GiB budget)."
+                            )
+                        return
+            elif not any_currently_ckpt:
+                compress_mode = (
+                    resolve_compression_mode(self._measured_tokens) if self._measured_tokens > 0 else None
+                )
+                replay_active = (
+                    should_use_moe_expert_replay(self._measured_tokens) if self._measured_tokens > 0 else False
+                )
+                new_replay_ov, new_comp_ov = resolve_step3_zero_ckpt_pareto(
+                    self._reading,
+                    step3_reserved_peak=reserved_peak,
+                    total_device_bytes=self.total_device_bytes,
+                    current_comp_override=active_override,
+                    compress_mode=compress_mode,
+                    num_tokens=self._measured_tokens,
+                    total_calls=sum(self.layer_passes),
+                    replay_active=replay_active,
+                    replay_auto=moe_expert_replay_is_auto(),
+                )
+                changed = False
+                if new_replay_ov is False and replay_override is not False:
+                    set_runtime_moe_expert_replay_override(False)
+                    changed = True
+                if new_comp_ov != active_override:
+                    set_runtime_compression_override(model, new_comp_ov)
+                    changed = True
+                if changed:
                     if is_global_main_process():
-                        gib = 2**30
-                        logger.warning(
-                            f"Dynamic checkpointing step {state.global_step} "
-                            f"(reserved {reserved_peak / gib:.2f} GiB > {ceiling / gib:.2f} GiB): "
-                            f"reverting act_compress override {active_override!r} -> full COAT."
+                        logger.info(
+                            f"Step-3 Pareto calibration (actual {step3_alloc / gib:.2f}/{reserved_peak / gib:.2f} GiB): "
+                            f"expert_replay_override={new_replay_ov}, act_compress={new_comp_ov!r}."
                         )
                     return
-                if self._pass_mask is not None:
-                    unckpt_calls: list[tuple[int, int, int]] = []
-                    per_call = self._reading.per_call_recompute_bytes if self._reading is not None else ()
-                    for i, row in enumerate(self._pass_mask):
-                        for p, flag in enumerate(row):
-                            if not flag:
-                                cost = (
-                                    per_call[i][p]
-                                    if len(per_call) == self.num_layers and p < len(per_call[i])
-                                    else (p + 1)
-                                )
-                                unckpt_calls.append((-cost, -p, i))
-                    unckpt_calls.sort()
-                    updated_pm = [list(row) for row in self._pass_mask]
-                    for _, neg_p, idx in unckpt_calls[: max(3, len(unckpt_calls) // 4)]:
-                        updated_pm[idx][-neg_p] = True
-                    self._pass_mask = tuple(tuple(row) for row in updated_pm)
-                    self._mask = tuple(any(row) for row in self._pass_mask)
-                    self._has_mixed_pass_ckpt = any(any(row) and not all(row) for row in self._pass_mask)
-                    ckpt_calls = apply_pass_checkpointing_mask(model, self._pass_mask)
-                    if is_global_main_process():
-                        gib = 2**30
-                        logger.warning(
-                            f"Dynamic checkpointing tightened at step {state.global_step} "
-                            f"(reserved {reserved_peak / gib:.2f} GiB > {ceiling / gib:.2f} GiB): "
-                            f"now checkpointing {ckpt_calls}/{sum(self.layer_passes)} effective calls."
-                        )
-                elif self._mask is not None:
-                    unckpt = [i for i, flag in enumerate(self._mask) if not flag]
-                    costs = (
-                        self._reading.per_layer_recompute_bytes
-                        if self._reading and len(self._reading.per_layer_recompute_bytes) == self.num_layers
-                        else tuple(self.layer_passes)
+
+        # Runtime safety guard on steps 3+: if reserved memory approaches device capacity, first revert any
+        # relaxed COAT override (off / fp32_only / bf16_skip:<bytes>) back to full COAT, next re-enable
+        # expert_replay if relaxed, and finally tighten checkpointing if still above ceiling.
+        if (not all_currently_ckpt or active_override is not None or replay_override is False) and (
+            reserved_peak > ceiling
+        ):
+            if active_override is not None:
+                set_runtime_compression_override(model, None)
+                if is_global_main_process():
+                    gib = 2**30
+                    logger.warning(
+                        f"Dynamic checkpointing step {state.global_step} "
+                        f"(reserved {reserved_peak / gib:.2f} GiB > {ceiling / gib:.2f} GiB): "
+                        f"reverting act_compress override {active_override!r} -> full COAT."
                     )
-                    unckpt.sort(key=lambda i: (-costs[i], i))
-                    updated = list(self._mask)
-                    for idx in unckpt[: max(2, len(unckpt) // 4)]:
-                        updated[idx] = True
-                    self._mask = tuple(updated)
-                    apply_checkpointing_mask(model, self._mask)
-                    if is_global_main_process():
-                        gib = 2**30
-                        logger.warning(
-                            f"Dynamic checkpointing tightened at step {state.global_step} "
-                            f"(reserved {reserved_peak / gib:.2f} GiB > {ceiling / gib:.2f} GiB): "
-                            f"now checkpointing {sum(self._mask)}/{self.num_layers} layers."
-                        )
+                return
+            if replay_override is False:
+                set_runtime_moe_expert_replay_override(None)
+                if is_global_main_process():
+                    gib = 2**30
+                    logger.warning(
+                        f"Dynamic checkpointing step {state.global_step} "
+                        f"(reserved {reserved_peak / gib:.2f} GiB > {ceiling / gib:.2f} GiB): "
+                        f"re-enabling MoE expert_replay."
+                    )
+                return
+            if self._pass_mask is not None:
+                unckpt_calls: list[tuple[int, int, int]] = []
+                per_call = self._reading.per_call_recompute_bytes if self._reading is not None else ()
+                for i, row in enumerate(self._pass_mask):
+                    for p, flag in enumerate(row):
+                        if not flag:
+                            cost = (
+                                per_call[i][p]
+                                if len(per_call) == self.num_layers and p < len(per_call[i])
+                                else (p + 1)
+                            )
+                            unckpt_calls.append((-cost, -p, i))
+                unckpt_calls.sort()
+                updated_pm = [list(row) for row in self._pass_mask]
+                for _, neg_p, idx in unckpt_calls[: max(3, len(unckpt_calls) // 4)]:
+                    updated_pm[idx][-neg_p] = True
+                self._pass_mask = tuple(tuple(row) for row in updated_pm)
+                self._mask = tuple(any(row) for row in self._pass_mask)
+                self._has_mixed_pass_ckpt = any(any(row) and not all(row) for row in self._pass_mask)
+                ckpt_calls = apply_pass_checkpointing_mask(model, self._pass_mask)
+                if is_global_main_process():
+                    gib = 2**30
+                    logger.warning(
+                        f"Dynamic checkpointing tightened at step {state.global_step} "
+                        f"(reserved {reserved_peak / gib:.2f} GiB > {ceiling / gib:.2f} GiB): "
+                        f"now checkpointing {ckpt_calls}/{sum(self.layer_passes)} effective calls."
+                    )
+            elif self._mask is not None:
+                unckpt = [i for i, flag in enumerate(self._mask) if not flag]
+                costs = (
+                    self._reading.per_layer_recompute_bytes
+                    if self._reading and len(self._reading.per_layer_recompute_bytes) == self.num_layers
+                    else tuple(self.layer_passes)
+                )
+                unckpt.sort(key=lambda i: (-costs[i], i))
+                updated = list(self._mask)
+                for idx in unckpt[: max(2, len(unckpt) // 4)]:
+                    updated[idx] = True
+                self._mask = tuple(updated)
+                apply_checkpointing_mask(model, self._mask)
+                if is_global_main_process():
+                    gib = 2**30
+                    logger.warning(
+                        f"Dynamic checkpointing tightened at step {state.global_step} "
+                        f"(reserved {reserved_peak / gib:.2f} GiB > {ceiling / gib:.2f} GiB): "
+                        f"now checkpointing {sum(self._mask)}/{self.num_layers} layers."
+                    )
+
+    def on_train_end(self, args, state, control, model=None, **kwargs):
+        set_runtime_moe_expert_replay_override(None)
 
 
 def build_gradient_checkpointing_plan_callback(
