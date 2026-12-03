@@ -17,27 +17,28 @@ _packed_tile_meta_cache: dict[tuple, tuple[torch.Tensor, torch.Tensor, int]] = {
 _packed_tile_ptrs_meta_cache: dict[tuple, tuple[torch.Tensor, torch.Tensor, int]] = {}
 _fwd_tile_meta_cache: dict[tuple, tuple[torch.Tensor, int]] = {}
 _meta_pin_lock = threading.Lock()
-_active_meta_pin_sinks: list[list[torch.Tensor]] = []
+_active_meta_pin_sinks: dict[int, list[torch.Tensor]] = {}
 
 
 @contextlib.contextmanager
 def record_lora_tile_meta_refs() -> Iterator[list[torch.Tensor]]:
     """Collect tile-metadata tensors referenced during CUDA Graph capture across forward and autograd threads."""
     refs: list[torch.Tensor] = []
+    sink_id = id(refs)
     with _meta_pin_lock:
-        _active_meta_pin_sinks.append(refs)
+        _active_meta_pin_sinks[sink_id] = refs
     try:
         yield refs
     finally:
         with _meta_pin_lock:
-            _active_meta_pin_sinks.remove(refs)
+            _active_meta_pin_sinks.pop(sink_id, None)
 
 
 def _pin_tile_meta_tensors(*tensors: torch.Tensor) -> None:
     if not _active_meta_pin_sinks:
         return
     with _meta_pin_lock:
-        for sink in _active_meta_pin_sinks:
+        for sink in _active_meta_pin_sinks.values():
             sink.extend(tensors)
 
 

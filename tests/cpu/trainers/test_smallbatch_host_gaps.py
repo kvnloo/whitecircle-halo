@@ -265,5 +265,26 @@ def test_captured_entry_pins_lora_tile_meta_across_cache_evictions():
         assert ref() is None
 
 
+def test_record_lora_tile_meta_refs_overlapping_non_lifo_multi_element_tensors():
+    from halo.kernels import lorafusion_attn as lfa  # noqa: PLC0415
+
+    cm1 = lfa.record_lora_tile_meta_refs()
+    cm2 = lfa.record_lora_tile_meta_refs()
+    refs1 = cm1.__enter__()
+    refs2 = cm2.__enter__()
+    try:
+        t_a = torch.arange(8, dtype=torch.int32)
+        t_b = torch.arange(8, dtype=torch.int32)
+        lfa._pin_tile_meta_tensors(t_a)
+        # Exit cm1 first (non-LIFO) while both sinks hold multi-element tensors; must remove by identity, not `==`.
+        cm1.__exit__(None, None, None)
+        lfa._pin_tile_meta_tensors(t_b)
+        assert len(refs1) == 1 and refs1[0] is t_a
+        assert len(refs2) == 2 and refs2[0] is t_a and refs2[1] is t_b
+    finally:
+        cm2.__exit__(None, None, None)
+    assert not lfa._active_meta_pin_sinks
+
+
 if __name__ == "__main__":
     raise SystemExit(pytest.main([__file__, "-v"]))
