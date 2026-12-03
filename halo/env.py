@@ -183,6 +183,16 @@ def is_accelerate_launch() -> bool:
     return env_str("ACCELERATE_MIXED_PRECISION") is not None or is_accelerate_fsdp_launch()
 
 
+def inkling_cute_full_dq_mode() -> str:
+    """Normalized mode for ``HALO_INKLING_CUTE_FULL_DQ`` (``auto``/``on``/``off``)."""
+    raw = (env_str("HALO_INKLING_CUTE_FULL_DQ", "auto") or "auto").strip().lower()
+    if raw in ("0", "false", "no", "none", "off"):
+        return "off"
+    if raw in ("1", "true", "on", "yes"):
+        return "on"
+    return "auto"
+
+
 def deferred_metric_logging_enabled() -> bool:
     """1-step deferred pinned async D2H scalar logging for single-GPU SFT (eliminates per-step ``.item()`` syncs)."""
     return env_flag("HALO_DEFERRED_METRIC_LOGGING", default=True)
