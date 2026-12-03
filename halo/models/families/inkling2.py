@@ -28,7 +28,10 @@ from halo.kernels.inkling2_qkv_post_fuse import (
     fused_short_conv_norm_fwd,
 )
 from halo.kernels.inkling2_vertical_fuse import fused_block_attn_res_rmsnorm
-from halo.kernels.lorafusion_attn import fused_lora_da_dx_sigmoid_bwd
+from halo.kernels.lorafusion_attn import (
+    fused_lora_da_dx_sigmoid_bwd,
+    fused_lora_fwd_b_add_inplace_packed,
+)
 from halo.kernels.sm120_nvfp4_dense import (
     dense_lowp_mm_bwd,
     dense_lowp_mm_bwd_mxfp8_prequant,
@@ -923,7 +926,7 @@ def _sigmoid_gate_lora_fwd_raw_bf16(
     _sigmoid_gate_fwd_kernel[(triton.cdiv(n_el, block),)](o_2d, g_2d, gated, n_el, BLOCK=block, num_warps=4)
     base_out = torch.mm(gated, base_w.t())
     h = torch.mm(gated, lora_a_w.t())
-    out = torch.addmm(base_out, h, lora_b_w.t(), beta=1.0, alpha=scaling)
+    out = base_out.addmm_(h, lora_b_w.t(), beta=1.0, alpha=scaling) if base_out.numel() > 0 else base_out
     return out, h, None
 
 
@@ -3257,14 +3260,12 @@ def _packed_base_and_lora_fwd_raw(
     ranks = tuple(a.shape[0] for a in a_ws)
 
     base_all = torch.mm(x_2d, w_cat.t())
-    outs = list(base_all.split(splits, dim=-1))
     if n_lora > 0:
         a_cat = torch.cat(a_ws, dim=0) if n_lora > 1 else a_ws[0]
         h_all = torch.mm(x_2d, a_cat.t())
-        h_list = h_all.split(ranks, dim=-1) if n_lora > 1 else (h_all,)
-        for idx, h_i, b_i in zip(lora_indices, h_list, b_ws, strict=True):
-            outs[idx] = torch.addmm(outs[idx], h_i, b_i.t(), beta=1.0, alpha=scaling)
+        outs = fused_lora_fwd_b_add_inplace_packed(base_all, h_all, b_ws, splits, lora_indices, scaling)
     else:
+        outs = list(base_all.split(splits, dim=-1))
         h_all = torch.empty(0, device=x_2d.device, dtype=x_2d.dtype)
     return outs, h_all, ranks, None
 
@@ -3865,7 +3866,6 @@ class _FusedPackedBaseAndLoraFn(torch.autograd.Function):
         x_shape = x.shape
         x_2d = x.reshape(-1, x_shape[-1])
         base_all = torch.mm(x_2d, w_cat.t())
-        outs = list(base_all.split(splits, dim=-1))
 
         n_lora = len(lora_indices)
         a_ws = ab_weights[0::2]
@@ -3875,10 +3875,9 @@ class _FusedPackedBaseAndLoraFn(torch.autograd.Function):
         if n_lora > 0:
             a_cat = torch.cat(a_ws, dim=0) if n_lora > 1 else a_ws[0]
             h_all = torch.mm(x_2d, a_cat.t())
-            h_list = h_all.split(ranks, dim=-1) if n_lora > 1 else (h_all,)
-            for idx, h_i, b_i in zip(lora_indices, h_list, b_ws, strict=True):
-                outs[idx] = torch.addmm(outs[idx], h_i, b_i.t(), beta=1.0, alpha=scaling)
+            outs = fused_lora_fwd_b_add_inplace_packed(base_all, h_all, b_ws, splits, lora_indices, scaling)
         else:
+            outs = list(base_all.split(splits, dim=-1))
             h_all = torch.empty(0, device=x.device, dtype=x.dtype)
 
         ctx.save_for_backward(x_2d, w_cat, h_all, *ab_weights)

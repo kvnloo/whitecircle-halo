@@ -513,6 +513,8 @@ def test_sm120_offline_zero_spill_and_128bit_vectorization():
                 "DIRECT_DB": False,
                 "COMPUTE_DH": True,
                 "COMPUTE_DB": True,
+                "ALIGNED_DYM": True,
+                "ALIGNED_BN": True,
             },
             {"num_warps": 8, "num_stages": 2},
         ),
@@ -546,6 +548,7 @@ def test_sm120_offline_zero_spill_and_128bit_vectorization():
                 "DIRECT_DA": False,
                 "COMPUTE_DA": True,
                 "COMPUTE_DX": True,
+                "ALIGNED_K8": True,
             },
             {"num_warps": 8, "num_stages": 2},
         ),
@@ -579,6 +582,7 @@ def test_sm120_offline_zero_spill_and_128bit_vectorization():
                 "DIRECT_DA": False,
                 "COMPUTE_DA": True,
                 "COMPUTE_DX": True,
+                "ALIGNED_K8": True,
             },
             {"num_warps": 8, "num_stages": 2},
         ),
@@ -1029,6 +1033,261 @@ def test_sigmoid_gate_m1a_nvfp4_bwd_stacking(monkeypatch):
     dx_1k = cgd._sigmoid_gate_lora_mxfp8_bwd_dx_base(torch.zeros((1024, 2048), dtype=torch.bfloat16), base_w, bwd_1k)
     assert dx_1k.shape == (1024, 3072)
     assert calls == ["bf16_fwd:1024"]
+
+
+def _body_fused_lora_fwd_b_add_inplace_packed() -> None:
+    from halo.kernels.lorafusion_attn import fused_lora_fwd_b_add_inplace_packed  # noqa: PLC0415
+
+    cases = [
+        # Rows of: m_rows, splits, lora_indices, ranks, scaling.
+        (48, (128, 64, 24, 128, 64, 64), (0, 1, 4, 5), (16, 16, 16, 16), 2.0),  # 4-LoRA aligned
+        (72, (128, 64, 24, 128), (0, 1), (16, 16), 1.5),  # 2-LoRA aligned
+        (37, (70, 35, 19, 53), (0, 1, 3), (12, 12, 12), 0.75),  # 3-LoRA unaligned
+        (29, (96, 48, 32), (1,), (16,), 2.0),  # 1-LoRA
+        (32, (64, 64, 64), (0, 2), (64, 64), 0.5),  # R=64 boundary
+        (16, (64, 64), (0, 1), (8, 16), 2.0),  # non-uniform rank fallback
+        (16, (64, 64), (0, 1), (72, 72), 1.0),  # R > 64 fallback
+        (0, (64, 32, 64), (0, 2), (16, 16), 2.0),  # M=0 edge
+    ]
+    for ci, (m_rows, splits, lora_indices, ranks, scaling) in enumerate(cases):
+        w_tot = sum(splits)
+        base_orig = _realistic_bf16((m_rows, w_tot), seed=610 + ci) if m_rows > 0 else torch.empty((0, w_tot), dtype=torch.bfloat16)
+        r_tot = sum(ranks)
+        h_all = _realistic_bf16((m_rows, r_tot), seed=620 + ci) if m_rows > 0 else torch.empty((0, r_tot), dtype=torch.bfloat16)
+        b_ws = [_realistic_bf16((splits[idx], rk), seed=630 + ci * 10 + k, std=0.25) for k, (idx, rk) in enumerate(zip(lora_indices, ranks, strict=True))]
+
+        # Reference FP64 and out-of-place BF16.
+        ref_outs_f64 = [t.double() for t in base_orig.split(splits, dim=-1)]
+        h_list = h_all.split(ranks, dim=-1) if len(lora_indices) > 1 else (h_all,)
+        for idx, h_i, b_i in zip(lora_indices, h_list, b_ws, strict=True):
+            if m_rows > 0:
+                ref_outs_f64[idx] = ref_outs_f64[idx] + scaling * (h_i.double() @ b_i.double().t())
+
+        for use_triton in (True, False):
+            base_copy = base_orig.clone()
+            outs = fused_lora_fwd_b_add_inplace_packed(
+                base_copy, h_all, b_ws, splits, lora_indices, scaling, use_triton=use_triton
+            )
+            assert len(outs) == len(splits)
+            for s_idx, (out_t, ref_t) in enumerate(zip(outs, ref_outs_f64, strict=True)):
+                assert out_t.shape == (m_rows, splits[s_idx])
+                if m_rows == 0:
+                    continue
+                if s_idx in lora_indices:
+                    _assert_exact_parity(out_t, ref_t)
+                else:
+                    # Non-LoRA slices must be bit-exact untouched.
+                    assert torch.equal(out_t, base_orig.split(splits, dim=-1)[s_idx])
+
+
+def test_fused_lora_fwd_b_add_inplace_packed_parity():
+    """Verify Triton & addmm_ in-place packed LoRA-B epilogue parity across aligned/unaligned/fallback/M=0 cases."""
+    _run_in_interpreter("_body_fused_lora_fwd_b_add_inplace_packed")
+
+
+def test_sm120_offline_zero_spill_w8_lorafusion_v2():
+    """Offline sm_120 SASS audit for W8 LoRAFusion v2 (in-place fwd_b, 128-bit B2 v2 LDG16=0, aligned B3 v2, BLOCK_C=32)."""
+    if shutil.which("cuobjdump") is None:
+        pytest.skip("cuobjdump not available")
+    from halo.kernels.lorafusion_attn import (  # noqa: PLC0415
+        _lora_bwd_da_dx_kernel,
+        _lora_bwd_dy_dh_db_packed_kernel,
+        _lora_fwd_b_add_inplace_packed_kernel,
+        _reduce_splits_2d_kernel,
+    )
+
+    target = GPUTarget("cuda", 120, 32)
+    fwd_b_sig = {
+        "base_ptr": "*bf16",
+        "h_ptr": "*bf16",
+        "b0_ptr": "*bf16",
+        "b1_ptr": "*bf16",
+        "b2_ptr": "*bf16",
+        "b3_ptr": "*bf16",
+        "meta_ptr": "*i32",
+        "scaling": "fp32",
+        "M": "i32",
+        "R": "i32",
+        "stride_ym": "i32",
+        "stride_hm": "i32",
+        "stride_b0n": "i32",
+        "stride_b1n": "i32",
+        "stride_b2n": "i32",
+        "stride_b3n": "i32",
+    }
+    bwd_dy_sig = {
+        "dy_ptr": "*bf16",
+        "h_ptr": "*bf16",
+        "b_ptr": "*bf16",
+        "meta_ptr": "*i32",
+        "dh_part_ptr": "*fp32",
+        "db_out_ptr": "*fp32",
+        "scaling": "fp32",
+        "N": "i32",
+        "R": "i32",
+        "M_CHUNK": "i32",
+        "stride_dym": "i32",
+        "stride_hm": "i32",
+        "stride_bn": "i32",
+        "stride_dhp_g": "i32",
+        "stride_dhp_m": "i32",
+        "stride_db_s": "i32",
+        "stride_db_n": "i32",
+    }
+    bwd_da_sig = {
+        "x_ptr": "*bf16",
+        "dx_base_ptr": "*bf16",
+        "dh_ptr": "*bf16",
+        "a_ptr": "*bf16",
+        "dx_out_ptr": "*bf16",
+        "da_out_ptr": "*fp32",
+        "scaling": "fp32",
+        "N": "i32",
+        "K": "i32",
+        "R": "i32",
+        "M_CHUNK": "i32",
+        "stride_xm": "i32",
+        "stride_dxbm": "i32",
+        "stride_dhm": "i32",
+        "stride_ar": "i32",
+        "stride_dxom": "i32",
+        "stride_da_s": "i32",
+        "stride_da_r": "i32",
+    }
+    red_sig = {
+        "part_ptr": "*fp32",
+        "out_ptr": "*bf16",
+        "ROWS": "i32",
+        "COLS": "i32",
+        "SPLITS": "i32",
+        "stride_ps": "i32",
+        "stride_pr": "i32",
+        "stride_or": "i32",
+    }
+
+    specs = [
+        (
+            "fwd_b_4lora_inplace",
+            _lora_fwd_b_add_inplace_packed_kernel,
+            fwd_b_sig,
+            {"BLOCK_M": 64, "BLOCK_N": 64, "R_PAD": 16, "N_LORA": 4, "ALIGNED_YM": True, "ALIGNED_HM": True},
+            {"num_warps": 8, "num_stages": 2},
+            True,
+            False,
+        ),
+        (
+            "fwd_b_2lora_inplace",
+            _lora_fwd_b_add_inplace_packed_kernel,
+            fwd_b_sig,
+            {"BLOCK_M": 64, "BLOCK_N": 64, "R_PAD": 16, "N_LORA": 2, "ALIGNED_YM": True, "ALIGNED_HM": True},
+            {"num_warps": 8, "num_stages": 2},
+            True,
+            False,
+        ),
+        (
+            "bwd_dy_packed_v2_aligned",
+            _lora_bwd_dy_dh_db_packed_kernel,
+            bwd_dy_sig,
+            {
+                "BLOCK_M": 64,
+                "BLOCK_N": 128,
+                "G_N": 2,
+                "R_PAD": 16,
+                "ALIGNED_COLS": True,
+                "DIRECT_DB": False,
+                "COMPUTE_DH": True,
+                "COMPUTE_DB": True,
+                "ALIGNED_DYM": True,
+                "ALIGNED_BN": True,
+            },
+            {"num_warps": 8, "num_stages": 2},
+            True,
+            True,
+        ),
+        (
+            "bwd_da_dx_v2_bk64",
+            _lora_bwd_da_dx_kernel,
+            bwd_da_sig,
+            {
+                "BLOCK_M": 64,
+                "BLOCK_K": 64,
+                "R_PAD": 16,
+                "DIRECT_DA": False,
+                "COMPUTE_DA": True,
+                "COMPUTE_DX": True,
+                "ALIGNED_K8": True,
+            },
+            {"num_warps": 8, "num_stages": 2},
+            True,
+            False,
+        ),
+        (
+            "bwd_da_dx_v2_bk128",
+            _lora_bwd_da_dx_kernel,
+            bwd_da_sig,
+            {
+                "BLOCK_M": 64,
+                "BLOCK_K": 128,
+                "R_PAD": 64,
+                "DIRECT_DA": False,
+                "COMPUTE_DA": True,
+                "COMPUTE_DX": True,
+                "ALIGNED_K8": True,
+            },
+            {"num_warps": 8, "num_stages": 2},
+            True,
+            False,
+        ),
+        (
+            "reduce_splits_2d_bc32",
+            _reduce_splits_2d_kernel,
+            red_sig,
+            {"BLOCK_R": 16, "BLOCK_C": 32},
+            {"num_warps": 4},
+            False,
+            False,
+        ),
+    ]
+    div16_keys = {
+        "K",
+        "R",
+        "COLS",
+        "stride_hm",
+        "stride_dhp_g",
+        "stride_dhp_m",
+        "stride_db_s",
+        "stride_db_n",
+        "stride_dhm",
+        "stride_da_s",
+        "stride_da_r",
+        "stride_ps",
+        "stride_pr",
+        "stride_or",
+    }
+    for name, fn, sig, consts, opts, check_vec128, check_no_ldg16 in specs:
+        attrs = {
+            (idx,): [["tt.divisibility", 16]]
+            for idx, (k, v) in enumerate(sig.items())
+            if v.startswith("*") or k in div16_keys
+        }
+        src = ASTSource(fn=fn, signature=sig, constexprs=consts, attrs=attrs)
+        compiled = triton.compile(src, target=target, options=opts)
+        with tempfile.NamedTemporaryFile(suffix=".cubin") as f:
+            f.write(compiled.asm["cubin"])
+            f.flush()
+            res = subprocess.check_output(["cuobjdump", "--dump-resource-usage", f.name], text=True)
+            sass = subprocess.check_output(["cuobjdump", "--dump-sass", f.name], text=True)
+        assert "STACK:0" in res and "LOCAL:0" in res, f"{name} spilled:\n{res}"
+        stl = sum(1 for ln in sass.splitlines() if " STL" in ln or "\tSTL" in ln)
+        ldl = sum(1 for ln in sass.splitlines() if " LDL" in ln or "\tLDL" in ln)
+        assert stl == 0 and ldl == 0, f"{name} spilled STL={stl} LDL={ldl}"
+        if check_vec128:
+            ldg128 = len(re.findall(r"LDG\.E(?:\.[A-Z0-9]+)*\.128|LDGSTS\.E(?:\.[A-Z0-9]+)*\.128", sass))
+            stg128 = len(re.findall(r"STG\.E(?:\.[A-Z0-9]+)*\.128", sass))
+            assert ldg128 > 0 and stg128 > 0, f"{name} missing 128-bit ops: ldg128={ldg128} stg128={stg128}"
+        if check_no_ldg16:
+            ldg16 = len(re.findall(r"LDG\.E(?:\.[A-Z0-9]+)*\.U?16", sass))
+            assert ldg16 == 0, f"{name} emitted scalar LDG.E.U16={ldg16}"
 
 
 if __name__ == "__main__":

@@ -25,6 +25,7 @@ from halo.hardware import is_sm120_gpu
 from halo.kernels.lorafusion_attn import (
     fused_lora_bwd_da_dx,
     fused_lora_bwd_dy_dh_db_packed,
+    fused_lora_fwd_b_add_inplace_packed,
     fused_mxfp8_quant_and_lora_a,
     fused_sigmoid_mxfp8_quant_and_lora_a,
 )
@@ -762,7 +763,7 @@ class _FusedLoraLinearFn(torch.autograd.Function):
         x_2d = x.reshape(-1, x_shape[-1])
         base_out, h, op_wt_bwd = _dense_base_fwd_and_lora_a(x_2d, base_w, lora_a_w, proj_role=proj_role)
         assert h is not None
-        out = torch.addmm(base_out, h, lora_b_w.t(), beta=1.0, alpha=scaling)
+        out = base_out.addmm_(h, lora_b_w.t(), beta=1.0, alpha=scaling) if base_out.numel() > 0 else base_out
         ctx.save_for_backward(x_2d, h, base_w, lora_a_w, lora_b_w)
         ctx.x_shape = x_shape
         ctx.scaling = scaling
@@ -834,7 +835,7 @@ def _sigmoid_gate_lora_mxfp8_fwd_raw(
             if pair.fwd_fmt == "mxfp8" and pair.op_w_fwd is not None and lora_a_w.dtype == o_2d.dtype:
                 op_x, h = fused_sigmoid_mxfp8_quant_and_lora_a(o_2d, g_2d, lora_a_w, return_operand=True)
                 base_out = _dense_mxfp8_mm_from_operand(op_x, pair.op_w_fwd)
-                out = torch.addmm(base_out, h, lora_b_w.t(), beta=1.0, alpha=scaling)
+                out = base_out.addmm_(h, lora_b_w.t(), beta=1.0, alpha=scaling) if base_out.numel() > 0 else base_out
                 return out, h, bwd_spec
             if pair.fwd_fmt in ("nvfp4", "mxfp8") and pair.op_w_fwd is not None:
                 gated = torch.empty_like(o_2d)
@@ -850,7 +851,7 @@ def _sigmoid_gate_lora_mxfp8_fwd_raw(
                     else _dense_mxfp8_mm(gated, pair.op_w_fwd)
                 )
                 h = torch.mm(gated, lora_a_w.t())
-                out = torch.addmm(base_out, h, lora_b_w.t(), beta=1.0, alpha=scaling)
+                out = base_out.addmm_(h, lora_b_w.t(), beta=1.0, alpha=scaling) if base_out.numel() > 0 else base_out
                 return out, h, bwd_spec
             out, h, _ = ink2._sigmoid_gate_lora_fwd_raw_bf16(o_2d, g_2d, base_w, lora_a_w, lora_b_w, scaling)
             return out, h, bwd_spec
@@ -859,7 +860,7 @@ def _sigmoid_gate_lora_mxfp8_fwd_raw(
     if mx_ops is not None and lora_a_w.dtype == o_2d.dtype:
         op_x, h = fused_sigmoid_mxfp8_quant_and_lora_a(o_2d, g_2d, lora_a_w, return_operand=True)
         base_out = _dense_mxfp8_mm_from_operand(op_x, mx_ops[0])
-        out = torch.addmm(base_out, h, lora_b_w.t(), beta=1.0, alpha=scaling)
+        out = base_out.addmm_(h, lora_b_w.t(), beta=1.0, alpha=scaling) if base_out.numel() > 0 else base_out
         return out, h, mx_ops[1]
     return ink2._sigmoid_gate_lora_fwd_raw_bf16(o_2d, g_2d, base_w, lora_a_w, lora_b_w, scaling)
 
@@ -891,10 +892,7 @@ def _packed_base_and_lora_mxfp8_fwd_raw(
         a_cat = torch.cat(a_ws, dim=0) if n_lora > 1 else a_ws[0]
         base_all, h_all, op_wt_bwd = _dense_base_fwd_and_lora_a(x_2d, w_cat, a_cat, proj_role="qkv")
         assert h_all is not None
-        outs = list(base_all.split(splits, dim=-1))
-        h_list = h_all.split(ranks, dim=-1) if n_lora > 1 else (h_all,)
-        for idx, h_i, b_i in zip(lora_indices, h_list, b_ws, strict=True):
-            outs[idx] = torch.addmm(outs[idx], h_i, b_i.t(), beta=1.0, alpha=scaling)
+        outs = fused_lora_fwd_b_add_inplace_packed(base_all, h_all, b_ws, splits, lora_indices, scaling)
     else:
         base_all, _, op_wt_bwd = _dense_base_fwd_and_lora_a(x_2d, w_cat, None, proj_role="qkv")
         outs = list(base_all.split(splits, dim=-1))

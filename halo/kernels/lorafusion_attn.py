@@ -10,6 +10,7 @@ import triton.language as tl
 
 # Static cached packed-LoRA tile metadata keyed by (col_offsets, widths, group_n, device).
 _packed_tile_meta_cache: dict[tuple, tuple[torch.Tensor, torch.Tensor, int]] = {}
+_fwd_tile_meta_cache: dict[tuple, tuple[torch.Tensor, int]] = {}
 
 
 # ---------------------------------------------------------------------------
@@ -62,6 +63,277 @@ def _get_packed_tile_meta(
         _packed_tile_meta_cache.clear()
     _packed_tile_meta_cache[key] = (group_meta, lora_slot_t, total_g)
     return group_meta, lora_slot_t, total_g
+
+
+def _get_fwd_packed_tile_meta(
+    col_offsets: tuple[int, ...],
+    widths: tuple[int, ...],
+    block_n: int,
+    device: torch.device,
+) -> tuple[torch.Tensor, int] | None:
+    """Return cached ``(group_meta [TOTAL_G, 4], total_g)`` with per-LoRA local row offsets (capture-safe)."""
+    key = (col_offsets, widths, block_n, device)
+    cached = _fwd_tile_meta_cache.get(key)
+    if cached is not None:
+        return cached
+    if device.type == "cuda" and torch.cuda.is_current_stream_capturing():
+        return None
+    rows: list[list[int]] = []
+    for lora_idx, (col_off, width) in enumerate(zip(col_offsets, widths, strict=True)):
+        n_groups = triton.cdiv(width, block_n)
+        for g in range(n_groups):
+            g_off = g * block_n
+            col_len = min(block_n, width - g_off)
+            rows.append([col_off + g_off, col_len, g_off, lora_idx])
+    meta = torch.tensor(rows, dtype=torch.int32, device=device)
+    total_g = len(rows)
+    if len(_fwd_tile_meta_cache) >= 32:
+        _fwd_tile_meta_cache.clear()
+    _fwd_tile_meta_cache[key] = (meta, total_g)
+    return meta, total_g
+
+
+# ---------------------------------------------------------------------------
+# 0. Forward Packed LoRA-B In-Place Direct-Add Epilogue into base_all
+# ---------------------------------------------------------------------------
+
+
+@triton.jit(do_not_specialize=["M"])
+def _lora_fwd_b_add_inplace_packed_kernel(
+    base_ptr,
+    h_ptr,
+    b0_ptr,
+    b1_ptr,
+    b2_ptr,
+    b3_ptr,
+    meta_ptr,
+    scaling,
+    M,
+    R,
+    stride_ym,
+    stride_hm,
+    stride_b0n,
+    stride_b1n,
+    stride_b2n,
+    stride_b3n,
+    BLOCK_M: tl.constexpr,
+    BLOCK_N: tl.constexpr,
+    R_PAD: tl.constexpr,
+    N_LORA: tl.constexpr,
+    ALIGNED_YM: tl.constexpr,
+    ALIGNED_HM: tl.constexpr,
+):
+    """Single-launch packed LoRA-B epilogue: ``base_all[:, col] += scaling * (h_i @ B_i^T)`` in-place."""
+    pid_m = tl.program_id(0)
+    pid_g = tl.program_id(1)
+
+    y_col_start = tl.load(meta_ptr + pid_g * 4 + 0)
+    col_len = tl.load(meta_ptr + pid_g * 4 + 1)
+    b_local_row = tl.load(meta_ptr + pid_g * 4 + 2)
+    lora_idx = tl.load(meta_ptr + pid_g * 4 + 3)
+
+    if ALIGNED_YM:
+        y_col_start64 = (y_col_start.to(tl.int64) // 8) * 8
+        col_len_a = (col_len // 8) * 8
+        b_local_row64 = (b_local_row.to(tl.int64) // 8) * 8
+        stride_ym_a = (stride_ym.to(tl.int64) // 8) * 8
+    else:
+        y_col_start64 = y_col_start.to(tl.int64)
+        col_len_a = col_len
+        b_local_row64 = b_local_row.to(tl.int64)
+        stride_ym_a = stride_ym.to(tl.int64)
+
+    stride_hm_a = ((stride_hm.to(tl.int64) // 8) * 8) if ALIGNED_HM else stride_hm.to(tl.int64)
+    r_a = ((R.to(tl.int64) // 8) * 8) if ALIGNED_HM else R.to(tl.int64)
+
+    offs_m = pid_m * BLOCK_M + tl.arange(0, BLOCK_M)
+    m_mask = offs_m < M
+    offs_m64 = offs_m.to(tl.int64)
+
+    offs_n = tl.arange(0, BLOCK_N)
+    n_mask = offs_n < col_len_a
+    offs_r = tl.arange(0, R_PAD)
+    r_mask = offs_r < R
+
+    h_tile = tl.load(
+        h_ptr + offs_m64[:, None] * stride_hm_a + (lora_idx.to(tl.int64) * r_a) + offs_r[None, :],
+        mask=m_mask[:, None] & r_mask[None, :],
+        other=0.0,
+    )
+
+    if N_LORA == 1:
+        sbn64 = ((stride_b0n.to(tl.int64) // 8) * 8) if ALIGNED_HM else stride_b0n.to(tl.int64)
+        b_tile = tl.load(
+            b0_ptr + b_local_row64 * sbn64 + offs_n[:, None].to(tl.int64) * sbn64 + offs_r[None, :],
+            mask=n_mask[:, None] & r_mask[None, :],
+            other=0.0,
+        )
+    elif N_LORA == 2:
+        if lora_idx == 0:
+            sbn64 = ((stride_b0n.to(tl.int64) // 8) * 8) if ALIGNED_HM else stride_b0n.to(tl.int64)
+            b_tile = tl.load(
+                b0_ptr + b_local_row64 * sbn64 + offs_n[:, None].to(tl.int64) * sbn64 + offs_r[None, :],
+                mask=n_mask[:, None] & r_mask[None, :],
+                other=0.0,
+            )
+        else:
+            sbn64 = ((stride_b1n.to(tl.int64) // 8) * 8) if ALIGNED_HM else stride_b1n.to(tl.int64)
+            b_tile = tl.load(
+                b1_ptr + b_local_row64 * sbn64 + offs_n[:, None].to(tl.int64) * sbn64 + offs_r[None, :],
+                mask=n_mask[:, None] & r_mask[None, :],
+                other=0.0,
+            )
+    else:
+        if lora_idx == 0:
+            sbn64 = ((stride_b0n.to(tl.int64) // 8) * 8) if ALIGNED_HM else stride_b0n.to(tl.int64)
+            b_tile = tl.load(
+                b0_ptr + b_local_row64 * sbn64 + offs_n[:, None].to(tl.int64) * sbn64 + offs_r[None, :],
+                mask=n_mask[:, None] & r_mask[None, :],
+                other=0.0,
+            )
+        elif lora_idx == 1:
+            sbn64 = ((stride_b1n.to(tl.int64) // 8) * 8) if ALIGNED_HM else stride_b1n.to(tl.int64)
+            b_tile = tl.load(
+                b1_ptr + b_local_row64 * sbn64 + offs_n[:, None].to(tl.int64) * sbn64 + offs_r[None, :],
+                mask=n_mask[:, None] & r_mask[None, :],
+                other=0.0,
+            )
+        elif lora_idx == 2:
+            sbn64 = ((stride_b2n.to(tl.int64) // 8) * 8) if ALIGNED_HM else stride_b2n.to(tl.int64)
+            b_tile = tl.load(
+                b2_ptr + b_local_row64 * sbn64 + offs_n[:, None].to(tl.int64) * sbn64 + offs_r[None, :],
+                mask=n_mask[:, None] & r_mask[None, :],
+                other=0.0,
+            )
+        else:
+            sbn64 = ((stride_b3n.to(tl.int64) // 8) * 8) if ALIGNED_HM else stride_b3n.to(tl.int64)
+            b_tile = tl.load(
+                b3_ptr + b_local_row64 * sbn64 + offs_n[:, None].to(tl.int64) * sbn64 + offs_r[None, :],
+                mask=n_mask[:, None] & r_mask[None, :],
+                other=0.0,
+            )
+
+    delta = tl.dot(h_tile, tl.trans(b_tile), input_precision="ieee", out_dtype=tl.float32) * scaling
+
+    base_slice_ptr = base_ptr + y_col_start64
+    y_ptrs = base_slice_ptr + offs_m64[:, None] * stride_ym_a + offs_n[None, :]
+    y_base = tl.load(y_ptrs, mask=m_mask[:, None] & n_mask[None, :], other=0.0).to(tl.float32)
+    y_out = (y_base + delta).to(base_ptr.dtype.element_ty)
+    tl.store(y_ptrs, y_out, mask=m_mask[:, None] & n_mask[None, :])
+
+
+def fused_lora_fwd_b_add_inplace_packed(
+    base_all: torch.Tensor,
+    h_all: torch.Tensor,
+    b_weights: tuple[torch.Tensor, ...] | list[torch.Tensor],
+    splits: tuple[int, ...],
+    lora_indices: tuple[int, ...],
+    scaling: float,
+    *,
+    use_triton: bool | None = None,
+) -> list[torch.Tensor]:
+    """Add ``scaling * (h_i @ B_i^T)`` in-place into strided slices of freshly allocated ``base_all``.
+
+    Eliminates out-of-place ``torch.addmm`` ``PRE_ADDMM_DIRECT_COPY`` copies by using a single-launch
+    Triton epilogue (``4-LoRA`` at any ``M``; ``2/3-LoRA`` at ``M >= 2048``) or in-place ``addmm_``.
+    """
+    n_lora = len(lora_indices)
+    if n_lora == 0:
+        return list(base_all.split(splits, dim=-1))
+
+    m_rows = base_all.shape[0]
+    if m_rows == 0:
+        return list(base_all.split(splits, dim=-1))
+
+    ranks = tuple(b.shape[1] for b in b_weights)
+    uniform_r = ranks[0]
+    triton_eligible = (
+        1 <= n_lora <= 4
+        and all(rk == uniform_r for rk in ranks)
+        and uniform_r <= 64
+        and base_all.stride(-1) == 1
+        and base_all.dtype == h_all.dtype
+        and all(b.dtype == base_all.dtype for b in b_weights)
+    )
+    want_triton = (
+        (base_all.is_cuda and ((n_lora >= 3) or (n_lora == 2 and m_rows >= 2048)))
+        if use_triton is None
+        else bool(use_triton)
+    )
+
+    if want_triton and triton_eligible:
+        all_offsets: list[int] = []
+        cur = 0
+        for s in splits:
+            all_offsets.append(cur)
+            cur += s
+        col_offsets = tuple(all_offsets[idx] for idx in lora_indices)
+        widths = tuple(splits[idx] for idx in lora_indices)
+
+        block_m = 64 if m_rows >= 2048 else 32
+        block_n = 64
+        meta_pair = _get_fwd_packed_tile_meta(col_offsets, widths, block_n, base_all.device)
+        if meta_pair is not None:
+            meta, total_g = meta_pair
+            h_c = h_all if h_all.stride(-1) == 1 else h_all.contiguous()
+            b_cs = [b if b.stride(-1) == 1 else b.contiguous() for b in b_weights]
+            r_pad = max(16, triton.next_power_of_2(uniform_r))
+
+            b0 = b_cs[0]
+            b1 = b_cs[1] if n_lora > 1 else b0
+            b2 = b_cs[2] if n_lora > 2 else b0
+            b3 = b_cs[3] if n_lora > 3 else b0
+
+            aligned_ym = (
+                (base_all.data_ptr() % 16 == 0)
+                and (base_all.stride(0) % 8 == 0)
+                and all((o % 8) == 0 for o in col_offsets)
+                and all((w % 8) == 0 for w in widths)
+            )
+            aligned_hm = (
+                (h_c.data_ptr() % 16 == 0)
+                and (h_c.stride(0) % 8 == 0)
+                and ((uniform_r % 8) == 0)
+                and all((b.data_ptr() % 16 == 0) and (b.stride(0) % 8 == 0) for b in b_cs)
+            )
+
+            _lora_fwd_b_add_inplace_packed_kernel[(triton.cdiv(m_rows, block_m), total_g)](
+                base_all,
+                h_c,
+                b0,
+                b1,
+                b2,
+                b3,
+                meta,
+                float(scaling),
+                m_rows,
+                uniform_r,
+                base_all.stride(0),
+                h_c.stride(0),
+                b0.stride(0),
+                b1.stride(0),
+                b2.stride(0),
+                b3.stride(0),
+                BLOCK_M=block_m,
+                BLOCK_N=block_n,
+                R_PAD=r_pad,
+                N_LORA=n_lora,
+                ALIGNED_YM=aligned_ym,
+                ALIGNED_HM=aligned_hm,
+                num_warps=8,
+                num_stages=2,
+            )
+            return list(base_all.split(splits, dim=-1))
+
+    outs = list(base_all.split(splits, dim=-1))
+    h_list = h_all.split(ranks, dim=-1) if n_lora > 1 else (h_all,)
+    if base_all.stride(-1) == 1:
+        for idx, h_i, b_i in zip(lora_indices, h_list, b_weights, strict=True):
+            outs[idx].addmm_(h_i, b_i.t(), beta=1.0, alpha=scaling)
+    else:
+        for idx, h_i, b_i in zip(lora_indices, h_list, b_weights, strict=True):
+            outs[idx] = torch.addmm(outs[idx], h_i, b_i.t(), beta=1.0, alpha=scaling)
+    return outs
 
 
 # ---------------------------------------------------------------------------
@@ -221,6 +493,8 @@ def _lora_bwd_dy_dh_db_packed_kernel(
     DIRECT_DB: tl.constexpr,
     COMPUTE_DH: tl.constexpr,
     COMPUTE_DB: tl.constexpr,
+    ALIGNED_DYM: tl.constexpr = False,
+    ALIGNED_BN: tl.constexpr = False,
 ):
     """Packed multi-LoRA wide-dY single-read kernel: processes all active LoRA slices in one launch."""
     pid_s = tl.program_id(0)
@@ -236,8 +510,11 @@ def _lora_bwd_dy_dh_db_packed_kernel(
         col_len = tl.multiple_of(col_len, 8)
         b_row_start = tl.multiple_of(b_row_start, 8)
 
+    sdym = tl.multiple_of(stride_dym.to(tl.int64), 8) if ALIGNED_DYM else stride_dym.to(tl.int64)
+    sbn = tl.multiple_of(stride_bn.to(tl.int64), 8) if ALIGNED_BN else stride_bn.to(tl.int64)
+
     dy_slice_ptr = dy_ptr + dy_col_start.to(tl.int64)
-    b_slice_ptr = b_ptr + b_row_start.to(tl.int64) * stride_bn
+    b_slice_ptr = b_ptr + b_row_start.to(tl.int64) * sbn
     h_slice_ptr = h_ptr + (lora_idx * R).to(tl.int64)
     dh_base = dh_part_ptr + pid_g.to(tl.int64) * stride_dhp_g
 
@@ -252,7 +529,7 @@ def _lora_bwd_dy_dh_db_packed_kernel(
 
     if COMPUTE_DH:
         b0 = tl.load(
-            b_slice_ptr + local_n0[:, None].to(tl.int64) * stride_bn + offs_r[None, :],
+            b_slice_ptr + local_n0[:, None].to(tl.int64) * sbn + offs_r[None, :],
             mask=n_mask0[:, None] & r_mask[None, :],
             other=0.0,
         )
@@ -264,7 +541,7 @@ def _lora_bwd_dy_dh_db_packed_kernel(
         n_mask1 = local_n1 < col_len
         if COMPUTE_DH:
             b1 = tl.load(
-                b_slice_ptr + local_n1[:, None].to(tl.int64) * stride_bn + offs_r[None, :],
+                b_slice_ptr + local_n1[:, None].to(tl.int64) * sbn + offs_r[None, :],
                 mask=n_mask1[:, None] & r_mask[None, :],
                 other=0.0,
             )
@@ -284,7 +561,7 @@ def _lora_bwd_dy_dh_db_packed_kernel(
             )
 
         dy0 = tl.load(
-            dy_slice_ptr + offs_m64[:, None] * stride_dym + local_n0[None, :],
+            dy_slice_ptr + offs_m64[:, None] * sdym + local_n0[None, :],
             mask=m_mask[:, None] & n_mask0[None, :],
             other=0.0,
         )
@@ -295,7 +572,7 @@ def _lora_bwd_dy_dh_db_packed_kernel(
 
         if G_N == 2:
             dy1 = tl.load(
-                dy_slice_ptr + offs_m64[:, None] * stride_dym + local_n1[None, :],
+                dy_slice_ptr + offs_m64[:, None] * sdym + local_n1[None, :],
                 mask=m_mask[:, None] & n_mask1[None, :],
                 other=0.0,
             )
@@ -610,6 +887,8 @@ def fused_lora_bwd_dy_dh_db_packed(
         db_buf = dy_c
 
     aligned_cols = all((off % 8) == 0 for off in col_offsets) and all((w % 8) == 0 for w in widths)
+    aligned_dym = (dy_c.data_ptr() % 16 == 0) and (dy_c.stride(0) % 8 == 0)
+    aligned_bn = (b_cat.data_ptr() % 16 == 0) and (b_cat.stride(0) % 8 == 0)
     num_warps = 8
     _lora_bwd_dy_dh_db_packed_kernel[(split_m, total_g)](
         dy_c,
@@ -637,6 +916,8 @@ def fused_lora_bwd_dy_dh_db_packed(
         DIRECT_DB=direct_db,
         COMPUTE_DH=compute_dh,
         COMPUTE_DB=compute_db,
+        ALIGNED_DYM=aligned_dym,
+        ALIGNED_BN=aligned_bn,
         num_warps=num_warps,
         num_stages=2,
     )
@@ -711,6 +992,7 @@ def _lora_bwd_da_dx_kernel(
     DIRECT_DA: tl.constexpr,
     COMPUTE_DA: tl.constexpr,
     COMPUTE_DX: tl.constexpr,
+    ALIGNED_K8: tl.constexpr = False,
 ):
     """Single-read wide-x + wide-dX_base kernel computing ``dA`` partials and direct (optionally in-place) ``dX``."""
     pid_s = tl.program_id(0)
@@ -720,14 +1002,21 @@ def _lora_bwd_da_dx_kernel(
     m_end = tl.minimum(m_start + M_CHUNK, N)
     m_iters = tl.cdiv(tl.maximum(m_end - m_start, 0), BLOCK_M)
 
-    offs_k = pid_k * BLOCK_K + tl.arange(0, BLOCK_K)
-    k_mask = offs_k < K
+    k_base = pid_k.to(tl.int64) * BLOCK_K
+    offs_k = k_base + tl.arange(0, BLOCK_K)
+    k_lim = tl.multiple_of(K, 8) if ALIGNED_K8 else K
+    k_mask = offs_k < k_lim
     offs_r = tl.arange(0, R_PAD)
     r_mask = offs_r < R
 
+    sxm = tl.multiple_of(stride_xm.to(tl.int64), 8) if ALIGNED_K8 else stride_xm.to(tl.int64)
+    sdxb = tl.multiple_of(stride_dxbm.to(tl.int64), 8) if ALIGNED_K8 else stride_dxbm.to(tl.int64)
+    sdxo = tl.multiple_of(stride_dxom.to(tl.int64), 8) if ALIGNED_K8 else stride_dxom.to(tl.int64)
+    sar = tl.multiple_of(stride_ar.to(tl.int64), 8) if ALIGNED_K8 else stride_ar.to(tl.int64)
+
     if COMPUTE_DX:
         a_tile = tl.load(
-            a_ptr + offs_r[:, None].to(tl.int64) * stride_ar + offs_k[None, :],
+            a_ptr + offs_r[:, None].to(tl.int64) * sar + offs_k[None, :],
             mask=r_mask[:, None] & k_mask[None, :],
             other=0.0,
         )
@@ -747,7 +1036,7 @@ def _lora_bwd_da_dx_kernel(
 
         if COMPUTE_DA:
             x_tile = tl.load(
-                x_ptr + offs_m64[:, None] * stride_xm + offs_k[None, :],
+                x_ptr + offs_m64[:, None] * sxm + offs_k[None, :],
                 mask=m_mask[:, None] & k_mask[None, :],
                 other=0.0,
             )
@@ -756,13 +1045,13 @@ def _lora_bwd_da_dx_kernel(
         if COMPUTE_DX:
             dx_delta = tl.dot(dh_tile, a_tile, input_precision="ieee", out_dtype=tl.float32)
             dx_b = tl.load(
-                dx_base_ptr + offs_m64[:, None] * stride_dxbm + offs_k[None, :],
+                dx_base_ptr + offs_m64[:, None] * sdxb + offs_k[None, :],
                 mask=m_mask[:, None] & k_mask[None, :],
                 other=0.0,
             ).to(tl.float32)
             dx_val = (dx_b + scaling * dx_delta).to(dx_out_ptr.dtype.element_ty)
             tl.store(
-                dx_out_ptr + offs_m64[:, None] * stride_dxom + offs_k[None, :],
+                dx_out_ptr + offs_m64[:, None] * sdxo + offs_k[None, :],
                 dx_val,
                 mask=m_mask[:, None] & k_mask[None, :],
             )
@@ -833,9 +1122,9 @@ def _fused_lora_bwd_da_dx_chunk(
     r_pad = max(16, triton.next_power_of_2(r_dim))
 
     block_m = 64
-    block_k = 128
+    block_k = 128 if n_rows >= 2048 else 64
     n_k_blocks = triton.cdiv(k_dim, block_k)
-    max_splits = 16 if r_pad <= 32 else 12
+    max_splits = 12 if r_pad <= 32 else 8
     split_m, m_chunk = _choose_split_m(n_rows, block_m, n_k_blocks, target_ctas=288, max_splits=max_splits)
     direct_da = split_m == 1
 
@@ -852,6 +1141,25 @@ def _fused_lora_bwd_da_dx_chunk(
     else:
         da_buf = x_c
 
+    aligned_k8 = (
+        (k_dim % 8) == 0
+        and (x_c.data_ptr() % 16 == 0)
+        and (x_c.stride(0) % 8 == 0)
+        and (
+            not compute_dx
+            or (
+                dx_base_c is not None
+                and dx_out is not None
+                and a_c is not None
+                and (dx_base_c.data_ptr() % 16 == 0)
+                and (dx_base_c.stride(0) % 8 == 0)
+                and (dx_out.data_ptr() % 16 == 0)
+                and (dx_out.stride(0) % 8 == 0)
+                and (a_c.data_ptr() % 16 == 0)
+                and (a_c.stride(0) % 8 == 0)
+            )
+        )
+    )
     num_warps = 8
     _lora_bwd_da_dx_kernel[(split_m, n_k_blocks)](
         x_c,
@@ -878,13 +1186,14 @@ def _fused_lora_bwd_da_dx_chunk(
         DIRECT_DA=direct_da,
         COMPUTE_DA=compute_da,
         COMPUTE_DX=compute_dx,
+        ALIGNED_K8=aligned_k8,
         num_warps=num_warps,
         num_stages=2,
     )
 
     if compute_da and not direct_da and da_out is not None:
         block_r_red = min(32, r_pad)
-        block_c_red = 128
+        block_c_red = 32
         _reduce_splits_2d_kernel[(triton.cdiv(r_dim, block_r_red), triton.cdiv(k_dim, block_c_red))](
             da_buf,
             da_out,
@@ -1723,7 +2032,7 @@ def fused_lora_da_dx_sigmoid_bwd(
 
     if compute_da and not direct_da and da_out is not None:
         block_r_red = min(32, r_pad)
-        block_c_red = 128
+        block_c_red = 32
         _reduce_splits_2d_kernel[(triton.cdiv(r_dim, block_r_red), triton.cdiv(k_dim, block_c_red))](
             da_buf,
             da_out,
@@ -1933,10 +2242,7 @@ class LoRAFusionPackedLinearFn(torch.autograd.Function):
             else:
                 base_all = torch.mm(x_2d, w_cat.t())
                 h_all = torch.mm(x_2d, a_cat.t())
-            outs = list(base_all.split(splits, dim=-1))
-            h_list = h_all.split(ranks, dim=-1) if n_lora > 1 else (h_all,)
-            for idx, h_i, b_i in zip(lora_indices, h_list, b_ws, strict=True):
-                outs[idx] = torch.addmm(outs[idx], h_i, b_i.t(), beta=1.0, alpha=scaling)
+            outs = fused_lora_fwd_b_add_inplace_packed(base_all, h_all, b_ws, splits, lora_indices, scaling)
         else:
             if op_w_fwd is not None:
                 base_all = _mxfp8_gemm_from_operand(_mxfp8_quant_only(x_2d), op_w_fwd)
