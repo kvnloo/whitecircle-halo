@@ -350,7 +350,6 @@ def _inkling2_attn_fwd_kernel(
             valid_qk = valid_qk & v_mask[None, :]
 
         if WINDOW_FITS_EXTENT:
-            bias_mask = valid_qk & mask_m[:, None]
             if RING_BIAS:
                 slot_start = tl.multiple_of(start_n & (EXTENT - 1), BLOCK_N)
                 offs_slot = slot_start + tl.arange(0, BLOCK_N)
@@ -359,15 +358,15 @@ def _inkling2_attn_fwd_kernel(
                     mask=mask_m[:, None],
                     other=0.0,
                 ).to(tl.float32)
-                qk = tl.where(bias_mask, tl.fma(rel, LOG2E, qk), qk)
             else:
+                bias_mask = valid_qk & mask_m[:, None]
                 safe_dist = tl.where(bias_mask, dist, 0)
                 if BIAS_CONTIG_E:
                     bias_off = bias_row_off[:, None] + safe_dist
                 else:
                     bias_off = bias_row_off[:, None] + safe_dist * stride_be
                 rel = tl.load(bias_base + bias_off, mask=bias_mask, other=0.0).to(tl.float32)
-                qk = qk + rel * LOG2E
+            qk = qk + rel * LOG2E
         elif (q_start - (start_n + BLOCK_N - 1)) < EXTENT:
             bias_mask = valid_qk & mask_m[:, None] & (dist < EXTENT)
             if RING_BIAS:
@@ -378,7 +377,7 @@ def _inkling2_attn_fwd_kernel(
                     mask=mask_m[:, None],
                     other=0.0,
                 ).to(tl.float32)
-                qk = tl.where(bias_mask, tl.fma(rel, LOG2E, qk), qk)
+                rel = tl.where(bias_mask, rel, 0.0)
             else:
                 safe_dist = tl.where(bias_mask, dist, 0)
                 if BIAS_CONTIG_E:
@@ -386,7 +385,7 @@ def _inkling2_attn_fwd_kernel(
                 else:
                     bias_off = bias_row_off[:, None] + safe_dist * stride_be
                 rel = tl.load(bias_base + bias_off, mask=bias_mask, other=0.0).to(tl.float32)
-                qk = qk + rel * LOG2E
+            qk = qk + rel * LOG2E
         qk = tl.where(valid_qk, qk, float("-inf"))
 
         m_ij = tl.maximum(m_i, tl.max(qk, axis=1))
@@ -562,7 +561,7 @@ def _inkling2_attn_bwd_dq_kernel(
                         mask=mask_m[:, None],
                         other=0.0,
                     ).to(tl.float32)
-                    qk = tl.where(bias_mask, tl.fma(rel, LOG2E, qk), qk)
+                    qk = qk + rel * LOG2E
             else:
                 safe_dist = tl.where(bias_mask, dist, 0)
                 if BIAS_CONTIG_E:
@@ -582,7 +581,7 @@ def _inkling2_attn_bwd_dq_kernel(
                     mask=mask_m[:, None],
                     other=0.0,
                 ).to(tl.float32)
-                qk = tl.where(bias_mask_ext, tl.fma(rel, LOG2E, qk), qk)
+                qk = tl.where(bias_mask_ext, qk + rel * LOG2E, qk)
             else:
                 safe_dist_ext = tl.where(bias_mask_ext, dist, 0)
                 if BIAS_CONTIG_E:
@@ -614,15 +613,13 @@ def _inkling2_attn_bwd_dq_kernel(
                                 mask=mask_m[:, None],
                             )
                         else:
-                            if HAS_VALID_MASK:
-                                store_mask = (
-                                    (offs_n[None, :] <= offs_m[:, None])
-                                    & (offs_n[None, :] >= first_k[:, None])
-                                    & mask_n[None, :]
-                                    & mask_m[:, None]
-                                )
-                            else:
-                                store_mask = bias_mask
+                            # Recompute store_mask inside else so LLVM keeps the interior STG.E.128 unmerged.
+                            store_mask = (
+                                (offs_n[None, :] <= offs_m[:, None])
+                                & (offs_n[None, :] >= first_k[:, None])
+                                & mask_n[None, :]
+                                & mask_m[:, None]
+                            )
                             tl.store(
                                 dbias_base + bias_row_off[:, None] + offs_slot[None, :],
                                 ds.to(dBias.dtype.element_ty),
@@ -818,7 +815,6 @@ def _inkling2_attn_bwd_dkdv_kernel(
             distT = (offs_m[None, :] - offs_n[:, None]).to(tl.int32)
             valid_kq = (offs_n[:, None] <= offs_m[None, :]) & (offs_n[:, None] >= first_k[None, :]) & mask_m[None, :] & v_mask[:, None]
             if WINDOW_FITS_EXTENT:
-                bias_mask = valid_kq & mask_n[:, None]
                 bias_col_off = offs_m * stride_bm
                 if RING_BIAS:
                     rel_mn = tl.load(
@@ -826,8 +822,9 @@ def _inkling2_attn_bwd_dkdv_kernel(
                         mask=mask_m[:, None],
                         other=0.0,
                     ).to(tl.float32)
-                    qkT = tl.where(bias_mask, tl.fma(tl.trans(rel_mn), LOG2E, qkT), qkT)
+                    relT = tl.trans(rel_mn)
                 else:
+                    bias_mask = valid_kq & mask_n[:, None]
                     safe_distT = tl.where(bias_mask, distT, 0)
                     if BIAS_CONTIG_E:
                         relT = tl.load(bias_base + bias_col_off[None, :] + safe_distT, mask=bias_mask, other=0.0).to(
@@ -839,7 +836,7 @@ def _inkling2_attn_bwd_dkdv_kernel(
                             mask=bias_mask,
                             other=0.0,
                         ).to(tl.float32)
-                    qkT = qkT + relT * LOG2E
+                qkT = qkT + relT * LOG2E
             elif (start_m - (k_start + BLOCK_N - 1)) < EXTENT:
                 bias_mask = valid_kq & mask_n[:, None] & (distT < EXTENT)
                 bias_col_off = offs_m * stride_bm
@@ -849,7 +846,7 @@ def _inkling2_attn_bwd_dkdv_kernel(
                         mask=mask_m[:, None],
                         other=0.0,
                     ).to(tl.float32)
-                    qkT = tl.where(bias_mask, tl.fma(tl.trans(rel_mn), LOG2E, qkT), qkT)
+                    relT = tl.where(bias_mask, tl.trans(rel_mn), 0.0)
                 else:
                     safe_distT = tl.where(bias_mask, distT, 0)
                     if BIAS_CONTIG_E:
@@ -862,7 +859,7 @@ def _inkling2_attn_bwd_dkdv_kernel(
                             mask=bias_mask,
                             other=0.0,
                         ).to(tl.float32)
-                    qkT = qkT + relT * LOG2E
+                qkT = qkT + relT * LOG2E
             pT = tl.where(valid_kq, tl.math.exp2(qkT - lse2[None, :]), 0.0)
 
             do = tl.load(do_base + offs_m[:, None] * stride_dom + offs_d[None, :] * stride_dod, mask=mask_m[:, None], other=0.0)
