@@ -238,17 +238,29 @@ def test_qkv_post_fuse_sm120_cuobjdump_zero_spill_and_zero_approx() -> None:
     """Offline sm_120 compilation + cuobjdump audit: STACK:0 LOCAL:0 approx:0 across all fused post-QKV kernels."""
     target = GPUTarget("cuda", 120, 64)
 
-    def _check_kernel(name, fn, sig, consts, nw=4, ns=2):
-        comp = triton.compile(ASTSource(fn=fn, signature=sig, constexprs=consts), target=target, options={"num_warps": nw, "num_stages": ns})
+    def _check_kernel(name, fn, sig, consts, nw=4, ns=2, attrs=None, require_vec128=False, max_u16=0):
+        src = ASTSource(fn=fn, signature=sig, constexprs=consts, attrs=attrs or {})
+        comp = triton.compile(src, target=target, options={"num_warps": nw, "num_stages": ns})
         ptx = comp.asm["ptx"]
         assert not re.findall(r"rsqrt\.approx|rcp\.approx|sqrt\.approx", ptx), f"approx PTX in {name}"
         with tempfile.NamedTemporaryFile(suffix=".cubin") as f:
             f.write(comp.asm["cubin"])
             f.flush()
             out = subprocess.check_output(["cuobjdump", "--dump-resource-usage", f.name], text=True)
+            sass = subprocess.check_output(["cuobjdump", "--dump-sass", f.name], text=True) if require_vec128 else ""
         stk = int(re.search(r"STACK:(\d+)", out).group(1))
         loc = int(re.search(r"LOCAL:(\d+)", out).group(1))
         assert stk == 0 and loc == 0, f"Spill in {name}: STACK={stk} LOCAL={loc}"
+        if require_vec128:
+            assert len(re.findall(r"\bSTL\b", sass)) == 0, f"STL spill in {name}"
+            assert len(re.findall(r"\bLDL\b", sass)) == 0, f"LDL spill in {name}"
+            assert len(re.findall(r"LDG\.E\.(?:64|128)\b", sass)) > 0, f"Expected vectorized LDG.E.64/128 in {name}"
+            assert len(re.findall(r"STG\.E\.(?:64|128)\b", sass)) > 0, f"Expected vectorized STG.E.64/128 in {name}"
+            assert len(re.findall(r"LDG\.E\.U16\b", sass)) <= max_u16, f"Unexpected scalar LDG.E.U16 in {name}"
+            assert len(re.findall(r"STG\.E\.U16\b", sass)) <= max_u16, f"Unexpected scalar STG.E.U16 in {name}"
+
+    def _ptr_attrs(sig):
+        return {(i,): [["tt.divisibility", 16]] for i, v in enumerate(sig.values()) if str(v).startswith("*")}
 
     qrs_fwd_sig = {
         "q_ptr": "*bf16", "r_ptr": "*bf16", "sink_ptr": "*bf16",
@@ -260,15 +272,28 @@ def test_qkv_post_fuse_sm120_cuobjdump_zero_spill_and_zero_approx() -> None:
         "stride_sb": "i32", "stride_ss": "i32", "stride_pos_b": "i32", "stride_pos_s": "i32",
         "q_threshold": "fp32", "r_threshold": "fp32", "log_alpha": "fp32", "log_n_floor": "fp32",
     }
-    for bt in (1, 4):
+    for bt, vec8 in ((1, False), (4, False), (16, True)):
         _check_kernel(
-            f"qrs_fwd_log_bt{bt}", qpf._fused_qrs_post_fwd_kernel, qrs_fwd_sig,
-            {"H": 24, "D": 128, "D_REL": 16, "BLOCK_T": bt, "HAS_Q_SCALE": True, "HAS_R_SCALE": True, "HAS_LOG_SCALE": True, "ACC_FP64": False},
+            f"qrs_fwd_log_bt{bt}_v{int(vec8)}", qpf._fused_qrs_post_fwd_kernel, qrs_fwd_sig,
+            {
+                "H": 24, "D": 128, "D_REL": 16, "BLOCK_T": bt,
+                "HAS_Q_SCALE": True, "HAS_R_SCALE": True, "HAS_LOG_SCALE": True,
+                "ACC_FP64": False, "VEC8_Q": vec8, "VEC8_R": vec8,
+            },
+            attrs=_ptr_attrs(qrs_fwd_sig) if vec8 else None,
+            require_vec128=vec8,
+            max_u16=2,  # scalar 1-element-per-head sink_raw load/store
         )
     sc_fwd_sig = {
         "x_ptr": "*bf16", "w_ptr": "*fp32", "seq_ptr": "*i32", "cm_ptr": "*i8",
         "out_ptr": "*bf16", "stat_ptr": "*fp32",
         "B": "i32", "S": "i32", "stride_xb": "i32", "stride_xs": "i32",
+        "stride_seq_b": "i32", "stride_cm_b": "i32", "denom": "fp32", "norm_param": "fp32",
+    }
+    sc_fwd_v2_sig = {
+        "x_ptr": "*bf16", "w_ptr": "*fp32", "seq_ptr": "*i32", "cm_ptr": "*i8",
+        "out_ptr": "*bf16", "stat_ptr": "*fp32",
+        "B": "i32", "S": "i32", "stride_xb_u": "i32", "stride_xs_u": "i32",
         "stride_seq_b": "i32", "stride_cm_b": "i32", "denom": "fp32", "norm_param": "fp32",
     }
     dsc_fwd_sig = {
@@ -279,14 +304,53 @@ def test_qkv_post_fuse_sm120_cuobjdump_zero_spill_and_zero_approx() -> None:
         "stride_sw_k": "i32", "stride_seq_b": "i32", "stride_cm_b": "i32",
         "denom": "fp32", "norm_param": "fp32",
     }
+    dsc_fwd_v2_sig = {
+        "x_ptr": "*bf16", "dw_ptr": "*fp32", "sw_ptr": "*bf16", "seq_ptr": "*i32", "cm_ptr": "*i8",
+        "out_ptr": "*bf16", "stat_ptr": "*fp32", "x_copy_ptr": "*bf16",
+        "B": "i32", "S": "i32", "stride_xb_u": "i32", "stride_xs_u": "i32",
+        "stride_dwb": "i32", "stride_dws": "i32", "stride_dwh": "i32",
+        "stride_sw_k": "i32", "stride_seq_b": "i32", "stride_cm_b": "i32",
+        "denom": "fp32", "norm_param": "fp32",
+    }
+    dsc_bwd_v2_sig = {
+        "x_ptr": "*bf16", "dw_ptr": "*fp32", "sw_ptr": "*bf16",
+        "y_ptr": "*bf16", "dy_ptr": "*bf16", "stat_ptr": "*fp32",
+        "seq_ptr": "*i32", "cm_ptr": "*i8", "dx_ptr": "*bf16", "ddw_ptr": "*fp32",
+        "B": "i32", "S": "i32",
+        "stride_xb_u": "i32", "stride_xs_u": "i32", "stride_dxb_u": "i32", "stride_dxs_u": "i32",
+        "stride_dwb": "i32", "stride_dws": "i32", "stride_dwh": "i32",
+        "stride_sw_k": "i32", "stride_seq_b": "i32", "stride_cm_b": "i32",
+        "denom": "fp32", "threshold": "fp32",
+    }
     for is_l2 in (True, False):
         _check_kernel(
             f"sc_fwd_bs1_{int(is_l2)}", qpf._fused_short_conv_norm_fwd_kernel, sc_fwd_sig,
             {"H_KV": 8, "D": 128, "K": 4, "BLOCK_S": 1, "IS_L2_CLIP": is_l2, "HAS_SEQ_IDX": True, "HAS_CONV_MASK": False, "ACC_FP64": False},
         )
         _check_kernel(
+            f"sc_fwd_v2_{int(is_l2)}", qpf._fused_short_conv_norm_fwd_v2_kernel, sc_fwd_v2_sig,
+            {"H_KV": 8, "D": 128, "CHUNK_S": 16, "IS_L2_CLIP": is_l2, "HAS_SEQ_IDX": True, "HAS_CONV_MASK": False, "VEC8": True, "ACC_FP64": False},
+            nw=1, attrs=_ptr_attrs(sc_fwd_v2_sig), require_vec128=True,
+        )
+        _check_kernel(
             f"dsc_fwd_bs1_{int(is_l2)}", qpf._fused_dyn_short_conv_norm_fwd_kernel, dsc_fwd_sig,
             {"H_KV": 8, "D": 128, "K": 4, "BLOCK_S": 1, "IS_L2_CLIP": is_l2, "HAS_SEQ_IDX": True, "HAS_CONV_MASK": False, "ACC_FP64": False},
+        )
+        _check_kernel(
+            f"dsc_fwd_v2_{int(is_l2)}", qpf._fused_dyn_short_conv_norm_fwd_v2_kernel, dsc_fwd_v2_sig,
+            {
+                "H_KV": 8, "D": 128, "CHUNK_S": 16, "IS_L2_CLIP": is_l2,
+                "HAS_SEQ_IDX": True, "HAS_CONV_MASK": False, "COPY_X_CONTIG": False, "VEC8": True, "ACC_FP64": False,
+            },
+            nw=1, attrs=_ptr_attrs(dsc_fwd_v2_sig), require_vec128=True,
+        )
+        _check_kernel(
+            f"dsc_bwd_v2_{int(is_l2)}", qpf._fused_dyn_short_conv_norm_bwd_v2_kernel, dsc_bwd_v2_sig,
+            {
+                "H_KV": 8, "D": 128, "CHUNK_S": 16, "IS_L2_CLIP": is_l2,
+                "HAS_SEQ_IDX": True, "HAS_CONV_MASK": False, "COMPUTE_DX": True, "COMPUTE_DDW": True, "VEC8": True, "ACC_FP64": False,
+            },
+            nw=1, attrs=_ptr_attrs(dsc_bwd_v2_sig), require_vec128=True,
         )
 
     # Verify default 1-row forward kernels emit the exact same 4-warp butterfly shfl reduction tree as exact_adjoints (0 ULP!).
@@ -305,7 +369,11 @@ def test_qkv_post_fuse_sm120_cuobjdump_zero_spill_and_zero_approx() -> None:
     ) == expected_d128_tree
     assert _shfl_offsets(
         qpf._fused_qrs_post_fwd_kernel, qrs_fwd_sig,
-        {"H": 24, "D": 128, "D_REL": 16, "BLOCK_T": 1, "HAS_Q_SCALE": True, "HAS_R_SCALE": True, "HAS_LOG_SCALE": False, "ACC_FP64": False},
+        {
+            "H": 24, "D": 128, "D_REL": 16, "BLOCK_T": 1,
+            "HAS_Q_SCALE": True, "HAS_R_SCALE": True, "HAS_LOG_SCALE": False,
+            "ACC_FP64": False, "VEC8_Q": False, "VEC8_R": False,
+        },
     ) == expected_d128_tree + [8, 4, 2, 1]
     qrs_bwd_sig = {
         "q_out_ptr": "*bf16", "dq_attn_ptr": "*bf16", "q_norm_ptr": "*fp32",
@@ -321,12 +389,16 @@ def test_qkv_post_fuse_sm120_cuobjdump_zero_spill_and_zero_approx() -> None:
     }
     for copy_dg in (False, True):
         _check_kernel(
-            f"qrs_bwd_log_dg{int(copy_dg)}", qpf._fused_qrs_post_bwd_kernel, qrs_bwd_sig,
+            f"qrs_bwd_log_dg{int(copy_dg)}_bt8_v1", qpf._fused_qrs_post_bwd_kernel, qrs_bwd_sig,
             {
-                "H": 24, "D": 128, "D_REL": 16, "BLOCK_T": 4,
+                "H": 24, "D": 128, "D_REL": 16, "BLOCK_T": 8,
                 "HAS_Q_SCALE": True, "HAS_R_SCALE": True, "HAS_LOG_SCALE": True,
                 "WRITE_DSINK": True, "COPY_DOGATE": copy_dg, "ACC_FP64": False,
+                "VEC8_Q": True, "VEC8_R": True, "VEC8_G": copy_dg,
             },
+            attrs=_ptr_attrs(qrs_bwd_sig),
+            require_vec128=True,
+            max_u16=5,  # 1 elem/thr for qs(128/128), r(8*16/128), and scalar dsink; all Q/dOGate are LDG/STG.E.128
         )
     sc_bwd_sig = {
         "y_ptr": "*bf16", "dy_ptr": "*bf16", "stat_ptr": "*fp32", "w_ptr": "*fp32",
@@ -334,15 +406,26 @@ def test_qkv_post_fuse_sm120_cuobjdump_zero_spill_and_zero_approx() -> None:
         "B": "i32", "S": "i32", "stride_dxb": "i32", "stride_dxs": "i32",
         "stride_seq_b": "i32", "stride_cm_b": "i32", "denom": "fp32", "threshold": "fp32",
     }
+    sc_bwd_v2_sig = {
+        "y_ptr": "*bf16", "dy_ptr": "*bf16", "stat_ptr": "*fp32", "w_ptr": "*fp32",
+        "seq_ptr": "*i32", "cm_ptr": "*i8", "dx_ptr": "*bf16",
+        "B": "i32", "S": "i32", "stride_dxb_u": "i32", "stride_dxs_u": "i32",
+        "stride_seq_b": "i32", "stride_cm_b": "i32", "denom": "fp32", "threshold": "fp32",
+    }
     for is_l2 in (True, False):
         _check_kernel(
             f"sc_bwd_{int(is_l2)}", qpf._fused_short_conv_norm_bwd_kernel, sc_bwd_sig,
             {"H_KV": 8, "D": 128, "K": 4, "BLOCK_S": 8, "IS_L2_CLIP": is_l2, "HAS_SEQ_IDX": True, "HAS_CONV_MASK": True, "ACC_FP64": False},
         )
+        _check_kernel(
+            f"sc_bwd_v2_{int(is_l2)}", qpf._fused_short_conv_norm_bwd_v2_kernel, sc_bwd_v2_sig,
+            {"H_KV": 8, "D": 128, "CHUNK_S": 16, "IS_L2_CLIP": is_l2, "HAS_SEQ_IDX": True, "HAS_CONV_MASK": False, "VEC8": True, "ACC_FP64": False},
+            nw=1, attrs=_ptr_attrs(sc_bwd_v2_sig), require_vec128=True,
+        )
+    sig_bwd_sig = {"x_ptr": "*bf16", "g_ptr": "*bf16", "dout_ptr": "*bf16", "dx_ptr": "*bf16", "dg_ptr": "*bf16", "N": "i32", "D": "i32", "stride_dg_row": "i32"}
     _check_kernel(
-        "sigmoid_bwd_direct", qpf._sigmoid_gate_bwd_direct_kernel,
-        {"x_ptr": "*bf16", "g_ptr": "*bf16", "dout_ptr": "*bf16", "dx_ptr": "*bf16", "dg_ptr": "*bf16", "N": "i32", "D": "i32", "stride_dg_row": "i32"},
-        {"BLOCK_D": 512},
+        "sigmoid_bwd_direct_vec", qpf._sigmoid_gate_bwd_direct_kernel, sig_bwd_sig,
+        {"BLOCK_D": 1024, "VEC8": True}, attrs=_ptr_attrs(sig_bwd_sig), require_vec128=True,
     )
 
 

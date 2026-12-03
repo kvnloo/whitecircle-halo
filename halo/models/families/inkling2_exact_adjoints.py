@@ -12,6 +12,7 @@ import torch
 import triton
 import triton.language as tl
 
+from halo.kernels.inkling2_qkv_post_fuse import _exact_tree_sum_last_dim, _scaled_stride
 from halo.models.activation_compression import register_static_tensor
 
 _L2_CLIP_EPS = 1e-6
@@ -242,6 +243,295 @@ def _frozen_short_conv_bwd_kernel(
     )
 
 
+@triton.jit(
+    do_not_specialize=[
+        "B",
+        "S",
+        "H_u",
+        "stride_xb_u",
+        "stride_xs_u",
+        "stride_rb_u",
+        "stride_rs_u",
+        "stride_ob_u",
+        "stride_os_u",
+        "stride_seq_b",
+        "stride_cm_b",
+    ]
+)
+def _frozen_short_conv_fwd_v2_kernel(
+    x_ptr,
+    w_ptr,
+    seq_ptr,
+    cm_ptr,
+    res_ptr,
+    out_ptr,
+    B,
+    S,
+    H_u,
+    stride_xb_u,
+    stride_xs_u,
+    stride_rb_u,
+    stride_rs_u,
+    stride_ob_u,
+    stride_os_u,
+    stride_seq_b,
+    stride_cm_b,
+    denom,
+    CHUNK_S: tl.constexpr,
+    BLOCK_H: tl.constexpr,
+    HAS_SEQ_IDX: tl.constexpr,
+    HAS_CONV_MASK: tl.constexpr,
+    HAS_RESIDUAL: tl.constexpr,
+    ROUND_CONV_TO_X: tl.constexpr,
+    VEC8: tl.constexpr,
+    ACC_FP64: tl.constexpr,
+):
+    """128-bit sliding-window frozen ``ShortConv(K=4)`` forward (register-carried S-loop)."""
+    acc_ty = tl.float64 if ACC_FP64 else tl.float32
+    b = tl.program_id(0).to(tl.int64)
+    s_chunk = tl.program_id(1).to(tl.int64)
+    h_tile = tl.program_id(2)
+
+    H = _scaled_stride(H_u, VEC8)
+    stride_xb = _scaled_stride(stride_xb_u, VEC8)
+    stride_xs = _scaled_stride(stride_xs_u, VEC8)
+    stride_rb = _scaled_stride(stride_rb_u, VEC8)
+    stride_rs = _scaled_stride(stride_rs_u, VEC8)
+    stride_ob = _scaled_stride(stride_ob_u, VEC8)
+    stride_os = _scaled_stride(stride_os_u, VEC8)
+
+    h_offs = h_tile * BLOCK_H + tl.arange(0, BLOCK_H)
+    h_mask = h_offs.to(tl.int64) < H
+
+    w0 = tl.load(w_ptr + 0 * H + h_offs, mask=h_mask, other=0.0).to(acc_ty)
+    w1 = tl.load(w_ptr + 1 * H + h_offs, mask=h_mask, other=0.0).to(acc_ty)
+    w2 = tl.load(w_ptr + 2 * H + h_offs, mask=h_mask, other=0.0).to(acc_ty)
+    w3 = tl.load(w_ptr + 3 * H + h_offs, mask=h_mask, other=0.0).to(acc_ty)
+
+    s0 = s_chunk * CHUNK_S
+    x_base = x_ptr + b * stride_xb + h_offs
+    res_base = res_ptr + b * stride_rb + h_offs
+    out_base = out_ptr + b * stride_ob + h_offs
+    seq_base = seq_ptr + b * stride_seq_b
+    cm_base = cm_ptr + b * stride_cm_b
+
+    x_ty = x_ptr.dtype.element_ty
+    x_m3 = tl.load(x_base + (s0 - 3) * stride_xs, mask=h_mask & (s0 >= 3), other=0.0).to(x_ty)
+    x_m2 = tl.load(x_base + (s0 - 2) * stride_xs, mask=h_mask & (s0 >= 2), other=0.0).to(x_ty)
+    x_m1 = tl.load(x_base + (s0 - 1) * stride_xs, mask=h_mask & (s0 >= 1), other=0.0).to(x_ty)
+
+    if HAS_SEQ_IDX:
+        seq_m3 = tl.load(seq_base + (s0 - 3), mask=(s0 >= 3), other=-2)
+        seq_m2 = tl.load(seq_base + (s0 - 2), mask=(s0 >= 2), other=-2)
+        seq_m1 = tl.load(seq_base + (s0 - 1), mask=(s0 >= 1), other=-2)
+    else:
+        seq_m3 = tl.zeros((), dtype=tl.int32)
+        seq_m2 = tl.zeros((), dtype=tl.int32)
+        seq_m1 = tl.zeros((), dtype=tl.int32)
+
+    if HAS_CONV_MASK:
+        m_m3 = tl.load(cm_base + (s0 - 3), mask=(s0 >= 3), other=0) != 0
+        m_m2 = tl.load(cm_base + (s0 - 2), mask=(s0 >= 2), other=0) != 0
+        m_m1 = tl.load(cm_base + (s0 - 1), mask=(s0 >= 1), other=0) != 0
+    else:
+        m_m3 = True
+        m_m2 = True
+        m_m1 = True
+
+    s_end = tl.minimum(S - s0, CHUNK_S)
+    for t in range(0, s_end):
+        s_cur = s0 + t
+        x_cur = tl.load(x_base + s_cur * stride_xs, mask=h_mask, other=0.0).to(x_ty)
+        if HAS_SEQ_IDX:
+            seq_cur = tl.load(seq_base + s_cur)
+            v3 = (s_cur >= 3) & (seq_m3 == seq_cur)
+            v2 = (s_cur >= 2) & (seq_m2 == seq_cur)
+            v1 = (s_cur >= 1) & (seq_m1 == seq_cur)
+        else:
+            seq_cur = tl.zeros((), dtype=tl.int32)
+            v3 = s_cur >= 3
+            v2 = s_cur >= 2
+            v1 = s_cur >= 1
+
+        if HAS_CONV_MASK:
+            m_cur = tl.load(cm_base + s_cur) != 0
+            v3 = v3 & m_m3
+            v2 = v2 & m_m2
+            v1 = v1 & m_m1
+        else:
+            m_cur = True
+
+        acc = tl.where(v3, w3 * x_m3.to(acc_ty), 0.0)
+        acc += tl.where(v2, w2 * x_m2.to(acc_ty), 0.0)
+        acc += tl.where(v1, w1 * x_m1.to(acc_ty), 0.0)
+        if HAS_CONV_MASK:
+            w0_eff = tl.where(m_cur, w0 + 1.0, 1.0)
+            acc += w0_eff * x_cur.to(acc_ty)
+        else:
+            acc += w0 * x_cur.to(acc_ty)
+
+        out_val = acc / denom if ACC_FP64 else tl.div_rn(acc, denom)
+        if ROUND_CONV_TO_X:
+            out_val = out_val.to(x_ty).to(acc_ty)
+        if HAS_RESIDUAL:
+            res_val = tl.load(res_base + s_cur * stride_rs, mask=h_mask, other=0.0).to(acc_ty)
+            out_val = res_val + out_val
+        tl.store(out_base + s_cur * stride_os, out_val.to(out_ptr.dtype.element_ty), mask=h_mask)
+
+        x_m3 = x_m2
+        x_m2 = x_m1
+        x_m1 = x_cur
+        if HAS_SEQ_IDX:
+            seq_m3 = seq_m2
+            seq_m2 = seq_m1
+            seq_m1 = seq_cur
+        if HAS_CONV_MASK:
+            m_m3 = m_m2
+            m_m2 = m_m1
+            m_m1 = m_cur
+
+
+@triton.jit(
+    do_not_specialize=[
+        "B",
+        "S",
+        "H_u",
+        "stride_dyb_u",
+        "stride_dys_u",
+        "stride_dxb_u",
+        "stride_dxs_u",
+        "stride_dresb_u",
+        "stride_dress_u",
+        "stride_seq_b",
+        "stride_cm_b",
+    ]
+)
+def _frozen_short_conv_bwd_v2_kernel(
+    dy_ptr,
+    w_ptr,
+    seq_ptr,
+    cm_ptr,
+    dx_ptr,
+    dres_ptr,
+    B,
+    S,
+    H_u,
+    stride_dyb_u,
+    stride_dys_u,
+    stride_dxb_u,
+    stride_dxs_u,
+    stride_dresb_u,
+    stride_dress_u,
+    stride_seq_b,
+    stride_cm_b,
+    denom,
+    CHUNK_S: tl.constexpr,
+    BLOCK_H: tl.constexpr,
+    HAS_SEQ_IDX: tl.constexpr,
+    HAS_CONV_MASK: tl.constexpr,
+    HAS_DRES: tl.constexpr,
+    ROUND_DY_TO_X: tl.constexpr,
+    VEC8: tl.constexpr,
+    ACC_FP64: tl.constexpr,
+):
+    """128-bit sliding-window frozen ``ShortConv(K=4)`` anti-causal backward (register-carried S-loop)."""
+    acc_ty = tl.float64 if ACC_FP64 else tl.float32
+    b = tl.program_id(0).to(tl.int64)
+    s_chunk = tl.program_id(1).to(tl.int64)
+    h_tile = tl.program_id(2)
+
+    H = _scaled_stride(H_u, VEC8)
+    stride_dyb = _scaled_stride(stride_dyb_u, VEC8)
+    stride_dys = _scaled_stride(stride_dys_u, VEC8)
+    stride_dxb = _scaled_stride(stride_dxb_u, VEC8)
+    stride_dxs = _scaled_stride(stride_dxs_u, VEC8)
+    stride_dresb = _scaled_stride(stride_dresb_u, VEC8)
+    stride_dress = _scaled_stride(stride_dress_u, VEC8)
+
+    h_offs = h_tile * BLOCK_H + tl.arange(0, BLOCK_H)
+    h_mask = h_offs.to(tl.int64) < H
+
+    w0 = tl.load(w_ptr + 0 * H + h_offs, mask=h_mask, other=0.0).to(acc_ty)
+    w1 = tl.load(w_ptr + 1 * H + h_offs, mask=h_mask, other=0.0).to(acc_ty)
+    w2 = tl.load(w_ptr + 2 * H + h_offs, mask=h_mask, other=0.0).to(acc_ty)
+    w3 = tl.load(w_ptr + 3 * H + h_offs, mask=h_mask, other=0.0).to(acc_ty)
+
+    s0 = s_chunk * CHUNK_S
+    dy_base = dy_ptr + b * stride_dyb + h_offs
+    dx_base = dx_ptr + b * stride_dxb + h_offs
+    dres_base = dres_ptr + b * stride_dresb + h_offs
+    seq_base = seq_ptr + b * stride_seq_b
+    cm_base = cm_ptr + b * stride_cm_b
+
+    dy_ty = dy_ptr.dtype.element_ty
+    dy_0 = tl.load(dy_base + s0 * stride_dys, mask=h_mask & (s0 < S), other=0.0).to(dy_ty)
+    dy_1 = tl.load(dy_base + (s0 + 1) * stride_dys, mask=h_mask & (s0 + 1 < S), other=0.0).to(dy_ty)
+    dy_2 = tl.load(dy_base + (s0 + 2) * stride_dys, mask=h_mask & (s0 + 2 < S), other=0.0).to(dy_ty)
+
+    if HAS_SEQ_IDX:
+        seq_0 = tl.load(seq_base + s0, mask=(s0 < S), other=-2)
+        seq_1 = tl.load(seq_base + (s0 + 1), mask=(s0 + 1 < S), other=-2)
+        seq_2 = tl.load(seq_base + (s0 + 2), mask=(s0 + 2 < S), other=-2)
+    else:
+        seq_0 = tl.zeros((), dtype=tl.int32)
+        seq_1 = tl.zeros((), dtype=tl.int32)
+        seq_2 = tl.zeros((), dtype=tl.int32)
+
+    s_end = tl.minimum(S - s0, CHUNK_S)
+    for t in range(0, s_end):
+        s_cur = s0 + t
+        s_p3 = s_cur + 3
+        dy_3 = tl.load(dy_base + s_p3 * stride_dys, mask=h_mask & (s_p3 < S), other=0.0).to(dy_ty)
+        seq_3 = tl.load(seq_base + s_p3, mask=(s_p3 < S), other=-2) if HAS_SEQ_IDX else tl.zeros((), dtype=tl.int32)
+
+        if HAS_DRES:
+            tl.store(dres_base + s_cur * stride_dress, dy_0.to(dres_ptr.dtype.element_ty), mask=h_mask)
+
+        if ROUND_DY_TO_X:
+            dx_ty = dx_ptr.dtype.element_ty
+            d0 = dy_0.to(dx_ty).to(acc_ty)
+            d1 = dy_1.to(dx_ty).to(acc_ty)
+            d2 = dy_2.to(dx_ty).to(acc_ty)
+            d3 = dy_3.to(dx_ty).to(acc_ty)
+        else:
+            d0 = dy_0.to(acc_ty)
+            d1 = dy_1.to(acc_ty)
+            d2 = dy_2.to(acc_ty)
+            d3 = dy_3.to(acc_ty)
+
+        if HAS_CONV_MASK:
+            m_cur = tl.load(cm_base + s_cur) != 0
+            w0_eff = tl.where(m_cur, w0 + 1.0, 1.0)
+            cm_ok = m_cur
+        else:
+            w0_eff = w0
+            cm_ok = True
+
+        v1 = (s_cur + 1 < S) & cm_ok
+        v2 = (s_cur + 2 < S) & cm_ok
+        v3 = (s_p3 < S) & cm_ok
+        if HAS_SEQ_IDX:
+            v1 = v1 & (seq_1 == seq_0)
+            v2 = v2 & (seq_2 == seq_0)
+            v3 = v3 & (seq_3 == seq_0)
+
+        acc = w0_eff * d0
+        acc += tl.where(v1, w1 * d1, 0.0)
+        acc += tl.where(v2, w2 * d2, 0.0)
+        acc += tl.where(v3, w3 * d3, 0.0)
+
+        dx_val = acc / denom if ACC_FP64 else tl.div_rn(acc, denom)
+        tl.store(dx_base + s_cur * stride_dxs, dx_val.to(dx_ptr.dtype.element_ty), mask=h_mask)
+
+        dy_0 = dy_1
+        dy_1 = dy_2
+        dy_2 = dy_3
+        if HAS_SEQ_IDX:
+            seq_0 = seq_1
+            seq_1 = seq_2
+            seq_2 = seq_3
+
+
 class _ZeroSaveFrozenShortConvFn(torch.autograd.Function):
     """Exact 0-byte-input-save forward and anti-causal VJP for frozen ``ShortConvolution`` with optional residual."""
 
@@ -274,36 +564,84 @@ class _ZeroSaveFrozenShortConvFn(torch.autograd.Function):
         # Preserve intermediate conv output rounding when fusing residual or widening dtype (exact bit parity).
         round_conv_to_x = (has_res or out_dtype != x_c.dtype) and x_c.dtype not in (torch.float32, torch.float64)
 
-        grid = (b_size, triton.cdiv(s_len, block_s), triton.cdiv(h_dim, block_h))
-        _frozen_short_conv_fwd_kernel[grid](
-            x_c,
-            w_use,
-            seq_c,
-            cm_c,
-            res_c,
-            out,
-            b_size,
-            s_len,
-            h_dim,
-            x_c.stride(0),
-            x_c.stride(1),
-            res_c.stride(0) if has_res else 0,
-            res_c.stride(1) if has_res else 0,
-            out.stride(0),
-            out.stride(1),
-            seq_c.stride(0) if has_seq else 0,
-            cm_c.stride(0) if has_cm else 0,
-            denom,
-            K=k_size,
-            BLOCK_S=block_s,
-            BLOCK_H=block_h,
-            HAS_SEQ_IDX=has_seq,
-            HAS_CONV_MASK=has_cm,
-            HAS_RESIDUAL=has_res,
-            ROUND_CONV_TO_X=round_conv_to_x,
-            ACC_FP64=acc_fp64,
-            num_warps=4,
-        )
+        # Strict B*S >= 2048 gate: avoids tiny-grid under-occupancy at 1024x1 while unlocking 128b sliding window >=2k.
+        if k_size == 4 and (b_size * s_len) >= 2048 and s_len > 0 and h_dim > 0:
+            chunk_s = 16
+            block_h_v2 = 256 if h_dim >= 256 else max(16, triton.next_power_of_2(h_dim))
+            vec8 = (
+                h_dim % 8 == 0
+                and x_c.data_ptr() % 16 == 0
+                and x_c.stride(0) % 8 == 0
+                and x_c.stride(1) % 8 == 0
+                and out.data_ptr() % 16 == 0
+                and out.stride(0) % 8 == 0
+                and out.stride(1) % 8 == 0
+                and (
+                    not has_res
+                    or (res_c.data_ptr() % 16 == 0 and res_c.stride(0) % 8 == 0 and res_c.stride(1) % 8 == 0)
+                )
+            )
+            grid = (b_size, triton.cdiv(s_len, chunk_s), triton.cdiv(h_dim, block_h_v2))
+            _frozen_short_conv_fwd_v2_kernel[grid](
+                x_c,
+                w_use,
+                seq_c,
+                cm_c,
+                res_c,
+                out,
+                b_size,
+                s_len,
+                h_dim // 8 if vec8 else h_dim,
+                x_c.stride(0) // 8 if vec8 else x_c.stride(0),
+                x_c.stride(1) // 8 if vec8 else x_c.stride(1),
+                (res_c.stride(0) // 8 if vec8 else res_c.stride(0)) if has_res else 0,
+                (res_c.stride(1) // 8 if vec8 else res_c.stride(1)) if has_res else 0,
+                out.stride(0) // 8 if vec8 else out.stride(0),
+                out.stride(1) // 8 if vec8 else out.stride(1),
+                seq_c.stride(0) if has_seq else 0,
+                cm_c.stride(0) if has_cm else 0,
+                denom,
+                CHUNK_S=chunk_s,
+                BLOCK_H=block_h_v2,
+                HAS_SEQ_IDX=has_seq,
+                HAS_CONV_MASK=has_cm,
+                HAS_RESIDUAL=has_res,
+                ROUND_CONV_TO_X=round_conv_to_x,
+                VEC8=vec8,
+                ACC_FP64=acc_fp64,
+                num_warps=1,
+            )
+        else:
+            grid = (b_size, triton.cdiv(s_len, block_s), triton.cdiv(h_dim, block_h))
+            _frozen_short_conv_fwd_kernel[grid](
+                x_c,
+                w_use,
+                seq_c,
+                cm_c,
+                res_c,
+                out,
+                b_size,
+                s_len,
+                h_dim,
+                x_c.stride(0),
+                x_c.stride(1),
+                res_c.stride(0) if has_res else 0,
+                res_c.stride(1) if has_res else 0,
+                out.stride(0),
+                out.stride(1),
+                seq_c.stride(0) if has_seq else 0,
+                cm_c.stride(0) if has_cm else 0,
+                denom,
+                K=k_size,
+                BLOCK_S=block_s,
+                BLOCK_H=block_h,
+                HAS_SEQ_IDX=has_seq,
+                HAS_CONV_MASK=has_cm,
+                HAS_RESIDUAL=has_res,
+                ROUND_CONV_TO_X=round_conv_to_x,
+                ACC_FP64=acc_fp64,
+                num_warps=4,
+            )
         # ZERO bytes of x or residual saved! Only static w_use + optional tiny metadata tensors.
         empty = torch.empty(0, device=x_c.device)
         ctx.save_for_backward(w_use, seq_c if has_seq else empty, cm_c if has_cm else empty)
@@ -361,36 +699,83 @@ class _ZeroSaveFrozenShortConvFn(torch.autograd.Function):
         # Match upstream conv_out.float() backward rounding of grad_out into x_dtype before anti-causal conv.
         round_dy_to_x = dy.dtype != x_dtype and x_dtype not in (torch.float32, torch.float64)
 
-        grid = (b_size, triton.cdiv(s_len, block_s), triton.cdiv(h_dim, block_h))
-        _frozen_short_conv_bwd_kernel[grid](
-            dy,
-            w_use,
-            seq_c,
-            cm_c,
-            dx,
-            dres_arg,
-            b_size,
-            s_len,
-            h_dim,
-            dy.stride(0),
-            dy.stride(1),
-            dx.stride(0),
-            dx.stride(1),
-            dres_arg.stride(0) if fuse_dres else 0,
-            dres_arg.stride(1) if fuse_dres else 0,
-            seq_c.stride(0) if has_seq else 0,
-            cm_c.stride(0) if has_cm else 0,
-            denom,
-            K=k_size,
-            BLOCK_S=block_s,
-            BLOCK_H=block_h,
-            HAS_SEQ_IDX=has_seq,
-            HAS_CONV_MASK=has_cm,
-            HAS_DRES=fuse_dres,
-            ROUND_DY_TO_X=round_dy_to_x,
-            ACC_FP64=acc_fp64,
-            num_warps=4,
-        )
+        if k_size == 4 and (b_size * s_len) >= 2048 and s_len > 0 and h_dim > 0:
+            chunk_s = 16
+            block_h_v2 = 256 if h_dim >= 256 else max(16, triton.next_power_of_2(h_dim))
+            vec8 = (
+                h_dim % 8 == 0
+                and dy.data_ptr() % 16 == 0
+                and dy.stride(0) % 8 == 0
+                and dy.stride(1) % 8 == 0
+                and dx.data_ptr() % 16 == 0
+                and dx.stride(0) % 8 == 0
+                and dx.stride(1) % 8 == 0
+                and (
+                    not fuse_dres
+                    or (dres_arg.data_ptr() % 16 == 0 and dres_arg.stride(0) % 8 == 0 and dres_arg.stride(1) % 8 == 0)
+                )
+            )
+            grid = (b_size, triton.cdiv(s_len, chunk_s), triton.cdiv(h_dim, block_h_v2))
+            _frozen_short_conv_bwd_v2_kernel[grid](
+                dy,
+                w_use,
+                seq_c,
+                cm_c,
+                dx,
+                dres_arg,
+                b_size,
+                s_len,
+                h_dim // 8 if vec8 else h_dim,
+                dy.stride(0) // 8 if vec8 else dy.stride(0),
+                dy.stride(1) // 8 if vec8 else dy.stride(1),
+                dx.stride(0) // 8 if vec8 else dx.stride(0),
+                dx.stride(1) // 8 if vec8 else dx.stride(1),
+                (dres_arg.stride(0) // 8 if vec8 else dres_arg.stride(0)) if fuse_dres else 0,
+                (dres_arg.stride(1) // 8 if vec8 else dres_arg.stride(1)) if fuse_dres else 0,
+                seq_c.stride(0) if has_seq else 0,
+                cm_c.stride(0) if has_cm else 0,
+                denom,
+                CHUNK_S=chunk_s,
+                BLOCK_H=block_h_v2,
+                HAS_SEQ_IDX=has_seq,
+                HAS_CONV_MASK=has_cm,
+                HAS_DRES=fuse_dres,
+                ROUND_DY_TO_X=round_dy_to_x,
+                VEC8=vec8,
+                ACC_FP64=acc_fp64,
+                num_warps=1,
+            )
+        else:
+            grid = (b_size, triton.cdiv(s_len, block_s), triton.cdiv(h_dim, block_h))
+            _frozen_short_conv_bwd_kernel[grid](
+                dy,
+                w_use,
+                seq_c,
+                cm_c,
+                dx,
+                dres_arg,
+                b_size,
+                s_len,
+                h_dim,
+                dy.stride(0),
+                dy.stride(1),
+                dx.stride(0),
+                dx.stride(1),
+                dres_arg.stride(0) if fuse_dres else 0,
+                dres_arg.stride(1) if fuse_dres else 0,
+                seq_c.stride(0) if has_seq else 0,
+                cm_c.stride(0) if has_cm else 0,
+                denom,
+                K=k_size,
+                BLOCK_S=block_s,
+                BLOCK_H=block_h,
+                HAS_SEQ_IDX=has_seq,
+                HAS_CONV_MASK=has_cm,
+                HAS_DRES=fuse_dres,
+                ROUND_DY_TO_X=round_dy_to_x,
+                ACC_FP64=acc_fp64,
+                num_warps=4,
+            )
         return dx, None, None, None, dres, None, None, None
 
 
@@ -604,6 +989,178 @@ def _output_reused_l2_clip_bwd_kernel(
     tl.store(dx_ptr + row * D + offs, dx.to(dx_ptr.dtype.element_ty), mask=mask)
 
 
+@triton.jit(
+    do_not_specialize=[
+        "N",
+        "H_HEADS",
+        "S_LEN",
+        "stride_x_b_u",
+        "stride_x_s_u",
+        "stride_x_h_u",
+        "stride_s_h_u",
+        "stride_pos_b",
+        "stride_pos_s",
+    ]
+)
+def _output_reused_l2_clip_fwd_v2_kernel(
+    x_ptr,
+    s_ptr,
+    pos_ptr,
+    out_ptr,
+    norm_ptr,
+    N,
+    H_HEADS,
+    S_LEN,
+    stride_x_b_u,
+    stride_x_s_u,
+    stride_x_h_u,
+    stride_s_h_u,
+    stride_pos_b,
+    stride_pos_s,
+    threshold,
+    log_alpha,
+    log_n_floor,
+    D: tl.constexpr,
+    BLOCK_R: tl.constexpr,
+    HAS_SCALE: tl.constexpr,
+    HAS_LOG_SCALE: tl.constexpr,
+    VEC8: tl.constexpr,
+    ACC_FP64: tl.constexpr,
+):
+    """128-bit multi-row output-reused ``L2Clip`` forward with exact 0-ULP binary-tree norm reduction."""
+    acc_ty = tl.float64 if ACC_FP64 else tl.float32
+    stride_x_b = _scaled_stride(stride_x_b_u, VEC8)
+    stride_x_s = _scaled_stride(stride_x_s_u, VEC8)
+    stride_x_h = _scaled_stride(stride_x_h_u, VEC8)
+    stride_s_h = _scaled_stride(stride_s_h_u, VEC8)
+
+    r_tile = tl.program_id(0).to(tl.int64)
+    rows = r_tile * BLOCK_R + tl.arange(0, BLOCK_R).to(tl.int64)
+    r_mask = rows < N
+    offs = tl.arange(0, D)
+
+    heads = rows % H_HEADS
+    toks = rows // H_HEADS
+    b_idxs = toks // S_LEN
+    s_idxs = toks % S_LEN
+    x_offs = b_idxs * stride_x_b + s_idxs * stride_x_s + heads * stride_x_h
+
+    x = tl.load(x_ptr + x_offs[:, None] + offs[None, :], mask=r_mask[:, None], other=0.0).to(acc_ty)
+    if HAS_SCALE:
+        s = tl.load(s_ptr + heads[:, None] * stride_s_h + offs[None, :], mask=r_mask[:, None], other=0.0).to(acc_ty)
+        y = x * s
+    else:
+        y = x
+    sum_sq = _exact_tree_sum_last_dim(y * y, BLOCK_R, D)
+    norm = tl.sqrt(sum_sq) if ACC_FP64 else tl.sqrt_rn(sum_sq)
+    tl.store(norm_ptr + rows, norm, mask=r_mask)
+    raw_ratio = threshold / (norm + 1e-6) if ACC_FP64 else tl.div_rn(threshold, norm + 1e-6)
+    factor = tl.minimum(raw_ratio, 1.0)
+    if HAS_LOG_SCALE:
+        pos = tl.load(pos_ptr + b_idxs * stride_pos_b + s_idxs * stride_pos_s, mask=r_mask, other=0).to(acc_ty)
+        need_log = tl.max(pos, axis=0) + 1.0 > log_n_floor
+        if need_log:
+            pos_div = (pos + 1.0) / log_n_floor if ACC_FP64 else tl.div_rn(pos + 1.0, log_n_floor)
+            ratio_pos = tl.maximum(pos_div, 1.0)
+            lm = tl.where(pos_div > 1.0, 1.0 + log_alpha * tl.log(ratio_pos), 1.0)
+            out_val = y * (factor * lm)[:, None]
+        else:
+            out_val = y * factor[:, None]
+    else:
+        out_val = y * factor[:, None]
+    tl.store(out_ptr + rows[:, None] * D + offs[None, :], out_val.to(out_ptr.dtype.element_ty), mask=r_mask[:, None])
+
+
+@triton.jit(
+    do_not_specialize=[
+        "N",
+        "H_HEADS",
+        "S_LEN",
+        "stride_s_h_u",
+        "stride_dout_b_u",
+        "stride_dout_s_u",
+        "stride_dout_h_u",
+        "stride_pos_b",
+        "stride_pos_s",
+    ]
+)
+def _output_reused_l2_clip_bwd_v2_kernel(
+    out_ptr,
+    s_ptr,
+    pos_ptr,
+    dout_ptr,
+    norm_ptr,
+    dx_ptr,
+    N,
+    H_HEADS,
+    S_LEN,
+    stride_s_h_u,
+    stride_dout_b_u,
+    stride_dout_s_u,
+    stride_dout_h_u,
+    stride_pos_b,
+    stride_pos_s,
+    threshold,
+    log_alpha,
+    log_n_floor,
+    D: tl.constexpr,
+    BLOCK_R: tl.constexpr,
+    HAS_SCALE: tl.constexpr,
+    HAS_LOG_SCALE: tl.constexpr,
+    VEC8: tl.constexpr,
+    ACC_FP64: tl.constexpr,
+):
+    """128-bit multi-row output-reused ``L2Clip`` backward with exact 0-ULP binary-tree dot reduction."""
+    acc_ty = tl.float64 if ACC_FP64 else tl.float32
+    stride_s_h = _scaled_stride(stride_s_h_u, VEC8)
+    stride_dout_b = _scaled_stride(stride_dout_b_u, VEC8)
+    stride_dout_s = _scaled_stride(stride_dout_s_u, VEC8)
+    stride_dout_h = _scaled_stride(stride_dout_h_u, VEC8)
+
+    r_tile = tl.program_id(0).to(tl.int64)
+    rows = r_tile * BLOCK_R + tl.arange(0, BLOCK_R).to(tl.int64)
+    r_mask = rows < N
+    offs = tl.arange(0, D)
+
+    heads = rows % H_HEADS
+    toks = rows // H_HEADS
+    b_idxs = toks // S_LEN
+    s_idxs = toks % S_LEN
+    dout_offs = b_idxs * stride_dout_b + s_idxs * stride_dout_s + heads * stride_dout_h
+
+    z = tl.load(out_ptr + rows[:, None] * D + offs[None, :], mask=r_mask[:, None], other=0.0).to(acc_ty)
+    dout = tl.load(dout_ptr + dout_offs[:, None] + offs[None, :], mask=r_mask[:, None], other=0.0).to(acc_ty)
+    norm = tl.load(norm_ptr + rows, mask=r_mask, other=1.0).to(acc_ty)
+
+    if HAS_LOG_SCALE:
+        pos = tl.load(pos_ptr + b_idxs * stride_pos_b + s_idxs * stride_pos_s, mask=r_mask, other=0).to(acc_ty)
+        need_log = tl.max(pos, axis=0) + 1.0 > log_n_floor
+        if need_log:
+            pos_div = (pos + 1.0) / log_n_floor if ACC_FP64 else tl.div_rn(pos + 1.0, log_n_floor)
+            ratio_pos = tl.maximum(pos_div, 1.0)
+            lm = tl.where(pos_div > 1.0, 1.0 + log_alpha * tl.log(ratio_pos), 1.0)
+        else:
+            lm = tl.full((BLOCK_R,), 1.0, dtype=acc_ty)
+    else:
+        lm = tl.full((BLOCK_R,), 1.0, dtype=acc_ty)
+
+    ratio = threshold / (norm + 1e-6) if ACC_FP64 else tl.div_rn(threshold, norm + 1e-6)
+    dot_dz = _exact_tree_sum_last_dim(dout * z, BLOCK_R, D)
+    denom_z = lm * threshold * tl.maximum(norm, 1e-12)
+    coeff_z = dot_dz / denom_z if ACC_FP64 else tl.div_rn(dot_dz, denom_z)
+    dy = tl.where(
+        (ratio < 1.0)[:, None],
+        (ratio * lm)[:, None] * dout - coeff_z[:, None] * z,
+        lm[:, None] * dout,
+    )
+    if HAS_SCALE:
+        s = tl.load(s_ptr + heads[:, None] * stride_s_h + offs[None, :], mask=r_mask[:, None], other=0.0).to(acc_ty)
+        dx = dy * s
+    else:
+        dx = dy
+    tl.store(dx_ptr + rows[:, None] * D + offs[None, :], dx.to(dx_ptr.dtype.element_ty), mask=r_mask[:, None])
+
+
 class _OutputReusedL2ClipFn(torch.autograd.Function):
     """Exact output-reused ``L2Clip`` / ``ScaledL2Clip`` / ``LogScaledL2Clip`` when ``scale`` is frozen."""
 
@@ -638,31 +1195,70 @@ class _OutputReusedL2ClipFn(torch.autograd.Function):
         num_warps = 2 if block_d <= 64 else 4
 
         if n_rows > 0:
-            _output_reused_l2_clip_fwd_kernel[(n_rows,)](
-                x_t,
-                s2d,
-                pos_c,
-                out,
-                norms,
-                n_rows,
-                h_heads,
-                s_len,
-                stride_x_b,
-                stride_x_s,
-                stride_x_h,
-                s2d.stride(0) if has_scale else 0,
-                stride_pos_b,
-                stride_pos_s,
-                float(threshold),
-                float(log_alpha),
-                float(log_n_floor),
-                D=d_dim,
-                BLOCK_D=block_d,
-                HAS_SCALE=has_scale,
-                HAS_LOG_SCALE=has_log,
-                ACC_FP64=acc_fp64,
-                num_warps=num_warps,
-            )
+            if d_dim in (16, 32, 64, 128):
+                block_r = 8 if d_dim >= 128 else 16
+                nw_v2 = 2 if d_dim >= 128 else 1
+                s_stride = s2d.stride(0) if has_scale else 0
+                vec8 = (
+                    x_t.data_ptr() % 16 == 0
+                    and stride_x_b % 8 == 0
+                    and stride_x_s % 8 == 0
+                    and stride_x_h % 8 == 0
+                    and out.data_ptr() % 16 == 0
+                    and (not has_scale or (s2d.data_ptr() % 16 == 0 and s_stride % 8 == 0))
+                )
+                _output_reused_l2_clip_fwd_v2_kernel[(triton.cdiv(n_rows, block_r),)](
+                    x_t,
+                    s2d,
+                    pos_c,
+                    out,
+                    norms,
+                    n_rows,
+                    h_heads,
+                    s_len,
+                    stride_x_b // 8 if vec8 else stride_x_b,
+                    stride_x_s // 8 if vec8 else stride_x_s,
+                    stride_x_h // 8 if vec8 else stride_x_h,
+                    s_stride // 8 if vec8 else s_stride,
+                    stride_pos_b,
+                    stride_pos_s,
+                    float(threshold),
+                    float(log_alpha),
+                    float(log_n_floor),
+                    D=d_dim,
+                    BLOCK_R=block_r,
+                    HAS_SCALE=has_scale,
+                    HAS_LOG_SCALE=has_log,
+                    VEC8=vec8,
+                    ACC_FP64=acc_fp64,
+                    num_warps=nw_v2,
+                )
+            else:
+                _output_reused_l2_clip_fwd_kernel[(n_rows,)](
+                    x_t,
+                    s2d,
+                    pos_c,
+                    out,
+                    norms,
+                    n_rows,
+                    h_heads,
+                    s_len,
+                    stride_x_b,
+                    stride_x_s,
+                    stride_x_h,
+                    s2d.stride(0) if has_scale else 0,
+                    stride_pos_b,
+                    stride_pos_s,
+                    float(threshold),
+                    float(log_alpha),
+                    float(log_n_floor),
+                    D=d_dim,
+                    BLOCK_D=block_d,
+                    HAS_SCALE=has_scale,
+                    HAS_LOG_SCALE=has_log,
+                    ACC_FP64=acc_fp64,
+                    num_warps=num_warps,
+                )
         # Save ONLY `out` (shared with downstream Q/K/R!) + scalar `norms` (NO pre-clip `x`!).
         empty = torch.empty(0, device=x_t.device)
         ctx.save_for_backward(out, s2d if has_scale else empty, norms, pos_c if has_log else empty)
@@ -714,32 +1310,73 @@ class _OutputReusedL2ClipFn(torch.autograd.Function):
         pos_c = pos_saved if has_log else out
 
         if n_rows > 0:
-            _output_reused_l2_clip_bwd_kernel[(n_rows,)](
-                out,
-                s2d,
-                pos_c,
-                dout_t,
-                norms,
-                dx,
-                n_rows,
-                h_heads,
-                s_len,
-                s2d.stride(0) if has_scale else 0,
-                stride_do_b,
-                stride_do_s,
-                stride_do_h,
-                stride_pos_b,
-                stride_pos_s,
-                threshold,
-                log_alpha,
-                log_n_floor,
-                D=d_dim,
-                BLOCK_D=block_d,
-                HAS_SCALE=has_scale,
-                HAS_LOG_SCALE=has_log,
-                ACC_FP64=acc_fp64,
-                num_warps=num_warps,
-            )
+            if d_dim in (16, 32, 64, 128):
+                block_r = 8 if d_dim >= 128 else 16
+                nw_v2 = 2 if d_dim >= 128 else 1
+                s_stride = s2d.stride(0) if has_scale else 0
+                vec8 = (
+                    out.data_ptr() % 16 == 0
+                    and dx.data_ptr() % 16 == 0
+                    and dout_t.data_ptr() % 16 == 0
+                    and stride_do_b % 8 == 0
+                    and stride_do_s % 8 == 0
+                    and stride_do_h % 8 == 0
+                    and (not has_scale or (s2d.data_ptr() % 16 == 0 and s_stride % 8 == 0))
+                )
+                _output_reused_l2_clip_bwd_v2_kernel[(triton.cdiv(n_rows, block_r),)](
+                    out,
+                    s2d,
+                    pos_c,
+                    dout_t,
+                    norms,
+                    dx,
+                    n_rows,
+                    h_heads,
+                    s_len,
+                    s_stride // 8 if vec8 else s_stride,
+                    stride_do_b // 8 if vec8 else stride_do_b,
+                    stride_do_s // 8 if vec8 else stride_do_s,
+                    stride_do_h // 8 if vec8 else stride_do_h,
+                    stride_pos_b,
+                    stride_pos_s,
+                    threshold,
+                    log_alpha,
+                    log_n_floor,
+                    D=d_dim,
+                    BLOCK_R=block_r,
+                    HAS_SCALE=has_scale,
+                    HAS_LOG_SCALE=has_log,
+                    VEC8=vec8,
+                    ACC_FP64=acc_fp64,
+                    num_warps=nw_v2,
+                )
+            else:
+                _output_reused_l2_clip_bwd_kernel[(n_rows,)](
+                    out,
+                    s2d,
+                    pos_c,
+                    dout_t,
+                    norms,
+                    dx,
+                    n_rows,
+                    h_heads,
+                    s_len,
+                    s2d.stride(0) if has_scale else 0,
+                    stride_do_b,
+                    stride_do_s,
+                    stride_do_h,
+                    stride_pos_b,
+                    stride_pos_s,
+                    threshold,
+                    log_alpha,
+                    log_n_floor,
+                    D=d_dim,
+                    BLOCK_D=block_d,
+                    HAS_SCALE=has_scale,
+                    HAS_LOG_SCALE=has_log,
+                    ACC_FP64=acc_fp64,
+                    num_warps=num_warps,
+                )
         return dx.view(orig_shape), None, None, None, None, None
 
 

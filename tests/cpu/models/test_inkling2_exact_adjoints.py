@@ -6,11 +6,19 @@ in FP64 (``< 1e-12``) and BF16, verifies saved-tensor memory collapse, and check
 from __future__ import annotations
 
 import os
+import re
+import shutil
 import subprocess
 import sys
+import tempfile
 import textwrap
 
 import pytest
+import triton
+from triton.backends.compiler import GPUTarget
+from triton.compiler import ASTSource
+
+from halo.models.families import inkling2_exact_adjoints as ea
 
 
 def _run_triton_interpret(script: str) -> None:
@@ -852,6 +860,177 @@ def test_packed_attn_projs_cache_mode_isolated_and_sliding_loop_no_thrash():
             assert getattr(layer.self_attn, "_halo_prefer_separate_kv", False) is True
             cache_map = getattr(layer.self_attn, "_packed_attn_projs_cache", {})
             assert True not in cache_map, f"SlidingLoop layer must not duplicate 6-way cache: {list(cache_map.keys())}"
+    """)
+
+
+def test_w8_conv_and_l2clip_v2_sm120_sass_and_interpret_parity():
+    """Verify sm_120 128-bit SASS (zero spills, zero scalar U16) & TRITON_INTERPRET exactness for v2 conv & L2Clip."""
+    cuobjdump = shutil.which("cuobjdump") or "/usr/local/cuda/bin/cuobjdump"
+    if os.path.exists(cuobjdump):
+        target = GPUTarget("cuda", 120, 64)
+
+        def _ptr_attrs(sig):
+            return {(i,): [["tt.divisibility", 16]] for i, v in enumerate(sig.values()) if str(v).startswith("*")}
+
+        def _check(name, fn, sig, consts, nw):
+            src = ASTSource(fn=fn, signature=sig, constexprs=consts, attrs=_ptr_attrs(sig))
+            comp = triton.compile(src, target=target, options={"num_warps": nw, "num_stages": 2})
+            ptx = comp.asm["ptx"]
+            assert not re.findall(r"rsqrt\.approx|rcp\.approx|sqrt\.approx", ptx), f"approx PTX in {name}"
+            with tempfile.NamedTemporaryFile(suffix=".cubin") as f:
+                f.write(comp.asm["cubin"])
+                f.flush()
+                res = subprocess.check_output([cuobjdump, "--dump-resource-usage", f.name], text=True)
+                sass = subprocess.check_output([cuobjdump, "--dump-sass", f.name], text=True)
+            stk = int(re.search(r"STACK:(\d+)", res).group(1))
+            loc = int(re.search(r"LOCAL:(\d+)", res).group(1))
+            assert stk == 0 and loc == 0, f"Spill in {name}: {res}"
+            assert len(re.findall(r"\bSTL\b", sass)) == 0, f"STL in {name}"
+            assert len(re.findall(r"\bLDL\b", sass)) == 0, f"LDL in {name}"
+            assert len(re.findall(r"LDG\.E\.128\b", sass)) > 0, f"No LDG.E.128 in {name}"
+            assert len(re.findall(r"STG\.E\.128\b", sass)) > 0, f"No STG.E.128 in {name}"
+            assert len(re.findall(r"LDG\.E\.U16\b", sass)) == 0, f"Scalar LDG.E.U16 in {name}"
+            assert len(re.findall(r"STG\.E\.U16\b", sass)) == 0, f"Scalar STG.E.U16 in {name}"
+
+        sc_fwd_sig = {
+            "x_ptr": "*bf16", "w_ptr": "*fp32", "seq_ptr": "*i32", "cm_ptr": "*i8",
+            "res_ptr": "*bf16", "out_ptr": "*bf16",
+            "B": "i32", "S": "i32", "H_u": "i32",
+            "stride_xb_u": "i32", "stride_xs_u": "i32",
+            "stride_rb_u": "i32", "stride_rs_u": "i32",
+            "stride_ob_u": "i32", "stride_os_u": "i32",
+            "stride_seq_b": "i32", "stride_cm_b": "i32", "denom": "fp32",
+        }
+        sc_bwd_sig = {
+            "dy_ptr": "*bf16", "w_ptr": "*fp32", "seq_ptr": "*i32", "cm_ptr": "*i8",
+            "dx_ptr": "*bf16", "dres_ptr": "*bf16",
+            "B": "i32", "S": "i32", "H_u": "i32",
+            "stride_dyb_u": "i32", "stride_dys_u": "i32",
+            "stride_dxb_u": "i32", "stride_dxs_u": "i32",
+            "stride_dresb_u": "i32", "stride_dress_u": "i32",
+            "stride_seq_b": "i32", "stride_cm_b": "i32", "denom": "fp32",
+        }
+        _check(
+            "frozen_sc_fwd_v2", ea._frozen_short_conv_fwd_v2_kernel, sc_fwd_sig,
+            {
+                "CHUNK_S": 16, "BLOCK_H": 256, "HAS_SEQ_IDX": True, "HAS_CONV_MASK": False,
+                "HAS_RESIDUAL": True, "ROUND_CONV_TO_X": False, "VEC8": True, "ACC_FP64": False,
+            },
+            nw=1,
+        )
+        _check(
+            "frozen_sc_bwd_v2", ea._frozen_short_conv_bwd_v2_kernel, sc_bwd_sig,
+            {
+                "CHUNK_S": 16, "BLOCK_H": 256, "HAS_SEQ_IDX": True, "HAS_CONV_MASK": False,
+                "HAS_DRES": False, "ROUND_DY_TO_X": False, "VEC8": True, "ACC_FP64": False,
+            },
+            nw=1,
+        )
+        l2_fwd_sig = {
+            "x_ptr": "*bf16", "s_ptr": "*bf16", "pos_ptr": "*i64", "out_ptr": "*bf16", "norm_ptr": "*fp32",
+            "N": "i32", "H_HEADS": "i32", "S_LEN": "i32",
+            "stride_x_b_u": "i32", "stride_x_s_u": "i32", "stride_x_h_u": "i32", "stride_s_h_u": "i32",
+            "stride_pos_b": "i32", "stride_pos_s": "i32",
+            "threshold": "fp32", "log_alpha": "fp32", "log_n_floor": "fp32",
+        }
+        l2_bwd_sig = {
+            "out_ptr": "*bf16", "s_ptr": "*bf16", "pos_ptr": "*i64", "dout_ptr": "*bf16",
+            "norm_ptr": "*fp32", "dx_ptr": "*bf16",
+            "N": "i32", "H_HEADS": "i32", "S_LEN": "i32", "stride_s_h_u": "i32",
+            "stride_dout_b_u": "i32", "stride_dout_s_u": "i32", "stride_dout_h_u": "i32",
+            "stride_pos_b": "i32", "stride_pos_s": "i32",
+            "threshold": "fp32", "log_alpha": "fp32", "log_n_floor": "fp32",
+        }
+        for d_dim, br, nw in ((128, 8, 2), (16, 16, 1)):
+            _check(
+                f"l2_clip_fwd_v2_d{d_dim}", ea._output_reused_l2_clip_fwd_v2_kernel, l2_fwd_sig,
+                {"D": d_dim, "BLOCK_R": br, "HAS_SCALE": True, "HAS_LOG_SCALE": True, "VEC8": True, "ACC_FP64": False},
+                nw=nw,
+            )
+            _check(
+                f"l2_clip_bwd_v2_d{d_dim}", ea._output_reused_l2_clip_bwd_v2_kernel, l2_bwd_sig,
+                {"D": d_dim, "BLOCK_R": br, "HAS_SCALE": True, "HAS_LOG_SCALE": True, "VEC8": True, "ACC_FP64": False},
+                nw=nw,
+            )
+
+    _run_triton_interpret("""
+        import math
+        import torch
+        import triton
+        from halo.models.families import inkling2_exact_adjoints as ea
+
+        torch.manual_seed(307)
+        # 1) Direct v2 vs legacy parity for _frozen_short_conv_{fwd,bwd}_v2_kernel (with seq_idx, conv_mask, residual)
+        B, S, H, K = 2, 37, 32, 4
+        denom = math.sqrt(K + 1)
+        x = torch.randn(B, S, H, dtype=torch.bfloat16)
+        res = torch.randn(B, S, H, dtype=torch.float32)
+        dy = torch.randn(B, S, H, dtype=torch.float32)
+        w = torch.randn(H, 1, K, dtype=torch.bfloat16) * 0.3
+        w_nomask, w_raw = ea._get_frozen_short_conv_weights(w)
+        seq_idx = torch.tensor([[0] * 11 + [1] * 14 + [2] * 12, [0] * 19 + [1] * 18], dtype=torch.int32)
+        conv_mask = torch.ones((B, S), dtype=torch.int8)
+        conv_mask[0, [0, 10, 11, 36]] = 0
+        conv_mask[1, [4, 18, 19]] = 0
+
+        for use_cm in (False, True):
+            w_use = w_raw if use_cm else w_nomask
+            out_ref = torch.empty((B, S, H), dtype=torch.float32)
+            out_v2 = torch.empty((B, S, H), dtype=torch.float32)
+            ea._frozen_short_conv_fwd_kernel[(B, triton.cdiv(S, 16), triton.cdiv(H, 32))](
+                x, w_use, seq_idx, conv_mask, res, out_ref,
+                B, S, H, x.stride(0), x.stride(1), res.stride(0), res.stride(1),
+                out_ref.stride(0), out_ref.stride(1), seq_idx.stride(0), conv_mask.stride(0), denom,
+                K=K, BLOCK_S=16, BLOCK_H=32, HAS_SEQ_IDX=True, HAS_CONV_MASK=use_cm,
+                HAS_RESIDUAL=True, ROUND_CONV_TO_X=True, ACC_FP64=False, num_warps=4,
+            )
+            ea._frozen_short_conv_fwd_v2_kernel[(B, triton.cdiv(S, 16), triton.cdiv(H, 32))](
+                x, w_use, seq_idx, conv_mask, res, out_v2,
+                B, S, H // 8, x.stride(0) // 8, x.stride(1) // 8, res.stride(0) // 8, res.stride(1) // 8,
+                out_v2.stride(0) // 8, out_v2.stride(1) // 8, seq_idx.stride(0), conv_mask.stride(0), denom,
+                CHUNK_S=16, BLOCK_H=32, HAS_SEQ_IDX=True, HAS_CONV_MASK=use_cm,
+                HAS_RESIDUAL=True, ROUND_CONV_TO_X=True, VEC8=True, ACC_FP64=False, num_warps=1,
+            )
+            assert torch.equal(out_ref, out_v2), f"frozen_sc fwd v2 mismatch (cm={use_cm})"
+
+            dx_ref = torch.empty((B, S, H), dtype=torch.bfloat16)
+            dx_v2 = torch.empty((B, S, H), dtype=torch.bfloat16)
+            dres_ref = torch.empty((B, S, H), dtype=torch.float32)
+            dres_v2 = torch.empty((B, S, H), dtype=torch.float32)
+            ea._frozen_short_conv_bwd_kernel[(B, triton.cdiv(S, 16), triton.cdiv(H, 32))](
+                dy, w_use, seq_idx, conv_mask, dx_ref, dres_ref,
+                B, S, H, dy.stride(0), dy.stride(1), dx_ref.stride(0), dx_ref.stride(1),
+                dres_ref.stride(0), dres_ref.stride(1), seq_idx.stride(0), conv_mask.stride(0), denom,
+                K=K, BLOCK_S=16, BLOCK_H=32, HAS_SEQ_IDX=True, HAS_CONV_MASK=use_cm,
+                HAS_DRES=True, ROUND_DY_TO_X=True, ACC_FP64=False, num_warps=4,
+            )
+            ea._frozen_short_conv_bwd_v2_kernel[(B, triton.cdiv(S, 16), triton.cdiv(H, 32))](
+                dy, w_use, seq_idx, conv_mask, dx_v2, dres_v2,
+                B, S, H // 8, dy.stride(0) // 8, dy.stride(1) // 8, dx_v2.stride(0) // 8, dx_v2.stride(1) // 8,
+                dres_v2.stride(0) // 8, dres_v2.stride(1) // 8, seq_idx.stride(0), conv_mask.stride(0), denom,
+                CHUNK_S=16, BLOCK_H=32, HAS_SEQ_IDX=True, HAS_CONV_MASK=use_cm,
+                HAS_DRES=True, ROUND_DY_TO_X=True, VEC8=True, ACC_FP64=False, num_warps=1,
+            )
+            assert torch.equal(dx_ref, dx_v2), f"frozen_sc bwd dx v2 mismatch (cm={use_cm})"
+            assert torch.equal(dres_ref, dres_v2), f"frozen_sc bwd dres v2 mismatch (cm={use_cm})"
+
+        # 2) L2Clip v2 exactness for D=128 (BLOCK_R=8) & D=16 (BLOCK_R=16) with scale + log_scale
+        for d_dim in (16, 128):
+            x_l = (torch.randn(2, 11, 4, d_dim, dtype=torch.bfloat16) * 2.5).requires_grad_(True)
+            scale = (torch.ones(4, d_dim, dtype=torch.bfloat16) + 0.15 * torch.randn(4, d_dim, dtype=torch.bfloat16))
+            pos = torch.linspace(0, 24000, 11).long().unsqueeze(0).expand(2, 11).contiguous()
+            dout = torch.randn_like(x_l)
+            y_v2 = ea.apply_output_reused_l2_clip(x_l, scale, 8.0, pos, 0.1, 8192.0)
+            (y_v2.float() * dout.float()).sum().backward()
+            x_ref = x_l.detach().clone().requires_grad_(True)
+            yf = x_ref.float() * scale.float()
+            nrm = torch.linalg.vector_norm(yf, dim=-1, keepdim=True)
+            lm = 1.0 + 0.1 * torch.log(((pos + 1).float() / 8192.0).clamp(min=1.0))
+            y_ref = (yf * (8.0 / (nrm + 1e-6)).clamp(max=1.0) * lm[..., None, None]).to(torch.bfloat16)
+            (y_ref.float() * dout.float()).sum().backward()
+            assert (y_v2.float() - y_ref.float()).abs().max().item() <= 1e-1, f"l2clip fwd D={d_dim}"
+            cos_dx = torch.nn.functional.cosine_similarity(x_l.grad.float().reshape(-1), x_ref.grad.float().reshape(-1), dim=0).item()
+            assert cos_dx > 0.9999, f"l2clip bwd D={d_dim} cos={cos_dx}"
     """)
 
 
