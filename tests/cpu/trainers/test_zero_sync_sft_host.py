@@ -382,12 +382,12 @@ def test_cpu_mask_all_ones_skips_torch_all_in_causal_mask_mapping(monkeypatch):
     monkeypatch.setattr(
         torch, "all", lambda *a, **k: (_ for _ in ()).throw(AssertionError("torch.all must not run on cache hit"))
     )
-    out = _build_causal_mask_mapping(backbone, embeds, mask_ones, pos)
+    out = _build_causal_mask_mapping(backbone, 1, 8, mask_ones, pos, lambda: embeds)
     assert out == {"full_attention": None, "sliding_attention": None, "linear_attention": None}
 
     mask_padded = torch.tensor([[1, 1, 1, 1, 1, 1, 0, 0]], dtype=torch.long)
     register_cpu_mask_all_ones(mask_padded, False)
-    out_pad = _build_causal_mask_mapping(backbone, embeds, mask_padded, pos)
+    out_pad = _build_causal_mask_mapping(backbone, 1, 8, mask_padded, pos, lambda: embeds)
     assert out_pad["full_attention"] is not None and torch.equal(out_pad["full_attention"], mask_padded)
 
 
