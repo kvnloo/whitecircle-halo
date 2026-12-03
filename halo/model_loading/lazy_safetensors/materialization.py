@@ -284,15 +284,30 @@ def _partition_prefetch_windows(
     for plan in live:
         spec = _read_key_spec(plan)
         plan_rkeys = [(dk, spec) for dk in plan.disk_keys if (dk, spec) in entries]
-        new_rkeys: list[tuple] = []
+        plan_unique_rkeys: list[tuple] = []
         seen_in_plan: set[tuple] = set()
-        new_bytes = 0
+        plan_bytes = 0
         for rkey in plan_rkeys:
-            if rkey not in cur_rkey_set and rkey not in seen_in_plan:
+            if rkey not in seen_in_plan:
                 seen_in_plan.add(rkey)
-                new_rkeys.append(rkey)
+                plan_unique_rkeys.append(rkey)
                 _, b0, b1, _, _ = entries[rkey]
-                new_bytes += b1 - b0
+                plan_bytes += b1 - b0
+
+        # Never bypass the window caps for a single oversized or wide fan-in plan: route it via direct self._read.
+        if plan_bytes > max_window_bytes or len(plan_unique_rkeys) > max_window_tensors:
+            if cur_plans:
+                windows.append((cur_plans, cur_rkeys, cur_uses))
+                cur_plans = []
+                cur_rkeys = []
+                cur_rkey_set = set()
+                cur_uses = Counter()
+                cur_bytes = 0
+            windows.append(([plan], [], Counter()))
+            continue
+
+        new_rkeys = [rkey for rkey in plan_unique_rkeys if rkey not in cur_rkey_set]
+        new_bytes = sum(entries[rkey][2] - entries[rkey][1] for rkey in new_rkeys)
 
         if cur_plans and (
             (cur_bytes + new_bytes > max_window_bytes) or (len(cur_rkeys) + len(new_rkeys) > max_window_tensors)
@@ -303,16 +318,8 @@ def _partition_prefetch_windows(
             cur_rkey_set = set()
             cur_uses = Counter()
             cur_bytes = 0
-            # Recompute new keys/bytes for the fresh empty window.
-            new_rkeys = []
-            seen_in_plan = set()
-            new_bytes = 0
-            for rkey in plan_rkeys:
-                if rkey not in seen_in_plan:
-                    seen_in_plan.add(rkey)
-                    new_rkeys.append(rkey)
-                    _, b0, b1, _, _ = entries[rkey]
-                    new_bytes += b1 - b0
+            new_rkeys = plan_unique_rkeys
+            new_bytes = plan_bytes
 
         cur_plans.append(plan)
         for rkey in new_rkeys:
@@ -535,8 +542,8 @@ class SafetensorsWeightLoader:
             )
 
             expert_sharded = 0
-            if prefetch_entries is not None:
-                windows = _partition_prefetch_windows(live, prefetch_entries)
+            windows = _partition_prefetch_windows(live, prefetch_entries) if prefetch_entries is not None else []
+            if prefetch_entries is not None and any(rkeys for _, rkeys, _ in windows):
                 with _PinnedCudaPrefetcher(self._model_path, prefetch_entries, self._device) as prefetcher:
                     for window_plans, window_rkeys, window_uses in windows:
                         prefetched = prefetcher.fetch_window(window_rkeys)

@@ -54,6 +54,13 @@ def cached_free_vram_bytes(
         return int(free_bytes)
 
     try:
+        capturing = torch.cuda.is_current_stream_capturing()
+    except RuntimeError:
+        fallback_idx = device if isinstance(device, int) else device.index
+        snap = _vram_free_snapshots.get(fallback_idx) if fallback_idx is not None else None
+        return snap[0] if snap is not None else 0
+
+    try:
         dev_idx = (
             device
             if isinstance(device, int)
@@ -61,13 +68,9 @@ def cached_free_vram_bytes(
         )
         cur_reserved = torch.cuda.memory_reserved(dev_idx)
     except RuntimeError:
-        free_bytes, _ = torch.cuda.mem_get_info(device)
-        return int(free_bytes)
-
-    try:
-        capturing = torch.cuda.is_current_stream_capturing()
-    except RuntimeError:
-        capturing = False
+        fallback_idx = device if isinstance(device, int) else device.index
+        snap = _vram_free_snapshots.get(fallback_idx) if fallback_idx is not None else None
+        return snap[0] if snap is not None else 0
 
     snap = _vram_free_snapshots.get(dev_idx)
     if capturing:

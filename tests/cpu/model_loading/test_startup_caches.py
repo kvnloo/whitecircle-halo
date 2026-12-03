@@ -202,5 +202,94 @@ def test_bounded_cuda_prefetch_limits_peak_unassigned_memory_and_matches_values(
         assert torch.equal(loaded.detach(), expected[f"w{i}"])
 
 
+def test_oversized_single_plan_routes_to_direct_reader_without_exceeding_cap(tmp_path: Path, monkeypatch) -> None:
+    """A single plan exceeding the byte or tensor cap must use direct self._read rather than bypassing the window cap."""
+    expected = {
+        "small0": torch.arange(0, 1024, dtype=torch.float32),  # 4096 B
+        "big": torch.arange(0, 8192, dtype=torch.float32),  # 32768 B (> 12288 B cap)
+        "small1": torch.arange(1024, 2048, dtype=torch.float32),  # 4096 B
+    }
+    shard_name = "model.safetensors"
+    save_file(expected, str(tmp_path / shard_name))
+    weight_map = dict.fromkeys(expected, shard_name)
+
+    class _ToyModel(nn.Module):
+        def __init__(self) -> None:
+            super().__init__()
+            self.small0 = nn.Parameter(torch.empty(1024, dtype=torch.float32, device="meta"))
+            self.big = nn.Parameter(torch.empty(8192, dtype=torch.float32, device="meta"))
+            self.small1 = nn.Parameter(torch.empty(1024, dtype=torch.float32, device="meta"))
+
+    plans = [
+        WeightPlan(action=WeightAction.REPLICATE, shard_file=shard_name, disk_key=k, model_key=k)
+        for k in ("small0", "big", "small1")
+    ]
+
+    monkeypatch.setattr(mat, "_PINNED_PREFETCH_MIN_BYTES", 4096)
+    monkeypatch.setattr(mat, "_PINNED_PREFETCH_WINDOW_TENSORS", 4)
+    monkeypatch.setattr(mat, "_PINNED_PREFETCH_WINDOW_BYTES", 12288)
+    monkeypatch.setattr(mat, "_PINNED_CHUNK_BYTES", 8192)
+    monkeypatch.setattr(mat, "_PINNED_SLOTS", 2)
+    monkeypatch.setattr(mat, "_PINNED_WORKERS", 2)
+
+    entries = _plan_cuda_prefetch(str(tmp_path), weight_map, plans)
+    assert entries is not None
+    windows = _partition_prefetch_windows(plans, entries, max_window_bytes=12288, max_window_tensors=4)
+    assert len(windows) == 3
+    assert [p.model_key for p in windows[0][0]] == ["small0"] and len(windows[0][1]) == 1
+    assert [p.model_key for p in windows[1][0]] == ["big"] and windows[1][1] == []
+    assert [p.model_key for p in windows[2][0]] == ["small1"] and len(windows[2][1]) == 1
+
+    direct_reads: list[str] = []
+    prefetched_keys: list[str] = []
+    orig_fetch_window = mat._PinnedCudaPrefetcher.fetch_window
+
+    def _tracking_fetch_window(self, window_rkeys):
+        prefetched_keys.extend(rk[0] for rk in window_rkeys)
+        return orig_fetch_window(self, window_rkeys)
+
+    class _FakeStream:
+        def synchronize(self) -> None:
+            pass
+
+    class _FakeEvent:
+        def record(self, _stream=None) -> None:
+            pass
+
+        def synchronize(self) -> None:
+            pass
+
+    real_empty = torch.empty
+
+    def _cpu_empty(*args, **kwargs):
+        kwargs.pop("pin_memory", None)
+        if isinstance(kwargs.get("device"), str) and kwargs["device"].startswith("cuda"):
+            kwargs["device"] = "cpu"
+        return real_empty(*args, **kwargs)
+
+    model = _ToyModel()
+    loader = SafetensorsWeightLoader(str(tmp_path), weight_map, device="cuda:0")
+
+    def _direct_read(disk_key: str, _plan: WeightPlan) -> torch.Tensor:
+        direct_reads.append(disk_key)
+        return expected[disk_key].clone()
+
+    with (
+        patch.object(torch.cuda, "is_available", return_value=True),
+        patch.object(torch.cuda, "current_stream", return_value=_FakeStream()),
+        patch.object(torch.cuda, "Event", side_effect=_FakeEvent),
+        patch.object(mat.torch, "empty", side_effect=_cpu_empty),
+        patch.object(mat._PinnedCudaPrefetcher, "fetch_window", _tracking_fetch_window),
+        patch.object(loader, "_handle", return_value=None),
+        patch.object(loader, "_read", side_effect=_direct_read),
+    ):
+        loader.load_into_model(model, plans)
+
+    assert direct_reads == ["big"]
+    assert prefetched_keys == ["small0", "small1"]
+    for key, exp_tensor in expected.items():
+        assert torch.equal(getattr(model, key).detach(), exp_tensor)
+
+
 if __name__ == "__main__":
     raise SystemExit(pytest.main([__file__, "-v"]))

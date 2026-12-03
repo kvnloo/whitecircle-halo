@@ -143,6 +143,7 @@ def test_cached_free_vram_bytes_avoids_redundant_queries():
 
     dev = torch.device("cuda:0")
     with (
+        mock.patch.object(torch.cuda, "is_current_stream_capturing", return_value=False),
         mock.patch.object(torch.cuda, "memory_reserved", side_effect=lambda _d: reserved),
         mock.patch.object(torch.cuda, "mem_get_info", side_effect=_mem_get_info),
     ):
@@ -290,6 +291,62 @@ def test_cached_free_vram_bytes_ttl_large_alloc_and_capture_guard():
         assert mem_calls == 3
 
     invalidate_vram_free_cache()
+
+
+def test_cached_free_vram_bytes_capture_check_first_and_no_sync_on_runtime_error():
+    """Capture check runs before memory_reserved, and RuntimeError in either never falls back to mem_get_info."""
+    invalidate_vram_free_cache()
+    gib = 1024**3
+    dev = torch.device("cuda:0")
+    order: list[str] = []
+    mem_calls = 0
+
+    def _capturing():
+        order.append("capture")
+        return False
+
+    def _reserved(_d):
+        order.append("reserved")
+        return 10 * gib
+
+    def _mem_info(_d):
+        nonlocal mem_calls
+        mem_calls += 1
+        return (50 * gib, 100 * gib)
+
+    with (
+        mock.patch.object(torch.cuda, "is_current_stream_capturing", side_effect=_capturing),
+        mock.patch.object(torch.cuda, "memory_reserved", side_effect=_reserved),
+        mock.patch.object(torch.cuda, "mem_get_info", side_effect=_mem_info),
+    ):
+        assert cached_free_vram_bytes(dev, 1 * gib, 18 * gib) == 50 * gib
+        assert order == ["capture", "reserved"]
+        assert mem_calls == 1
+
+    # When capture check raises RuntimeError, return cached snapshot without calling memory_reserved or mem_get_info.
+    with (
+        mock.patch.object(torch.cuda, "is_current_stream_capturing", side_effect=RuntimeError("capture err")),
+        mock.patch.object(torch.cuda, "memory_reserved", side_effect=AssertionError("must not run")),
+        mock.patch.object(torch.cuda, "mem_get_info", side_effect=AssertionError("must not sync")),
+    ):
+        assert cached_free_vram_bytes(dev, 1 * gib, 18 * gib) == 50 * gib
+
+    # When memory_reserved raises RuntimeError, return cached snapshot without calling mem_get_info.
+    with (
+        mock.patch.object(torch.cuda, "is_current_stream_capturing", return_value=False),
+        mock.patch.object(torch.cuda, "memory_reserved", side_effect=RuntimeError("reserved err")),
+        mock.patch.object(torch.cuda, "mem_get_info", side_effect=AssertionError("must not sync")),
+    ):
+        assert cached_free_vram_bytes(dev, 1 * gib, 18 * gib) == 50 * gib
+
+    # Cold cache + RuntimeError returns conservative 0 without calling mem_get_info.
+    invalidate_vram_free_cache()
+    with (
+        mock.patch.object(torch.cuda, "is_current_stream_capturing", return_value=False),
+        mock.patch.object(torch.cuda, "memory_reserved", side_effect=RuntimeError("reserved err")),
+        mock.patch.object(torch.cuda, "mem_get_info", side_effect=AssertionError("must not sync")),
+    ):
+        assert cached_free_vram_bytes(dev, 1 * gib, 18 * gib) == 0
 
 
 if __name__ == "__main__":
