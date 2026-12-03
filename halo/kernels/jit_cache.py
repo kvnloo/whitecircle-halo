@@ -4,6 +4,7 @@ warning filter, AOT `.o` disk cache for custom CuTe-DSL kernels, and Liger imple
 from __future__ import annotations
 
 import contextlib
+import errno
 import fcntl
 import functools
 import hashlib
@@ -29,7 +30,8 @@ _PINNED_LIGER_IMPLS = {"rope": "nvidia-triton"}
 _CUTE_EXPORT_FUNC_NAME = "func"
 _CUTE_LOCK_TIMEOUT_S = 60.0
 _VRAM_REFRESH_MARGIN_BYTES = 2 * (1024**3)
-_vram_free_snapshots: dict[int, tuple[int, int]] = {}
+_VRAM_SNAPSHOT_TTL_S = 1.0
+_vram_free_snapshots: dict[int, tuple[int, int, float]] = {}
 
 
 def cached_free_vram_bytes(
@@ -38,8 +40,13 @@ def cached_free_vram_bytes(
     min_free_bytes: int = 0,
     *,
     force_refresh: bool = False,
+    max_age_s: float = _VRAM_SNAPSHOT_TTL_S,
 ) -> int:
-    """Conservative CUDA free VRAM estimate avoiding repeated ``mem_get_info`` driver calls when headroom is ample."""
+    """Conservative CUDA free VRAM estimate avoiding repeated ``mem_get_info`` driver calls when headroom is ample.
+
+    Snapshots expire after ``max_age_s`` and require safety headroom scaling with ``needed_bytes`` so external-process
+    allocations are caught promptly, while never calling ``mem_get_info`` inside CUDA Graph stream capture.
+    """
     import torch  # noqa: PLC0415
 
     if not isinstance(device, int) and getattr(device, "type", "cuda") != "cuda":
@@ -56,15 +63,29 @@ def cached_free_vram_bytes(
     except RuntimeError:
         free_bytes, _ = torch.cuda.mem_get_info(device)
         return int(free_bytes)
+
+    try:
+        capturing = torch.cuda.is_current_stream_capturing()
+    except RuntimeError:
+        capturing = False
+
     snap = _vram_free_snapshots.get(dev_idx)
+    if capturing:
+        if snap is None:
+            return 0
+        snap_free, snap_reserved, _ = snap
+        return max(0, snap_free - max(0, cur_reserved - snap_reserved))
+
+    now = time.monotonic()
     if not force_refresh and snap is not None:
-        snap_free, snap_reserved = snap
-        if cur_reserved >= snap_reserved:
+        snap_free, snap_reserved, snap_time = snap
+        if cur_reserved >= snap_reserved and (now - snap_time) < max_age_s:
             est_free = snap_free - (cur_reserved - snap_reserved)
-            if est_free - needed_bytes >= min_free_bytes + _VRAM_REFRESH_MARGIN_BYTES:
+            safety_margin = max(_VRAM_REFRESH_MARGIN_BYTES, needed_bytes)
+            if est_free - needed_bytes >= min_free_bytes + safety_margin:
                 return est_free
     free_bytes, _ = torch.cuda.mem_get_info(dev_idx)
-    _vram_free_snapshots[dev_idx] = (free_bytes, cur_reserved)
+    _vram_free_snapshots[dev_idx] = (free_bytes, cur_reserved, now)
     return free_bytes
 
 
@@ -176,7 +197,9 @@ def _flock_with_timeout(lock_path: Path, *, exclusive: bool, timeout_s: float = 
                 fcntl.flock(fd, mode | fcntl.LOCK_NB)
                 acquired = True
                 break
-            except OSError:
+            except OSError as exc:
+                if exc.errno not in (errno.EACCES, errno.EAGAIN, errno.EWOULDBLOCK):
+                    raise
                 if time.monotonic() >= deadline:
                     raise RuntimeError(f"Timed out waiting for CuTe-DSL cache lock: {lock_path}") from None
                 time.sleep(0.05)
@@ -273,7 +296,18 @@ def load_or_compile_cute_dsl(
     o_path = cache_dir / f"{kernel_name}_{digest}.o"
     lock_path = cache_dir / f"{kernel_name}_{digest}.lock"
 
-    if o_path.exists():
+    try:
+        has_cached = o_path.exists()
+    except OSError as exc:
+        logger.warning(
+            "Cannot access CuTe-DSL cache path %s (%s: %s); compiling without disk cache.",
+            o_path,
+            type(exc).__name__,
+            exc,
+        )
+        return compile_fn()
+
+    if has_cached:
         try:
             with _flock_with_timeout(lock_path, exclusive=False):
                 if o_path.exists():
@@ -286,14 +320,31 @@ def load_or_compile_cute_dsl(
                             type(exc).__name__,
                             exc,
                         )
+        except OSError:
+            # Read-only cache directories (or filesystems without flock) cannot create lock files,
+            # but atomic os.replace guarantees any existing .o file on disk is complete.
+            try:
+                return _load_cute_dsl_object(o_path)
+            except Exception as exc:
+                logger.warning(
+                    "Corrupt CuTe-DSL cache object %s (%s: %s); recompiling.",
+                    o_path,
+                    type(exc).__name__,
+                    exc,
+                )
         except RuntimeError:
             pass
 
     try:
         lock_ctx = _flock_with_timeout(lock_path, exclusive=True)
         lock_ctx.__enter__()
-    except RuntimeError as exc:
-        logger.warning("CuTe-DSL cache lock timeout for %s (%s); compiling without disk cache.", o_path.name, exc)
+    except (RuntimeError, OSError) as exc:
+        logger.warning(
+            "CuTe-DSL cache lock unavailable for %s (%s: %s); compiling without disk cache.",
+            o_path.name,
+            type(exc).__name__,
+            exc,
+        )
         return compile_fn()
 
     try:

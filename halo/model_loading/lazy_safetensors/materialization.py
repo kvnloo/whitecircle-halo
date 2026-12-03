@@ -34,6 +34,8 @@ logger = logging.getLogger(__name__)
 _ORIG_SAFE_OPEN = safe_open
 _PINNED_PREFETCH_MIN_BYTES = 4 * 1024 * 1024
 _PINNED_CHUNK_BYTES = 16 * 1024 * 1024
+_PINNED_PREFETCH_WINDOW_BYTES = 256 * 1024 * 1024
+_PINNED_PREFETCH_WINDOW_TENSORS = 8
 _PINNED_SLOTS = 12
 _PINNED_WORKERS = 8
 _COALESCE_MAX_GAP_BYTES = 262144
@@ -191,20 +193,20 @@ def _read_key_spec(plan: WeightPlan) -> tuple[int, int, int] | None:
     return (plan.shard_dim, plan.shard_start, plan.shard_end)
 
 
-def _prefetch_cuda_tensors(
+_PrefetchEntry = tuple[str, int, int, torch.dtype, tuple[int, ...]]
+
+
+def _plan_cuda_prefetch(
     model_path: str,
     weight_map: dict[str, str],
     live: list[WeightPlan],
-    device: str,
-) -> tuple[dict[tuple, torch.Tensor], Counter] | None:
-    """Coalesce contiguous safetensors spans across worker threads into pinned memory and stream async H2D."""
+) -> dict[tuple, _PrefetchEntry] | None:
+    """Parse safetensors headers once and return byte spans for prefetchable ``(disk_key, spec)`` reads."""
     reads: dict[tuple, tuple[str, WeightPlan, tuple[int, int, int] | None]] = {}
-    uses: Counter = Counter()
     for plan in live:
         spec = _read_key_spec(plan)
         for disk_key in plan.disk_keys:
             rkey = (disk_key, spec)
-            uses[rkey] += 1
             if rkey not in reads:
                 shard_file = weight_map.get(disk_key)
                 if shard_file is None:
@@ -218,7 +220,7 @@ def _prefetch_cuda_tensors(
     for shard_file in sorted({sf for sf, _, _ in reads.values()}):
         headers[shard_file] = _read_safetensors_header(os.path.join(model_path, shard_file))
 
-    requests_by_shard: dict[str, list[tuple[int, int, tuple, torch.dtype, tuple[int, ...]]]] = defaultdict(list)
+    entries: dict[tuple, _PrefetchEntry] = {}
     total_bytes = 0
     for rkey, (shard_file, plan, spec) in reads.items():
         disk_key = rkey[0]
@@ -253,85 +255,133 @@ def _prefetch_cuda_tensors(
             byte_start = data_base + s0
             byte_end = data_base + s1
         total_bytes += byte_end - byte_start
-        requests_by_shard[shard_file].append((byte_start, byte_end, rkey, dt, shape))
+        entries[rkey] = (shard_file, byte_start, byte_end, dt, shape)
 
     if total_bytes < _PINNED_PREFETCH_MIN_BYTES:
         return None
+    return entries
 
-    preloaded: dict[tuple, torch.Tensor] = {}
-    spans: list[tuple[str, int, int, list[tuple[int, int, torch.Tensor]]]] = []
-    max_span_bytes = 0
-    for shard_file, items in requests_by_shard.items():
-        shard_path = os.path.join(model_path, shard_file)
-        items.sort(key=lambda item: item[0])
-        cur_start: int | None = None
-        cur_end = 0
-        cur_copies: list[tuple[int, int, torch.Tensor]] = []
-        for byte_start, byte_end, rkey, dt, shape in items:
-            nb = byte_end - byte_start
-            gpu_tensor = torch.empty(shape, dtype=dt, device=device)
-            preloaded[rkey] = gpu_tensor
-            if nb == 0:
-                continue
-            gpu_bytes = gpu_tensor.view(-1).view(torch.uint8)
-            off = 0
-            while off < nb:
-                abs_s = byte_start + off
-                take = min(_PINNED_CHUNK_BYTES, nb - off)
-                if (
-                    cur_start is not None
-                    and (abs_s + take - cur_start) <= _PINNED_CHUNK_BYTES
-                    and (abs_s - cur_end) <= _COALESCE_MAX_GAP_BYTES
-                ):
-                    cur_copies.append((abs_s - cur_start, take, gpu_bytes[off : off + take]))
-                    cur_end = abs_s + take
-                else:
-                    if cur_start is not None:
-                        span_len = cur_end - cur_start
-                        max_span_bytes = max(max_span_bytes, span_len)
-                        spans.append((shard_path, cur_start, span_len, cur_copies))
-                    cur_start = abs_s
-                    cur_end = abs_s + take
-                    cur_copies = [(0, take, gpu_bytes[off : off + take])]
-                off += take
-        if cur_start is not None:
-            span_len = cur_end - cur_start
-            max_span_bytes = max(max_span_bytes, span_len)
-            spans.append((shard_path, cur_start, span_len, cur_copies))
 
-    if not spans:
-        return preloaded, uses
+def _partition_prefetch_windows(
+    live: list[WeightPlan],
+    entries: dict[tuple, _PrefetchEntry],
+    *,
+    max_window_bytes: int | None = None,
+    max_window_tensors: int | None = None,
+) -> list[tuple[list[WeightPlan], list[tuple], Counter]]:
+    """Partition ``live`` plans into bounded prefetch windows capping simultaneous unassigned GPU bytes/tensors."""
+    if max_window_bytes is None:
+        max_window_bytes = _PINNED_PREFETCH_WINDOW_BYTES
+    if max_window_tensors is None:
+        max_window_tensors = _PINNED_PREFETCH_WINDOW_TENSORS
+    windows: list[tuple[list[WeightPlan], list[tuple], Counter]] = []
+    cur_plans: list[WeightPlan] = []
+    cur_rkeys: list[tuple] = []
+    cur_rkey_set: set[tuple] = set()
+    cur_uses: Counter = Counter()
+    cur_bytes = 0
 
-    n_slots = min(_PINNED_SLOTS, len(spans))
-    n_workers = min(_PINNED_WORKERS, len(spans))
-    pbufs = [torch.empty(max_span_bytes, dtype=torch.uint8, pin_memory=True) for _ in range(n_slots)]
-    pmvs = [memoryview(b.numpy()) for b in pbufs]
-    copy_stream = torch.cuda.current_stream(device)
-    events = [torch.cuda.Event() for _ in range(n_slots)]
-    used = [False] * n_slots
-    free_q: queue.Queue[int] = queue.Queue()
-    for i in range(n_slots):
-        free_q.put(i)
-    ready_q: queue.Queue[tuple[int, list[tuple[int, int, torch.Tensor]] | Exception]] = queue.Queue()
-    work_q: queue.Queue[tuple[str, int, int, list[tuple[int, int, torch.Tensor]]] | None] = queue.Queue()
+    for plan in live:
+        spec = _read_key_spec(plan)
+        plan_rkeys = [(dk, spec) for dk in plan.disk_keys if (dk, spec) in entries]
+        new_rkeys: list[tuple] = []
+        seen_in_plan: set[tuple] = set()
+        new_bytes = 0
+        for rkey in plan_rkeys:
+            if rkey not in cur_rkey_set and rkey not in seen_in_plan:
+                seen_in_plan.add(rkey)
+                new_rkeys.append(rkey)
+                _, b0, b1, _, _ = entries[rkey]
+                new_bytes += b1 - b0
 
-    def _worker() -> None:
+        if cur_plans and (
+            (cur_bytes + new_bytes > max_window_bytes) or (len(cur_rkeys) + len(new_rkeys) > max_window_tensors)
+        ):
+            windows.append((cur_plans, cur_rkeys, cur_uses))
+            cur_plans = []
+            cur_rkeys = []
+            cur_rkey_set = set()
+            cur_uses = Counter()
+            cur_bytes = 0
+            # Recompute new keys/bytes for the fresh empty window.
+            new_rkeys = []
+            seen_in_plan = set()
+            new_bytes = 0
+            for rkey in plan_rkeys:
+                if rkey not in seen_in_plan:
+                    seen_in_plan.add(rkey)
+                    new_rkeys.append(rkey)
+                    _, b0, b1, _, _ = entries[rkey]
+                    new_bytes += b1 - b0
+
+        cur_plans.append(plan)
+        for rkey in new_rkeys:
+            cur_rkeys.append(rkey)
+            cur_rkey_set.add(rkey)
+        cur_bytes += new_bytes
+        for rkey in plan_rkeys:
+            cur_uses[rkey] += 1
+
+    if cur_plans:
+        windows.append((cur_plans, cur_rkeys, cur_uses))
+    return windows
+
+
+class _PinnedCudaPrefetcher:
+    """Reusable pinned-memory worker pool that streams bounded windows of safetensors spans onto ``device``."""
+
+    def __init__(self, model_path: str, entries: dict[tuple, _PrefetchEntry], device: str) -> None:
+        self._model_path = model_path
+        self._entries = entries
+        self._device = device
+        self._copy_stream = torch.cuda.current_stream(device)
+        self._pbufs: list[torch.Tensor] = []
+        self._pmvs: list[memoryview] = []
+        self._events: list[torch.cuda.Event] = []
+        self._used: list[bool] = []
+        self._free_q: queue.Queue[int] = queue.Queue()
+        self._ready_q: queue.Queue[tuple[int, list[tuple[int, int, torch.Tensor]] | Exception]] = queue.Queue()
+        self._work_q: queue.Queue[tuple[str, int, int, list[tuple[int, int, torch.Tensor]]] | None] = queue.Queue()
+        self._threads: list[threading.Thread] = []
+
+    def __enter__(self) -> _PinnedCudaPrefetcher:
+        self._pbufs = [
+            torch.empty(_PINNED_CHUNK_BYTES, dtype=torch.uint8, pin_memory=True) for _ in range(_PINNED_SLOTS)
+        ]
+        self._pmvs = [memoryview(b.numpy()) for b in self._pbufs]
+        self._events = [torch.cuda.Event() for _ in range(_PINNED_SLOTS)]
+        self._used = [False] * _PINNED_SLOTS
+        for i in range(_PINNED_SLOTS):
+            self._free_q.put(i)
+        self._threads = [threading.Thread(target=self._worker, daemon=True) for _ in range(_PINNED_WORKERS)]
+        for t in self._threads:
+            t.start()
+        return self
+
+    def __exit__(self, exc_type, exc, tb) -> None:
+        for _ in self._threads:
+            self._work_q.put(None)
+        for t in self._threads:
+            t.join()
+        self._copy_stream.synchronize()
+
+    def _worker(self) -> None:
         with contextlib.ExitStack() as stack:
             fps: dict[str, object] = {}
             while True:
-                item = work_q.get()
+                item = self._work_q.get()
                 if item is None:
                     break
                 path, read_off, read_sz, copies = item
-                sid = free_q.get()
+                sid = self._free_q.get()
                 try:
-                    if used[sid]:
-                        events[sid].synchronize()
+                    if self._used[sid]:
+                        self._events[sid].synchronize()
                     fp = fps.get(path)
                     if fp is None:
                         fp = fps[path] = stack.enter_context(open(path, "rb", buffering=0))  # noqa: SIM115, PTH123
                     fp.seek(read_off)
-                    mv = pmvs[sid][:read_sz]
+                    mv = self._pmvs[sid][:read_sz]
                     pos = 0
                     while pos < read_sz:
                         n = fp.readinto(mv[pos:])
@@ -339,40 +389,83 @@ def _prefetch_cuda_tensors(
                             raise EOFError(f"Unexpected EOF reading {path} at offset {read_off + pos}")
                         pos += n
                 except Exception as exc:
-                    ready_q.put((sid, exc))
+                    self._ready_q.put((sid, exc))
                 else:
-                    ready_q.put((sid, copies))
+                    self._ready_q.put((sid, copies))
 
-    threads = [threading.Thread(target=_worker, daemon=True) for _ in range(n_workers)]
-    for t in threads:
-        t.start()
-    for span in spans:
-        work_q.put(span)
-    for _ in range(n_workers):
-        work_q.put(None)
+    def fetch_window(self, window_rkeys: list[tuple]) -> dict[tuple, torch.Tensor]:
+        """Allocate GPU buffers for one bounded window, coalesce disk spans, and enqueue async H2D copies."""
+        requests_by_shard: dict[str, list[tuple[int, int, tuple, torch.dtype, tuple[int, ...]]]] = defaultdict(list)
+        for rkey in window_rkeys:
+            shard_file, byte_start, byte_end, dt, shape = self._entries[rkey]
+            requests_by_shard[shard_file].append((byte_start, byte_end, rkey, dt, shape))
 
-    first_error: Exception | None = None
-    try:
+        preloaded: dict[tuple, torch.Tensor] = {}
+        spans: list[tuple[str, int, int, list[tuple[int, int, torch.Tensor]]]] = []
+        for shard_file, items in requests_by_shard.items():
+            shard_path = os.path.join(self._model_path, shard_file)
+            items.sort(key=lambda item: item[0])
+            cur_start: int | None = None
+            cur_end = 0
+            cur_copies: list[tuple[int, int, torch.Tensor]] = []
+            for byte_start, byte_end, rkey, dt, shape in items:
+                nb = byte_end - byte_start
+                gpu_tensor = torch.empty(shape, dtype=dt, device=self._device)
+                preloaded[rkey] = gpu_tensor
+                if nb == 0:
+                    continue
+                gpu_bytes = gpu_tensor.view(-1).view(torch.uint8)
+                off = 0
+                while off < nb:
+                    abs_s = byte_start + off
+                    take = min(_PINNED_CHUNK_BYTES, nb - off)
+                    if (
+                        cur_start is not None
+                        and (abs_s + take - cur_start) <= _PINNED_CHUNK_BYTES
+                        and (abs_s - cur_end) <= _COALESCE_MAX_GAP_BYTES
+                    ):
+                        cur_copies.append((abs_s - cur_start, take, gpu_bytes[off : off + take]))
+                        cur_end = abs_s + take
+                    else:
+                        if cur_start is not None:
+                            spans.append((shard_path, cur_start, cur_end - cur_start, cur_copies))
+                        cur_start = abs_s
+                        cur_end = abs_s + take
+                        cur_copies = [(0, take, gpu_bytes[off : off + take])]
+                    off += take
+            if cur_start is not None:
+                spans.append((shard_path, cur_start, cur_end - cur_start, cur_copies))
+
+        if not spans:
+            return preloaded
+
+        for span in spans:
+            self._work_q.put(span)
+
+        first_error: Exception | None = None
         for _ in range(len(spans)):
-            sid, payload = ready_q.get()
-            if isinstance(payload, Exception):
+            sid, payload = self._ready_q.get()
+            try:
+                if isinstance(payload, Exception):
+                    if first_error is None:
+                        first_error = payload
+                    continue
+                if first_error is not None:
+                    continue
+                pbuf = self._pbufs[sid]
+                for rel_off, sz, g_view in payload:
+                    g_view.copy_(pbuf[rel_off : rel_off + sz], non_blocking=True)
+                self._events[sid].record(self._copy_stream)
+                self._used[sid] = True
+            except Exception as exc:
                 if first_error is None:
-                    first_error = payload
-                free_q.put(sid)
-                continue
-            pbuf = pbufs[sid]
-            for rel_off, sz, g_view in payload:
-                g_view.copy_(pbuf[rel_off : rel_off + sz], non_blocking=True)
-            events[sid].record(copy_stream)
-            used[sid] = True
-            free_q.put(sid)
-    finally:
-        for t in threads:
-            t.join()
-        copy_stream.synchronize()
-    if first_error is not None:
-        raise first_error
-    return preloaded, uses
+                    first_error = exc
+            finally:
+                self._free_q.put(sid)
+
+        if first_error is not None:
+            raise first_error
+        return preloaded
 
 
 class SafetensorsWeightLoader:
@@ -384,6 +477,40 @@ class SafetensorsWeightLoader:
         self._weight_map = weight_map
         self._device = device
         self._handles: dict = {}
+
+    def _assign_plan(
+        self,
+        model: nn.Module,
+        plan: WeightPlan,
+        read_fn: Callable[[str, WeightPlan], torch.Tensor],
+        dtype: torch.dtype | None,
+        keep_fp32: frozenset[str],
+        pinned: set[str] | frozenset[str],
+    ) -> bool:
+        # Ops act on non-shard dims (asserted at planning), so the ranged reads stay valid.
+        tensor = materialize_weight_plan(plan, read_fn)
+        sharded = plan.action == WeightAction.EXPERT_SHARD
+        try:
+            owner, attr = _resolve_owner(model, plan.model_key)
+            old = getattr(owner, attr, None)
+        except AttributeError:
+            owner = attr = old = None
+        _verify_live_shape(
+            old,
+            plan.model_key,
+            f"checkpoint key(s) {plan.disk_keys}",
+            tensor,
+            shard_dim=plan.shard_dim if sharded else None,
+            shard_len=plan.shard_end - plan.shard_start if sharded else None,
+        )
+        if tensor.is_floating_point() and isinstance(old, nn.Parameter):
+            reject_fp8_tensor(plan.model_key, tensor, dtype)
+            if dtype is not None:
+                tensor = tensor.to(torch.float32 if plan.model_key in keep_fp32 else dtype)
+        elif tensor.is_floating_point() and plan.model_key in pinned:
+            tensor = tensor.to(torch.float32)
+        _assign_to_resolved_owner(owner, attr, old, plan.model_key, tensor)
+        return sharded
 
     def load_into_model(
         self,
@@ -401,48 +528,41 @@ class SafetensorsWeightLoader:
         try:
             for shard_file in sorted({plan.shard_file for plan in live}):
                 self._handle(shard_file)
-            prefetched: dict[tuple, torch.Tensor] = {}
-            uses: Counter = Counter()
-            if is_cuda and safe_open is _ORIG_SAFE_OPEN:
-                result = _prefetch_cuda_tensors(self._model_path, self._weight_map, live, self._device)
-                if result is not None:
-                    prefetched, uses = result
-
-            def _read_plan_tensor(disk_key: str, plan: WeightPlan) -> torch.Tensor:
-                rkey = (disk_key, _read_key_spec(plan))
-                if rkey in prefetched:
-                    uses[rkey] -= 1
-                    return prefetched.pop(rkey) if uses[rkey] <= 0 else prefetched[rkey]
-                return self._read(disk_key, plan)
+            prefetch_entries = (
+                _plan_cuda_prefetch(self._model_path, self._weight_map, live)
+                if (is_cuda and safe_open is _ORIG_SAFE_OPEN)
+                else None
+            )
 
             expert_sharded = 0
-            for plan in live:
-                # Ops act on non-shard dims (asserted at planning), so the ranged reads stay valid.
-                tensor = materialize_weight_plan(plan, _read_plan_tensor)
-                sharded = plan.action == WeightAction.EXPERT_SHARD
-                try:
-                    owner, attr = _resolve_owner(model, plan.model_key)
-                    old = getattr(owner, attr, None)
-                except AttributeError:
-                    owner = attr = old = None
-                _verify_live_shape(
-                    old,
-                    plan.model_key,
-                    f"checkpoint key(s) {plan.disk_keys}",
-                    tensor,
-                    shard_dim=plan.shard_dim if sharded else None,
-                    shard_len=plan.shard_end - plan.shard_start if sharded else None,
-                )
-                if tensor.is_floating_point() and isinstance(old, nn.Parameter):
-                    reject_fp8_tensor(plan.model_key, tensor, dtype)
-                    if dtype is not None:
-                        tensor = tensor.to(torch.float32 if plan.model_key in keep_fp32 else dtype)
-                elif tensor.is_floating_point() and plan.model_key in pinned:
-                    tensor = tensor.to(torch.float32)
-                _assign_to_resolved_owner(owner, attr, old, plan.model_key, tensor)
-                expert_sharded += sharded
-            if is_cuda:
-                torch.cuda.current_stream(self._device).synchronize()
+            if prefetch_entries is not None:
+                windows = _partition_prefetch_windows(live, prefetch_entries)
+                with _PinnedCudaPrefetcher(self._model_path, prefetch_entries, self._device) as prefetcher:
+                    for window_plans, window_rkeys, window_uses in windows:
+                        prefetched = prefetcher.fetch_window(window_rkeys)
+
+                        def _read_plan_tensor(
+                            disk_key: str,
+                            plan: WeightPlan,
+                            _prefetched=prefetched,
+                            _uses=window_uses,
+                        ) -> torch.Tensor:
+                            rkey = (disk_key, _read_key_spec(plan))
+                            if rkey in _prefetched:
+                                _uses[rkey] -= 1
+                                return _prefetched.pop(rkey) if _uses[rkey] <= 0 else _prefetched[rkey]
+                            return self._read(disk_key, plan)
+
+                        for plan in window_plans:
+                            expert_sharded += self._assign_plan(
+                                model, plan, _read_plan_tensor, dtype, keep_fp32, pinned
+                            )
+                        prefetched.clear()
+            else:
+                for plan in live:
+                    expert_sharded += self._assign_plan(model, plan, self._read, dtype, keep_fp32, pinned)
+                if is_cuda:
+                    torch.cuda.current_stream(self._device).synchronize()
             logger.info(f"Loaded {len(live)} parameters ({expert_sharded} expert-sharded) to device={self._device}")
         finally:
             self._handles.clear()

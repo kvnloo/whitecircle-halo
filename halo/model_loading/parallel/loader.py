@@ -472,10 +472,10 @@ def load_distributed_model(
         tokenizer = AutoTokenizer.from_pretrained(
             model_name_or_path, trust_remote_code=trust_remote_code, revision=source.revision
         )
-        # Half the collators force their side per call and the others inherit this, so a left-padding tokenizer
-        # (GLM-4.7-Flash, Gemma 4) makes the packing collator read leading pads as an attended document and drop the last
-        # document's labels.
-        tokenizer.padding_side = "right"
+    # Half the collators force their side per call and the others inherit this, so a left-padding tokenizer
+    # (GLM-4.7-Flash, Gemma 4) makes the packing collator read leading pads as an attended document and drop the last
+    # document's labels.
+    tokenizer.padding_side = "right"
     if check_tokenizer is not None:
         check_tokenizer(tokenizer)
 

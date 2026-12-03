@@ -7,9 +7,20 @@ from pathlib import Path
 from unittest.mock import patch
 
 import pytest
+import torch
+import torch.nn as nn
+from safetensors.torch import save_file
 from transformers import AutoConfig, PretrainedConfig
 
+import halo.model_loading.lazy_safetensors.materialization as mat
 from halo.checkpoint.reading import read_checkpoint_config, read_checkpoint_index
+from halo.model_loading.lazy_safetensors.materialization import (
+    SafetensorsWeightLoader,
+    WeightAction,
+    WeightPlan,
+    _partition_prefetch_windows,
+    _plan_cuda_prefetch,
+)
 from halo.model_loading.model_preparation import _auto_config_cache, load_cached_auto_config
 
 
@@ -100,6 +111,95 @@ def test_checkpoint_json_cache_isolates_and_invalidates(tmp_path: Path) -> None:
     with pytest.raises(FileNotFoundError):
         read_checkpoint_config(str(tmp_path), filename="missing.json")
     assert read_checkpoint_config(str(tmp_path), filename="missing.json", missing_ok=True) is None
+
+
+def test_bounded_cuda_prefetch_limits_peak_unassigned_memory_and_matches_values(tmp_path: Path, monkeypatch) -> None:
+    """Streaming CUDA prefetch bounds simultaneous unassigned GPU tensors/bytes and preserves exact weights."""
+    n_layers = 10
+    expected = {f"w{i}": torch.arange(i * 1024, (i + 1) * 1024, dtype=torch.float32) for i in range(n_layers)}
+    shard_name = "model.safetensors"
+    save_file(expected, str(tmp_path / shard_name))
+    weight_map = dict.fromkeys(expected, shard_name)
+
+    class _ToyModel(nn.Module):
+        def __init__(self) -> None:
+            super().__init__()
+            for i in range(n_layers):
+                setattr(self, f"w{i}", nn.Parameter(torch.empty(1024, dtype=torch.float32, device="meta")))
+
+    plans = [
+        WeightPlan(action=WeightAction.REPLICATE, shard_file=shard_name, disk_key=f"w{i}", model_key=f"w{i}")
+        for i in range(n_layers)
+    ]
+
+    # Each float32[1024] tensor is 4096 bytes -> 10 tensors = 40960 bytes total.
+    # Cap window at 3 tensors and 12288 bytes -> requires 4 streaming windows.
+    monkeypatch.setattr(mat, "_PINNED_PREFETCH_MIN_BYTES", 8192)
+    monkeypatch.setattr(mat, "_PINNED_PREFETCH_WINDOW_TENSORS", 3)
+    monkeypatch.setattr(mat, "_PINNED_PREFETCH_WINDOW_BYTES", 12288)
+    monkeypatch.setattr(mat, "_PINNED_CHUNK_BYTES", 8192)
+    monkeypatch.setattr(mat, "_PINNED_SLOTS", 2)
+    monkeypatch.setattr(mat, "_PINNED_WORKERS", 2)
+
+    entries = _plan_cuda_prefetch(str(tmp_path), weight_map, plans)
+    assert entries is not None
+    windows = _partition_prefetch_windows(
+        plans,
+        entries,
+        max_window_bytes=12288,
+        max_window_tensors=3,
+    )
+    assert len(windows) == 4
+    assert all(len(rkeys) <= 3 for _, rkeys, _ in windows)
+
+    peak_window_tensors = 0
+    peak_window_bytes = 0
+    orig_fetch_window = mat._PinnedCudaPrefetcher.fetch_window
+
+    def _tracking_fetch_window(self, window_rkeys):
+        nonlocal peak_window_tensors, peak_window_bytes
+        res = orig_fetch_window(self, window_rkeys)
+        peak_window_tensors = max(peak_window_tensors, len(res))
+        peak_window_bytes = max(peak_window_bytes, sum(t.numel() * t.element_size() for t in res.values()))
+        return res
+
+    class _FakeStream:
+        def synchronize(self) -> None:
+            pass
+
+    class _FakeEvent:
+        def record(self, _stream=None) -> None:
+            pass
+
+        def synchronize(self) -> None:
+            pass
+
+    real_empty = torch.empty
+
+    def _cpu_empty(*args, **kwargs):
+        kwargs.pop("pin_memory", None)
+        if isinstance(kwargs.get("device"), str) and kwargs["device"].startswith("cuda"):
+            kwargs["device"] = "cpu"
+        return real_empty(*args, **kwargs)
+
+    model = _ToyModel()
+    loader = SafetensorsWeightLoader(str(tmp_path), weight_map, device="cuda:0")
+
+    with (
+        patch.object(torch.cuda, "is_available", return_value=True),
+        patch.object(torch.cuda, "current_stream", return_value=_FakeStream()),
+        patch.object(torch.cuda, "Event", side_effect=_FakeEvent),
+        patch.object(mat.torch, "empty", side_effect=_cpu_empty),
+        patch.object(mat._PinnedCudaPrefetcher, "fetch_window", _tracking_fetch_window),
+        patch.object(loader, "_handle", return_value=None),
+    ):
+        loader.load_into_model(model, plans)
+
+    assert peak_window_tensors <= 3
+    assert peak_window_bytes <= 12288
+    for i in range(n_layers):
+        loaded = getattr(model, f"w{i}")
+        assert torch.equal(loaded.detach(), expected[f"w{i}"])
 
 
 if __name__ == "__main__":
