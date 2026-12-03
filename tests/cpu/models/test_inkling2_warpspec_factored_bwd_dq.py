@@ -504,6 +504,47 @@ def test_bwd_dq_dispatch_routes_full_layers_and_skips_bias_prod(
     assert grad_r is not None and torch.all(grad_r == 4.5)
 
 
+def test_compile_warpspec_bwd_dq_uses_aot_disk_cache(monkeypatch: pytest.MonkeyPatch) -> None:
+    calls: list[tuple] = []
+    sentinel = object()
+
+    def _fake_load_or_compile(name, key_parts, source_paths, compile_fn):
+        calls.append((name, key_parts, list(source_paths), callable(compile_fn)))
+        return sentinel
+
+    monkeypatch.setattr(bwd_dq, "_bwd_dq_compile_cache", {})
+    monkeypatch.setattr(bwd_dq, "load_or_compile_cute_dsl", _fake_load_or_compile)
+
+    got = bwd_dq.compile_sm120_warpspec_factored_bwd_dq(
+        dtype=torch.bfloat16,
+        head_dim=128,
+        d_rel=16,
+        gqa_groups=3,
+        compute_dq=True,
+        compute_dr=True,
+        has_valid_mask=False,
+    )
+    assert got is sentinel
+    assert len(calls) == 1
+    assert calls[0][0] == "sm120_warpspec_factored_bwd_dq"
+    assert calls[0][1] == (str(torch.bfloat16), 128, 16, 3, True, True, False)
+    assert calls[0][2] == [bwd_dq.__file__]
+    assert calls[0][3] is True
+
+    # Second call hits in-process cache without touching disk cache helper again.
+    got2 = bwd_dq.compile_sm120_warpspec_factored_bwd_dq(
+        dtype=torch.bfloat16,
+        head_dim=128,
+        d_rel=16,
+        gqa_groups=3,
+        compute_dq=True,
+        compute_dr=True,
+        has_valid_mask=False,
+    )
+    assert got2 is sentinel
+    assert len(calls) == 1
+
+
 @pytest.mark.skipif(shutil.which("cuobjdump") is None, reason="cuobjdump not available")
 def test_warpspec_bwd_dq_offline_sm120a_sass_zero_spill_zero_atomic() -> None:
     if not bwd_dq._check_cute_deps():
