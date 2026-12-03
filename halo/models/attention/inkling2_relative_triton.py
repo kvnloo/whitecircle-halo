@@ -20,6 +20,11 @@ from halo.models.attention.sm120_cute_dq_dr import (
     launch_sm120_cute_dq_dr,
     warm_sm120_cute_dq_dr,
 )
+from halo.models.attention.sm120_warpspec_factored_dkdv import (
+    can_use_sm120_warpspec_factored_dkdv,
+    launch_sm120_warpspec_factored_dkdv,
+    warm_sm120_warpspec_factored_dkdv,
+)
 from halo.models.attention.sm120_warpspec_fwd import (
     can_use_sm120_warpspec_fwd,
     launch_sm120_warpspec_fwd,
@@ -1392,6 +1397,13 @@ def warm_inkling2_relative_triton_kernels(calls, *, dtype: torch.dtype, device: 
                     gqa_groups=call.heads // call.kv_heads,
                     device=device,
                 )
+                warm_sm120_warpspec_factored_dkdv(
+                    dtype=dtype,
+                    head_dim=call.head_dim,
+                    d_rel=16,
+                    gqa_groups=call.heads // call.kv_heads,
+                    device=device,
+                )
                 warm_sm120_cute_dq_dr(
                     dtype=dtype,
                     head_dim=call.head_dim,
@@ -2505,6 +2517,7 @@ class _Inkling2RelativeTritonFactoredFn(torch.autograd.Function):
         gqa_groups = H // H_KV
         D_REL, E = proj_c.shape
         has_valid = ctx.has_valid
+        valid_opt = valid_saved if has_valid else None
         valid_buf = valid_saved if has_valid else first_k
 
         if grad_out.stride(-1) != 1:
@@ -2612,37 +2625,58 @@ class _Inkling2RelativeTritonFactoredFn(torch.autograd.Function):
                         if (rel_states.stride(-1) == 1 and (rel_states.stride(1) % D_REL) == 0)
                         else rel_states.contiguous()
                     )
-                    bm, bn, nw, ns = DEFAULT_SM120_FACTORED_BWD_DKDV_DS_CFG
-                    slice_w = triton.next_power_of_2(bm + bn)
-                    _inkling2_attn_factored_bwd_dkdv_write_ds_kernel[(triton.cdiv(S, bn), B * H_KV)](
-                        query, key, value, rel_c, proj_c, grad_out, lse, delta, grad_k, grad_v, bias,
-                        first_k, last_q, valid_buf,
-                        query.stride(0), query.stride(1), query.stride(2),
-                        key.stride(0), key.stride(1), key.stride(2),
-                        value.stride(0), value.stride(1), value.stride(2),
-                        rel_c.stride(0), rel_c.stride(1), rel_c.stride(2),
-                        proj_c.stride(0),
-                        grad_out.stride(0), grad_out.stride(1), grad_out.stride(2),
-                        lse.stride(0), lse.stride(1),
-                        delta.stride(0), delta.stride(1),
-                        grad_k.stride(0), grad_k.stride(1), grad_k.stride(2),
-                        grad_v.stride(0), grad_v.stride(1), grad_v.stride(2),
-                        bias.stride(0), bias.stride(1), bias.stride(2),
-                        first_k.stride(0), last_q.stride(0), valid_buf.stride(0),
-                        S, E,
-                        ctx.scaling,
-                        H_KV=H_KV,
-                        GQA_GROUPS=gqa_groups,
-                        HEAD_DIM=D,
-                        D_REL=D_REL,
-                        SLICE=slice_w,
-                        HAS_VALID_MASK=has_valid,
-                        WINDOW_FITS_EXTENT=True,
-                        WRITE_DS=True,
-                        BLOCK_M=bm,
-                        BLOCK_N=bn,
-                        num_warps=nw,
-                        num_stages=ns,
+                    if can_use_sm120_warpspec_factored_dkdv(
+                        query, key, value, rel_c, proj_c, grad_out, lse, delta, grad_k, grad_v,
+                        bias_bsh, first_k, last_q, valid_opt,
+                        use_ring=use_ring, window_fits_extent=True, write_ds=True,
+                    ):
+                        launch_sm120_warpspec_factored_dkdv(
+                            query, key, value, rel_c, proj_c, grad_out, lse, delta, grad_k, grad_v,
+                            bias_bsh, first_k, last_q, valid_opt, ctx.scaling,
+                            window_fits_extent=True, write_ds=True,
+                        )
+                    else:
+                        bm, bn, nw, ns = DEFAULT_SM120_FACTORED_BWD_DKDV_DS_CFG
+                        slice_w = triton.next_power_of_2(bm + bn)
+                        _inkling2_attn_factored_bwd_dkdv_write_ds_kernel[(triton.cdiv(S, bn), B * H_KV)](
+                            query, key, value, rel_c, proj_c, grad_out, lse, delta, grad_k, grad_v, bias,
+                            first_k, last_q, valid_buf,
+                            query.stride(0), query.stride(1), query.stride(2),
+                            key.stride(0), key.stride(1), key.stride(2),
+                            value.stride(0), value.stride(1), value.stride(2),
+                            rel_c.stride(0), rel_c.stride(1), rel_c.stride(2),
+                            proj_c.stride(0),
+                            grad_out.stride(0), grad_out.stride(1), grad_out.stride(2),
+                            lse.stride(0), lse.stride(1),
+                            delta.stride(0), delta.stride(1),
+                            grad_k.stride(0), grad_k.stride(1), grad_k.stride(2),
+                            grad_v.stride(0), grad_v.stride(1), grad_v.stride(2),
+                            bias.stride(0), bias.stride(1), bias.stride(2),
+                            first_k.stride(0), last_q.stride(0), valid_buf.stride(0),
+                            S, E,
+                            ctx.scaling,
+                            H_KV=H_KV,
+                            GQA_GROUPS=gqa_groups,
+                            HEAD_DIM=D,
+                            D_REL=D_REL,
+                            SLICE=slice_w,
+                            HAS_VALID_MASK=has_valid,
+                            WINDOW_FITS_EXTENT=True,
+                            WRITE_DS=True,
+                            BLOCK_M=bm,
+                            BLOCK_N=bn,
+                            num_warps=nw,
+                            num_stages=ns,
+                        )
+                elif (not use_ds_reuse) and can_use_sm120_warpspec_factored_dkdv(
+                    query, key, value, rel_states, proj_c, grad_out, lse, delta, grad_k, grad_v,
+                    None, first_k, last_q, valid_opt,
+                    use_ring=use_ring, window_fits_extent=ctx.window_fits_extent, write_ds=False,
+                ):
+                    launch_sm120_warpspec_factored_dkdv(
+                        query, key, value, rel_states, proj_c, grad_out, lse, delta, grad_k, grad_v,
+                        None, first_k, last_q, valid_opt, ctx.scaling,
+                        window_fits_extent=ctx.window_fits_extent, write_ds=False,
                     )
                 else:
                     bm, bn, nw, ns = _resolve_sm120_dkdv_cfg(
@@ -2812,37 +2846,48 @@ class _Inkling2RelativeTritonFactoredFn(torch.autograd.Function):
         if needs_dk or needs_dv:
             grad_k = torch.empty((B, H_KV, S, D), device=query.device, dtype=key.dtype)
             grad_v = torch.empty((B, H_KV, S, D), device=query.device, dtype=value.dtype)
-            bm, bn, nw, ns = ctx.bwd_dkdv_cfg
-            slice_w = triton.next_power_of_2(bm + bn - 1)
-            _inkling2_attn_factored_bwd_dkdv_kernel[(triton.cdiv(S, bn), B * H_KV)](
+            if can_use_sm120_warpspec_factored_dkdv(
                 query, key, value, rel_states, proj_c, grad_out, lse, delta, grad_k, grad_v,
-                first_k, last_q, valid_buf,
-                query.stride(0), query.stride(1), query.stride(2), query.stride(3),
-                key.stride(0), key.stride(1), key.stride(2), key.stride(3),
-                value.stride(0), value.stride(1), value.stride(2), value.stride(3),
-                rel_states.stride(0), rel_states.stride(1), rel_states.stride(2), rel_states.stride(3),
-                proj_c.stride(0), proj_c.stride(1),
-                grad_out.stride(0), grad_out.stride(1), grad_out.stride(2), grad_out.stride(3),
-                lse.stride(0), lse.stride(1), lse.stride(2),
-                delta.stride(0), delta.stride(1), delta.stride(2),
-                grad_k.stride(0), grad_k.stride(1), grad_k.stride(2), grad_k.stride(3),
-                grad_v.stride(0), grad_v.stride(1), grad_v.stride(2), grad_v.stride(3),
-                first_k.stride(0), first_k.stride(1),
-                last_q.stride(0), last_q.stride(1),
-                valid_buf.stride(0), valid_buf.stride(1),
-                S, E,
-                ctx.scaling,
-                H_KV=H_KV,
-                GQA_GROUPS=gqa_groups,
-                HEAD_DIM=D,
-                D_REL=D_REL,
-                SLICE=slice_w,
-                HAS_VALID_MASK=has_valid,
-                BLOCK_M=bm,
-                BLOCK_N=bn,
-                num_warps=nw,
-                num_stages=ns,
-            )
+                None, first_k, last_q, valid_opt,
+                use_ring=False, window_fits_extent=ctx.window_fits_extent, write_ds=False,
+            ):
+                launch_sm120_warpspec_factored_dkdv(
+                    query, key, value, rel_states, proj_c, grad_out, lse, delta, grad_k, grad_v,
+                    None, first_k, last_q, valid_opt, ctx.scaling,
+                    window_fits_extent=ctx.window_fits_extent, write_ds=False,
+                )
+            else:
+                bm, bn, nw, ns = ctx.bwd_dkdv_cfg
+                slice_w = triton.next_power_of_2(bm + bn - 1)
+                _inkling2_attn_factored_bwd_dkdv_kernel[(triton.cdiv(S, bn), B * H_KV)](
+                    query, key, value, rel_states, proj_c, grad_out, lse, delta, grad_k, grad_v,
+                    first_k, last_q, valid_buf,
+                    query.stride(0), query.stride(1), query.stride(2), query.stride(3),
+                    key.stride(0), key.stride(1), key.stride(2), key.stride(3),
+                    value.stride(0), value.stride(1), value.stride(2), value.stride(3),
+                    rel_states.stride(0), rel_states.stride(1), rel_states.stride(2), rel_states.stride(3),
+                    proj_c.stride(0), proj_c.stride(1),
+                    grad_out.stride(0), grad_out.stride(1), grad_out.stride(2), grad_out.stride(3),
+                    lse.stride(0), lse.stride(1), lse.stride(2),
+                    delta.stride(0), delta.stride(1), delta.stride(2),
+                    grad_k.stride(0), grad_k.stride(1), grad_k.stride(2), grad_k.stride(3),
+                    grad_v.stride(0), grad_v.stride(1), grad_v.stride(2), grad_v.stride(3),
+                    first_k.stride(0), first_k.stride(1),
+                    last_q.stride(0), last_q.stride(1),
+                    valid_buf.stride(0), valid_buf.stride(1),
+                    S, E,
+                    ctx.scaling,
+                    H_KV=H_KV,
+                    GQA_GROUPS=gqa_groups,
+                    HEAD_DIM=D,
+                    D_REL=D_REL,
+                    SLICE=slice_w,
+                    HAS_VALID_MASK=has_valid,
+                    BLOCK_M=bm,
+                    BLOCK_N=bn,
+                    num_warps=nw,
+                    num_stages=ns,
+                )
             if not needs_dk:
                 grad_k = None
             if not needs_dv:
