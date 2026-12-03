@@ -12,6 +12,7 @@ import torch
 import torch.nn as nn
 import torch.nn.functional as F
 from peft import LoraConfig, get_peft_model
+from torch.utils.checkpoint import checkpoint as torch_checkpoint
 from transformers import Qwen3Config, Qwen3ForCausalLM
 
 from halo.env import (
@@ -482,8 +483,9 @@ def test_cpu_philox_u01_matches_triton_rand_spec():
 
 
 def test_saved_x_drops_skips_backward_recompute_and_respects_row_budget(monkeypatch):
-    """Forward ``x_drops`` caching must obey the non-ckpt/ckpt row budgets, eliminate backward dropout
-    recomputation when active, and produce bit-exact gradients compared with forced recomputation."""
+    """Unpatched end-to-end autograd verification: ``x_drops`` caches inside ``Function.forward`` during
+    real training (``M <= 2048`` non-ckpt and ``M <= 8192`` inside checkpoint scope), skips caching under
+    ``torch.no_grad()`` or above the row budget, and produces bit-exact gradients."""
     assert lora_triton.should_save_lora_x_drops(1024) is True
     assert lora_triton.should_save_lora_x_drops(2048) is True
     assert lora_triton.should_save_lora_x_drops(4096) is False
@@ -496,36 +498,80 @@ def test_saved_x_drops_skips_backward_recompute_and_respects_row_budget(monkeypa
         assert lora_triton.should_save_lora_x_drops(1024) is False
 
     torch.manual_seed(91)
-    m_rows, k_dim, rank = 16, 64, 8
+    k_dim, rank = 64, 8
     out_splits = (32, 16, 16)
     packed_w = torch.randn((sum(out_splits), k_dim), dtype=torch.float32)
     wa_base = [torch.randn((rank, k_dim), dtype=torch.float32) for _ in out_splits]
     wb_base = [torch.randn((w, rank), dtype=torch.float32) for w in out_splits]
-    x_base = torch.randn((1, m_rows, k_dim), dtype=torch.float32)
-    g_out = torch.randn((1, m_rows, sum(out_splits)), dtype=torch.float32)
 
     orig_multi = lora_triton._philox_dropout_multi
+    orig_fwd_a = fused_lora.fused_dropout_lora_a_fwd
+    multi_calls = 0
+    saved_flags: list[bool] = []
 
-    def _run(save_drops: bool):
-        calls = 0
+    def _counting_multi(*args, **kwargs):
+        nonlocal multi_calls
+        multi_calls += 1
+        return orig_multi(*args, **kwargs)
 
-        def _counting_multi(*args, **kwargs):
-            nonlocal calls
-            calls += 1
-            return orig_multi(*args, **kwargs)
+    def _spying_fwd_a(*args, **kwargs):
+        saved_flags.append(kwargs.get("saved_x_drops_out") is not None)
+        return orig_fwd_a(*args, **kwargs)
 
-        monkeypatch.setattr(lora_triton, "_philox_dropout_multi", _counting_multi)
-        monkeypatch.setattr(fused_lora, "should_save_lora_x_drops", lambda _m: save_drops)
-        monkeypatch.setattr(
-            fused_lora,
-            "resolve_lora_dropout_seed",
-            lambda dev, *, use_dropout: (torch.tensor([1234], dtype=torch.int32, device=dev), False),
-        )
-        x = x_base.clone().requires_grad_(True)
-        wa = [w.clone().requires_grad_(True) for w in wa_base]
-        wb = [w.clone().requires_grad_(True) for w in wb_base]
-        y = _FusedGroupedLoraLinearFunction.apply(
-            x,
+    monkeypatch.setattr(lora_triton, "_philox_dropout_multi", _counting_multi)
+    monkeypatch.setattr(fused_lora, "fused_dropout_lora_a_fwd", _spying_fwd_a)
+    monkeypatch.setattr(
+        fused_lora,
+        "resolve_lora_dropout_seed",
+        lambda dev, *, use_dropout: (torch.tensor([1234], dtype=torch.int32, device=dev), False),
+    )
+
+    # 1. Unpatched real autograd at M=16 (<= 2048): MUST cache x_drops and skip backward recompute (1 call total).
+    m_small = 16
+    x_small = torch.randn((1, m_small, k_dim), dtype=torch.float32)
+    g_small = torch.randn((1, m_small, sum(out_splits)), dtype=torch.float32)
+    x = x_small.clone().requires_grad_(True)
+    wa = [w.clone().requires_grad_(True) for w in wa_base]
+    wb = [w.clone().requires_grad_(True) for w in wb_base]
+    y_cached = _FusedGroupedLoraLinearFunction.apply(
+        x,
+        packed_w,
+        None,
+        out_splits,
+        (rank, rank, rank),
+        (2.0, 2.0, 2.0),
+        (False, False, False),
+        (0.05, 0.05, 0.05),
+        *wa,
+        *wb,
+        None,
+        None,
+        None,
+    )
+    y_cached.backward(g_small)
+    assert saved_flags == [True], "Unpatched Function.forward must cache x_drops when requires_grad and M <= 2048"
+    assert multi_calls == 1, "Cached x_drops must eliminate backward _philox_dropout_multi recomputation"
+    gx_cached = x.grad.detach().clone()
+    gwa_cached = [w.grad.detach().clone() for w in wa]
+    gwb_cached = [w.grad.detach().clone() for w in wb]
+
+    # Single-branch fused_lora_linear must also cache unpatched during real training.
+    multi_calls = 0
+    saved_flags.clear()
+    x_s = x_small.clone().requires_grad_(True)
+    wa_s = wa_base[0].clone().requires_grad_(True)
+    wb_s = wb_base[0].clone().requires_grad_(True)
+    y_s = fused_lora_linear(x_s, packed_w[:32], None, wa_s, wb_s, None, 2.0, 0.05)
+    y_s.backward(g_small[..., :32])
+    assert saved_flags == [True]
+    assert multi_calls == 1
+
+    # 2. Under torch.no_grad(): MUST NOT cache x_drops even though tensors have requires_grad=True.
+    multi_calls = 0
+    saved_flags.clear()
+    with torch.no_grad():
+        _ = _FusedGroupedLoraLinearFunction.apply(
+            x_small.clone().requires_grad_(True),
             packed_w,
             None,
             out_splits,
@@ -533,30 +579,107 @@ def test_saved_x_drops_skips_backward_recompute_and_respects_row_budget(monkeypa
             (2.0, 2.0, 2.0),
             (False, False, False),
             (0.05, 0.05, 0.05),
-            *wa,
-            *wb,
+            *[w.clone().requires_grad_(True) for w in wa_base],
+            *[w.clone().requires_grad_(True) for w in wb_base],
             None,
             None,
             None,
         )
-        y.backward(g_out)
-        return y.detach(), x.grad.detach(), [w.grad.detach() for w in wa], [w.grad.detach() for w in wb], calls
+    assert saved_flags == [False], "torch.no_grad() must disable x_drops caching"
+    assert multi_calls == 1
 
-    y_cached, gx_cached, gwa_cached, gwb_cached, calls_cached = _run(True)
-    y_recomp, gx_recomp, gwa_recomp, gwb_recomp, calls_recomp = _run(False)
+    # 3. Non-checkpoint M=2049 (> 2048): MUST NOT cache x_drops and MUST recompute in backward (2 calls).
+    multi_calls = 0
+    saved_flags.clear()
+    m_over = 2049
+    x_over = torch.randn((1, m_over, k_dim), dtype=torch.float32, requires_grad=True)
+    wa_over = [w.clone().requires_grad_(True) for w in wa_base]
+    wb_over = [w.clone().requires_grad_(True) for w in wb_base]
+    y_over = _FusedGroupedLoraLinearFunction.apply(
+        x_over,
+        packed_w,
+        None,
+        out_splits,
+        (rank, rank, rank),
+        (2.0, 2.0, 2.0),
+        (False, False, False),
+        (0.05, 0.05, 0.05),
+        *wa_over,
+        *wb_over,
+        None,
+        None,
+        None,
+    )
+    y_over.sum().backward()
+    assert saved_flags == [False], "Non-ckpt M > 2048 must not cache x_drops"
+    assert multi_calls == 2, "Uncached M > 2048 must recompute x_drops in backward"
 
-    assert calls_cached == 1, "Cached x_drops must skip backward _philox_dropout_multi recomputation"
-    assert calls_recomp == 2, "Uncached x_drops must recompute in backward"
-    assert torch.equal(y_cached, y_recomp)
-    assert torch.equal(gx_cached, gx_recomp)
-    for a_c, a_r in zip(gwa_cached, gwa_recomp, strict=True):
-        assert torch.equal(a_c, a_r)
-    for b_c, b_r in zip(gwb_cached, gwb_recomp, strict=True):
-        assert torch.equal(b_c, b_r)
+    # 4. Inside use_reentrant=False checkpoint + lora_dropout_checkpoint_rng_context at M=2049 (<= 8192):
+    # Pass 1 & Pass 2 both cache consistently (no saved-tensor slot mismatch) and backward skips recompute (2 calls).
+    multi_calls = 0
+    saved_flags.clear()
+    x_ckpt = torch.randn((1, m_over, k_dim), dtype=torch.float32, requires_grad=True)
+    wa_ckpt = [w.clone().requires_grad_(True) for w in wa_base]
+    wb_ckpt = [w.clone().requires_grad_(True) for w in wb_base]
 
-    # Also verify 2D packed-sequence [T, H] inputs (no batch dim) work cleanly for both p=0.0 and p=0.05.
+    def _ckpt_block(inp, *weights):
+        with lora_dropout_checkpoint_rng_context():
+            return _FusedGroupedLoraLinearFunction.apply(
+                inp,
+                packed_w,
+                None,
+                out_splits,
+                (rank, rank, rank),
+                (2.0, 2.0, 2.0),
+                (False, False, False),
+                (0.05, 0.05, 0.05),
+                *weights[:3],
+                *weights[3:],
+                None,
+                None,
+                None,
+            )
+
+    y_ckpt = torch_checkpoint(_ckpt_block, x_ckpt, *wa_ckpt, *wb_ckpt, use_reentrant=False)
+    y_ckpt.sum().backward()
+    assert saved_flags == [True, True], "Checkpoint Pass 1 and Pass 2 must agree on x_drops caching"
+    assert multi_calls == 2, "Pass 1 + Pass 2 recompute with cached x_drops must skip extra backward dropout"
+    assert x_ckpt.grad is not None and all(w.grad is not None for w in (*wa_ckpt, *wb_ckpt))
+
+    # 5. Bit-exact gradient parity vs uncached recomputation at M=16.
+    with monkeypatch.context() as mp:
+        mp.setattr(fused_lora, "should_save_lora_x_drops", lambda _m, *, grad_enabled=None: False)
+        multi_calls = 0
+        x_r = x_small.clone().requires_grad_(True)
+        wa_r = [w.clone().requires_grad_(True) for w in wa_base]
+        wb_r = [w.clone().requires_grad_(True) for w in wb_base]
+        y_recomp = _FusedGroupedLoraLinearFunction.apply(
+            x_r,
+            packed_w,
+            None,
+            out_splits,
+            (rank, rank, rank),
+            (2.0, 2.0, 2.0),
+            (False, False, False),
+            (0.05, 0.05, 0.05),
+            *wa_r,
+            *wb_r,
+            None,
+            None,
+            None,
+        )
+        y_recomp.backward(g_small)
+        assert multi_calls == 2
+        assert torch.equal(y_cached.detach(), y_recomp.detach())
+        assert torch.equal(gx_cached, x_r.grad.detach())
+        for a_c, a_r in zip(gwa_cached, [w.grad.detach() for w in wa_r], strict=True):
+            assert torch.equal(a_c, a_r)
+        for b_c, b_r in zip(gwb_cached, [w.grad.detach() for w in wb_r], strict=True):
+            assert torch.equal(b_c, b_r)
+
+    # 6. 2D packed-sequence [T, H] inputs (no batch dim) work cleanly for both p=0.0 and p=0.05.
     for p_2d in (0.0, 0.05):
-        x2d = x_base.reshape(m_rows, k_dim).clone().requires_grad_(True)
+        x2d = x_small.reshape(m_small, k_dim).clone().requires_grad_(True)
         wa2d = [w.clone().requires_grad_(True) for w in wa_base]
         wb2d = [w.clone().requires_grad_(True) for w in wb_base]
         y2d = _FusedGroupedLoraLinearFunction.apply(
@@ -574,12 +697,12 @@ def test_saved_x_drops_skips_backward_recompute_and_respects_row_budget(monkeypa
             None,
             None,
         )
-        assert y2d.shape == (m_rows, sum(out_splits))
-        y2d.backward(g_out.reshape(m_rows, sum(out_splits)))
-        assert x2d.grad is not None and x2d.grad.shape == (m_rows, k_dim)
+        assert y2d.shape == (m_small, sum(out_splits))
+        y2d.backward(g_small.reshape(m_small, sum(out_splits)))
+        assert x2d.grad is not None and x2d.grad.shape == (m_small, k_dim)
         if p_2d == 0.05:
-            assert torch.equal(y2d, y_cached.reshape(m_rows, sum(out_splits)))
-            assert torch.equal(x2d.grad, gx_cached.reshape(m_rows, k_dim))
+            assert torch.equal(y2d.detach(), y_cached.detach().reshape(m_small, sum(out_splits)))
+            assert torch.equal(x2d.grad.detach(), gx_cached.reshape(m_small, k_dim))
 
 
 def test_warm_sm120_dense_lora_model_warms_bf16_triton_for_fp32_stored_weights(monkeypatch):
@@ -896,7 +1019,10 @@ def test_cuda_fused_2d_dx_gemm_matches_cpu_philox_reference(n_branches, rank, we
         part = torch.mm(dh_b, wa_list[idx].to(torch.bfloat16).float())
         mask = _cpu_philox_mask(2025 * 3 + idx, m_rows, k_dim, dropout_ps[idx], torch.device("cpu"))
         dx_ref = dx_ref + part * mask
-    torch.testing.assert_close(dx_gpu.cpu().float(), dx_ref, rtol=2e-2, atol=2e-2)
+    dx_gpu_f32 = dx_gpu.cpu().float()
+    torch.testing.assert_close(dx_gpu_f32, dx_ref, rtol=2e-2, atol=2e-2)
+    rel_l2 = (dx_gpu_f32 - dx_ref).norm() / dx_ref.norm().clamp(min=1e-8)
+    assert float(rel_l2) < 5e-3, f"Fused 2D dX rel_l2 too high: {float(rel_l2):.6f}"
 
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA GPU required for fused NVFP4 amax kernel")

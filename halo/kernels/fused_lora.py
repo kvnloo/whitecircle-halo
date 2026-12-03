@@ -119,7 +119,8 @@ class _FusedLoraLinearFunction(torch.autograd.Function):
         saved_x_drops: list[torch.Tensor] | None = None
         if use_fused_triton:
             seed_src, advance_counter = resolve_lora_dropout_seed(x_2d.device, use_dropout=dropout_p > 0.0)
-            saved_x_drops = [] if should_save_lora_x_drops(x_2d.shape[0]) else None
+            need_w_a_fwd = bool(ctx.next_functions) and bool(ctx.needs_input_grad[3])
+            saved_x_drops = [] if should_save_lora_x_drops(x_2d.shape[0], grad_enabled=need_w_a_fwd) else None
             h, seed_snap = fused_dropout_lora_a_fwd(
                 x_base,
                 (lora_a_weight,),
@@ -728,7 +729,8 @@ class _FusedGroupedLoraLinearFunction(torch.autograd.Function):
         saved_x_drops: list[torch.Tensor] | None = None
         if use_fused_triton:
             seed_src, advance_counter = resolve_lora_dropout_seed(x_2d.device, use_dropout=any_dropout)
-            saved_x_drops = [] if should_save_lora_x_drops(x_2d.shape[0]) else None
+            any_need_w_a_fwd = bool(ctx.next_functions) and any(ctx.needs_input_grad[8 : 8 + count])
+            saved_x_drops = [] if should_save_lora_x_drops(x_2d.shape[0], grad_enabled=any_need_w_a_fwd) else None
             h_all, seed_snap = fused_dropout_lora_a_fwd(
                 x_base,
                 lora_a_weights,

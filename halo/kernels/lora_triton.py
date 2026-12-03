@@ -121,17 +121,21 @@ def _dropout_inv_keep(p: float) -> tuple[float, float]:
     return float(p), float(1.0 / (1.0 - p))
 
 
-def should_save_lora_x_drops(m_rows: int) -> bool:
+def should_save_lora_x_drops(m_rows: int, *, grad_enabled: bool | None = None) -> bool:
     """Whether caching forward ``x_drops`` for backward ``dW_A`` avoids recomputation within tight VRAM bounds.
 
     Outside activation checkpointing (e.g. ``1024x1`` full-step CUDA Graph), caches up to ``M <= 2048`` (~1.25 GB).
-    Inside activation checkpointing (only one layer live during recompute), caches up to ``M <= 8192`` (~0.28 GB).
+    Inside Halo's recompute scope (``lora_dropout_checkpoint_rng_context``, active identically on both Pass 1 and
+    Pass 2 of ``use_reentrant=False`` checkpointing), caches up to ``M <= 8192`` (~0.28 GB per live layer).
     Long-context runs (``16384x1`` / ``32768x1``) always recompute with zero extra VRAM.
+
+    Callers inside ``torch.autograd.Function.forward`` must pass ``grad_enabled`` (e.g. ``bool(ctx.next_functions)``
+    gated on ``lora_A`` needing grad) because PyTorch disables ``torch.is_grad_enabled()`` inside ``Function.forward``.
     """
-    if not torch.is_grad_enabled():
+    is_grad = torch.is_grad_enabled() if grad_enabled is None else grad_enabled
+    if not is_grad:
         return False
-    in_checkpoint = _use_torch_rng_active() or torch._C._current_graph_task_id() != -1
-    return m_rows <= 8192 if in_checkpoint else m_rows <= 2048
+    return m_rows <= 8192 if _use_torch_rng_active() else m_rows <= 2048
 
 
 def _cpu_philox_u01(seed: int, n_elems: int, device: torch.device) -> torch.Tensor:
