@@ -504,6 +504,66 @@ def test_bwd_dq_dispatch_routes_full_layers_and_skips_bias_prod(
     assert grad_r is not None and torch.all(grad_r == 4.5)
 
 
+def test_bwd_dq_forced_on_raises_when_companion_dkdv_unavailable(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    pytest.importorskip("triton")
+    from halo.models.attention import inkling2_relative_triton as ink_triton  # noqa: PLC0415
+
+    B, H, H_KV, S, D, D_REL, E = 1, 6, 2, 128, 128, 16, 64
+    q, k, v, rel, proj, do, lse, _, fk, _ = _make_tensors(
+        B=B, H=H, H_KV=H_KV, S=S, D=D, D_REL=D_REL, E=E, transposed_qkv=False
+    )
+    lq = torch.full((B, S), S - 1, dtype=torch.int32)
+    out = torch.zeros_like(do)
+    sinks_3d = torch.zeros((B, H, S), dtype=q.dtype)
+    empty_valid = torch.empty(0, dtype=torch.int8)
+    empty_bias = torch.empty(0, dtype=q.dtype)
+
+    class _NoopKernel:
+        def __getitem__(self, _grid):
+            return lambda *args, **kwargs: None
+
+    def _make_ctx(needs_dkdv: bool):
+        class _FakeCtx:
+            saved_tensors = (q, k, v, rel, proj, sinks_3d, out, lse, fk, lq, empty_valid, empty_bias)
+            has_valid = False
+            has_saved_bias = False
+            ring_mode = "off"
+            scaling = 1.0 / (D**0.5)
+            window_fits_extent = False
+            bwd_dq_cfg = (32, 16, 8, 2)
+            bwd_dkdv_cfg = (32, 32, 8, 2)
+            needs_input_grad = (True, needs_dkdv, needs_dkdv, True, False, False)
+
+        return _FakeCtx()
+
+    dq_calls: list[str] = []
+
+    def _fake_dq(_q, _k, _v, _r, _p, _do, _lse, _d, gq, gr, *_rest) -> None:
+        assert gq is not None and gr is not None
+        gq.fill_(2.0)
+        gr.fill_(3.0)
+        dq_calls.append("dq")
+
+    monkeypatch.setattr(ink_triton, "_inkling2_attn_bwd_preprocess_kernel", _NoopKernel())
+    monkeypatch.setattr(ink_triton, "can_use_sm120_warpspec_factored_bwd_dq", lambda *a, **kw: True)
+    monkeypatch.setattr(ink_triton, "can_use_sm120_warpspec_factored_dkdv", lambda *a, **kw: False)
+    monkeypatch.setattr(ink_triton, "launch_sm120_warpspec_factored_bwd_dq", _fake_dq)
+
+    # Forced-on mode must fail loud when dK/dV are needed and companion Sm120WarpSpecFactoredBwdDkDv is unavailable.
+    monkeypatch.setenv("HALO_INKLING_CUTE_FULL_DQ", "on")
+    with pytest.raises(RuntimeError, match="HALO_INKLING_CUTE_FULL_DQ=on"):
+        ink_triton._Inkling2RelativeTritonFactoredFn.backward(_make_ctx(needs_dkdv=True), do)
+
+    # When dK/dV are not needed, forced-on mode still enters Sm120WarpSpecFactoredBwdDq cleanly.
+    grads = ink_triton._Inkling2RelativeTritonFactoredFn.backward(_make_ctx(needs_dkdv=False), do)
+    assert dq_calls == ["dq"]
+    assert grads[0] is not None and torch.all(grads[0] == 2.0)
+    assert grads[1] is None and grads[2] is None
+    assert grads[3] is not None and torch.all(grads[3] == 3.0)
+
+
 def test_compile_warpspec_bwd_dq_uses_aot_disk_cache(monkeypatch: pytest.MonkeyPatch) -> None:
     calls: list[tuple] = []
     sentinel = object()

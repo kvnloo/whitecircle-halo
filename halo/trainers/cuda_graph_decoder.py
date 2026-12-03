@@ -31,6 +31,7 @@ from halo.kernels.lorafusion_attn import (
     fused_lora_fwd_b_add_inplace_packed,
     fused_mxfp8_quant_and_lora_a,
     fused_sigmoid_mxfp8_quant_and_lora_a,
+    record_lora_tile_meta_refs,
 )
 from halo.kernels.sm120_ht_vjp_moe import get_runtime_moe_expert_replay_override
 from halo.kernels.sm120_nvfp4_dense import (
@@ -1946,6 +1947,7 @@ class _CapturedEntry:
         "static_grad_out",
         "static_grads",
         "trainable_params",
+        "pinned_meta_tensors",
         "fn_cls",
     )
 
@@ -1959,6 +1961,7 @@ class _CapturedEntry:
         static_grads,
         trainable_params,
         clone_grads: bool,
+        pinned_meta_tensors: tuple[torch.Tensor, ...] = (),
     ):
         self.fwd_graph = fwd_graph
         self.bwd_graph = bwd_graph
@@ -1967,6 +1970,7 @@ class _CapturedEntry:
         self.static_grad_out = static_grad_out
         self.static_grads = static_grads
         self.trainable_params = trainable_params
+        self.pinned_meta_tensors = tuple(pinned_meta_tensors)
         self.fn_cls = _build_graphed_autograd_fn(
             fwd_graph,
             bwd_graph,
@@ -2411,6 +2415,7 @@ def install_inkling2_decoder_cuda_graphs(
             with (
                 capture_ckpt_ctx,
                 _in_graph_dual_stream_scope(aux_stream is not None),
+                record_lora_tile_meta_refs() as captured_meta_refs,
                 torch.amp.autocast("cuda", enabled=autocast_enabled, dtype=autocast_dtype, cache_enabled=False),
             ):
                 if use_ckpt_graph:
@@ -2430,11 +2435,14 @@ def install_inkling2_decoder_cuda_graphs(
             # Drop all capture-scoped Python cache references so nothing holds graph-pool tensors outside the entry.
             _clear_pos_caches(s_pos)
 
+        pinned_meta_tensors = tuple({id(t): t for t in captured_meta_refs}.values())
+        del captured_meta_refs
+
         if use_ckpt_graph:
             total_bytes = torch.cuda.get_device_properties(device).total_memory
             reserved_bytes = torch.cuda.memory_reserved(device)
             if reserved_bytes > int(total_bytes * _MAX_POST_CAPTURE_RESERVED_FRACTION):
-                del fwd_graph, bwd_graph, raw_grads, static_out_detached, static_grad_out, static_user
+                del fwd_graph, bwd_graph, raw_grads, static_out_detached, static_grad_out, static_user, pinned_meta_tensors
                 raise RuntimeError(
                     f"Checkpointed CUDA Graph reserved VRAM {reserved_bytes / 2**30:.2f} GiB exceeds "
                     f"{_MAX_POST_CAPTURE_RESERVED_FRACTION * 100:.0f}% safety ceiling "
@@ -2455,6 +2463,7 @@ def install_inkling2_decoder_cuda_graphs(
             static_grads=tuple(full_grads),
             trainable_params=trainable_params,
             clone_grads=clone_grads,
+            pinned_meta_tensors=pinned_meta_tensors,
         )
 
     def graphed_forward(

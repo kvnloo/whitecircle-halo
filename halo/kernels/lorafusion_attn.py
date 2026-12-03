@@ -4,6 +4,10 @@ backward wide-x/dX_base fusion (dA + in-place dX), and forward MXFP8 quant + LoR
 
 from __future__ import annotations
 
+import contextlib
+import threading
+from collections.abc import Iterator
+
 import torch
 import triton
 import triton.language as tl
@@ -12,6 +16,29 @@ import triton.language as tl
 _packed_tile_meta_cache: dict[tuple, tuple[torch.Tensor, torch.Tensor, int]] = {}
 _packed_tile_ptrs_meta_cache: dict[tuple, tuple[torch.Tensor, torch.Tensor, int]] = {}
 _fwd_tile_meta_cache: dict[tuple, tuple[torch.Tensor, int]] = {}
+_meta_pin_lock = threading.Lock()
+_active_meta_pin_sinks: list[list[torch.Tensor]] = []
+
+
+@contextlib.contextmanager
+def record_lora_tile_meta_refs() -> Iterator[list[torch.Tensor]]:
+    """Collect tile-metadata tensors referenced during CUDA Graph capture across forward and autograd threads."""
+    refs: list[torch.Tensor] = []
+    with _meta_pin_lock:
+        _active_meta_pin_sinks.append(refs)
+    try:
+        yield refs
+    finally:
+        with _meta_pin_lock:
+            _active_meta_pin_sinks.remove(refs)
+
+
+def _pin_tile_meta_tensors(*tensors: torch.Tensor) -> None:
+    if not _active_meta_pin_sinks:
+        return
+    with _meta_pin_lock:
+        for sink in _active_meta_pin_sinks:
+            sink.extend(tensors)
 
 
 # ---------------------------------------------------------------------------
@@ -42,6 +69,7 @@ def _get_packed_tile_meta(
     key = (col_offsets, widths, group_n, device)
     cached = _packed_tile_meta_cache.get(key)
     if cached is not None:
+        _pin_tile_meta_tensors(cached[0], cached[1])
         return cached
 
     group_rows: list[list[int]] = []
@@ -63,6 +91,7 @@ def _get_packed_tile_meta(
     if len(_packed_tile_meta_cache) >= 32:
         _packed_tile_meta_cache.clear()
     _packed_tile_meta_cache[key] = (group_meta, lora_slot_t, total_g)
+    _pin_tile_meta_tensors(group_meta, lora_slot_t)
     return group_meta, lora_slot_t, total_g
 
 
@@ -76,6 +105,7 @@ def _get_packed_tile_meta_ptrs(
     key = (col_offsets, widths, group_n, device)
     cached = _packed_tile_ptrs_meta_cache.get(key)
     if cached is not None:
+        _pin_tile_meta_tensors(cached[0], cached[1])
         return cached
     if device.type == "cuda" and torch.cuda.is_current_stream_capturing():
         return None
@@ -99,6 +129,7 @@ def _get_packed_tile_meta_ptrs(
     if len(_packed_tile_ptrs_meta_cache) >= 32:
         _packed_tile_ptrs_meta_cache.clear()
     _packed_tile_ptrs_meta_cache[key] = (group_meta, lora_slot_t, total_g)
+    _pin_tile_meta_tensors(group_meta, lora_slot_t)
     return group_meta, lora_slot_t, total_g
 
 
@@ -112,6 +143,7 @@ def _get_fwd_packed_tile_meta(
     key = (col_offsets, widths, block_n, device)
     cached = _fwd_tile_meta_cache.get(key)
     if cached is not None:
+        _pin_tile_meta_tensors(cached[0])
         return cached
     if device.type == "cuda" and torch.cuda.is_current_stream_capturing():
         return None
@@ -127,6 +159,7 @@ def _get_fwd_packed_tile_meta(
     if len(_fwd_tile_meta_cache) >= 32:
         _fwd_tile_meta_cache.clear()
     _fwd_tile_meta_cache[key] = (meta, total_g)
+    _pin_tile_meta_tensors(meta)
     return meta, total_g
 
 

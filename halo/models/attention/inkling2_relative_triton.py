@@ -23,6 +23,7 @@ from halo.models.attention.sm120_cute_dq_dr import (
 )
 from halo.models.attention.sm120_warpspec_factored_bwd_dq import (
     can_use_sm120_warpspec_factored_bwd_dq,
+    cute_full_dq_mode,
     launch_sm120_warpspec_factored_bwd_dq,
     warm_sm120_warpspec_factored_bwd_dq,
 )
@@ -2604,6 +2605,13 @@ class _Inkling2RelativeTritonFactoredFn(torch.autograd.Function):
                             )
                             dkdv_can_skip_bias = True
                         else:
+                            if cute_full_dq_mode() == "on":
+                                raise RuntimeError(
+                                    "HALO_INKLING_CUTE_FULL_DQ=on requires companion "
+                                    "Sm120WarpSpecFactoredBwdDkDv when dK/dV gradients are needed, "
+                                    "but it is unavailable (HALO_INKLING2_WARPSPEC_DKDV is off, "
+                                    "below its auto token threshold, or uncached during CUDA Graph capture)."
+                                )
                             grad_k_fast = None
                             grad_v_fast = None
                     if dkdv_can_skip_bias:

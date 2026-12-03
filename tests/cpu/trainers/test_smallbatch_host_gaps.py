@@ -189,5 +189,81 @@ def test_cuda_graph_embed_and_dual_stream_guards(monkeypatch):
     assert cgd._can_run_embed_in_graph(backbone) is True
 
 
+def test_captured_entry_pins_lora_tile_meta_across_cache_evictions():
+    import gc  # noqa: PLC0415
+    import threading  # noqa: PLC0415
+    import weakref  # noqa: PLC0415
+
+    from halo.kernels import lorafusion_attn as lfa  # noqa: PLC0415
+    from halo.trainers import cuda_graph_decoder as cgd  # noqa: PLC0415
+
+    lfa._packed_tile_meta_cache.clear()
+    lfa._packed_tile_ptrs_meta_cache.clear()
+    lfa._fwd_tile_meta_cache.clear()
+    dev = torch.device("cpu")
+
+    # Simulate forward + autograd-worker-thread backward metadata lookups during CUDA Graph capture.
+    with lfa.record_lora_tile_meta_refs() as captured_meta_refs:
+        fwd_meta, _ = lfa._get_fwd_packed_tile_meta((0, 64), (64, 64), 32, dev)
+
+        bwd_results: list[tuple[torch.Tensor, ...]] = []
+
+        def _autograd_worker():
+            g1, s1, _ = lfa._get_packed_tile_meta((0, 64), (64, 64), 64, dev)
+            ptrs = lfa._get_packed_tile_meta_ptrs((0, 64), (64, 64), 64, dev)
+            assert ptrs is not None
+            g2, s2, _ = ptrs
+            bwd_results.append((g1, s1, g2, s2))
+
+        worker = threading.Thread(target=_autograd_worker)
+        worker.start()
+        worker.join()
+        assert len(bwd_results) == 1
+        g1, s1, g2, s2 = bwd_results[0]
+
+    pinned = tuple({id(t): t for t in captured_meta_refs}.values())
+    assert len(pinned) == 5
+    entry = cgd._CapturedEntry(
+        fwd_graph=None,
+        bwd_graph=None,
+        static_user_inputs=(),
+        static_out=torch.empty(0),
+        static_grad_out=torch.empty(0),
+        static_grads=(),
+        trainable_params=(),
+        clone_grads=False,
+        pinned_meta_tensors=pinned,
+    )
+
+    tracked = [
+        (weakref.ref(t), t.data_ptr(), t.clone())
+        for t in (fwd_meta, g1, s1, g2, s2)
+    ]
+    bwd_results.clear()
+    del fwd_meta, g1, s1, g2, s2, _autograd_worker, worker, captured_meta_refs, pinned
+
+    # Evict all three 32-entry global metadata caches via >32 distinct keys.
+    for i in range(40):
+        w = 64 + 8 * (i + 1)
+        lfa._get_fwd_packed_tile_meta((0, w), (w, w), 32, dev)
+        lfa._get_packed_tile_meta((0, w), (w, w), 64, dev)
+        lfa._get_packed_tile_meta_ptrs((0, w), (w, w), 64, dev)
+    gc.collect()
+
+    # Every metadata tensor referenced by the live _CapturedEntry must survive eviction with identical ptr/data.
+    for ref, orig_ptr, orig_vals in tracked:
+        alive = ref()
+        assert alive is not None, "Captured CUDA Graph LoRA metadata tensor was freed after cache eviction!"
+        assert alive.data_ptr() == orig_ptr
+        assert torch.equal(alive, orig_vals)
+        del alive
+
+    # Releasing _CapturedEntry releases the pinned metadata tensors cleanly (no global leak).
+    del entry
+    gc.collect()
+    for ref, _, _ in tracked:
+        assert ref() is None
+
+
 if __name__ == "__main__":
     raise SystemExit(pytest.main([__file__, "-v"]))
