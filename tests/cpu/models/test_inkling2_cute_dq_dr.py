@@ -1,0 +1,132 @@
+"""CPU unit tests and offline sm_120 SASS audit for SM120 CuTe-DSL fused ring bwd_dq_from_ds + dR."""
+
+from __future__ import annotations
+
+import glob
+import re
+import shutil
+import subprocess
+import tempfile
+from pathlib import Path
+from unittest import mock
+
+import pytest
+import torch
+
+from halo.models.attention import sm120_cute_dq_dr as dqdr
+
+
+def _make_tensors(
+    *,
+    B: int = 8,
+    H: int = 24,
+    H_KV: int = 8,
+    S: int = 1024,
+    D: int = 128,
+    D_REL: int = 16,
+    E: int = 1024,
+    dtype: torch.dtype = torch.bfloat16,
+    transposed_k: bool = True,
+):
+    ds = torch.empty((B, S, H, E), dtype=dtype).transpose(1, 2)
+    k = torch.empty((B, S, H_KV, D), dtype=dtype).transpose(1, 2) if transposed_k else torch.empty((B, H_KV, S, D), dtype=dtype)
+    proj = torch.empty((D_REL, E), dtype=dtype)
+    dq = torch.empty((B, H, S, D), dtype=dtype)
+    dr = torch.empty((B, S, H, D_REL), dtype=dtype)
+    first_k = torch.zeros((B, S), dtype=torch.int32)
+    return ds, k, proj, dq, dr, first_k
+
+
+def test_cute_dq_dr_env_modes(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.delenv("HALO_INKLING2_CUTE_DQ_DR", raising=False)
+    assert dqdr.cute_dq_dr_mode() == "auto"
+    for off_val in ("0", "false", "no", "none", "off"):
+        monkeypatch.setenv("HALO_INKLING2_CUTE_DQ_DR", off_val)
+        assert dqdr.cute_dq_dr_mode() == "off"
+    for on_val in ("1", "true", "on", "yes"):
+        monkeypatch.setenv("HALO_INKLING2_CUTE_DQ_DR", on_val)
+        assert dqdr.cute_dq_dr_mode() == "on"
+
+
+def test_cute_dq_dr_guards_token_threshold_transposed_k_and_capture(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.delenv("HALO_INKLING2_CUTE_DQ_DR", raising=False)
+    # CPU tensors rejected
+    assert dqdr.can_use_sm120_cute_dq_dr(*_make_tensors(B=1, S=8192, E=64)) is False
+
+    with (
+        mock.patch.object(torch.Tensor, "is_cuda", new_callable=mock.PropertyMock, return_value=True),
+        mock.patch.object(dqdr, "is_sm120_gpu", return_value=True),
+        mock.patch.object(dqdr, "_check_cute_deps", return_value=True),
+        mock.patch.object(torch.cuda, "is_current_stream_capturing", return_value=False),
+    ):
+        # Strictly gated to B*S >= 8192 in auto mode (skip 1024x1, 2048x1, 4096x1!)
+        assert dqdr.can_use_sm120_cute_dq_dr(*_make_tensors(B=1, S=1024, E=64)) is False
+        assert dqdr.can_use_sm120_cute_dq_dr(*_make_tensors(B=1, S=2048, E=64)) is False
+        assert dqdr.can_use_sm120_cute_dq_dr(*_make_tensors(B=1, S=4096, E=64)) is False
+
+        # Accepted at B*S >= 8192 with BOTH transposed and contiguous K
+        t_trans = _make_tensors(B=8, S=1024, E=64, transposed_k=True)
+        t_contig = _make_tensors(B=1, S=8192, E=64, transposed_k=False)
+        assert dqdr.can_use_sm120_cute_dq_dr(*t_trans) is True
+        assert dqdr.can_use_sm120_cute_dq_dr(*t_contig) is True
+
+        # Forced on allows smaller B*S; forced off rejects all
+        monkeypatch.setenv("HALO_INKLING2_CUTE_DQ_DR", "on")
+        assert dqdr.can_use_sm120_cute_dq_dr(*_make_tensors(B=1, S=1024, E=64)) is True
+        monkeypatch.setenv("HALO_INKLING2_CUTE_DQ_DR", "off")
+        assert dqdr.can_use_sm120_cute_dq_dr(*t_trans) is False
+        monkeypatch.delenv("HALO_INKLING2_CUTE_DQ_DR")
+
+        # Invalid shapes/dtypes/compile rejected (including non-multiple-of-32 S to prevent OOB sK garbage)
+        assert dqdr.can_use_sm120_cute_dq_dr(*_make_tensors(B=8, S=1025, E=64)) is False
+        assert dqdr.can_use_sm120_cute_dq_dr(*_make_tensors(B=8, S=1024, E=96)) is False
+        assert dqdr.can_use_sm120_cute_dq_dr(*_make_tensors(B=8, S=1024, E=16)) is False
+        assert dqdr.can_use_sm120_cute_dq_dr(*_make_tensors(B=8, S=1024, D=64, E=64)) is False
+        assert dqdr.can_use_sm120_cute_dq_dr(*_make_tensors(B=8, S=1024, D_REL=32, E=64)) is False
+        with mock.patch.object(torch.compiler, "is_compiling", return_value=True):
+            assert dqdr.can_use_sm120_cute_dq_dr(*t_trans) is False
+
+        # Mid-CUDA-Graph-capture guard
+        cache_key = (torch.bfloat16, 128, 16, 24, 3)
+        with (
+            mock.patch.object(torch.cuda, "is_current_stream_capturing", return_value=True),
+            mock.patch.dict(dqdr._dq_dr_compile_cache, {}, clear=True),
+        ):
+            assert dqdr.can_use_sm120_cute_dq_dr(*t_trans) is False
+            dqdr._dq_dr_compile_cache[cache_key] = object()
+            assert dqdr.can_use_sm120_cute_dq_dr(*t_trans) is True
+
+
+@pytest.mark.skipif(shutil.which("cuobjdump") is None, reason="cuobjdump not available")
+def test_cute_dq_dr_offline_sm120_sass_zero_spill() -> None:
+    if not dqdr._check_cute_deps():
+        pytest.skip("CuTe-DSL / quack dependencies not installed")
+
+    with tempfile.TemporaryDirectory() as tmpdir:
+        for dt in (torch.bfloat16, torch.float16):
+            dump_dir = Path(tmpdir) / str(dt).split(".")[-1]
+            dump_dir.mkdir(parents=True, exist_ok=True)
+            dqdr.compile_sm120_cute_dq_dr(
+                dtype=dt,
+                head_dim=128,
+                d_rel=16,
+                num_heads=24,
+                gqa_groups=3,
+                extra_options=f"--keep-cubin --gpu-arch sm_120 --dump-dir {dump_dir}",
+            )
+            cubins = sorted(glob.glob(f"{dump_dir}/*.cubin"))
+            assert cubins, f"No cubin emitted for {dt}"
+            cubin = cubins[-1]
+            res = subprocess.check_output(["cuobjdump", "-res-usage", cubin], text=True)
+            sass = subprocess.check_output(["cuobjdump", "-sass", cubin], text=True)
+            reg_m = re.search(r"REG:(\d+)", res)
+            assert reg_m is not None and int(reg_m.group(1)) <= 128, f"{dt} REG too high: {res}"
+            assert "STACK:0" in res and "LOCAL:0" in res, f"{dt} spill: {res}"
+            assert len(re.findall(r"\bSTL\b", sass)) == 0, f"{dt} emitted STL"
+            assert len(re.findall(r"\bLDL\b", sass)) == 0, f"{dt} emitted LDL"
+            assert len(re.findall(r"LDG\.E\.U16", sass)) == 0, f"{dt} emitted scalar LDG.E.U16"
+            assert "LDGSTS" in sass and "LDSM" in sass and "HMMA" in sass
+
+
+if __name__ == "__main__":
+    raise SystemExit(pytest.main([__file__, "-v"]))

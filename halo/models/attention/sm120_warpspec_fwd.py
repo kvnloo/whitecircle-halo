@@ -1,16 +1,7 @@
-"""SM120 Warp-Specialized CuTe-DSL Relative-Bias Attention Forward (TMA + 2-WG Ping-Pong MMA).
+"""SM120 warp-specialized CuTe-DSL relative-bias attention forward (TMA + 2-WG ping-pong MMA).
 
-Targets NVIDIA Blackwell Workstation / SM120 (`sm_120a`, 99 KiB SMEM, 65,536 regs/SM):
-  - 12 warps (384 threads): 1 TMA producer warpgroup (warp 8 @ 40 regs) + 2x4-warp Ping-Pong
-    MMA consumer warpgroups (warps 0..3 / 4..7 @ 224 regs) executing `mma.sync.aligned.m16n8k16`.
-  - 128x64 tile, `Q` in registers (`sQ` aliases `sV`), `sO` aliases `sK`, 2-stage async TMA
-    `K`/`V`/`Bias` ring pipeline -> 99,328 B SMEM, `REG:168 STACK:0 LOCAL:0 STL:0 LDL:0`.
-  - Exact BF16/FP16 forward with circular-slot Ring Bias (`slot = k & (EXTENT - 1)`),
-    per-token fused `Sinks`, multi-document `FirstK`, optional `Valid` padding mask, and
-    both `WINDOW_FITS_EXTENT=True` (sliding / `S <= E`) and `WINDOW_FITS_EXTENT=False` (`S > E` full).
-  - Compiled once per `(dtype, head_dim, gqa_groups, window_fits_extent, has_valid_mask)` with
-    symbolic `(B, H, H_KV, S, EXTENT)` and dynamic strides -> zero mid-run JIT recompiles across
-    all sequence lengths and batch sizes, fully compatible with `torch.cuda.CUDAGraph`.
+Compiles once per ``(dtype, head_dim, gqa_groups, window_fits_extent, has_valid_mask)`` with symbolic
+shapes and dynamic strides via TVM-FFI (``REG:168 STACK:0 LOCAL:0``, CUDA Graph safe).
 """
 
 import logging
@@ -38,7 +29,7 @@ _SUPPORTED_DTYPES = (torch.bfloat16, torch.float16)
 
 _CUTE_DEPS_AVAILABLE: bool | None = None
 _KERNEL_CLASS: type | None = None
-_FWD_COMPILE_CACHE: dict[tuple[torch.dtype, int, int, bool, bool], Any] = {}
+_fwd_compile_cache: dict[tuple[torch.dtype, int, int, bool, bool], Any] = {}
 
 
 def warpspec_fwd_enabled() -> bool:
@@ -765,8 +756,8 @@ def compile_sm120_warpspec_fwd(
 ) -> Any:
     """Compile (or fetch cached) symbolic-shape TVM-FFI `Sm120WarpSpecAttnFwd` kernel."""
     key = (dtype, head_dim, gqa_groups, window_fits_extent, has_valid_mask)
-    if not extra_options and key in _FWD_COMPILE_CACHE:
-        return _FWD_COMPILE_CACHE[key]
+    if not extra_options and key in _fwd_compile_cache:
+        return _fwd_compile_cache[key]
 
     if not torch.cuda.is_available():
         os.environ.setdefault("CUTE_DSL_ARCH", "sm_120a")
@@ -832,7 +823,7 @@ def compile_sm120_warpspec_fwd(
         options=opts,
     )
     if not extra_options:
-        _FWD_COMPILE_CACHE[key] = compiled
+        _fwd_compile_cache[key] = compiled
     return compiled
 
 
@@ -912,7 +903,7 @@ def can_use_sm120_warpspec_fwd(
     # Never trigger a cold CuTe-DSL JIT compile inside CUDA Graph capture.
     if torch.cuda.is_current_stream_capturing():
         cache_key = (query.dtype, D, H // H_KV, window_fits_extent, valid is not None)
-        if cache_key not in _FWD_COMPILE_CACHE:
+        if cache_key not in _fwd_compile_cache:
             return False
     return True
 

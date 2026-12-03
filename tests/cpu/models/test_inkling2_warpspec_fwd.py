@@ -98,10 +98,10 @@ def test_warpspec_fwd_guard_accepts_transposed_qkv_and_sinks_and_rejects_invalid
         cache_key = (torch.bfloat16, 128, 3, True, True)
         with (
             mock.patch.object(torch.cuda, "is_current_stream_capturing", return_value=True),
-            mock.patch.dict(ws._FWD_COMPILE_CACHE, {}, clear=True),
+            mock.patch.dict(ws._fwd_compile_cache, {}, clear=True),
         ):
             assert ws.can_use_sm120_warpspec_fwd(*tensors, use_ring=True, window_fits_extent=True) is False
-            ws._FWD_COMPILE_CACHE[cache_key] = object()
+            ws._fwd_compile_cache[cache_key] = object()
             assert ws.can_use_sm120_warpspec_fwd(*tensors, use_ring=True, window_fits_extent=True) is True
 
 

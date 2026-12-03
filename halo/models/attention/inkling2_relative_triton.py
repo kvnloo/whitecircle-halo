@@ -15,6 +15,11 @@ import triton.language as tl
 
 from halo.env import env_flag, env_str
 from halo.hardware import is_sm120_gpu
+from halo.models.attention.sm120_cute_dq_dr import (
+    can_use_sm120_cute_dq_dr,
+    launch_sm120_cute_dq_dr,
+    warm_sm120_cute_dq_dr,
+)
 from halo.models.attention.sm120_warpspec_fwd import (
     can_use_sm120_warpspec_fwd,
     launch_sm120_warpspec_fwd,
@@ -1387,6 +1392,14 @@ def warm_inkling2_relative_triton_kernels(calls, *, dtype: torch.dtype, device: 
                     gqa_groups=call.heads // call.kv_heads,
                     device=device,
                 )
+                warm_sm120_cute_dq_dr(
+                    dtype=dtype,
+                    head_dim=call.head_dim,
+                    d_rel=16,
+                    num_heads=call.heads,
+                    gqa_groups=call.heads // call.kv_heads,
+                    device=device,
+                )
     logger.info(f"Compiled SM120 Triton kernels for {len(calls)} inkling2_relative_flex signature(s) (factored_mode={mode})")
 
 
@@ -2573,6 +2586,7 @@ class _Inkling2RelativeTritonFactoredFn(torch.autograd.Function):
                 and key.stride(-1) == 1
                 and value.stride(-1) == 1
                 and proj_c.stride(-1) == 1
+                and (proj_c.stride(0) & 31) == 0
                 and first_k.stride(-1) == 1
                 and last_q.stride(-1) == 1
                 and valid_buf.stride(-1) == 1
@@ -2671,30 +2685,40 @@ class _Inkling2RelativeTritonFactoredFn(torch.autograd.Function):
                 if not needs_dv:
                     grad_v = None
 
-            # Run bwd_dq SECOND (pure ring dQ = scale * dS @ K when use_ds_reuse, else full bwd_dq), then contract dR!
+            # Run bwd_dq SECOND (fused CuTe-DSL dQ+dR when eligible, else pure ring dQ + dR contract, else full bwd_dq)!
             if use_ds_reuse:
-                if needs_dq:
+                fused_dq_dr_ran = False
+                if needs_dq and needs_dr:
                     grad_q = torch.empty((B, H, S, D), device=query.device, dtype=query.dtype)
-                    bm, bn, nw, ns = _resolve_sm120_dq_from_ds_cfg(D, E)
-                    _inkling2_attn_bwd_dq_from_ds_kernel[(triton.cdiv(S, bm), B * H)](
-                        bias, key, grad_q, first_k,
-                        bias.stride(0), bias.stride(1), bias.stride(2), bias.stride(3),
-                        key.stride(0), key.stride(1), key.stride(2), key.stride(3),
-                        grad_q.stride(0), grad_q.stride(1), grad_q.stride(2), grad_q.stride(3),
-                        first_k.stride(0), first_k.stride(1),
-                        S, E,
-                        ctx.scaling,
-                        H=H,
-                        GQA_GROUPS=gqa_groups,
-                        HEAD_DIM=D,
-                        BLOCK_M=bm,
-                        BLOCK_N=bn,
-                        num_warps=nw,
-                        num_stages=ns,
-                    )
-                if needs_dr:
                     grad_r = torch.empty((B, S, H, D_REL), device=query.device, dtype=rel_states.dtype)
-                    _launch_causal_panel_dr_contract(bias_bsh, proj_c, grad_r, first_k, ring_mode=active_ring)
+                    if can_use_sm120_cute_dq_dr(bias, key, proj_c, grad_q, grad_r, first_k):
+                        launch_sm120_cute_dq_dr(bias, key, proj_c, grad_q, grad_r, first_k, ctx.scaling)
+                        fused_dq_dr_ran = True
+                if not fused_dq_dr_ran:
+                    if needs_dq:
+                        if grad_q is None:
+                            grad_q = torch.empty((B, H, S, D), device=query.device, dtype=query.dtype)
+                        bm, bn, nw, ns = _resolve_sm120_dq_from_ds_cfg(D, E)
+                        _inkling2_attn_bwd_dq_from_ds_kernel[(triton.cdiv(S, bm), B * H)](
+                            bias, key, grad_q, first_k,
+                            bias.stride(0), bias.stride(1), bias.stride(2), bias.stride(3),
+                            key.stride(0), key.stride(1), key.stride(2), key.stride(3),
+                            grad_q.stride(0), grad_q.stride(1), grad_q.stride(2), grad_q.stride(3),
+                            first_k.stride(0), first_k.stride(1),
+                            S, E,
+                            ctx.scaling,
+                            H=H,
+                            GQA_GROUPS=gqa_groups,
+                            HEAD_DIM=D,
+                            BLOCK_M=bm,
+                            BLOCK_N=bn,
+                            num_warps=nw,
+                            num_stages=ns,
+                        )
+                    if needs_dr:
+                        if grad_r is None:
+                            grad_r = torch.empty((B, S, H, D_REL), device=query.device, dtype=rel_states.dtype)
+                        _launch_causal_panel_dr_contract(bias_bsh, proj_c, grad_r, first_k, ring_mode=active_ring)
             elif needs_dq or needs_dr:
                 grad_q = torch.empty((B, H, S, D), device=query.device, dtype=query.dtype)
                 bm, bn, nw, ns = _resolve_sm120_dq_cfg(
