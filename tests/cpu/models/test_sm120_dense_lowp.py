@@ -1097,7 +1097,8 @@ def test_cuda_sm120_qwen3_lora_static_cuda_graph_capture_and_replay(lora_dropout
         env_pinned("HALO_SM120_DENSE_LOWP_MIN_ROWS", "128"),
     ):
         warm_qwen3_kernels(model)
-        assert sm120_dense_weight_cache_stats()[0] == 8
+        # 2 layers x 4 projections (QKV, O, Gate+Up, Down) + 1 frozen lm_head backward MXFP8 weight cache = 9.
+        assert sm120_dense_weight_cache_stats()[0] == 9
         for _ in range(2):
             model.zero_grad(set_to_none=False)
             loss = model(input_ids=static_ids, labels=static_ids).loss

@@ -16,6 +16,7 @@ import torch.nn.functional as F
 
 from halo.env import (
     lm_head_bf16_fwd_mxfp8_bwd_enabled,
+    lm_head_bf16_fwd_mxfp8_bwd_max_tokens,
     lm_head_bf16_fwd_mxfp8_bwd_min_tokens,
     sm120_dense_lowp_bwd_sr,
     sm120_dense_lowp_down_min_tokens,
@@ -1603,18 +1604,36 @@ def get_or_build_sm120_mxfp8_weight(weight: torch.Tensor) -> _CachedDenseWeight 
     return get_or_build_sm120_dense_weight_cache(weight, mode="mxfp8")
 
 
+def is_sm120_lm_head_bf16_fwd_mxfp8_bwd_range_active() -> bool:
+    """Whether ``[MIN_TOKENS, MAX_TOKENS]`` admits at least one token count (``MAX_TOKENS == 0`` or ``MIN <= MAX``)."""
+    max_tokens = lm_head_bf16_fwd_mxfp8_bwd_max_tokens()
+    return max_tokens == 0 or lm_head_bf16_fwd_mxfp8_bwd_min_tokens() <= max_tokens
+
+
 def supports_sm120_lm_head_bf16_fwd_mxfp8_bwd_weight(weight: torch.Tensor) -> bool:
     """Whether frozen BF16 ``lm_head`` weight qualifies for exact BF16 forward + ``sm_120`` QuACK MXFP8 backward."""
-    if not lm_head_bf16_fwd_mxfp8_bwd_enabled() or sm120_dense_lowp_mode() == "off":
+    if (
+        not lm_head_bf16_fwd_mxfp8_bwd_enabled()
+        or not is_sm120_lm_head_bf16_fwd_mxfp8_bwd_range_active()
+        or sm120_dense_lowp_mode() == "off"
+    ):
         return False
     return supports_sm120_dense_lowp_weight(weight, mode="bf16_fwd_mxfp8_bwd")
+
+
+def is_sm120_lm_head_bf16_fwd_mxfp8_bwd_token_count_eligible(num_tokens: int) -> bool:
+    """Whether ``num_tokens`` falls inside ``[MIN_TOKENS, MAX_TOKENS]`` (``MAX_TOKENS == 0`` disables upper cap)."""
+    if num_tokens < lm_head_bf16_fwd_mxfp8_bwd_min_tokens():
+        return False
+    max_tokens = lm_head_bf16_fwd_mxfp8_bwd_max_tokens()
+    return max_tokens == 0 or num_tokens <= max_tokens
 
 
 def supports_sm120_lm_head_bf16_fwd_mxfp8_bwd(x_2d: torch.Tensor, weight: torch.Tensor) -> bool:
     """Whether frozen BF16 ``lm_head`` call at ``x_2d`` qualifies for exact BF16 forward + ``sm_120`` MXFP8 backward."""
     if x_2d.ndim != 2 or not x_2d.is_cuda or x_2d.dtype != torch.bfloat16:
         return False
-    if x_2d.shape[0] < lm_head_bf16_fwd_mxfp8_bwd_min_tokens():
+    if not is_sm120_lm_head_bf16_fwd_mxfp8_bwd_token_count_eligible(x_2d.shape[0]):
         return False
     return supports_sm120_lm_head_bf16_fwd_mxfp8_bwd_weight(weight)
 

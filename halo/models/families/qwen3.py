@@ -42,6 +42,7 @@ from halo.kernels.sm120_dense_lowp import (
     RESTORE_HOOK_ATTR,
     clear_sm120_mutable_storage_alias,
     has_trainable_storage_alias,
+    is_sm120_lm_head_bf16_fwd_mxfp8_bwd_range_active,
     register_sm120_mutable_storage_alias,
     register_sm120_weight_proj_names,
 )
@@ -254,6 +255,7 @@ def warm_qwen3_kernels(model: nn.Module) -> None:
             not use_full_mxfp8
             and not head_trainable
             and lm_head_bf16_fwd_mxfp8_bwd_enabled()
+            and is_sm120_lm_head_bf16_fwd_mxfp8_bwd_range_active()
             and sm120_dense_lowp_mode() != "off"
         )
         warm_zero_sync_ce_kernels(

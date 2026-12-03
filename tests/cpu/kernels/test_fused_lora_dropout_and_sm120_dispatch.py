@@ -1954,8 +1954,54 @@ def test_lorafusion_bwd_mock_cuda_dispatch_ldg128_block_c32_and_capture_safety(m
     assert skw["ALIGNED_DYM"] is True and skw["ALIGNED_BN"] is True
     assert skw["ALIGNED_N8"] is True and skw["ALIGNED_R8"] is True
     assert skw["G_N"] == 2 and skw["R_PAD"] == 64 and skw["BLOCK_M"] == 32
+    assert skw["DIRECT_DH"] is False and skw["num_stages"] == 2
     assert dh_s is not None and dh_s.shape == (1024, 64)
     assert db_s[0] is not None and db_s[0].shape == (2560, 64) and db_s[0].dtype == torch.float32
+
+    # 1b. Synthetic tiny-width DIRECT_DH=True with G_N=2, R_PAD=64 uses num_stages=1 (fits SM120 99 KB SMEM);
+    # fp32 wide-rank B2 uses G_N=1, BLOCK_M=32, num_stages=1 on both single and packed paths.
+    dy_256 = _FakeCudaTensor(torch.zeros((128, 256), dtype=torch.bfloat16), ptr=4096)
+    h_128 = _FakeCudaTensor(torch.zeros((128, 64), dtype=torch.bfloat16), ptr=8192)
+    wb_256 = _FakeCudaTensor(torch.zeros((256, 64), dtype=torch.bfloat16), ptr=16384)
+    with env_pinned("HALO_QWEN3_LORAFUSION_BWD", "1"):
+        lora_triton.fused_grouped_lora_bwd_dy_dh_db(
+            dy_256,
+            h_128,
+            (wb_256,),
+            (256,),
+            (2.0,),
+            (torch.float32,),
+            (True,),
+            lora_dtype=torch.bfloat16,
+            compute_dh=True,
+            packed_wb_runs=(wb_256,),
+            return_batched_dh=False,
+        )
+    skw_direct = single_b2_calls[-1]["kwargs"]
+    assert skw_direct["DIRECT_DH"] is True and skw_direct["G_N"] == 2 and skw_direct["R_PAD"] == 64
+    assert skw_direct["BLOCK_M"] == 32 and skw_direct["num_stages"] == 1
+
+    dy_fp32_2 = _FakeCudaTensor(torch.zeros((128, 512), dtype=torch.float32), ptr=4096)
+    h_fp32_2 = _FakeCudaTensor(torch.zeros((2, 128, 64), dtype=torch.float32), ptr=8192)
+    wb_fp32_2 = _FakeCudaTensor(torch.zeros((256, 64), dtype=torch.float32), ptr=16384)
+    with env_pinned("HALO_QWEN3_LORAFUSION_BWD", "1"):
+        lora_triton.fused_grouped_lora_bwd_dy_dh_db(
+            dy_fp32_2,
+            h_fp32_2,
+            (wb_fp32_2, wb_fp32_2),
+            (256, 256),
+            (2.0, 2.0),
+            (torch.float32, torch.float32),
+            (True, True),
+            lora_dtype=torch.float32,
+            compute_dh=True,
+            return_batched_dh=True,
+        )
+    pkw_fp32 = packed_b2_calls[-1]["kwargs"]
+    assert pkw_fp32["G_N"] == 1 and pkw_fp32["R_PAD"] == 64 and pkw_fp32["BLOCK_M"] == 32
+    assert pkw_fp32["num_stages"] == 1
+    packed_b2_calls.clear()
+    reduce_b2_calls.clear()
 
     # 2. Packed 3-branch wide-dY fusion (QKV: (4096, 1024, 1024), R=64) reusing cached packed_wb_runs with zero concat!
     dy_qkv = _FakeCudaTensor(torch.zeros((1024, 6144), dtype=torch.bfloat16), ptr=4096)
@@ -2510,7 +2556,10 @@ def test_warm_fused_lora_triton_kernels_covers_reachable_block_k_split_m_and_ran
             calls_192 = dy_single_calls[n_single_before_192:]
             assert calls_192
             assert all(
-                c["kwargs"]["G_N"] == 2 and c["kwargs"]["DIRECT_DH"] is True and c["kwargs"]["BLOCK_M"] == 32
+                c["kwargs"]["G_N"] == 2
+                and c["kwargs"]["DIRECT_DH"] is True
+                and c["kwargs"]["BLOCK_M"] == 32
+                and c["kwargs"]["num_stages"] == 1
                 for c in calls_192
             )
 

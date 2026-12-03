@@ -1329,15 +1329,33 @@ def _max_reachable_split_m(
     return upper
 
 
-def _resolve_dy_group_n(r_pad: int, widths: Sequence[int]) -> tuple[int, int]:
+def _resolve_dy_group_n(
+    r_pad: int, widths: Sequence[int], lora_dtype: torch.dtype = torch.bfloat16
+) -> tuple[int, int]:
     """Select ``(g_n, group_n)`` along output columns for wide-dY ``dH/dB`` fusion."""
+    if lora_dtype == torch.float32 and r_pad >= 64:
+        return 1, _LORAFUSION_BLOCK_N
     g_n = 2 if (r_pad <= _LORAFUSION_MAX_RANK and max(widths) > _LORAFUSION_BLOCK_N) else 1
     return g_n, g_n * _LORAFUSION_BLOCK_N
 
 
-def _resolve_dy_block_m(r_pad: int, g_n: int) -> int:
-    """Select ``BLOCK_M`` for wide-dY ``dH/dB`` fusion so ``G_N=2, R_PAD>=64`` stays register-spill-free (``STACK:0``)."""
-    return _LORAFUSION_DY_BLOCK_M_WIDE_RANK if (g_n == 2 and r_pad >= 64) else _LORAFUSION_BLOCK_M
+def _resolve_dy_block_m(r_pad: int, g_n: int, lora_dtype: torch.dtype = torch.bfloat16) -> int:
+    """Select ``BLOCK_M`` for wide-dY ``dH/dB`` fusion so ``G_N=2, R_PAD>=64`` stays register-spill-free (``STACK:0``)
+    and fp32 wide-rank tiles stay within SM120's shared-memory limit."""
+    if (g_n == 2 or lora_dtype == torch.float32) and r_pad >= 64:
+        return _LORAFUSION_DY_BLOCK_M_WIDE_RANK
+    return _LORAFUSION_BLOCK_M
+
+
+def _resolve_dy_num_stages(
+    r_pad: int, g_n: int, *, direct_dh: bool = False, lora_dtype: torch.dtype = torch.bfloat16
+) -> int:
+    """Select Triton pipeline stages for wide-dY ``dH/dB`` fusion: ``1`` when ``DIRECT_DH=True`` with
+    ``G_N=2, R_PAD>=64`` or when ``lora_dtype==float32`` with ``R_PAD>=64`` so SMEM stays within SM120's 99 KB cap;
+    ``2`` on all bf16/fp16 ``DIRECT_DH=False`` production paths."""
+    if r_pad >= 64 and ((direct_dh and g_n == 2) or lora_dtype == torch.float32):
+        return 1
+    return 2
 
 
 def _get_packed_bwd_tile_meta(
@@ -1379,6 +1397,7 @@ def _reachable_lorafusion_bwd_specs(
     rank: int,
     *,
     use_dropout: bool,
+    lora_dtype: torch.dtype = torch.bfloat16,
 ) -> tuple[
     tuple[int, int, bool, bool, bool, tuple[int, ...], int],
     tuple[tuple[int, int, int, int], ...],
@@ -1389,8 +1408,8 @@ def _reachable_lorafusion_bwd_specs(
     n_branches = len(splits_t)
     r_single = min(max(rank, 1), _LORAFUSION_MAX_RANK)
     r_pad_dy = max(16, _next_power_of_2(r_single))
-    g_n, group_n = _resolve_dy_group_n(r_pad_dy, splits_t)
-    dy_block_m = _resolve_dy_block_m(r_pad_dy, g_n)
+    g_n, group_n = _resolve_dy_group_n(r_pad_dy, splits_t, lora_dtype)
+    dy_block_m = _resolve_dy_block_m(r_pad_dy, g_n, lora_dtype)
     total_g = sum(math.ceil(w / group_n) for w in splits_t)
     direct_dh = n_branches == 1 and total_g == 1
     aligned_cols = all((w % 8) == 0 for w in splits_t) and (sum(splits_t) < (1 << 31))
@@ -1422,12 +1441,14 @@ def _reachable_lorafusion_bwd_specs(
     return dy_spec, tuple(sorted(da_variants_set))
 
 
-def _warm_packed_bwd_tile_meta(out_splits: Sequence[int], rank: int, device: torch.device) -> None:
+def _warm_packed_bwd_tile_meta(
+    out_splits: Sequence[int], rank: int, device: torch.device, lora_dtype: torch.dtype = torch.bfloat16
+) -> None:
     if not out_splits or rank < 1 or rank > _LORAFUSION_MAX_RANK:
         return
     splits_t = tuple(int(w) for w in out_splits)
     r_pad = max(16, _next_power_of_2(rank))
-    _, group_n = _resolve_dy_group_n(r_pad, splits_t)
+    _, group_n = _resolve_dy_group_n(r_pad, splits_t, lora_dtype)
     _get_packed_bwd_tile_meta(splits_t, group_n, device)
 
 
@@ -1723,7 +1744,7 @@ def supports_lorafusion_bwd_dy_dh_db(
     if rank < 1 or rank > _LORAFUSION_MAX_RANK:
         return False
     r_pad = max(16, _next_power_of_2(rank))
-    _, group_n = _resolve_dy_group_n(r_pad, out_splits)
+    _, group_n = _resolve_dy_group_n(r_pad, out_splits, lora_dtype)
     total_g = sum(math.ceil(w / group_n) for w in out_splits)
     dh_part_bytes = total_g * grad_out_2d.shape[0] * rank * 4
     if total_g > 1 and dh_part_bytes > _LORAFUSION_MAX_DH_PART_BYTES:
@@ -1813,8 +1834,8 @@ def fused_grouped_lora_bwd_dy_dh_db(
     db_dtype = lora_b_dtypes[0]
     r_pad = max(16, _next_power_of_2(rank))
     block_n = _LORAFUSION_BLOCK_N
-    g_n, group_n = _resolve_dy_group_n(r_pad, out_splits)
-    block_m = _resolve_dy_block_m(r_pad, g_n)
+    g_n, group_n = _resolve_dy_group_n(r_pad, out_splits, lora_dtype)
+    block_m = _resolve_dy_block_m(r_pad, g_n, lora_dtype)
     splits_t = tuple(int(w) for w in out_splits)
 
     if n_branches == 1:
@@ -1885,7 +1906,7 @@ def fused_grouped_lora_bwd_dy_dh_db(
             ALIGNED_N8=aligned_n8,
             ALIGNED_R8=aligned_r8,
             num_warps=8,
-            num_stages=2,
+            num_stages=_resolve_dy_num_stages(r_pad, g_n, direct_dh=direct_dh, lora_dtype=lora_dtype),
         )
         reduce_dh = not direct_dh
         reduce_db = not direct_db
@@ -2011,7 +2032,7 @@ def fused_grouped_lora_bwd_dy_dh_db(
         ALIGNED_BN=aligned_bn,
         ALIGNED_R8=aligned_r8,
         num_warps=8,
-        num_stages=2,
+        num_stages=_resolve_dy_num_stages(r_pad, g_n, direct_dh=False, lora_dtype=lora_dtype),
     )
 
     block_row = _LORAFUSION_REDUCE_BLOCK_ROW
@@ -2674,13 +2695,13 @@ def warm_fused_lora_triton_kernels(
     dev_idx = device.index if device.index is not None else torch.cuda.current_device()
     lorafusion_bwd = qwen3_lorafusion_bwd_enabled()
     if lorafusion_bwd:
-        _warm_packed_bwd_tile_meta(out_splits, rank, device)
+        _warm_packed_bwd_tile_meta(out_splits, rank, device, lora_dtype)
     aligned_dx = (in_features % _PHILOX_GROUP == 0) and lora_dtype in (torch.bfloat16, torch.float16)
     aligned_k8 = (in_features % 8) == 0 and (in_features < (1 << 31))
     run_sig = tuple(count for _, count, _, _, _ in _equal_width_runs(out_splits, tuple(1.0 for _ in out_splits)))
     if lorafusion_bwd:
         dy_spec, da_variants = _reachable_lorafusion_bwd_specs(
-            in_features, out_splits, rank, use_dropout=use_dropout
+            in_features, out_splits, rank, use_dropout=use_dropout, lora_dtype=lora_dtype
         )
     else:
         dy_spec, da_variants = (), ()

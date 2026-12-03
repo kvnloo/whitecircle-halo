@@ -11,13 +11,13 @@ import torch.nn as nn
 import torch.nn.functional as F
 from torch.utils.checkpoint import checkpoint
 
-from halo.env import lm_head_bf16_fwd_mxfp8_bwd_min_tokens
 from halo.kernels.logprobs import LABEL_IGNORE_INDEX
 from halo.kernels.sm120_dense_lowp import (
     clear_sm120_mutable_storage_alias,
     get_or_build_sm120_lm_head_bwd_mxfp8_weight,
     get_or_build_sm120_mxfp8_weight,
     has_trainable_storage_alias,
+    is_sm120_lm_head_bf16_fwd_mxfp8_bwd_token_count_eligible,
     register_sm120_mutable_storage_alias,
     resolve_lm_head_mxfp8_vocab_pad,
     restore_offloaded_sm120_weight,
@@ -302,7 +302,7 @@ class _CompactedChunkedLinearCE(torch.autograd.Function):
             and not need_bias_grad
             and compute_dtype == torch.bfloat16
             and weight.dtype == compute_dtype
-            and num_tokens >= lm_head_bf16_fwd_mxfp8_bwd_min_tokens()
+            and is_sm120_lm_head_bf16_fwd_mxfp8_bwd_token_count_eligible(num_tokens)
             and supports_sm120_lm_head_bf16_fwd_mxfp8_bwd_weight(weight)
         ):
             frozen_bwd_mxfp8 = get_or_build_sm120_lm_head_bwd_mxfp8_weight(weight)

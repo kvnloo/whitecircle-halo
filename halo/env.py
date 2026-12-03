@@ -257,8 +257,14 @@ def lm_head_bf16_fwd_mxfp8_bwd_enabled() -> bool:
 
 def lm_head_bf16_fwd_mxfp8_bwd_min_tokens() -> int:
     """Minimum flattened token row count ``M`` for ``HALO_LM_HEAD_BF16_FWD_MXFP8_BWD`` on frozen ``lm_head``
-    (``2048`` keeps ``1024x1`` exact BF16 both ways while ``1024x4`` and ``8k+`` run MXFP8 backward ``dHidden``)."""
+    (``2048`` keeps ``1024x1`` exact BF16 both ways while ``1024x4`` and ``8k`` run MXFP8 backward ``dHidden``)."""
     return env_non_negative_int("HALO_LM_HEAD_BF16_FWD_MXFP8_BWD_MIN_TOKENS", 2048)
+
+
+def lm_head_bf16_fwd_mxfp8_bwd_max_tokens() -> int:
+    """Maximum flattened token row count ``M`` for ``HALO_LM_HEAD_BF16_FWD_MXFP8_BWD`` on frozen ``lm_head``
+    (``8192`` keeps ``1024x4`` and ``8k`` on MXFP8 backward ``dHidden`` while ``16k+`` stay exact BF16; ``0`` = uncapped)."""
+    return env_non_negative_int("HALO_LM_HEAD_BF16_FWD_MXFP8_BWD_MAX_TOKENS", 8192)
 
 
 def sm120_dense_lowp_offload_bf16_enabled() -> bool:

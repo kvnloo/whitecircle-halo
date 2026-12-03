@@ -46,6 +46,7 @@ from halo.kernels.sm120_dense_lowp import (
     find_verified_amax_partials,
     get_sm120_weight_proj_names,
     has_trainable_storage_alias,
+    is_sm120_lm_head_bf16_fwd_mxfp8_bwd_range_active,
     register_sm120_mutable_storage_alias,
     register_sm120_weight_proj_names,
     sm120_dense_linear_bwd_dx,
@@ -1682,7 +1683,10 @@ def warm_sm120_dense_lora_model(model: nn.Module) -> tuple[int, int]:
     )
 
     if (
-        (zero_sync_ce_mxfp8_lm_head_enabled() or lm_head_bf16_fwd_mxfp8_bwd_enabled())
+        (
+            zero_sync_ce_mxfp8_lm_head_enabled()
+            or (lm_head_bf16_fwd_mxfp8_bwd_enabled() and is_sm120_lm_head_bf16_fwd_mxfp8_bwd_range_active())
+        )
         and sm120_dense_lowp_mode() != "off"
     ):
         lm_head = _find_frozen_lm_head_linear(model)

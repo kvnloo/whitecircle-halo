@@ -570,12 +570,13 @@ def test_zero_sync_ce_mxfp8_lm_head_defaults_off_and_opts_in_via_env(monkeypatch
 
 
 def test_lm_head_bf16_fwd_mxfp8_bwd_env_gating_and_frozen_only(monkeypatch):
-    """``HALO_LM_HEAD_BF16_FWD_MXFP8_BWD`` defaults on with min_tokens=2048, gates off on trainable weights,
-    sub-threshold batches, ``HALO_LM_HEAD_BF16_FWD_MXFP8_BWD=0``, or ``HALO_SM120_DENSE_LOWP=off``."""
+    """``HALO_LM_HEAD_BF16_FWD_MXFP8_BWD`` defaults on with ``[2048, 8192]`` token bounds, gates off on trainable
+    weights, sub-threshold/over-cap batches, ``HALO_LM_HEAD_BF16_FWD_MXFP8_BWD=0``, or ``HALO_SM120_DENSE_LOWP=off``."""
     import halo.kernels.sm120_dense_lowp as lowp_mod  # noqa: PLC0415
     from halo.env import (  # noqa: PLC0415
         env_pinned,
         lm_head_bf16_fwd_mxfp8_bwd_enabled,
+        lm_head_bf16_fwd_mxfp8_bwd_max_tokens,
         lm_head_bf16_fwd_mxfp8_bwd_min_tokens,
     )
 
@@ -593,17 +594,48 @@ def test_lm_head_bf16_fwd_mxfp8_bwd_env_gating_and_frozen_only(monkeypatch):
     with (
         env_pinned("HALO_LM_HEAD_BF16_FWD_MXFP8_BWD", ""),
         env_pinned("HALO_LM_HEAD_BF16_FWD_MXFP8_BWD_MIN_TOKENS", ""),
+        env_pinned("HALO_LM_HEAD_BF16_FWD_MXFP8_BWD_MAX_TOKENS", ""),
         env_pinned("HALO_SM120_DENSE_LOWP", "hybrid"),
     ):
         assert lm_head_bf16_fwd_mxfp8_bwd_enabled() is True
         assert lm_head_bf16_fwd_mxfp8_bwd_min_tokens() == 2048
-        # 1024x1 (1023 or 1024 rows) stays exact BF16 both ways; 1024x4 (4092) and 8k activate.
+        assert lm_head_bf16_fwd_mxfp8_bwd_max_tokens() == 8192
+        assert lowp_mod.is_sm120_lm_head_bf16_fwd_mxfp8_bwd_range_active() is True
+        # 1024x1 stays exact BF16; 2048/4096/8192 activate; 16384/32768 stay exact BF16 for long-context parity.
         assert lowp_mod.supports_sm120_lm_head_bf16_fwd_mxfp8_bwd(_FakeCudaTensor(1023), w_frozen) is False
         assert lowp_mod.supports_sm120_lm_head_bf16_fwd_mxfp8_bwd(_FakeCudaTensor(1024), w_frozen) is False
         assert lowp_mod.supports_sm120_lm_head_bf16_fwd_mxfp8_bwd(_FakeCudaTensor(2048), w_frozen) is True
+        assert lowp_mod.supports_sm120_lm_head_bf16_fwd_mxfp8_bwd(_FakeCudaTensor(4096), w_frozen) is True
         assert lowp_mod.supports_sm120_lm_head_bf16_fwd_mxfp8_bwd(_FakeCudaTensor(8191), w_frozen) is True
+        assert lowp_mod.supports_sm120_lm_head_bf16_fwd_mxfp8_bwd(_FakeCudaTensor(8192), w_frozen) is True
+        assert lowp_mod.supports_sm120_lm_head_bf16_fwd_mxfp8_bwd(_FakeCudaTensor(8193), w_frozen) is False
+        assert lowp_mod.supports_sm120_lm_head_bf16_fwd_mxfp8_bwd(_FakeCudaTensor(16384), w_frozen) is False
+        assert lowp_mod.supports_sm120_lm_head_bf16_fwd_mxfp8_bwd(_FakeCudaTensor(32768), w_frozen) is False
         # Trainable lm_head is always rejected.
         assert lowp_mod.supports_sm120_lm_head_bf16_fwd_mxfp8_bwd(_FakeCudaTensor(8191), w_train) is False
+
+    # MAX_TOKENS=0 disables upper cap cleanly.
+    with (
+        env_pinned("HALO_LM_HEAD_BF16_FWD_MXFP8_BWD", "1"),
+        env_pinned("HALO_LM_HEAD_BF16_FWD_MXFP8_BWD_MIN_TOKENS", "2048"),
+        env_pinned("HALO_LM_HEAD_BF16_FWD_MXFP8_BWD_MAX_TOKENS", "0"),
+        env_pinned("HALO_SM120_DENSE_LOWP", "hybrid"),
+    ):
+        assert lm_head_bf16_fwd_mxfp8_bwd_max_tokens() == 0
+        assert lowp_mod.supports_sm120_lm_head_bf16_fwd_mxfp8_bwd(_FakeCudaTensor(16384), w_frozen) is True
+        assert lowp_mod.supports_sm120_lm_head_bf16_fwd_mxfp8_bwd(_FakeCudaTensor(32768), w_frozen) is True
+        assert lowp_mod.supports_sm120_lm_head_bf16_fwd_mxfp8_bwd(_FakeCudaTensor(1024), w_frozen) is False
+
+    # Inverted [MIN, MAX] range disables both weight caching and dispatch.
+    with (
+        env_pinned("HALO_LM_HEAD_BF16_FWD_MXFP8_BWD", "1"),
+        env_pinned("HALO_LM_HEAD_BF16_FWD_MXFP8_BWD_MIN_TOKENS", "4096"),
+        env_pinned("HALO_LM_HEAD_BF16_FWD_MXFP8_BWD_MAX_TOKENS", "2048"),
+        env_pinned("HALO_SM120_DENSE_LOWP", "hybrid"),
+    ):
+        assert lowp_mod.is_sm120_lm_head_bf16_fwd_mxfp8_bwd_range_active() is False
+        assert lowp_mod.supports_sm120_lm_head_bf16_fwd_mxfp8_bwd_weight(w_frozen) is False
+        assert lowp_mod.supports_sm120_lm_head_bf16_fwd_mxfp8_bwd(_FakeCudaTensor(4096), w_frozen) is False
 
     with env_pinned("HALO_LM_HEAD_BF16_FWD_MXFP8_BWD", "0"), env_pinned("HALO_SM120_DENSE_LOWP", "hybrid"):
         assert lm_head_bf16_fwd_mxfp8_bwd_enabled() is False
@@ -617,10 +649,12 @@ def test_lm_head_bf16_fwd_mxfp8_bwd_env_gating_and_frozen_only(monkeypatch):
     with (
         env_pinned("HALO_LM_HEAD_BF16_FWD_MXFP8_BWD", "1"),
         env_pinned("HALO_LM_HEAD_BF16_FWD_MXFP8_BWD_MIN_TOKENS", "1024"),
+        env_pinned("HALO_LM_HEAD_BF16_FWD_MXFP8_BWD_MAX_TOKENS", "8192"),
         env_pinned("HALO_SM120_DENSE_LOWP", "hybrid"),
     ):
         assert lowp_mod.supports_sm120_lm_head_bf16_fwd_mxfp8_bwd(_FakeCudaTensor(1024), w_frozen) is True
         assert lowp_mod.supports_sm120_lm_head_bf16_fwd_mxfp8_bwd(_FakeCudaTensor(1023), w_frozen) is False
+        assert lowp_mod.supports_sm120_lm_head_bf16_fwd_mxfp8_bwd(_FakeCudaTensor(16384), w_frozen) is False
 
 
 def test_lm_head_bf16_fwd_mxfp8_bwd_padding_chunk_budget_and_ref_parity():
