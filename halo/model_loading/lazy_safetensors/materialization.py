@@ -306,6 +306,7 @@ def _prefetch_cuda_tensors(
     n_workers = min(_PINNED_WORKERS, len(spans))
     pbufs = [torch.empty(max_span_bytes, dtype=torch.uint8, pin_memory=True) for _ in range(n_slots)]
     pmvs = [memoryview(b.numpy()) for b in pbufs]
+    copy_stream = torch.cuda.current_stream(device)
     events = [torch.cuda.Event() for _ in range(n_slots)]
     used = [False] * n_slots
     free_q: queue.Queue[int] = queue.Queue()
@@ -362,13 +363,13 @@ def _prefetch_cuda_tensors(
             pbuf = pbufs[sid]
             for rel_off, sz, g_view in payload:
                 g_view.copy_(pbuf[rel_off : rel_off + sz], non_blocking=True)
-            events[sid].record()
+            events[sid].record(copy_stream)
             used[sid] = True
             free_q.put(sid)
     finally:
         for t in threads:
             t.join()
-        torch.cuda.current_stream(device).synchronize()
+        copy_stream.synchronize()
     if first_error is not None:
         raise first_error
     return preloaded, uses

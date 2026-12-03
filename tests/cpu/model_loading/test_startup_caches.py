@@ -100,3 +100,7 @@ def test_checkpoint_json_cache_isolates_and_invalidates(tmp_path: Path) -> None:
     with pytest.raises(FileNotFoundError):
         read_checkpoint_config(str(tmp_path), filename="missing.json")
     assert read_checkpoint_config(str(tmp_path), filename="missing.json", missing_ok=True) is None
+
+
+if __name__ == "__main__":
+    raise SystemExit(pytest.main([__file__, "-v"]))
