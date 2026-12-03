@@ -52,7 +52,9 @@ from halo.models.families.inkling2_simplex_msg import (
     SimplexLayerGateWeights,
     SimplexPassWeights,
     apply_simplex_mlp_gate,
+    apply_simplex_mlp_gate_rmsnorm,
     apply_simplex_qkv_gates,
+    apply_simplex_qkv_gates_rmsnorm,
     get_simplex_pass_weights,
     prepare_simplex_messages_all,
     unpack_simplex_layer_messages,
@@ -1767,6 +1769,17 @@ def _run_full_loop_layer_fused(
     )
 
 
+def _should_fuse_simplex_rmsnorm(n_tokens: int, is_cuda: bool, w_rms: torch.Tensor | None) -> bool:
+    """Gate fused simplex MessageGate+RMSNorm on frozen weights and >= 2048 tokens (preserves 1024x1 s1 margin)."""
+    return (
+        w_rms is not None
+        and _FUSED_L2_CLIP_ENABLED
+        and (is_cuda or _simplex_allow_cpu)
+        and (n_tokens >= _FUSED_BLOCK_RES_MIN_TOKENS or _simplex_allow_cpu)
+        and not torch.compiler.is_compiling()
+    )
+
+
 def _run_sliding_loop_layer_simplex(
     self,
     hidden_states: torch.Tensor,
@@ -1784,14 +1797,30 @@ def _run_sliding_loop_layer_simplex(
     dtype = hidden_states.dtype
     block_residual = hidden_states
     hidden_states = self.attention_input(block_states, hidden_states)[0]
+    n_tok = hidden_states.shape[0] * hidden_states.shape[1]
 
     u0, u1, alpha_l, ghm_l = unpack_simplex_layer_messages(messages, pack)
-    qkv_gated = apply_simplex_qkv_gates(
-        hidden_states, u0, u1, alpha_l, ghm_l, layer_w, pack.gate_eps, h_shared=True
-    )
-    query_hidden_states, key_hidden_states, value_hidden_states = _apply_rms_norm_to_dtype(
-        self.input_layernorm, qkv_gated, dtype
-    ).unbind(0)
+    if _should_fuse_simplex_rmsnorm(n_tok, hidden_states.is_cuda, layer_w.w_rms_qkv):
+        query_hidden_states, key_hidden_states, value_hidden_states = apply_simplex_qkv_gates_rmsnorm(
+            hidden_states,
+            u0,
+            u1,
+            alpha_l,
+            ghm_l,
+            layer_w,
+            pack.gate_eps,
+            layer_w.w_rms_qkv,
+            layer_w.rms_eps_qkv,
+            out_dtype=dtype,
+            h_shared=True,
+        )
+    else:
+        qkv_gated = apply_simplex_qkv_gates(
+            hidden_states, u0, u1, alpha_l, ghm_l, layer_w, pack.gate_eps, h_shared=True
+        )
+        query_hidden_states, key_hidden_states, value_hidden_states = _apply_rms_norm_to_dtype(
+            self.input_layernorm, qkv_gated, dtype
+        ).unbind(0)
 
     hidden_states, _ = self.self_attn(
         hidden_states=query_hidden_states,
@@ -1814,8 +1843,23 @@ def _run_sliding_loop_layer_simplex(
         hidden_states = self.mlp_input(block_states, hidden_states)[0]
     else:
         hidden_states, residual = _bar_add_fp32(self.mlp_input, block_states, block_residual, hidden_states)
-    hidden_states = apply_simplex_mlp_gate(hidden_states, u0, u1, alpha_l, ghm_l, layer_w, pack.gate_eps)
-    hidden_states = self.mlp(_apply_rms_norm_to_dtype(self.post_attention_layernorm, hidden_states, dtype))
+    if _should_fuse_simplex_rmsnorm(n_tok, hidden_states.is_cuda, layer_w.w_rms_mlp):
+        mlp_in = apply_simplex_mlp_gate_rmsnorm(
+            hidden_states,
+            u0,
+            u1,
+            alpha_l,
+            ghm_l,
+            layer_w,
+            pack.gate_eps,
+            layer_w.w_rms_mlp,
+            layer_w.rms_eps_mlp,
+            out_dtype=dtype,
+        )
+    else:
+        hidden_states = apply_simplex_mlp_gate(hidden_states, u0, u1, alpha_l, ghm_l, layer_w, pack.gate_eps)
+        mlp_in = _apply_rms_norm_to_dtype(self.post_attention_layernorm, hidden_states, dtype)
+    hidden_states = self.mlp(mlp_in)
     return _apply_post_conv_with_residual(
         self.post_mlp_convolution,
         hidden_states,
@@ -1845,17 +1889,36 @@ def _run_full_loop_layer_simplex(
     dtype = hidden_states.dtype
     block_residual = hidden_states
     q_h, k_h, v_h = self.attention_input(block_states, hidden_states)
+    n_tok = q_h.shape[0] * q_h.shape[1]
 
     u0, u1, alpha_l, ghm_l = unpack_simplex_layer_messages(messages, pack)
-    qkv_gated = apply_simplex_qkv_gates(
-        torch.stack((q_h, k_h, v_h), dim=0), u0, u1, alpha_l, ghm_l, layer_w, pack.gate_eps, h_shared=False
-    )
-    query_hidden_states, key_hidden_states, value_hidden_states = qkv_gated.unbind(0)
+    if _should_fuse_simplex_rmsnorm(n_tok, q_h.is_cuda, layer_w.w_rms_qkv):
+        query_hidden_states, key_hidden_states, value_hidden_states = apply_simplex_qkv_gates_rmsnorm(
+            torch.stack((q_h, k_h, v_h), dim=0),
+            u0,
+            u1,
+            alpha_l,
+            ghm_l,
+            layer_w,
+            pack.gate_eps,
+            layer_w.w_rms_qkv,
+            layer_w.rms_eps_qkv,
+            out_dtype=dtype,
+            h_shared=False,
+        )
+    else:
+        qkv_gated = apply_simplex_qkv_gates(
+            torch.stack((q_h, k_h, v_h), dim=0), u0, u1, alpha_l, ghm_l, layer_w, pack.gate_eps, h_shared=False
+        )
+        q_g, k_g, v_g = qkv_gated.unbind(0)
+        query_hidden_states = _apply_rms_norm_to_dtype(self.q_input_layernorm, q_g, dtype)
+        key_hidden_states = _apply_rms_norm_to_dtype(self.k_input_layernorm, k_g, dtype)
+        value_hidden_states = _apply_rms_norm_to_dtype(self.v_input_layernorm, v_g, dtype)
 
     hidden_states, _ = self.self_attn(
-        hidden_states=_apply_rms_norm_to_dtype(self.q_input_layernorm, query_hidden_states, dtype),
-        key_hidden_states=_apply_rms_norm_to_dtype(self.k_input_layernorm, key_hidden_states, dtype),
-        value_hidden_states=_apply_rms_norm_to_dtype(self.v_input_layernorm, value_hidden_states, dtype),
+        hidden_states=query_hidden_states,
+        key_hidden_states=key_hidden_states,
+        value_hidden_states=value_hidden_states,
         attention_mask=attention_mask,
         relative_distance=relative_distance,
         conv_mask=conv_mask,
@@ -1873,8 +1936,23 @@ def _run_full_loop_layer_simplex(
         hidden_states = self.mlp_input(block_states, hidden_states)[0]
     else:
         hidden_states, residual = _bar_add_fp32(self.mlp_input, block_states, block_residual, hidden_states)
-    hidden_states = apply_simplex_mlp_gate(hidden_states, u0, u1, alpha_l, ghm_l, layer_w, pack.gate_eps)
-    hidden_states = self.mlp(_apply_rms_norm_to_dtype(self.post_attention_layernorm, hidden_states, dtype))
+    if _should_fuse_simplex_rmsnorm(n_tok, hidden_states.is_cuda, layer_w.w_rms_mlp):
+        mlp_in = apply_simplex_mlp_gate_rmsnorm(
+            hidden_states,
+            u0,
+            u1,
+            alpha_l,
+            ghm_l,
+            layer_w,
+            pack.gate_eps,
+            layer_w.w_rms_mlp,
+            layer_w.rms_eps_mlp,
+            out_dtype=dtype,
+        )
+    else:
+        hidden_states = apply_simplex_mlp_gate(hidden_states, u0, u1, alpha_l, ghm_l, layer_w, pack.gate_eps)
+        mlp_in = _apply_rms_norm_to_dtype(self.post_attention_layernorm, hidden_states, dtype)
+    hidden_states = self.mlp(mlp_in)
     return _apply_post_conv_with_residual(
         self.post_mlp_convolution,
         hidden_states,
