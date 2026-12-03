@@ -1271,8 +1271,10 @@ class CudaGraphSftRunner:
                 record_metrics=False,
                 accumulation_divisor=static_ga_divisor,
             )
+            if loss.dtype != torch.float32:
+                loss = loss.float()
             if not loss_is_scaled_for_ga:
-                loss = loss * static_loss_scale.to(dtype=loss.dtype)
+                loss = loss * static_loss_scale
         static_metrics = _compute_static_loss_metrics(outputs, static_inputs.get("labels"))
         return loss, static_metrics
 

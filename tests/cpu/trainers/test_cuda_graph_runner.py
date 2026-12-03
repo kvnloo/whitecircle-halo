@@ -1291,5 +1291,77 @@ def test_graph_capture_context_activates_zero_sync_ce_scope():
     assert is_zero_sync_ce_active() is False
 
 
+def test_cuda_graph_runner_preserves_fp32_static_loss_buffer():
+    """Verify ``CudaGraphSftRunner._forward_and_scale`` and static ``static_loss`` buffers preserve strict fp32:
+    1. When the model returns an fp32 loss (compacted/zero-sync CE), ``_forward_and_scale`` keeps that exact fp32
+       tensor with zero extra cast ops and full fp32 precision across ``loss_sum ~ 1655.38 / 782``.
+    2. Even if a custom model returns a bf16 scalar loss, ``_forward_and_scale`` promotes it to fp32 so
+       ``static_loss`` never stores a bf16 scalar."""
+    torch.manual_seed(7)
+    num_valid = 782
+    true_loss_sum = 1655.38
+    expected_fp32_loss = true_loss_sum / num_valid
+
+    class _Fp32LossModel(nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.scale = nn.Parameter(torch.ones((), dtype=torch.bfloat16))
+            self.last_loss: torch.Tensor | None = None
+
+        def forward(self, input_ids, labels=None, **_kwargs):
+            loss = (torch.tensor(expected_fp32_loss, dtype=torch.float32) * self.scale.float()).reshape(())
+            self.last_loss = loss
+            return SimpleNamespace(loss=loss, logits=None, token_accuracy=torch.tensor(0.5, dtype=torch.float32))
+
+    class _Bf16LossModel(nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.scale = nn.Parameter(torch.ones((), dtype=torch.bfloat16))
+
+        def forward(self, input_ids, labels=None, **_kwargs):
+            loss = (torch.tensor(expected_fp32_loss, dtype=torch.bfloat16) * self.scale).reshape(())
+            return SimpleNamespace(loss=loss, logits=None, token_accuracy=None)
+
+    def _run_case(model: nn.Module, *, loss_is_scaled_for_ga: bool):
+        trainer = _FakeTrainer(model, ga_steps=1)
+        trainer.compute_loss_context_manager = lambda: torch.amp.autocast("cpu", dtype=torch.bfloat16)
+        runner = CudaGraphSftRunner(trainer, warmup_steps=0)
+        static_inputs = {
+            "input_ids": torch.zeros((1, 1024), dtype=torch.long),
+            "labels": torch.full((1, 1024), -100, dtype=torch.long),
+        }
+        static_inputs["labels"][0, 1 : 1 + num_valid] = 1
+        captured_loss, _ = runner._forward_and_scale(
+            model,
+            static_inputs,
+            static_num_items=torch.tensor(num_valid, dtype=torch.long),
+            static_loss_scale=torch.tensor(1.0, dtype=torch.float32),
+            static_ga_divisor=torch.tensor(1.0, dtype=torch.float32),
+            loss_is_scaled_for_ga=loss_is_scaled_for_ga,
+        )
+        return captured_loss
+
+    # Case 1: fp32 loss stays the exact same tensor object when loss_is_scaled_for_ga=True (0 extra ops/casts).
+    fp32_model = _Fp32LossModel()
+    cap_fp32 = _run_case(fp32_model, loss_is_scaled_for_ga=True)
+    assert cap_fp32 is fp32_model.last_loss
+    assert cap_fp32.dtype == torch.float32
+    static_loss_fp32 = cap_fp32.detach()
+    assert static_loss_fp32.dtype == torch.float32
+    assert abs(static_loss_fp32.item() * num_valid - true_loss_sum) < 1e-3
+
+    # Case 2: fp32 loss with GA scaling stays fp32.
+    cap_fp32_ga = _run_case(fp32_model, loss_is_scaled_for_ga=False)
+    assert cap_fp32_ga.dtype == torch.float32
+    assert abs(cap_fp32_ga.item() * num_valid - true_loss_sum) < 1e-3
+
+    # Case 3: bf16 scalar loss is promoted to fp32 before static buffer capture.
+    bf16_model = _Bf16LossModel()
+    cap_bf16 = _run_case(bf16_model, loss_is_scaled_for_ga=True)
+    assert cap_bf16.dtype == torch.float32
+    cap_bf16.backward()
+    assert bf16_model.scale.grad is not None and torch.isfinite(bf16_model.scale.grad)
+
+
 if __name__ == "__main__":
     raise SystemExit(pytest.main([__file__, "-v"]))

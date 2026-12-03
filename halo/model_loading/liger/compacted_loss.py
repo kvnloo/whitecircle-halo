@@ -9,7 +9,6 @@ import functools
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
-from liger_kernel.transformers import LigerCrossEntropyLoss
 from torch.utils.checkpoint import checkpoint
 
 from halo.kernels.logprobs import LABEL_IGNORE_INDEX
@@ -20,6 +19,30 @@ from halo.kernels.sm120_dense_lowp import (
 )
 from halo.kernels.zero_sync_ce import is_zero_sync_ce_active, sm120_mxfp8_w8a16_mm, zero_sync_chunked_linear_ce
 from halo.models.head_transform import HeadTransform
+
+try:
+    from liger_kernel.ops.cross_entropy import (
+        MAX_FUSED_SIZE as _LIGER_CE_MAX_FUSED_SIZE,
+    )
+    from liger_kernel.ops.cross_entropy import (
+        liger_cross_entropy_kernel as _liger_ce_kernel,
+    )
+    from liger_kernel.ops.utils import (
+        element_mul_kernel as _liger_element_mul_kernel,
+    )
+    from liger_kernel.ops.utils import (
+        is_hip as _liger_is_hip,
+    )
+    from liger_kernel.utils import infer_device_arch as _liger_infer_device_arch
+
+    _HAS_LIGER_CE_KERNEL = True
+except ImportError:
+    _LIGER_CE_MAX_FUSED_SIZE = 32768
+    _liger_ce_kernel = None
+    _liger_element_mul_kernel = None
+    _liger_is_hip = None
+    _liger_infer_device_arch = None
+    _HAS_LIGER_CE_KERNEL = False
 
 # Captured before any scoped CE override so CPU and DFT paths cannot recurse.
 _TORCH_CROSS_ENTROPY = F.cross_entropy
@@ -33,9 +56,111 @@ _MAX_CHUNK_ROWS = 4096
 _CHUNK_ROW_ALIGNMENT = 128
 
 
-@functools.lru_cache(maxsize=4)
-def _sum_liger_ce(ignore_index: int) -> LigerCrossEntropyLoss:
-    return LigerCrossEntropyLoss(ignore_index=ignore_index, reduction="sum")
+def _next_power_of_2(n: int) -> int:
+    return 1 << (max(n, 1) - 1).bit_length()
+
+
+def _liger_ce_num_warps(logits: torch.Tensor) -> int:
+    """Match Liger's arch/dtype warp heuristic (8 for bf16/fp16 on Blackwell, 32 on Hopper/fp32, 16 on HIP)."""
+    if _liger_is_hip is not None and _liger_is_hip():
+        return 16
+    is_blackwell = _liger_infer_device_arch is not None and _liger_infer_device_arch().startswith("blackwell")
+    return 8 if (logits.element_size() == 2 and is_blackwell) else 32
+
+
+def _fp32_sum_liger_ce_and_grad(
+    logits: torch.Tensor,
+    targets: torch.Tensor,
+    *,
+    ignore_index: int,
+    compute_grad: bool,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Run Liger's in-place Triton CE kernel with a strictly fp32 per-row loss buffer and sum.
+
+    Upstream ``LigerCrossEntropyLoss(reduction="sum")`` allocates ``loss_1d`` in ``logits.dtype`` and sums in bf16,
+    where 1 ULP around 1655 is 8.0. Allocating ``loss_1d`` in fp32 keeps ``loss_sum`` exact with zero extra kernels
+    and zero host syncs while writing ``dLogits`` in-place in ``logits.dtype``."""
+    n_rows, vocab_size = logits.shape
+    if n_rows == 0:
+        zero_loss = logits.new_zeros((), dtype=torch.float32)
+        return zero_loss, torch.zeros_like(logits) if compute_grad else logits
+
+    if logits.stride(-1) != 1:
+        logits = logits.contiguous()
+    if targets.stride(-1) != 1:
+        targets = targets.contiguous()
+
+    loss_1d = torch.zeros(n_rows, dtype=torch.float32, device=logits.device)
+    block_size = min(_LIGER_CE_MAX_FUSED_SIZE, _next_power_of_2(vocab_size))
+    _liger_ce_kernel[(n_rows,)](
+        X_ptr=logits,
+        X_stride=logits.stride(-2),
+        Y_ptr=targets,
+        Y_stride=targets.stride(-1),
+        weight_ptr=None,
+        loss_ptr=loss_1d,
+        z_loss_ptr=None,
+        loss_stride=loss_1d.stride(-1),
+        token_accuracy_ptr=None,
+        token_accuracy_stride=0,
+        predicted_tokens_ptr=None,
+        predicted_tokens_stride=0,
+        n_cols=vocab_size,
+        n_non_ignore=n_rows,
+        sum_non_ignore_weight=n_rows,
+        weight_sum=0.0,
+        ignore_index=ignore_index,
+        lse_square_scale=0.0,
+        label_smoothing=0.0,
+        reduction="sum",
+        softcap=None,
+        RETURN_Z_LOSS=False,
+        RETURN_TOKEN_ACCURACY=False,
+        RETURN_PREDICTED_TOKENS=False,
+        BLOCK_SIZE=block_size,
+        HAS_WEIGHT=False,
+        HAS_SOFTCAPPING=False,
+        HAS_GRADIENTS=compute_grad,
+        num_warps=_liger_ce_num_warps(logits),
+    )
+    return loss_1d.sum(), logits
+
+
+class _Fp32SumLigerCrossEntropy(torch.autograd.Function):
+    """Differentiable wrapper around Liger's in-place Triton CE kernel keeping ``loss_sum`` strictly fp32."""
+
+    @staticmethod
+    def forward(ctx, logits: torch.Tensor, targets: torch.Tensor, ignore_index: int) -> torch.Tensor:
+        need_grad = ctx.needs_input_grad[0]
+        loss_sum, d_logits = _fp32_sum_liger_ce_and_grad(
+            logits,
+            targets,
+            ignore_index=ignore_index,
+            compute_grad=need_grad,
+        )
+        if need_grad:
+            ctx.save_for_backward(d_logits.detach())
+        return loss_sum
+
+    @staticmethod
+    def backward(ctx, grad_output: torch.Tensor | None):
+        if grad_output is None:
+            return None, None, None
+        (d_logits,) = ctx.saved_tensors
+        n_rows, vocab_size = d_logits.shape
+        if n_rows == 0:
+            return d_logits, None, None
+        grad_scalar = grad_output.reshape(()).to(device=d_logits.device, dtype=torch.float32)
+        block_size = min(_LIGER_CE_MAX_FUSED_SIZE, _next_power_of_2(vocab_size))
+        _liger_element_mul_kernel[(n_rows,)](
+            d_logits,
+            d_logits.stride(-2),
+            grad_scalar,
+            vocab_size,
+            BLOCK_SIZE=block_size,
+            num_warps=16 if (_liger_is_hip is not None and _liger_is_hip()) else 32,
+        )
+        return d_logits, None, None
 
 
 def resolve_compacted_chunk_rows(vocab_size: int, dtype: torch.dtype) -> int:
@@ -108,8 +233,8 @@ def _chunk_ce_loss(
     use_liger_ce: bool,
     use_token_scaling: bool,
 ) -> torch.Tensor:
-    if use_liger_ce:
-        return _sum_liger_ce(ignore_index)(logits, targets)
+    if use_liger_ce and _HAS_LIGER_CE_KERNEL:
+        return _Fp32SumLigerCrossEntropy.apply(logits, targets, ignore_index)
     logits_fp32 = logits.float()
     if use_token_scaling:
         per_token = _TORCH_CROSS_ENTROPY(logits_fp32, targets, ignore_index=ignore_index, reduction="none")
@@ -118,9 +243,9 @@ def _chunk_ce_loss(
 
 
 class _CompactedChunkedLinearCE(torch.autograd.Function):
-    """Chunked ``F.linear`` + CE sum over active tokens with immediate per-chunk gradient contraction.
-    On CUDA, ``LigerCrossEntropyLoss`` computes fp32 softmax/CE in registers and writes ``dLogits`` in-place
-    into the chunk's storage-dtype logits buffer, avoiding any ``[N, V]`` fp32 allocation."""
+    """Chunked ``F.linear`` + fp32 CE sum over active tokens with immediate per-chunk gradient contraction.
+    On CUDA, Liger's Triton CE kernel computes fp32 softmax/CE in registers, writes fp32 per-row losses, and writes
+    ``dLogits`` in-place into the chunk's storage-dtype logits buffer without any ``[N, V]`` fp32 allocation."""
 
     @staticmethod
     def forward(
@@ -140,7 +265,7 @@ class _CompactedChunkedLinearCE(torch.autograd.Function):
         need_weight_grad = ctx.needs_input_grad[1]
         need_bias_grad = bias is not None and ctx.needs_input_grad[2]
         need_grad = need_hidden_grad or need_weight_grad or need_bias_grad
-        use_liger_ce = active_hidden.is_cuda and not use_token_scaling
+        use_liger_ce = active_hidden.is_cuda and not use_token_scaling and _HAS_LIGER_CE_KERNEL
 
         frozen_mxfp8 = None
         if (
@@ -192,16 +317,25 @@ class _CompactedChunkedLinearCE(torch.autograd.Function):
                 correct_tokens = correct_tokens + (chunk_logits.argmax(dim=-1) == c_targets).sum()
 
             if need_grad:
-                with torch.enable_grad():
-                    logits_leaf = chunk_logits.detach().requires_grad_(True)
-                    chunk_loss = _chunk_ce_loss(
-                        logits_leaf,
+                if use_liger_ce:
+                    chunk_loss, d_logits = _fp32_sum_liger_ce_and_grad(
+                        chunk_logits,
                         c_targets,
                         ignore_index=ignore_index,
-                        use_liger_ce=use_liger_ce,
-                        use_token_scaling=use_token_scaling,
+                        compute_grad=True,
                     )
-                    (d_logits,) = torch.autograd.grad(chunk_loss, logits_leaf)
+                else:
+                    with torch.enable_grad():
+                        logits_leaf = chunk_logits.detach().requires_grad_(True)
+                        chunk_loss = _chunk_ce_loss(
+                            logits_leaf,
+                            c_targets,
+                            ignore_index=ignore_index,
+                            use_liger_ce=False,
+                            use_token_scaling=use_token_scaling,
+                        )
+                        (d_logits,) = torch.autograd.grad(chunk_loss, logits_leaf)
+                        del logits_leaf
                 if d_logits.dtype != compute_dtype:
                     d_logits = d_logits.to(compute_dtype)
                 if grad_hidden is not None:
@@ -227,15 +361,23 @@ class _CompactedChunkedLinearCE(torch.autograd.Function):
                         grad_bias = chunk_db if chunk_db.dtype == acc_dtype else chunk_db.to(acc_dtype)
                     else:
                         grad_bias.add_(chunk_db)
-                del logits_leaf, d_logits
+                del d_logits
             else:
-                chunk_loss = _chunk_ce_loss(
-                    chunk_logits,
-                    c_targets,
-                    ignore_index=ignore_index,
-                    use_liger_ce=use_liger_ce,
-                    use_token_scaling=use_token_scaling,
-                )
+                if use_liger_ce:
+                    chunk_loss, _ = _fp32_sum_liger_ce_and_grad(
+                        chunk_logits,
+                        c_targets,
+                        ignore_index=ignore_index,
+                        compute_grad=False,
+                    )
+                else:
+                    chunk_loss = _chunk_ce_loss(
+                        chunk_logits,
+                        c_targets,
+                        ignore_index=ignore_index,
+                        use_liger_ce=False,
+                        use_token_scaling=use_token_scaling,
+                    )
 
             total_loss = total_loss + chunk_loss.detach().float()
             del chunk_logits, chunk_loss
@@ -340,11 +482,12 @@ def _normalize_loss(
     num_valid: int,
     num_items_in_batch: torch.Tensor | int | None,
 ) -> torch.Tensor:
+    loss_sum_fp32 = loss_sum.float()
     if num_items_in_batch is None:
-        return loss_sum / num_valid
+        return loss_sum_fp32 / num_valid
     if torch.is_tensor(num_items_in_batch):
-        return loss_sum / num_items_in_batch.to(device=loss_sum.device, dtype=loss_sum.dtype)
-    return loss_sum / num_items_in_batch
+        return loss_sum_fp32 / num_items_in_batch.to(device=loss_sum_fp32.device, dtype=torch.float32)
+    return loss_sum_fp32 / num_items_in_batch
 
 
 def _normalize_loss_zero_sync(
@@ -353,14 +496,15 @@ def _normalize_loss_zero_sync(
     num_items_in_batch: torch.Tensor | int | None,
 ) -> torch.Tensor:
     """Device-only loss normalization safe for static CUDA Graph capture (zero host syncs, zero NaN on 0 valid)."""
+    loss_sum_fp32 = loss_sum.float()
     if num_items_in_batch is None:
-        denom = n_valid.to(device=loss_sum.device, dtype=loss_sum.dtype)
+        denom = n_valid.to(device=loss_sum_fp32.device, dtype=torch.float32)
     elif torch.is_tensor(num_items_in_batch):
-        denom = num_items_in_batch.to(device=loss_sum.device, dtype=loss_sum.dtype)
+        denom = num_items_in_batch.to(device=loss_sum_fp32.device, dtype=torch.float32)
     else:
         val = float(num_items_in_batch)
-        return loss_sum / val if val > 0.0 else loss_sum * 0.0
-    return torch.where(denom > 0.0, loss_sum / denom.clamp_min(1.0), loss_sum * 0.0)
+        return loss_sum_fp32 / val if val > 0.0 else loss_sum_fp32 * 0.0
+    return torch.where(denom > 0.0, loss_sum_fp32 / denom.clamp_min(1.0), loss_sum_fp32 * 0.0)
 
 
 def compacted_fused_causal_lm_loss(

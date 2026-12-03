@@ -71,8 +71,12 @@ if importlib.util.find_spec("liger_kernel") is None:
 from halo import hardware
 from halo.kernels.fused_lora import _can_use_fused_lora, fused_lora_linear, patch_peft_lora_linear
 from halo.kernels.logprobs import LABEL_IGNORE_INDEX
+from halo.kernels.zero_sync_ce import zero_sync_ce_scope
+from halo.model_loading.liger import compacted_loss as compacted_loss_mod
 from halo.model_loading.liger.compacted_loss import (
     COMPACTED_LOGIT_CHUNK_BYTES,
+    _checkpointed_chunked_head_ce,
+    _fp32_sum_liger_ce_and_grad,
     compacted_fused_causal_lm_loss,
     resolve_compacted_chunk_rows,
 )
@@ -347,6 +351,230 @@ def test_compacted_loss_falls_back_cleanly_for_peft_adapted_lm_head():
         if p_ref.requires_grad:
             p_opt = dict(head_opt.named_parameters())[name]
             torch.testing.assert_close(p_opt.grad, p_ref.grad, rtol=1e-5, atol=1e-5)
+
+
+def _make_fake_liger_ce_kernels(recorded: list[dict]):
+    """Faithful CPU stand-ins for Liger's Triton CE and element-mul kernels.
+
+    Writes per-row fp32 CE into ``loss_ptr`` in ``loss_ptr.dtype`` (so a bf16 ``loss_1d`` regression quantizes to
+    multiples of 8.0 around 1655 and immediately fails the precision test) and overwrites ``X_ptr`` in-place with
+    ``dLogits`` in ``X_ptr.dtype``."""
+
+    class _FakeKernel:
+        def __init__(self, fn):
+            self._fn = fn
+
+        def __getitem__(self, grid):
+            return lambda *args, **kwargs: self._fn(grid, *args, **kwargs)
+
+    def _run_ce(grid, **kw):
+        recorded.append(
+            {
+                "op": "ce",
+                "grid": grid,
+                "loss_dtype": kw["loss_ptr"].dtype,
+                "logits_dtype": kw["X_ptr"].dtype,
+                "reduction": kw["reduction"],
+                "has_gradients": kw["HAS_GRADIENTS"],
+                "block_size": kw["BLOCK_SIZE"],
+                "num_warps": kw["num_warps"],
+            }
+        )
+        x = kw["X_ptr"]
+        y = kw["Y_ptr"]
+        loss_ptr = kw["loss_ptr"]
+        ignore_index = kw["ignore_index"]
+        with torch.no_grad():
+            valid = y != ignore_index
+            x_fp32 = x.float()
+            lse = torch.logsumexp(x_fp32, dim=-1)
+            safe_y = torch.where(valid, y, torch.zeros_like(y))
+            target_logit = x_fp32.gather(1, safe_y.unsqueeze(1)).squeeze(1)
+            ce = torch.where(valid, lse - target_logit, torch.zeros_like(lse))
+            loss_ptr.copy_(ce.to(loss_ptr.dtype))
+            if kw["HAS_GRADIENTS"]:
+                probs = torch.exp(x_fp32 - lse.unsqueeze(-1))
+                probs.scatter_add_(1, safe_y.unsqueeze(1), torch.full((x.shape[0], 1), -1.0, dtype=torch.float32))
+                probs = probs * valid.unsqueeze(-1).float()
+                x.copy_(probs.to(x.dtype))
+            else:
+                x[~valid] = 0.0
+
+    def _run_mul(grid, x_ptr, _x_stride, grad_output_ptr, _n_cols, **kw):
+        recorded.append(
+            {
+                "op": "mul",
+                "grid": grid,
+                "grad_dtype": grad_output_ptr.dtype,
+                "block_size": kw["BLOCK_SIZE"],
+                "num_warps": kw["num_warps"],
+            }
+        )
+        with torch.no_grad():
+            x_ptr.copy_((x_ptr.float() * grad_output_ptr.float()).to(x_ptr.dtype))
+
+    return _FakeKernel(_run_ce), _FakeKernel(_run_mul)
+
+
+def test_compacted_loss_fp32_loss_sum_precision_at_1655_over_782_and_grad_parity(monkeypatch):
+    """Verify exact fp32 ``loss_sum`` (~1655.38 / 782, NOT quantized to multiples of 8.0 / 782) and exact gradient
+    parity (``d_hidden_states``, ``d_lm_head_weight``) across Liger Triton CE, direct compacted CE, checkpointed
+    fallback CE, and zero-sync CE."""
+    torch.manual_seed(42)
+    seq_len = 1024
+    num_valid = 782
+    hidden_dim = 64
+    vocab = 320
+
+    # Construct bf16 logits whose true fp32 CE sum across 782 valid tokens lands right around ~1655.38
+    # (far from any bf16 multiple of 8.0: 1648.0 or 1656.0).
+    head_ref = nn.Linear(hidden_dim, vocab, bias=False).to(torch.bfloat16)
+    with torch.no_grad():
+        head_ref.weight.mul_(0.4)
+    hidden_base = torch.randn(1, seq_len, hidden_dim, dtype=torch.bfloat16)
+    labels = torch.full((1, seq_len), LABEL_IGNORE_INDEX, dtype=torch.long)
+    # 782 valid shifted targets in labels[:, 1:] (matching Qwen3 1024x1 active-token count).
+    labels[0, 1 : 1 + num_valid] = torch.randint(0, vocab, (num_valid,))
+
+    # Adjust target logits slightly via a deterministic hidden offset so true fp32 loss_sum sits near ~1655.38
+    # (specifically with fractional remainder ~2.6..5.4 mod 8.0 so any bf16 rounding to a multiple of 8.0 is unmistakable).
+    with torch.no_grad():
+        raw_logits = head_ref(hidden_base[:, :-1, :]).reshape(-1, vocab).float()
+        targets_flat = labels[:, 1:].reshape(-1)
+        init_sum = F.cross_entropy(raw_logits, targets_flat, ignore_index=LABEL_IGNORE_INDEX, reduction="sum").item()
+        # Scale weights so mean per-token CE moves toward 1655.38 / 782 ~= 2.11685.
+        target_ce = 1655.38 / num_valid
+        # Bias hidden states along the target weight directions to land accurately near 1655.38.
+        cur_mean = init_sum / num_valid
+        if cur_mean > target_ce:
+            w_norm_sq = head_ref.weight.float().pow(2).sum(dim=-1).clamp_min(1e-6)
+            valid_pos = torch.arange(num_valid)
+            tgt = labels[0, 1 : 1 + num_valid]
+            alpha = 3.8
+            delta = head_ref.weight.float()[tgt] * (alpha / w_norm_sq[tgt]).unsqueeze(-1)
+            hidden_base[0, valid_pos, :] = (hidden_base[0, valid_pos, :].float() + delta).to(torch.bfloat16)
+
+    # Exact FP32 baseline via HF ForCausalLMLoss.
+    h_ref = hidden_base.clone().requires_grad_(True)
+    logits_ref = head_ref(h_ref)
+    loss_ref = ForCausalLMLoss(logits_ref, labels, vocab_size=vocab)
+    loss_ref.backward()
+
+    loss_sum_ref = loss_ref.item() * num_valid
+    assert 1500.0 < loss_sum_ref < 1900.0, f"expected loss_sum near ~1655, got {loss_sum_ref}"
+    # Confirm bf16 would round this exact sum to a multiple of 8.0 by > 1.0 (proving the test catches regressions).
+    bf16_quantized = torch.tensor(loss_sum_ref, dtype=torch.bfloat16).item()
+    assert bf16_quantized % 8.0 == 0.0
+    assert abs(loss_sum_ref - bf16_quantized) > 1.0, (
+        f"test setup sum {loss_sum_ref} accidentally too close to bf16 multiple {bf16_quantized}"
+    )
+
+    # 1) Direct Liger Triton kernel path (_fp32_sum_liger_ce_and_grad + _Fp32SumLigerCrossEntropy via fake kernels).
+    recorded: list[dict] = []
+    fake_ce, fake_mul = _make_fake_liger_ce_kernels(recorded)
+    monkeypatch.setattr(compacted_loss_mod, "_liger_ce_kernel", fake_ce)
+    monkeypatch.setattr(compacted_loss_mod, "_liger_element_mul_kernel", fake_mul)
+    monkeypatch.setattr(compacted_loss_mod, "_HAS_LIGER_CE_KERNEL", True)
+    monkeypatch.setattr(compacted_loss_mod, "_liger_is_hip", lambda: False)
+    monkeypatch.setattr(compacted_loss_mod, "_liger_infer_device_arch", lambda: "blackwell_consumer")
+
+    # 1a) Direct _fp32_sum_liger_ce_and_grad (what _CompactedChunkedLinearCE calls on CUDA).
+    active_h = hidden_base[:, :num_valid, :].reshape(-1, hidden_dim)
+    active_t = labels[:, 1 : 1 + num_valid].reshape(-1)
+    chunk_logits_direct = F.linear(active_h, head_ref.weight)
+    loss_sum_liger, d_logits_liger = _fp32_sum_liger_ce_and_grad(
+        chunk_logits_direct, active_t, ignore_index=LABEL_IGNORE_INDEX, compute_grad=True
+    )
+    assert loss_sum_liger.dtype == torch.float32
+    assert recorded[-1]["loss_dtype"] == torch.float32
+    assert recorded[-1]["reduction"] == "sum"
+    assert recorded[-1]["num_warps"] == 8  # Blackwell bf16 heuristic
+    assert abs(loss_sum_liger.item() - loss_sum_ref) < 1e-3
+    assert abs(loss_sum_liger.item() - bf16_quantized) > 1.0
+
+    # Verify gradients computed from d_logits_liger match baseline ForCausalLMLoss.
+    d_hidden_liger = torch.mm(d_logits_liger, head_ref.weight) / num_valid
+    d_weight_liger = torch.mm(d_logits_liger.t(), active_h) / num_valid
+    torch.testing.assert_close(d_hidden_liger, h_ref.grad[0, :num_valid], rtol=2e-2, atol=2e-2)
+    torch.testing.assert_close(d_weight_liger, head_ref.weight.grad, rtol=2e-2, atol=2e-2)
+
+    # 1b) Differentiable _Fp32SumLigerCrossEntropy via _checkpointed_chunked_head_ce (exercises backward mul kernel).
+    head_ckpt = nn.Linear(hidden_dim, vocab, bias=False).to(torch.bfloat16)
+    head_ckpt.load_state_dict(head_ref.state_dict())
+    h_ckpt = hidden_base.clone().requires_grad_(True)
+    # Force use_liger_ce=True inside _chunk_ce_loss by testing _Fp32SumLigerCrossEntropy directly with normalization.
+    active_h_ckpt = h_ckpt[0, :num_valid, :]
+    logits_ckpt = head_ckpt(active_h_ckpt)
+    loss_sum_ckpt = compacted_loss_mod._Fp32SumLigerCrossEntropy.apply(logits_ckpt, active_t, LABEL_IGNORE_INDEX)
+    assert loss_sum_ckpt.dtype == torch.float32
+    loss_ckpt = compacted_loss_mod._normalize_loss(loss_sum_ckpt, num_valid, None)
+    assert loss_ckpt.dtype == torch.float32
+    loss_ckpt.backward()
+    assert abs(loss_ckpt.item() * num_valid - loss_sum_ref) < 1e-3
+    assert any(rec["op"] == "mul" and rec["grad_dtype"] == torch.float32 for rec in recorded)
+    torch.testing.assert_close(h_ckpt.grad, h_ref.grad, rtol=2e-2, atol=2e-2)
+    torch.testing.assert_close(head_ckpt.weight.grad, head_ref.weight.grad, rtol=2e-2, atol=2e-2)
+
+    # 1c) No-grad forward and empty-chunk edge cases keep strict fp32.
+    loss_sum_nograd, _ = _fp32_sum_liger_ce_and_grad(
+        F.linear(active_h, head_ref.weight), active_t, ignore_index=LABEL_IGNORE_INDEX, compute_grad=False
+    )
+    assert loss_sum_nograd.dtype == torch.float32
+    assert abs(loss_sum_nograd.item() - loss_sum_ref) < 1e-3
+    empty_loss, empty_d = _fp32_sum_liger_ce_and_grad(
+        torch.empty((0, vocab), dtype=torch.bfloat16),
+        torch.empty((0,), dtype=torch.long),
+        ignore_index=LABEL_IGNORE_INDEX,
+        compute_grad=True,
+    )
+    assert empty_loss.dtype == torch.float32 and empty_loss.item() == 0.0 and empty_d.shape == (0, vocab)
+
+    # 2) Full compacted_fused_causal_lm_loss eager + zero-sync paths end-to-end.
+    for use_zero_sync in (False, True):
+        head_opt = nn.Linear(hidden_dim, vocab, bias=False).to(torch.bfloat16)
+        head_opt.load_state_dict(head_ref.state_dict())
+        h_opt = hidden_base.clone().requires_grad_(True)
+        ctx = (
+            zero_sync_ce_scope() if use_zero_sync else patch.object(compacted_loss_mod, "_HAS_LIGER_CE_KERNEL", False)
+        )
+        with ctx:
+            loss_opt, _ = compacted_fused_causal_lm_loss(
+                types.SimpleNamespace(lm_head=head_opt),
+                IDENTITY_HEAD_TRANSFORM,
+                h_opt,
+                labels,
+                None,
+                {"num_items_in_batch": torch.tensor(num_valid, dtype=torch.long)},
+                chunk_rows=1024,
+            )
+            loss_opt.backward()
+        assert loss_opt.dtype == torch.float32
+        scaled_sum = loss_opt.item() * num_valid
+        assert abs(scaled_sum - loss_sum_ref) < 1e-3
+        assert abs(scaled_sum - bf16_quantized) > 1.0
+        torch.testing.assert_close(h_opt.grad, h_ref.grad, rtol=2e-2, atol=2e-2)
+        torch.testing.assert_close(head_opt.weight.grad, head_ref.weight.grad, rtol=2e-2, atol=2e-2)
+
+    # 3) Checkpointed fallback helper keeps strict fp32 loss_sum even under bf16 inputs.
+    head_fb = nn.Linear(hidden_dim, vocab, bias=False).to(torch.bfloat16)
+    head_fb.load_state_dict(head_ref.state_dict())
+    h_fb = hidden_base.clone().requires_grad_(True)
+    fb_loss_sum, _ = _checkpointed_chunked_head_ce(
+        head_fb,
+        IDENTITY_HEAD_TRANSFORM,
+        h_fb[0, :num_valid, :],
+        active_t,
+        ignore_index=LABEL_IGNORE_INDEX,
+        return_token_accuracy=False,
+        use_token_scaling=False,
+        chunk_rows=256,
+        allow_liger_ce=False,
+    )
+    assert fb_loss_sum.dtype == torch.float32
+    assert abs(fb_loss_sum.item() - loss_sum_ref) < 1e-3
+    (fb_loss_sum / num_valid).backward()
+    torch.testing.assert_close(h_fb.grad, h_ref.grad, rtol=2e-2, atol=2e-2)
+    torch.testing.assert_close(head_fb.weight.grad, head_ref.weight.grad, rtol=2e-2, atol=2e-2)
 
 
 def test_qwen3_end_to_end_compacted_lce_forward_matches_stock_qwen3():
