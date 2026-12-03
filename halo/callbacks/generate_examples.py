@@ -1,18 +1,16 @@
 """Sample generations at eval time, parallelism-aware."""
 
+from __future__ import annotations
+
 import logging
 import random
+import sys
 from contextlib import contextmanager
+from typing import TYPE_CHECKING
 
-import pandas as pd
 import torch
 import torch.distributed as dist
-import wandb
-from clearml import Task
-from datasets import Dataset
-from tabulate import tabulate
 from torch.distributed.tensor import DTensor
-from tqdm import tqdm
 from transformers import (
     PreTrainedTokenizer,
     TrainerCallback,
@@ -20,13 +18,18 @@ from transformers import (
     TrainerState,
 )
 
-from halo.distributed.context_parallel.ulysses_model import UlyssesModel
-from halo.distributed.expert_parallel.moe_layer.layer import named_ep_layers
 from halo.distributed.mesh import has_tp_dim
-from halo.distributed.pipeline_parallel.stage import PipelineStageModule
 from halo.models.introspection.unwrapping import unwrap_framework_wrappers
 from halo.runtime.collectives import barrier
 from halo.runtime.ranks import get_global_rank, get_global_world_size, is_global_main_process
+
+if TYPE_CHECKING:
+    import pandas as pd
+    from datasets import Dataset
+
+# Populated lazily on first PP/CP check unless patched in tests.
+PipelineStageModule = None
+UlyssesModel = None
 
 logger = logging.getLogger(__name__)
 
@@ -37,6 +40,8 @@ _MAX_PRINTED_PROMPT_CHARS = 200
 
 
 def _pretty_print_dataframe(df):
+    from tabulate import tabulate  # noqa: PLC0415
+
     formatted_df = df.copy()
     formatted_df["Prompt"] = formatted_df["Prompt"].apply(
         lambda x: ("..." + x[-_MAX_PRINTED_PROMPT_CHARS:]) if len(x) > _MAX_PRINTED_PROMPT_CHARS else x
@@ -47,16 +52,30 @@ def _pretty_print_dataframe(df):
 def _generation_skip_reason(model) -> str | None:
     """Why ``model`` cannot ``generate()`` here, or None. The CP wrapper is searched in the whole tree, since PEFT
     delegates ``generate`` to it. A TP shard is a DTensor on a mesh naming a ``tp`` dim; ``_tp_plan`` is no signal."""
-    if isinstance(model, PipelineStageModule):
+    stage_cls = PipelineStageModule
+    if stage_cls is None and "halo.distributed.pipeline_parallel.stage" in sys.modules:
+        from halo.distributed.pipeline_parallel.stage import PipelineStageModule as stage_cls  # noqa: PLC0415
+    if stage_cls is not None and isinstance(model, stage_cls):
         return (
             "a pipeline-parallel stage holds only part of the model and cannot generate. "
             "Generate from a saved checkpoint instead."
         )
-    if any(isinstance(module, UlyssesModel) for module in model.modules()):
+    ulysses_cls = UlyssesModel
+    if ulysses_cls is None and "halo.distributed.context_parallel.ulysses_model" in sys.modules:
+        from halo.distributed.context_parallel.ulysses_model import UlyssesModel as ulysses_cls  # noqa: PLC0415
+    if ulysses_cls is not None and any(isinstance(module, ulysses_cls) for module in model.modules()):
         return "Context Parallelism is incompatible with autoregressive generation."
     if any(isinstance(param.data, DTensor) and has_tp_dim(param.data.device_mesh) for param in model.parameters()):
         return "Tensor Parallelism (DTensor) is incompatible with autoregressive generation."
     return None
+
+
+def _has_ep_layers(model) -> bool:
+    if "halo.distributed.expert_parallel.moe_layer.layer" not in sys.modules:
+        return False
+    from halo.distributed.expert_parallel.moe_layer.layer import named_ep_layers  # noqa: PLC0415
+
+    return bool(named_ep_layers(model))
 
 
 def _uses_collective_forward(model) -> bool:
@@ -64,7 +83,7 @@ def _uses_collective_forward(model) -> bool:
     DTensor check would miss FSDP2 under ``reshard_after_forward=False``, which leaves plain tensors."""
     return (
         hasattr(model, "_is_fsdp_managed_module")
-        or bool(named_ep_layers(model))
+        or _has_ep_layers(model)
         or any(isinstance(param.data, DTensor) for param in model.parameters())
     )
 
@@ -106,7 +125,7 @@ class GenerateExamplesCallback(TrainerCallback):
         self.samples = self.dataset.select(sample_indices)
 
     @classmethod
-    def from_config(cls, args, training_config, generate_dataset, tokenizer) -> "GenerateExamplesCallback | None":
+    def from_config(cls, args, training_config, generate_dataset, tokenizer) -> GenerateExamplesCallback | None:
         """``None`` unless ``args.generate_eval_examples`` is set and ``generate_dataset`` carries tokenized
         ``input_ids``, since generation replays the tokenized prompt."""
         if not args.generate_eval_examples:
@@ -148,6 +167,8 @@ class GenerateExamplesCallback(TrainerCallback):
                 )
 
     def _generate_and_log(self, model, state: TrainerState, *, collective: bool):
+        import pandas as pd  # noqa: PLC0415
+
         with _gradient_checkpointing_disabled(model):
             if collective or get_global_world_size() <= 1:
                 records = self._generate_all_ranks(model)
@@ -163,6 +184,8 @@ class GenerateExamplesCallback(TrainerCallback):
     def _generate_all_ranks(self, model) -> list[dict]:
         """Forced greedy, between barriers: sampling would diverge ranks on EOS timing, and a collective forward needs
         every rank to run the same number of decode steps."""
+        from tqdm import tqdm  # noqa: PLC0415
+
         barrier()
         records = [
             self._generate_single(model, example, greedy=True)
@@ -221,6 +244,8 @@ class GenerateExamplesCallback(TrainerCallback):
 
     def _log_results(self, df: pd.DataFrame, state: TrainerState):
         if self.logger_backend == "clearml":
+            from clearml import Task  # noqa: PLC0415
+
             task = Task.current_task()
             if task:
                 task_logger = task.get_logger()
@@ -231,4 +256,6 @@ class GenerateExamplesCallback(TrainerCallback):
                     table_plot=df,
                 )
         elif self.logger_backend == "wandb":
+            import wandb  # noqa: PLC0415
+
             wandb.log({f"eval/generated_text_{state.global_step}": wandb.Table(dataframe=df)})

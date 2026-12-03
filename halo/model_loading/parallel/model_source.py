@@ -22,6 +22,7 @@ from halo.checkpoint.reading import (
     resolve_checkpoint_weights,
 )
 from halo.log import KEY_PREVIEW_COUNT, warn_once
+from halo.model_loading.model_preparation import load_cached_auto_config
 from halo.models.introspection.modality import is_vlm_model, is_vlm_name
 from halo.runtime.collectives import broadcast_from_rank0
 from halo.runtime.consensus import (
@@ -204,11 +205,12 @@ def fetch_checkpoint_config(model_config: ModelArguments, *, tag: str) -> Pretra
     (:func:`~halo.runtime.filesystem.hub_metadata_main_first`), ahead of the source agreement."""
     return hub_metadata_main_first(
         tag,
-        lambda local_files_only: AutoConfig.from_pretrained(
+        lambda local_files_only: load_cached_auto_config(
             model_config.model_name_or_path,
             revision=model_config.model_revision,
             trust_remote_code=model_config.trust_remote_code,
             local_files_only=local_files_only,
+            loader=AutoConfig.from_pretrained,
         ),
     )
 
@@ -220,11 +222,12 @@ def _probe_checkpoint_config(
     ``trust_remote_code: false`` is refused. Only the hub read is caught, as a coordination failure must not become a
     heuristic."""
     try:
-        return AutoConfig.from_pretrained(
+        return load_cached_auto_config(
             model_name_or_path,
             trust_remote_code=trust_remote_code,
             revision=revision,
             local_files_only=local_files_only,
+            loader=AutoConfig.from_pretrained,
         )
     except Exception as exc:  # unreachable or missing config: fall back to the name heuristic below
         if any(frame.name == _REMOTE_CODE_GATE for frame in traceback.extract_tb(exc.__traceback__)):

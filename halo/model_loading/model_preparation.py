@@ -1,8 +1,10 @@
 """Sharding-agnostic model construction: the widest Auto* class and its verified load, per-family patches, and the run
 policies every loaded model takes."""
 
+import copy
 import logging
 import os
+import sys
 
 from transformers import (
     AutoConfig,
@@ -42,7 +44,6 @@ from halo.models.attention.selection import (
 )
 from halo.models.families.inkling2 import apply_inkling2_patches
 from halo.models.families.nemotron_h import apply_nemotron_h_patches
-from halo.models.families.qwen4_exp.forwards import apply_qwen4_exp_patches, verify_qwen4_exp_patched
 from halo.models.families.zaya import apply_zaya_patches
 from halo.models.hyper_connections import apply_hyper_connection_patches
 from halo.models.introspection.config_access import drop_toolkit_stamps, model_type_matches, narrow_to_text_config
@@ -51,6 +52,54 @@ from halo.models.moe.family_specs import find_moe_family_spec
 from halo.runtime.ranks import is_global_main_process
 
 logger = logging.getLogger(__name__)
+
+_ORIG_AUTO_CONFIG_FROM_PRETRAINED = AutoConfig.from_pretrained
+_auto_config_cache: dict[tuple[str, str | None, bool, tuple[int, int, int] | None], PretrainedConfig] = {}
+
+
+def load_cached_auto_config(
+    model_name_or_path: str,
+    *,
+    revision: str | None = None,
+    trust_remote_code: bool = False,
+    local_files_only: bool = False,
+    loader=None,
+) -> PretrainedConfig:
+    """``AutoConfig.from_pretrained`` with an in-process cache returning an isolated deep copy."""
+    loader_fn = AutoConfig.from_pretrained if loader is None else loader
+    if loader_fn is not _ORIG_AUTO_CONFIG_FROM_PRETRAINED:
+        return loader_fn(
+            model_name_or_path,
+            revision=revision,
+            trust_remote_code=trust_remote_code,
+            local_files_only=local_files_only,
+        )
+    is_dir = os.path.isdir(model_name_or_path)
+    path_key = os.path.abspath(model_name_or_path) if is_dir else model_name_or_path
+    stat_sig: tuple[int, int, int] | None = None
+    if is_dir:
+        try:
+            st = os.stat(os.path.join(path_key, "config.json"))
+            stat_sig = (st.st_mtime_ns, st.st_size, st.st_ino)
+        except OSError:
+            stat_sig = None
+    key = (path_key, revision, bool(trust_remote_code), stat_sig)
+    cached = _auto_config_cache.get(key)
+    if cached is not None:
+        return copy.deepcopy(cached)
+    config = loader_fn(
+        model_name_or_path,
+        revision=revision,
+        trust_remote_code=trust_remote_code,
+        local_files_only=local_files_only,
+    )
+    stored = copy.deepcopy(config)
+    _auto_config_cache[key] = stored
+    if not is_dir and revision is None:
+        commit_hash = getattr(stored, "_commit_hash", None)
+        if isinstance(commit_hash, str) and commit_hash:
+            _auto_config_cache[(path_key, commit_hash, bool(trust_remote_code), None)] = stored
+    return config
 
 
 def _auto_map_class_name(auto_map: dict, key: str) -> str | None:
@@ -126,7 +175,12 @@ def resolve_build_config(
     trainable)."""
     # Before the config fetch, which can already import a remote modeling file.
     apply_remote_code_compat_shims()
-    config = AutoConfig.from_pretrained(model_name_or_path, revision=revision, trust_remote_code=trust_remote_code)
+    config = load_cached_auto_config(
+        model_name_or_path,
+        revision=revision,
+        trust_remote_code=trust_remote_code,
+        loader=AutoConfig.from_pretrained,
+    )
     drop_toolkit_stamps(config)
     return config
 
@@ -200,6 +254,8 @@ def apply_family_patches(model_config, attn_implementation: str | None) -> str |
     # Else the 95 GiB n-gram table is a trainable parameter every wrap, cast, optimizer and save would carry, every
     # sparse layer reads a [T, T] mask, and packed documents leak through the per-layer embedding.
     if model_type_matches(model_config, "qwen4_exp"):
+        from halo.models.families.qwen4_exp.forwards import apply_qwen4_exp_patches  # noqa: PLC0415
+
         apply_qwen4_exp_patches(model_config)
     # Else the DSA layers run stock SDPA over their [T, T] mask: mem-efficient on Blackwell, whose backward grows to most
     # of a long step, and cuDNN on Hopper (mem-efficient under the guard above).
@@ -250,7 +306,10 @@ def apply_run_model_policies(
     model.add_model_tags(list(HUB_TAGS))
     sanitize_generation_config(model)
     apply_prefix_lm_causal_decoder(model, model_config)
-    verify_qwen4_exp_patched(model)
+    if "transformers.models.qwen4_exp.modeling_qwen4_exp" in sys.modules:
+        from halo.models.families.qwen4_exp.forwards import verify_qwen4_exp_patched  # noqa: PLC0415
+
+        verify_qwen4_exp_patched(model)
     if sinks_pretrained or sinks_policy is not SinksPolicy.NEUTRALIZED:
         apply_sinks_policy(model, model_config, policy=sinks_policy, attn_implementation=attn_implementation)
     verify_live_sinks_carried(model)

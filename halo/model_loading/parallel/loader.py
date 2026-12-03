@@ -10,7 +10,14 @@ from collections.abc import Callable
 
 import torch
 from safetensors import safe_open
-from transformers import AutoConfig, AutoModelForCausalLM, AutoTokenizer, PreTrainedModel, PreTrainedTokenizer
+from transformers import (
+    AutoConfig,
+    AutoModelForCausalLM,
+    AutoTokenizer,
+    PreTrainedModel,
+    PreTrainedTokenizer,
+    PreTrainedTokenizerBase,
+)
 
 from halo.checkpoint.reading import has_whole_model_weight_file, resolve_checkpoint_weights
 from halo.checkpoint.weights_source import LOADED_WEIGHTS_FROM_ATTR, LOADED_WEIGHTS_REVISION_ATTR
@@ -394,6 +401,7 @@ def load_distributed_model(
     text_only_model: bool = False,
     preserve_checkpoint_precision: bool = False,
     check_tokenizer: Callable[[PreTrainedTokenizer], None] | None = None,
+    preloaded_tokenizer: PreTrainedTokenizerBase | None = None,
     mtp_head: MtpHeadRequest | None = None,
     **model_kwargs,
 ) -> tuple[PreTrainedModel, PreTrainedTokenizer]:
@@ -458,13 +466,16 @@ def load_distributed_model(
             pp_size=parallelism_config.pp_size,
         )
 
-    tokenizer = AutoTokenizer.from_pretrained(
-        model_name_or_path, trust_remote_code=trust_remote_code, revision=source.revision
-    )
-    # Half the collators force their side per call and the others inherit this, so a left-padding tokenizer
-    # (GLM-4.7-Flash, Gemma 4) makes the packing collator read leading pads as an attended document and drop the last
-    # document's labels.
-    tokenizer.padding_side = "right"
+    if preloaded_tokenizer is not None:
+        tokenizer = preloaded_tokenizer
+    else:
+        tokenizer = AutoTokenizer.from_pretrained(
+            model_name_or_path, trust_remote_code=trust_remote_code, revision=source.revision
+        )
+        # Half the collators force their side per call and the others inherit this, so a left-padding tokenizer
+        # (GLM-4.7-Flash, Gemma 4) makes the packing collator read leading pads as an attended document and drop the last
+        # document's labels.
+        tokenizer.padding_side = "right"
     if check_tokenizer is not None:
         check_tokenizer(tokenizer)
 

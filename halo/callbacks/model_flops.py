@@ -2,10 +2,10 @@
 is this rank's own (``local_numel`` reads the TP/PP shard off the parameter)."""
 
 import logging
+import sys
 from dataclasses import dataclass
 
 from halo.callbacks.parameter_stats import count_model_parameters
-from halo.distributed.expert_parallel.moe_layer.layer import named_ep_layers
 from halo.distributed.parallelism_config import ParallelismConfig
 from halo.models.attention.layout import AttentionLayout, attention_layout
 from halo.models.introspection.config_access import get_config_field, text_config
@@ -77,9 +77,17 @@ def _attention_term(model, seq_len: int, pp_size: int, tp_size: int) -> tuple[At
     return layout, share, layout.flops_per_token(seq_len) * share / max(tp_size, 1)
 
 
+def _named_ep_layers(model) -> list[tuple[str, object]]:
+    if "halo.distributed.expert_parallel.moe_layer.layer" not in sys.modules:
+        return []
+    from halo.distributed.expert_parallel.moe_layer.layer import named_ep_layers  # noqa: PLC0415
+
+    return named_ep_layers(model)
+
+
 def _frozen_bank_weights(model) -> int:
     """This rank's expert weights held in frozen banks, which run the same GEMMs as frozen expert parameters."""
-    return sum(layer.frozen_bank_weight_count() for _, layer in named_ep_layers(model))
+    return sum(layer.frozen_bank_weight_count() for _, layer in _named_ep_layers(model))
 
 
 def _repeated_calls(model) -> tuple[float, float, float, float]:
@@ -101,7 +109,7 @@ def _repeated_calls(model) -> tuple[float, float, float, float]:
             trainable, trainable_expert = trainable + count, trainable_expert + expert
         else:
             frozen, frozen_expert = frozen + count, frozen_expert + expert
-    for _, layer in named_ep_layers(model):
+    for _, layer in _named_ep_layers(model):
         repeats = calls.get(id(layer), 1) - 1
         if repeats > 0:
             count = float(layer.frozen_bank_weight_count() * repeats)

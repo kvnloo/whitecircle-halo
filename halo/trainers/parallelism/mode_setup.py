@@ -1,16 +1,19 @@
 """Wrapping the trainer's model for its parallel mode: the mode ladder, the FSDP2 wraps and what they leave out."""
 
+from __future__ import annotations
+
 import logging
 import os
+import sys
 import time
 from collections.abc import Iterable
+from typing import TYPE_CHECKING
 
 import torch
 import torch.distributed as dist
 import torch.nn as nn
 from transformers.utils.output_capturing import _CAN_RECORD_REGISTRY
 
-from halo.distributed.context_parallel.ulysses_model import UlyssesModel, find_ulysses_model
 from halo.distributed.fsdp import IdentityParamSet, apply_fsdp2_for_dp, apply_fsdp2_for_tp
 from halo.distributed.mesh import tp_local_rank
 from halo.log import KEY_PREVIEW_COUNT
@@ -27,7 +30,24 @@ from halo.trainers.construction.trainer_rules import (
 )
 from halo.trainers.parallelism.ep_layers import require_ep_config
 
+if TYPE_CHECKING:
+    from halo.distributed.context_parallel.ulysses_model import UlyssesModel
+
+# Populated lazily on first CP access unless patched in tests.
+find_ulysses_model = None
+
 logger = logging.getLogger(__name__)
+
+
+def _find_ulysses_model_fn():
+    if find_ulysses_model is not None:
+        return find_ulysses_model
+    from halo.distributed.context_parallel.ulysses_model import (  # noqa: PLC0415
+        find_ulysses_model as _find_ulysses_model,
+    )
+
+    return _find_ulysses_model
+
 
 # Accelerate's TorchDynamoPlugin default too; reduce-overhead's CUDA graphs measure slower on EP MoE.
 DEFAULT_TORCH_COMPILE_MODE = "default"
@@ -47,7 +67,7 @@ def require_tp_mesh(mesh, tp_size: int):
 
 
 def require_ulysses_model(model: nn.Module) -> UlyssesModel:
-    wrapper = find_ulysses_model(model)
+    wrapper = _find_ulysses_model_fn()(model)
     if wrapper is None:
         raise ValueError(
             f"CP mode requires model to be wrapped with UlyssesModel "
@@ -187,7 +207,14 @@ class ModeSetupMixin:
             logger.info("✓ CP configured (NVLink-domain-local)")
 
     def _find_cp_wrapper(self) -> UlyssesModel | None:
-        return find_ulysses_model(self._top_level_model())
+        if find_ulysses_model is not None:
+            return find_ulysses_model(self._top_level_model())
+        if (
+            not self.parallelism_config.is_cp_mode
+            and "halo.distributed.context_parallel.ulysses_model" not in sys.modules
+        ):
+            return None
+        return _find_ulysses_model_fn()(self._top_level_model())
 
     def _apply_tp_fsdp2(self) -> None:
         """Pure TP (DP=1) skips FSDP. Over the top level, since ``lm_head`` must sit under FSDP for its DP sync."""

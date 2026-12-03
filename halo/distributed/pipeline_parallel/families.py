@@ -13,7 +13,6 @@ from transformers.cache_utils import Cache, DynamicCache
 from transformers.masking_utils import create_recurrent_attention_mask, create_sliding_window_causal_mask
 from transformers.modeling_outputs import BaseModelOutputWithPast, MoeModelOutputWithPast
 
-from halo.models.families.qwen4_exp.forwards import document_forwards_installed, document_padding_mask
 from halo.models.introspection.config_access import text_config
 from halo.models.introspection.module_tree import find_attr_name
 from halo.models.upstream.upstream_guard import takes_legacy_cache_names
@@ -194,6 +193,11 @@ def qwen4_exp_stream_forward(
 ) -> BaseModelOutputWithPast:
     """``Qwen4ExpTextModel.forward`` (transformers ~5.24) under the toolkit's document forward, minus the embedding
     widen; ``ple_input_ids`` feed the per-layer embeddings. Uncached rows only."""
+    from halo.models.families.qwen4_exp.forwards import (  # noqa: PLC0415
+        document_forwards_installed,
+        document_padding_mask,
+    )
+
     config = self.config
     if cache is not None or use_cache:
         raise RuntimeError(

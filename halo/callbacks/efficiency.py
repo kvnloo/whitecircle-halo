@@ -1,6 +1,7 @@
 """MFU / throughput accounting: step time, token throughput, MFU / S-MFU and GPU memory per step."""
 
 import logging
+import sys
 import weakref
 from dataclasses import asdict, dataclass, field
 from typing import NamedTuple
@@ -11,7 +12,6 @@ import transformers
 from halo.callbacks.model_flops import RankFlopsModel, estimate_rank_flops
 from halo.diagnostics.phase_timers import BoundaryMark, mark_boundary, seconds_between
 from halo.diagnostics.profiling import read_cuda_memory
-from halo.distributed.expert_parallel.moe_layer.layer import named_ep_layers
 from halo.distributed.parallelism_config import ParallelismConfig
 from halo.hardware import PEAK_KEY_BY_DTYPE, detect_gpu_model, get_gpu_peak_flops, peak_precision_key
 from halo.kernels.lowp.spec import LOWP_RECIPES
@@ -173,6 +173,10 @@ def _runs_native_expert_gemms(model: torch.nn.Module | None, lowp_precision: str
     recipe = LOWP_RECIPES.get(lowp_precision)
     if recipe is None or not recipe.native or model is None:
         return False
+    if "halo.distributed.expert_parallel.moe_layer.layer" not in sys.modules:
+        return False
+    from halo.distributed.expert_parallel.moe_layer.layer import named_ep_layers  # noqa: PLC0415
+
     return any(
         layer._use_grouped_mm and layer._lowp is not None and layer._lowp.native for _, layer in named_ep_layers(model)
     )

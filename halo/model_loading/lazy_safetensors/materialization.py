@@ -3,10 +3,16 @@ planner's knowledge and arrives here as plans."""
 
 from __future__ import annotations
 
+import contextlib
 import gc
+import json
 import logging
+import math
 import os
-from collections import defaultdict
+import queue
+import struct
+import threading
+from collections import Counter, defaultdict
 from collections.abc import Callable
 from dataclasses import dataclass
 from enum import Enum
@@ -24,6 +30,31 @@ from halo.model_loading.lazy_safetensors.conversion import FanIn
 from halo.models.introspection.param_roles import fp32_pinned_names
 
 logger = logging.getLogger(__name__)
+
+_ORIG_SAFE_OPEN = safe_open
+_PINNED_PREFETCH_MIN_BYTES = 4 * 1024 * 1024
+_PINNED_CHUNK_BYTES = 16 * 1024 * 1024
+_PINNED_SLOTS = 12
+_PINNED_WORKERS = 8
+_COALESCE_MAX_GAP_BYTES = 262144
+
+_SAFETENSORS_TO_TORCH_DTYPE: dict[str, torch.dtype] = {
+    "F64": torch.float64,
+    "F32": torch.float32,
+    "F16": torch.float16,
+    "BF16": torch.bfloat16,
+    "F8_E4M3": torch.float8_e4m3fn,
+    "F8_E5M2": torch.float8_e5m2,
+    "I64": torch.int64,
+    "I32": torch.int32,
+    "I16": torch.int16,
+    "I8": torch.int8,
+    "U64": torch.uint64,
+    "U32": torch.uint32,
+    "U16": torch.uint16,
+    "U8": torch.uint8,
+    "BOOL": torch.bool,
+}
 
 
 class WeightAction(Enum):
@@ -77,18 +108,14 @@ def _target_tensor(model: nn.Module, key: str):
     return getattr(owner, attr, None)
 
 
-def verify_loaded_shape(
-    model: nn.Module,
+def _verify_live_shape(
+    live: object,
     model_key: str,
     source: str,
     tensor: torch.Tensor,
     shard_dim: int | None = None,
     shard_len: int | None = None,
 ) -> None:
-    """Refuse a tensor whose shape disagrees with the live target's, since the lazy path installs the disk tensor and
-    the checkpoint's shape would win. ``shard_dim``/``shard_len`` also catch a checkpoint with fewer experts than the
-    config, where a ranged read past the end returns fewer rows instead of raising."""
-    live = _target_tensor(model, model_key)
     if not isinstance(live, torch.Tensor):
         raise RuntimeError(
             f"Lazy load: planned model key {model_key!r} (from {source}) resolves to no tensor on "
@@ -108,10 +135,29 @@ def verify_loaded_shape(
     )
 
 
-def assign_tensor_to_model(model: nn.Module, key: str, tensor: torch.Tensor, *, preserve_parameter: bool = False):
-    """Install a real tensor, optionally retaining a pre-wrapper plain parameter's tied aliases."""
-    owner, attr = _resolve_owner(model, key)
-    old = getattr(owner, attr, None)
+def verify_loaded_shape(
+    model: nn.Module,
+    model_key: str,
+    source: str,
+    tensor: torch.Tensor,
+    shard_dim: int | None = None,
+    shard_len: int | None = None,
+) -> None:
+    """Refuse a tensor whose shape disagrees with the live target's, since the lazy path installs the disk tensor and
+    the checkpoint's shape would win. ``shard_dim``/``shard_len`` also catch a checkpoint with fewer experts than the
+    config, where a ranged read past the end returns fewer rows instead of raising."""
+    _verify_live_shape(_target_tensor(model, model_key), model_key, source, tensor, shard_dim, shard_len)
+
+
+def _assign_to_resolved_owner(
+    owner: nn.Module,
+    attr: str,
+    old: object,
+    key: str,
+    tensor: torch.Tensor,
+    *,
+    preserve_parameter: bool = False,
+) -> None:
     if isinstance(old, nn.Parameter):
         if preserve_parameter:
             if type(old) is not nn.Parameter or type(old.data) is not torch.Tensor or old.is_meta:
@@ -123,6 +169,209 @@ def assign_tensor_to_model(model: nn.Module, key: str, tensor: torch.Tensor, *, 
         owner.register_buffer(attr, tensor)
     else:
         setattr(owner, attr, tensor)
+
+
+def assign_tensor_to_model(model: nn.Module, key: str, tensor: torch.Tensor, *, preserve_parameter: bool = False):
+    """Install a real tensor, optionally retaining a pre-wrapper plain parameter's tied aliases."""
+    owner, attr = _resolve_owner(model, key)
+    _assign_to_resolved_owner(
+        owner, attr, getattr(owner, attr, None), key, tensor, preserve_parameter=preserve_parameter
+    )
+
+
+def _read_safetensors_header(path: str) -> tuple[int, dict]:
+    with open(path, "rb") as fp:
+        header_len = struct.unpack("<Q", fp.read(8))[0]
+        return 8 + header_len, json.loads(fp.read(header_len))
+
+
+def _read_key_spec(plan: WeightPlan) -> tuple[int, int, int] | None:
+    if plan.action != WeightAction.EXPERT_SHARD:
+        return None
+    return (plan.shard_dim, plan.shard_start, plan.shard_end)
+
+
+def _prefetch_cuda_tensors(
+    model_path: str,
+    weight_map: dict[str, str],
+    live: list[WeightPlan],
+    device: str,
+) -> tuple[dict[tuple, torch.Tensor], Counter] | None:
+    """Coalesce contiguous safetensors spans across worker threads into pinned memory and stream async H2D."""
+    reads: dict[tuple, tuple[str, WeightPlan, tuple[int, int, int] | None]] = {}
+    uses: Counter = Counter()
+    for plan in live:
+        spec = _read_key_spec(plan)
+        for disk_key in plan.disk_keys:
+            rkey = (disk_key, spec)
+            uses[rkey] += 1
+            if rkey not in reads:
+                shard_file = weight_map.get(disk_key)
+                if shard_file is None:
+                    raise RuntimeError(
+                        f"Lazy load: planned checkpoint key {disk_key!r} (for model tensor {plan.model_key!r}) "
+                        f"is absent from the safetensors index at {model_path}."
+                    )
+                reads[rkey] = (shard_file, plan, spec)
+
+    headers: dict[str, tuple[int, dict]] = {}
+    for shard_file in sorted({sf for sf, _, _ in reads.values()}):
+        headers[shard_file] = _read_safetensors_header(os.path.join(model_path, shard_file))
+
+    requests_by_shard: dict[str, list[tuple[int, int, tuple, torch.dtype, tuple[int, ...]]]] = defaultdict(list)
+    total_bytes = 0
+    for rkey, (shard_file, plan, spec) in reads.items():
+        disk_key = rkey[0]
+        data_base, hdr = headers[shard_file]
+        meta = hdr.get(disk_key)
+        if meta is None:
+            return None
+        dt = _SAFETENSORS_TO_TORCH_DTYPE.get(meta["dtype"])
+        if dt is None:
+            continue
+        shape = tuple(meta["shape"])
+        s0, s1 = meta["data_offsets"]
+        if spec is not None:
+            shard_dim, shard_start, shard_end = spec
+            if plan.shard_total and shape[shard_dim] != plan.shard_total:
+                raise RuntimeError(
+                    f"Lazy load: checkpoint key {disk_key!r} holds {shape[shard_dim]} "
+                    f"experts on dim {shard_dim}, but the config declares {plan.shard_total}. "
+                    f"The expert-parallel split covers only the config's count, so the extra experts "
+                    f"would be dropped in silence. Load this checkpoint with its own config.json."
+                )
+            if shard_dim != 0:
+                continue
+            actual_start = min(shard_start, shape[0])
+            actual_end = min(shard_end, shape[0])
+            rows = max(0, actual_end - actual_start)
+            row_bytes = math.prod(shape[1:]) * dt.itemsize
+            shape = (rows, *shape[1:])
+            byte_start = data_base + s0 + actual_start * row_bytes
+            byte_end = byte_start + rows * row_bytes
+        else:
+            byte_start = data_base + s0
+            byte_end = data_base + s1
+        total_bytes += byte_end - byte_start
+        requests_by_shard[shard_file].append((byte_start, byte_end, rkey, dt, shape))
+
+    if total_bytes < _PINNED_PREFETCH_MIN_BYTES:
+        return None
+
+    preloaded: dict[tuple, torch.Tensor] = {}
+    spans: list[tuple[str, int, int, list[tuple[int, int, torch.Tensor]]]] = []
+    max_span_bytes = 0
+    for shard_file, items in requests_by_shard.items():
+        shard_path = os.path.join(model_path, shard_file)
+        items.sort(key=lambda item: item[0])
+        cur_start: int | None = None
+        cur_end = 0
+        cur_copies: list[tuple[int, int, torch.Tensor]] = []
+        for byte_start, byte_end, rkey, dt, shape in items:
+            nb = byte_end - byte_start
+            gpu_tensor = torch.empty(shape, dtype=dt, device=device)
+            preloaded[rkey] = gpu_tensor
+            if nb == 0:
+                continue
+            gpu_bytes = gpu_tensor.view(-1).view(torch.uint8)
+            off = 0
+            while off < nb:
+                abs_s = byte_start + off
+                take = min(_PINNED_CHUNK_BYTES, nb - off)
+                if (
+                    cur_start is not None
+                    and (abs_s + take - cur_start) <= _PINNED_CHUNK_BYTES
+                    and (abs_s - cur_end) <= _COALESCE_MAX_GAP_BYTES
+                ):
+                    cur_copies.append((abs_s - cur_start, take, gpu_bytes[off : off + take]))
+                    cur_end = abs_s + take
+                else:
+                    if cur_start is not None:
+                        span_len = cur_end - cur_start
+                        max_span_bytes = max(max_span_bytes, span_len)
+                        spans.append((shard_path, cur_start, span_len, cur_copies))
+                    cur_start = abs_s
+                    cur_end = abs_s + take
+                    cur_copies = [(0, take, gpu_bytes[off : off + take])]
+                off += take
+        if cur_start is not None:
+            span_len = cur_end - cur_start
+            max_span_bytes = max(max_span_bytes, span_len)
+            spans.append((shard_path, cur_start, span_len, cur_copies))
+
+    if not spans:
+        return preloaded, uses
+
+    n_slots = min(_PINNED_SLOTS, len(spans))
+    n_workers = min(_PINNED_WORKERS, len(spans))
+    pbufs = [torch.empty(max_span_bytes, dtype=torch.uint8, pin_memory=True) for _ in range(n_slots)]
+    pmvs = [memoryview(b.numpy()) for b in pbufs]
+    events = [torch.cuda.Event() for _ in range(n_slots)]
+    used = [False] * n_slots
+    free_q: queue.Queue[int] = queue.Queue()
+    for i in range(n_slots):
+        free_q.put(i)
+    ready_q: queue.Queue[tuple[int, list[tuple[int, int, torch.Tensor]] | Exception]] = queue.Queue()
+    work_q: queue.Queue[tuple[str, int, int, list[tuple[int, int, torch.Tensor]]] | None] = queue.Queue()
+
+    def _worker() -> None:
+        with contextlib.ExitStack() as stack:
+            fps: dict[str, object] = {}
+            while True:
+                item = work_q.get()
+                if item is None:
+                    break
+                path, read_off, read_sz, copies = item
+                sid = free_q.get()
+                try:
+                    if used[sid]:
+                        events[sid].synchronize()
+                    fp = fps.get(path)
+                    if fp is None:
+                        fp = fps[path] = stack.enter_context(open(path, "rb", buffering=0))  # noqa: SIM115, PTH123
+                    fp.seek(read_off)
+                    mv = pmvs[sid][:read_sz]
+                    pos = 0
+                    while pos < read_sz:
+                        n = fp.readinto(mv[pos:])
+                        if not n:
+                            raise EOFError(f"Unexpected EOF reading {path} at offset {read_off + pos}")
+                        pos += n
+                except Exception as exc:
+                    ready_q.put((sid, exc))
+                else:
+                    ready_q.put((sid, copies))
+
+    threads = [threading.Thread(target=_worker, daemon=True) for _ in range(n_workers)]
+    for t in threads:
+        t.start()
+    for span in spans:
+        work_q.put(span)
+    for _ in range(n_workers):
+        work_q.put(None)
+
+    first_error: Exception | None = None
+    try:
+        for _ in range(len(spans)):
+            sid, payload = ready_q.get()
+            if isinstance(payload, Exception):
+                if first_error is None:
+                    first_error = payload
+                free_q.put(sid)
+                continue
+            pbuf = pbufs[sid]
+            for rel_off, sz, g_view in payload:
+                g_view.copy_(pbuf[rel_off : rel_off + sz], non_blocking=True)
+            events[sid].record()
+            used[sid] = True
+            free_q.put(sid)
+    finally:
+        for t in threads:
+            t.join()
+        torch.cuda.current_stream(device).synchronize()
+    if first_error is not None:
+        raise first_error
+    return preloaded, uses
 
 
 class SafetensorsWeightLoader:
@@ -147,30 +396,52 @@ class SafetensorsWeightLoader:
         the family pins it."""
         pinned = fp32_pinned_names(model, include_buffers=True)
         live = [plan for plan in plans if plan.action != WeightAction.IGNORE]
+        is_cuda = self._device.startswith("cuda") and torch.cuda.is_available()
         try:
             for shard_file in sorted({plan.shard_file for plan in live}):
                 self._handle(shard_file)
+            prefetched: dict[tuple, torch.Tensor] = {}
+            uses: Counter = Counter()
+            if is_cuda and safe_open is _ORIG_SAFE_OPEN:
+                result = _prefetch_cuda_tensors(self._model_path, self._weight_map, live, self._device)
+                if result is not None:
+                    prefetched, uses = result
+
+            def _read_plan_tensor(disk_key: str, plan: WeightPlan) -> torch.Tensor:
+                rkey = (disk_key, _read_key_spec(plan))
+                if rkey in prefetched:
+                    uses[rkey] -= 1
+                    return prefetched.pop(rkey) if uses[rkey] <= 0 else prefetched[rkey]
+                return self._read(disk_key, plan)
+
             expert_sharded = 0
             for plan in live:
                 # Ops act on non-shard dims (asserted at planning), so the ranged reads stay valid.
-                tensor = materialize_weight_plan(plan, self._read)
+                tensor = materialize_weight_plan(plan, _read_plan_tensor)
                 sharded = plan.action == WeightAction.EXPERT_SHARD
-                verify_loaded_shape(
-                    model,
+                try:
+                    owner, attr = _resolve_owner(model, plan.model_key)
+                    old = getattr(owner, attr, None)
+                except AttributeError:
+                    owner = attr = old = None
+                _verify_live_shape(
+                    old,
                     plan.model_key,
                     f"checkpoint key(s) {plan.disk_keys}",
                     tensor,
                     shard_dim=plan.shard_dim if sharded else None,
                     shard_len=plan.shard_end - plan.shard_start if sharded else None,
                 )
-                if tensor.is_floating_point() and isinstance(_target_tensor(model, plan.model_key), nn.Parameter):
+                if tensor.is_floating_point() and isinstance(old, nn.Parameter):
                     reject_fp8_tensor(plan.model_key, tensor, dtype)
                     if dtype is not None:
                         tensor = tensor.to(torch.float32 if plan.model_key in keep_fp32 else dtype)
                 elif tensor.is_floating_point() and plan.model_key in pinned:
                     tensor = tensor.to(torch.float32)
-                assign_tensor_to_model(model, plan.model_key, tensor)
+                _assign_to_resolved_owner(owner, attr, old, plan.model_key, tensor)
                 expert_sharded += sharded
+            if is_cuda:
+                torch.cuda.current_stream(self._device).synchronize()
             logger.info(f"Loaded {len(live)} parameters ({expert_sharded} expert-sharded) to device={self._device}")
         finally:
             self._handles.clear()

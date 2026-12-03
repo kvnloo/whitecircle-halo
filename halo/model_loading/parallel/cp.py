@@ -8,7 +8,6 @@ import logging
 import torch
 import torch.nn as nn
 
-from halo.distributed.context_parallel.ulysses_model import UlyssesModel
 from halo.distributed.expert_parallel.parallelize import apply_ep_layers
 from halo.distributed.parallelism_config import ParallelismConfig
 from halo.model_loading.parallel.ep import load_ep_model
@@ -16,7 +15,18 @@ from halo.model_loading.parallel.model_source import ModelSource
 from halo.model_loading.parallel.whole_model import load_whole_model
 from halo.runtime.ranks import get_global_rank
 
+# Populated lazily on first CP load unless patched in tests.
+UlyssesModel = None
+
 logger = logging.getLogger(__name__)
+
+
+def _ulysses_model_cls():
+    if UlyssesModel is not None:
+        return UlyssesModel
+    from halo.distributed.context_parallel.ulysses_model import UlyssesModel as _UlyssesModel  # noqa: PLC0415
+
+    return _UlyssesModel
 
 
 def load_cp_model(
@@ -49,7 +59,7 @@ def load_cp_model(
     if wraps_experts:
         model = apply_ep_layers(model, ep_config)
 
-    model = UlyssesModel(model, cp_config)
+    model = _ulysses_model_cls()(model, cp_config)
     logger.info(f"[Rank {rank}] ✓ Model loaded with CP")
     return model
 
@@ -73,7 +83,7 @@ def load_ep_cp_model(
     model = load_ep_model(
         source, pc, model_class, from_pretrained_kwargs, preserve_checkpoint_precision=preserve_checkpoint_precision
     )
-    model = UlyssesModel(model, cp_config)
+    model = _ulysses_model_cls()(model, cp_config)
 
     gc.collect()
     if torch.cuda.is_available():

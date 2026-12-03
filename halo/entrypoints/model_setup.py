@@ -312,6 +312,7 @@ def load_model_and_tokenizer(
     model_config_overrides: dict | None = None,
     init_from_scratch: bool = False,
     mtp_head: MtpHeadRequest | None = None,
+    preloaded_tokenizer: PreTrainedTokenizerBase | None = None,
 ) -> tuple[PreTrainedModel, PreTrainedTokenizer]:
     """The run's policy and tokenizer through ``load_distributed_model``, for a script that pins its own head or takes
     no VLM, and for both branches of :func:`load_policy_model`.
@@ -338,28 +339,31 @@ def load_model_and_tokenizer(
     # would train on fresh random weights. A Path-A resume draws, and the trainer restores the checkpoint over it.
     # Either way the run stays a from-scratch run for its GptOss sinks.
     draw_from_scratch = init_from_scratch and not context.policy_from_checkpoint
-    model, tokenizer = load_distributed_model(
-        model_name_or_path=context.model_source,
-        parallelism_config=context.parallelism_config,
-        dtype=resolve_training_dtype(training_config),
-        trust_remote_code=model_config.trust_remote_code,
-        attn_implementation=attn_default or model_config.attn_implementation,
-        model_config_overrides=overrides,
-        use_liger_kernel=use_liger_kernel,
-        liger_kernel_config=training_config.liger_kernel_config,
-        model_class=model_class,
-        quantization_config=resolve_quantization_config(model_config, training_config),
-        reset_sinks=args.reset_sinks,
-        train_sinks=args.train_sinks,
-        init_from_scratch=draw_from_scratch,
-        init_seed=training_config.seed if draw_from_scratch else None,
-        sinks_drawn=init_from_scratch,
-        revision=model_config.model_revision,
-        text_only_model=args.text_only_model,
-        preserve_checkpoint_precision=context.policy_from_checkpoint,
-        check_tokenizer=partial(reject_dropped_chat_template, args),
-        mtp_head=mtp_head,
-    )
+    load_kwargs = {
+        "model_name_or_path": context.model_source,
+        "parallelism_config": context.parallelism_config,
+        "dtype": resolve_training_dtype(training_config),
+        "trust_remote_code": model_config.trust_remote_code,
+        "attn_implementation": attn_default or model_config.attn_implementation,
+        "model_config_overrides": overrides,
+        "use_liger_kernel": use_liger_kernel,
+        "liger_kernel_config": training_config.liger_kernel_config,
+        "model_class": model_class,
+        "quantization_config": resolve_quantization_config(model_config, training_config),
+        "reset_sinks": args.reset_sinks,
+        "train_sinks": args.train_sinks,
+        "init_from_scratch": draw_from_scratch,
+        "init_seed": training_config.seed if draw_from_scratch else None,
+        "sinks_drawn": init_from_scratch,
+        "revision": model_config.model_revision,
+        "text_only_model": args.text_only_model,
+        "preserve_checkpoint_precision": context.policy_from_checkpoint,
+        "check_tokenizer": partial(reject_dropped_chat_template, args),
+        "mtp_head": mtp_head,
+    }
+    if preloaded_tokenizer is not None:
+        load_kwargs["preloaded_tokenizer"] = preloaded_tokenizer
+    model, tokenizer = load_distributed_model(**load_kwargs)
     finalize_liger_after_direct_load(training_config, use_liger_kernel, model)
     if context.policy_from_checkpoint:
         model.config._name_or_path = model_config.model_name_or_path
@@ -437,8 +441,23 @@ def _load_vlm_model_and_processor(
             ),
         )
     )
+    can_reuse_tokenizer = (
+        hasattr(processor, "tokenizer")
+        and not getattr(context, "policy_from_checkpoint", False)
+        and (
+            model_config.model_revision is not None
+            or os.path.isdir(model_config.model_name_or_path)
+            or is_offline_mode()
+        )
+    )
     model, _ = load_model_and_tokenizer(
-        context, training_config, model_config, args, attn_default=attn_default, mtp_head=mtp_head
+        context,
+        training_config,
+        model_config,
+        args,
+        attn_default=attn_default,
+        mtp_head=mtp_head,
+        **({"preloaded_tokenizer": tokenizer} if can_reuse_tokenizer else {}),
     )
     if is_global_main_process():
         logger.info(f"Loaded VLM model: {type(model).__name__}")

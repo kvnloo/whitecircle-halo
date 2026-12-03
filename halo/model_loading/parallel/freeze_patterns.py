@@ -2,7 +2,6 @@
 
 import fnmatch
 
-from halo.distributed.pipeline_parallel.stage import PP_STAGE_PARTITION_ATTR
 from halo.models.introspection.module_tree import DECODER_LAYER_LIST_ATTRS
 from halo.runtime.consensus import reject_across_ranks
 
@@ -20,6 +19,8 @@ def _pins_a_decoder_layer_index(pattern: str) -> bool:
 def _reject_layer_indexed_patterns_under_pp(model, patterns, flag: str) -> None:
     """Reject layer-indexed patterns on a pipeline stage, whose layers are re-based to index 0: a global
     index matches nothing on most stages and the wrong layer on the rest."""
+    from halo.distributed.pipeline_parallel.stage import PP_STAGE_PARTITION_ATTR  # noqa: PLC0415
+
     if getattr(model, PP_STAGE_PARTITION_ATTR, None) is None:
         return
     indexed = [pattern for pattern in patterns if _pins_a_decoder_layer_index(pattern)]

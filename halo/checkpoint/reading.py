@@ -3,6 +3,7 @@ Rank coordination around these calls belongs to the caller."""
 
 from __future__ import annotations
 
+import copy
 import glob
 import json
 import math
@@ -153,13 +154,33 @@ class StreamingCheckpointReader:
         self.close()
 
 
+# In-process JSON cache keyed by (abs_path, mtime_ns, size, ino) so repeated startup probes parse each file once.
+_checkpoint_json_cache: dict[tuple[str, int, int, int], dict] = {}
+
+
+def _read_cached_json(path: str) -> dict:
+    abs_path = os.path.abspath(path)
+    try:
+        st = os.stat(abs_path)
+    except OSError:
+        with open(path, encoding="utf-8") as handle:
+            return json.load(handle)
+    key = (abs_path, st.st_mtime_ns, st.st_size, st.st_ino)
+    cached = _checkpoint_json_cache.get(key)
+    if cached is not None:
+        return copy.deepcopy(cached)
+    with open(path, encoding="utf-8") as handle:
+        data = json.load(handle)
+    _checkpoint_json_cache[key] = copy.deepcopy(data)
+    return data
+
+
 def read_checkpoint_index(checkpoint_dir: str, *, missing_ok: bool = False) -> dict:
     """Parse the safetensors index; ``{}`` for an absent one under ``missing_ok``, a raise for a torn one."""
     index_path = os.path.join(checkpoint_dir, SAFETENSORS_INDEX_FILE)
     if missing_ok and not os.path.isfile(index_path):
         return {}
-    with open(index_path) as f:
-        return json.load(f)
+    return _read_cached_json(index_path)
 
 
 def is_ep_sharded_checkpoint(checkpoint_dir: str) -> bool:
@@ -244,8 +265,7 @@ def read_checkpoint_config(
     path = os.path.join(checkpoint_dir, filename)
     if missing_ok and not os.path.isfile(path):
         return None
-    with open(path, encoding="utf-8") as handle:
-        return json.load(handle)
+    return _read_cached_json(path)
 
 
 def find_hub_snapshot(path: str) -> tuple[str, str] | None:

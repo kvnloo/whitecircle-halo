@@ -9,7 +9,6 @@ import re
 import uuid
 from typing import Any
 
-import s3fs
 from datasets import Dataset, DatasetDict, load_from_disk
 
 from halo.checkpoint.atomic import staged_file
@@ -41,9 +40,18 @@ _SPLIT_GATE_BASENAME = "state.json"
 _shared_control_reads: dict[tuple[str, str], tuple[bool, Any]] = {}
 
 
+def __getattr__(name: str) -> Any:
+    if name == "s3fs":
+        import s3fs as _s3fs  # noqa: PLC0415
+
+        globals()["s3fs"] = _s3fs
+        return _s3fs
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
+
+
 def read_json_from_s3(bucket: str, key: str) -> Any:
     """Through s3fs on the default chain; ``FileNotFoundError`` for an absent key, others for an unreachable S3."""
-    fs = s3fs.S3FileSystem()
+    fs = __getattr__("s3fs").S3FileSystem() if "s3fs" not in globals() else globals()["s3fs"].S3FileSystem()
     fs.invalidate_cache()  # s3fs instances are cached; a stale dircache would serve a deleted key
     with fs.open(f"{bucket}/{key}", "r") as f:
         return json.load(f)

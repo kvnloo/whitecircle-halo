@@ -30,7 +30,6 @@ from halo.distributed.rank_uniform_env import agree_rank_uniform_env
 from halo.entrypoints.data_setup import carry_image_refusal_above_adapters
 from halo.entrypoints.run_setup import configure_training_run, install_log_tee, prepare_distributed_resume
 from halo.env import env_flag, nccl_timeout
-from halo.kernels.sm120_nvfp4_grouped_mm import is_blackwell_cuda_device
 from halo.log import configure_training_logging
 from halo.model_loading.parallel.peft_setup import split_expert_lora_targets
 from halo.models.attention.selection import effective_attn_implementation, enable_flash_attention_deterministic
@@ -136,6 +135,8 @@ def _should_auto_enable_frozen_experts(dist_args, model_config, pc: ParallelismC
         return False
     if not env_flag("HALO_AUTO_FROZEN_EXPERTS", True):
         return False
+    from halo.kernels.sm120_nvfp4_grouped_mm import is_blackwell_cuda_device  # noqa: PLC0415
+
     if not is_blackwell_cuda_device():
         return False
     if not getattr(model_config, "use_peft", False):
