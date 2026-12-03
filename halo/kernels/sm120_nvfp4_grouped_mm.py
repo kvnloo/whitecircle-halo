@@ -786,17 +786,18 @@ def _absmax_i32_kernel(
     out_i32_ptr,
     n_elements,
     BLOCK_SIZE: tl.constexpr,
+    ALIGNED_N8: tl.constexpr = False,
 ):
     """Single-pass zero-write ``abs().amax()`` into an int32 bitcast slot (IEEE-754 non-negative float order)."""
     pid = tl.program_id(0).to(tl.int64)
     stride = tl.num_programs(0).to(tl.int64) * BLOCK_SIZE
-    n_el = n_elements.to(tl.int64)
+    n_el = tl.multiple_of(n_elements.to(tl.int64), 8) if ALIGNED_N8 else n_elements.to(tl.int64)
     local_max = tl.zeros((), dtype=tl.float32)
     base = pid * BLOCK_SIZE
-    offs_blk = tl.arange(0, BLOCK_SIZE).to(tl.int64)
+    offs_blk = tl.arange(0, BLOCK_SIZE)
     while base < n_el:
-        offs = base + offs_blk
-        vals = tl.load(x_ptr + offs, mask=offs < n_el, other=0.0).to(tl.float32)
+        offs = base + offs_blk.to(tl.int64)
+        vals = tl.load((x_ptr + base) + offs_blk, mask=offs < n_el, other=0.0).to(tl.float32)
         local_max = tl.maximum(local_max, tl.max(tl.abs(vals), axis=0))
         base += stride
     tl.atomic_max(out_i32_ptr, local_max.to(tl.int32, bitcast=True))
@@ -982,11 +983,12 @@ def _quantize_tokens_nvfp4_bwd_sr_kernel(
     USE_MS_EDEN: tl.constexpr,
     USE_PTX: tl.constexpr = True,
 ):
-    """Serialize-Once backward Philox-SR NVFP4 token quantizer: quantizes ``[N, K]`` ``dY`` once."""
+    """Serialize-Once backward 4x ``Philox4_32_7`` SR NVFP4 token quantizer: quantizes ``[N, K]`` ``dY`` once."""
     pid_m = tl.program_id(0)
     rk_idx = tl.program_id(1).to(tl.int64)
     K_HALF: tl.constexpr = K // 2
     S_K: tl.constexpr = K // 16
+    K_QUADS: tl.constexpr = K // 4
 
     PTS_DIV: tl.constexpr = 4.0 if USE_MS_EDEN else 6.0
     amax_global = tl.load(amax_i32_ptr).to(tl.float32, bitcast=True)
@@ -997,13 +999,14 @@ def _quantize_tokens_nvfp4_bwd_sr_kernel(
     sr_seed = tl.load(sr_seed_ptr)
 
     offs_r32 = tl.arange(0, 32)
-    offs_k64 = tl.arange(0, 64)
-    offs_k32 = tl.arange(0, 32)
+    offs_k64 = tl.max_contiguous(tl.multiple_of(tl.arange(0, 64), 64), 64)
+    offs_k32 = tl.max_contiguous(tl.multiple_of(tl.arange(0, 32), 32), 32)
+    offs_k16 = tl.arange(0, 16)
     offs_k4 = tl.arange(0, 4)
 
     rows = (pid_m * 32 + offs_r32).to(tl.int64)
     m_mask = rows < n_tokens.to(tl.int64)
-    dy_ptrs = dy_ptr + rows[:, None] * K + (rk_idx * 64 + offs_k64)[None, :].to(tl.int64)
+    dy_ptrs = dy_ptr + rows[:, None] * K + (rk_idx * 64 + offs_k64.to(tl.int64))[None, :]
     x = tl.load(dy_ptrs, mask=m_mask[:, None], other=0.0).to(tl.float32)
 
     y_blk = tl.reshape(x, [32, 4, 16]) * inv_pts_dy
@@ -1020,19 +1023,22 @@ def _quantize_tokens_nvfp4_bwd_sr_kernel(
         yq = tl.sum(y_blk * q_f32, axis=2)
         sc_f32 = tl.minimum(tl.maximum(tl.where(yq > 1e-12, yy / yq, sc0_f32), 0.001953125), 448.0)
     else:
-        # Exact unclipped Philox SR: sc_f32 = amax_y / 6.0 guarantees |y_blk / sc_f32| <= 6.0 (zero clipping!).
+        # Exact unclipped Philox4_32_7 SR: sc_f32 = amax_y / 6.0 guarantees |y_blk / sc_f32| <= 6.0 (zero clipping!).
         sc_f32 = tl.minimum(amax_y * (1.0 / 6.0), 448.0)
         inv_sc = tl.where(sc_f32 > 1e-30, 1.0 / sc_f32, 0.0)
         x_scaled = tl.reshape(y_blk * inv_sc[:, :, None], [32, 64])
-        elem_id = (rows[:, None] * K + (rk_idx * 64 + offs_k64)[None, :]).to(tl.int32)
-        u = tl.rand(sr_seed, elem_id)
-        x_sr = _sr_e2m1_f32(x_scaled, u)
-        lo, hi = tl.split(tl.reshape(x_sr, [32, 32, 2]))
+        x_lo, x_hi = tl.split(tl.reshape(x_scaled, [32, 32, 2]))
+        x0, x2 = tl.split(tl.reshape(x_lo, [32, 16, 2]))
+        x1, x3 = tl.split(tl.reshape(x_hi, [32, 16, 2]))
+        quad_id = (rows[:, None] * K_QUADS + (rk_idx * 16 + offs_k16.to(tl.int64))[None, :]).to(tl.int32)
+        u0, u1, u2, u3 = tl.rand4x(sr_seed, quad_id, n_rounds=7)
+        lo = tl.reshape(tl.join(_sr_e2m1_f32(x0, u0), _sr_e2m1_f32(x2, u2)), [32, 32])
+        hi = tl.reshape(tl.join(_sr_e2m1_f32(x1, u1), _sr_e2m1_f32(x3, u3)), [32, 32])
         q_u8 = _pack_e2m1x2(lo, hi, USE_PTX)
 
-    q_ptrs = q_tok_ptr + rows[:, None] * K_HALF + (rk_idx * 32 + offs_k32)[None, :].to(tl.int64)
+    q_ptrs = q_tok_ptr + rows[:, None] * K_HALF + (rk_idx * 32 + offs_k32.to(tl.int64))[None, :]
     tl.store(q_ptrs, q_u8, mask=m_mask[:, None])
-    sc_ptrs = sc_tok_ptr + rows[:, None] * S_K + (rk_idx * 4 + offs_k4)[None, :].to(tl.int64)
+    sc_ptrs = sc_tok_ptr + rows[:, None] * S_K + (rk_idx * 4 + offs_k4.to(tl.int64))[None, :]
     tl.store(sc_ptrs, sc_f32, mask=m_mask[:, None])
 
 
@@ -3476,9 +3482,13 @@ def _launch_absmax_i32(x: torch.Tensor, num_sms: int) -> torch.Tensor:
     amax_i32 = torch.zeros((1,), dtype=torch.int32, device=x.device)
     n_elements = x.numel()
     if n_elements > 0:
+        x_c = x.contiguous()
         block_size = 4096
-        num_progs = min(num_sms * 2, triton.cdiv(n_elements, block_size))
-        _absmax_i32_kernel[(num_progs,)](x, amax_i32, n_elements, BLOCK_SIZE=block_size, num_warps=8)
+        num_progs = min(num_sms * 4, triton.cdiv(n_elements, block_size))
+        aligned_n8 = (n_elements % 8 == 0) and (x_c.data_ptr() % 16 == 0)
+        _absmax_i32_kernel[(num_progs,)](
+            x_c, amax_i32, n_elements, BLOCK_SIZE=block_size, ALIGNED_N8=aligned_n8, num_warps=8
+        )
     return amax_i32
 
 
