@@ -194,6 +194,12 @@ def sm120_fused_nvfp4_amax_enabled() -> bool:
     return env_flag("HALO_SM120_FUSED_NVFP4_AMAX", default=True)
 
 
+def sm120_nvfp4_philox4x_ldg128_enabled() -> bool:
+    """Vectorized 128-bit ``LDG.E.128`` global-absmax/NVFP4 quantization and 7-round ``Philox4_32_7`` ``tl.rand4x``
+    stochastic rounding in ``sm_120`` dense low-precision kernels."""
+    return env_flag("HALO_SM120_NVFP4_PHILOX4X_LDG128", default=True)
+
+
 def sm120_swiglu_bwd_amax_enabled() -> bool:
     """Collect per-CTA post-BF16 ``dY`` amax partials in packed SwiGLU backward and reduce them at the downstream
     ``sm_120`` NVFP4 gate/up ``dX`` scale/seed point instead of rereading the full ``dY`` tensor."""

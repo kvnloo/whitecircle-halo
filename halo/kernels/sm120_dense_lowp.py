@@ -23,6 +23,7 @@ from halo.env import (
     sm120_dense_lowp_offload_bf16_enabled,
     sm120_dense_lowp_skip_edge_layers,
     sm120_fused_nvfp4_amax_enabled,
+    sm120_nvfp4_philox4x_ldg128_enabled,
     sm120_swiglu_bwd_amax_enabled,
     zero_sync_ce_mxfp8_lm_head_enabled,
 )
@@ -53,6 +54,7 @@ _NVFP4_MIN_SCALE = 0.001953125
 _NVFP4_PTS_MIN = 1e-12
 _NVFP4_AMAX_BLOCK_SIZE = 4096
 _NVFP4_AMAX_MAX_CTAS = 256
+_NVFP4_PHILOX_ROUNDS = 7
 _DECIMAL_GB = 1_000_000_000
 _NVFP4_MAG_LEVELS = (0.0, 0.5, 1.0, 1.5, 2.0, 3.0, 4.0, 6.0)
 _NVFP4_RN_THRESHOLDS = (0.25, 0.75, 1.25, 1.75, 2.5, 3.5, 5.0)
@@ -73,7 +75,7 @@ _packed_member_offloads: dict[int, tuple[weakref.ReferenceType[torch.Tensor], in
 _sr_seed_counters: dict[int, torch.Tensor] = {}
 # Per-(device, stream) static L2-coherent reduction scratch: (device_idx, stream_id) -> (partial_amax[256] fp32, done_counter[1] int32).
 _nvfp4_amax_scratch: dict[tuple[int, int], tuple[torch.Tensor, torch.Tensor]] = {}
-_warmed_gemm_variants: set[tuple[int, str, str, bool, bool, bool, bool, bool]] = set()
+_warmed_gemm_variants: set[tuple[int, str, str, bool, bool, bool, bool, bool, bool]] = set()
 
 
 @dataclass(frozen=True)
@@ -418,6 +420,49 @@ def _reduce_amax_partials_pts_ref(amax_partials: torch.Tensor, *, inv_denom: flo
     return torch.where(any_nan, torch.full_like(pts_finite, float("nan")), pts_finite)
 
 
+def _philox4x32_7_quads_u01_ref(seed: int, rows: int, rk: int, device: torch.device) -> torch.Tensor:
+    """Pure-PyTorch 7-round ``Philox4_32_7`` matching the Triton NVFP4 ``tl.rand4x(..., n_rounds=7)`` quad stream
+    bit-for-bit across ``[rows, rk * 64]``."""
+    cols_pad = rk * _NVFP4_K_ALIGN
+    if rows == 0 or rk == 0:
+        return torch.empty((rows, cols_pad), dtype=torch.float32, device=device)
+    mask32 = 0xFFFFFFFF
+    n_quads = rows * rk * 16
+    quad_id = torch.arange(n_quads, dtype=torch.int64, device=device)
+    c0 = quad_id & mask32
+    hi32 = (quad_id >> 32) & mask32
+    c1 = torch.zeros_like(c0)
+    c2 = torch.zeros_like(c0)
+    c3 = torch.zeros_like(c0)
+    # Match Triton's philox(seed_i32 ^ (hi32 * -1640531527), lo32): sign-extend int32 seed to uint64 before (k0, k1).
+    seed_i32 = ((int(seed) + 0x80000000) & mask32) - 0x80000000
+    mixed_i32 = (((seed_i32 ^ ((hi32 * 0x9E3779B9) & mask32)) + 0x80000000) & mask32) - 0x80000000
+    k0 = mixed_i32 & mask32
+    k1 = torch.where(mixed_i32 < 0, torch.full_like(k0, mask32), torch.zeros_like(k0))
+    mul0 = 0xD2511F53
+    mul1 = 0xCD9E8D57
+    bump0 = 0x9E3779B9
+    bump1 = 0xBB67AE85
+    for _ in range(_NVFP4_PHILOX_ROUNDS):
+        p0 = c0 * mul0
+        p1 = c2 * mul1
+        lo0 = p0 & mask32
+        hi0 = (p0 >> 32) & mask32
+        lo1 = p1 & mask32
+        hi1 = (p1 >> 32) & mask32
+        c0 = (hi1 ^ c1 ^ k0) & mask32
+        c1 = lo1
+        c2 = (hi0 ^ c3 ^ k1) & mask32
+        c3 = lo0
+        k0 = (k0 + bump0) & mask32
+        k1 = (k1 + bump1) & mask32
+    lanes = []
+    for c_lane in (c0, c1, c2, c3):
+        nonneg = torch.where(c_lane >= 0x80000000, c_lane ^ mask32, c_lane)
+        lanes.append(nonneg.to(torch.float32) * 4.6566127342e-10)
+    return torch.stack(lanes, dim=-1).reshape(rows, cols_pad)
+
+
 def quantize_nvfp4_blocked_ref(
     x: torch.Tensor,
     *,
@@ -425,24 +470,31 @@ def quantize_nvfp4_blocked_ref(
     use_four_six: bool | None = None,
     generator: torch.Generator | None = None,
     amax_partials: torch.Tensor | None = None,
+    sr_seed: int | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
     """Bit-accurate reference NVFP4 (E2M1x2 packed uint8, block-16 E4M3 scales, fp32 per-tensor scale) quantizer.
 
-    When ``use_four_six`` is enabled and ``use_sr`` is False, uses adaptive 4/6 block-16 MSE scaling with a ``256.0``
-    global E4M3 ceiling so blocks picking the ``4.0`` candidate never clip their E4M3 micro-scale.
+    Handles both 64-aligned and unaligned column tails (zero-padded to ``cdiv(cols, 64) * 64``, matching the Triton
+    kernel). When ``use_sr`` is True and ``sr_seed`` is supplied, uses the exact 7-round ``Philox4_32_7`` quad stream;
+    when ``use_four_six`` is enabled and ``use_sr`` is False, uses adaptive 4/6 block-16 MSE scaling with a ``256.0``
+    global E4M3 ceiling.
     """
-    if x.ndim != 2 or x.shape[1] % _NVFP4_K_ALIGN != 0:
-        raise ValueError(
-            f"quantize_nvfp4_blocked_ref requires 2-D tensor with cols % {_NVFP4_K_ALIGN} == 0, got {tuple(x.shape)}"
-        )
+    if x.ndim != 2:
+        raise ValueError(f"quantize_nvfp4_blocked_ref requires a 2-D tensor, got {tuple(x.shape)}")
     rows, cols = x.shape
+    rk = (cols + _NVFP4_K_ALIGN - 1) // _NVFP4_K_ALIGN
+    cols_pad = rk * _NVFP4_K_ALIGN
     four_six = (sm120_dense_lowp_four_six() if use_four_six is None else bool(use_four_six)) and not use_sr
     e4m3_cap = _NVFP4_FOUR_SIX_E4M3_MAX if four_six else _FP8_E4M3_MAX
     x_f32 = x.float()
     inv_denom = 1.0 / (e4m3_cap * _FP4_E2M1_MAX)
     if x.numel() == 0:
         pts = torch.full((1,), _NVFP4_PTS_MIN, dtype=torch.float32, device=x.device)
-    elif (
+        q_u8 = torch.empty((rows, rk * 32), dtype=torch.uint8, device=x.device)
+        rm = (rows + _SF_ROW_TILE - 1) // _SF_ROW_TILE
+        sf_blocked = torch.zeros((rm, rk, 32, 4, 4), dtype=torch.float8_e4m3fn, device=x.device)
+        return q_u8, sf_blocked, pts
+    if (
         amax_partials is not None
         and sm120_swiglu_bwd_amax_enabled()
         and amax_partials.ndim == 1
@@ -454,7 +506,12 @@ def quantize_nvfp4_blocked_ref(
     else:
         pts = (x_f32.abs().amax() * inv_denom).clamp(min=_NVFP4_PTS_MIN).reshape(1)
     inv_pts = 1.0 / pts
-    x_blk = x_f32.reshape(rows, cols // _NVFP4_BLOCK_SIZE, _NVFP4_BLOCK_SIZE)
+    if cols_pad != cols:
+        x_pad = torch.zeros((rows, cols_pad), dtype=torch.float32, device=x.device)
+        x_pad[:, :cols] = x_f32
+    else:
+        x_pad = x_f32
+    x_blk = x_pad.reshape(rows, cols_pad // _NVFP4_BLOCK_SIZE, _NVFP4_BLOCK_SIZE)
     amax = x_blk.abs().amax(dim=-1)
 
     if four_six:
@@ -475,35 +532,45 @@ def quantize_nvfp4_blocked_ref(
 
         pick4 = err4 < err6
         sc_fp8 = torch.where(pick4, sc4_fp8, sc6_fp8)
-        x_scaled = torch.where(pick4.unsqueeze(-1), x_s4, x_s6).reshape(rows, cols)
+        x_scaled = torch.where(pick4.unsqueeze(-1), x_s4, x_s6).reshape(rows, cols_pad)
     else:
         sc_fp8 = (amax * (inv_pts / _FP4_E2M1_MAX)).clamp(min=_NVFP4_MIN_SCALE, max=_FP8_E4M3_MAX).to(torch.float8_e4m3fn)
         inv_sc = inv_pts / sc_fp8.float()
-        x_scaled = (x_blk * inv_sc.unsqueeze(-1)).reshape(rows, cols)
+        x_scaled = (x_blk * inv_sc.unsqueeze(-1)).reshape(rows, cols_pad)
         if use_sr:
-            rand_u = torch.rand(x_scaled.shape, dtype=torch.float32, device=x.device, generator=generator)
+            if sr_seed is not None:
+                rand_u = _philox4x32_7_quads_u01_ref(sr_seed, rows, rk, x.device)
+            else:
+                rand_u = torch.rand(x_scaled.shape, dtype=torch.float32, device=x.device, generator=generator)
             x_scaled = _sr_e2m1_f32_ref(x_scaled, rand_u)
 
-    nibbles = _encode_e2m1_nibbles_ref(x_scaled).reshape(rows, cols // 2, 2)
+    nibbles = _encode_e2m1_nibbles_ref(x_scaled).reshape(rows, cols_pad // 2, 2)
     q_u8 = (nibbles[:, :, 0] | (nibbles[:, :, 1] << 4)).contiguous()
     sf_blocked = pack_blocked_scales_2d(sc_fp8)
     return q_u8, sf_blocked, pts
 
 
-def dequantize_nvfp4_blocked_ref(q_u8: torch.Tensor, sf_blocked: torch.Tensor, pts: torch.Tensor) -> torch.Tensor:
-    """Dequantize packed NVFP4 ``(uint8 [rows, cols//2], (rm, rk, 32, 4, 4) E4M3, fp32 pts)`` to fp32."""
+def dequantize_nvfp4_blocked_ref(
+    q_u8: torch.Tensor,
+    sf_blocked: torch.Tensor,
+    pts: torch.Tensor,
+    *,
+    cols: int | None = None,
+) -> torch.Tensor:
+    """Dequantize packed NVFP4 ``(uint8 [rows, cols_pad//2], (rm, rk, 32, 4, 4) E4M3, fp32 pts)`` to fp32."""
     rows, half_cols = q_u8.shape
-    cols = half_cols * 2
+    cols_pad = half_cols * 2
     lo = q_u8 & 0x0F
     hi = (q_u8 >> 4) & 0x0F
-    nibbles = torch.stack((lo, hi), dim=-1).reshape(rows, cols)
+    nibbles = torch.stack((lo, hi), dim=-1).reshape(rows, cols_pad)
     lut = torch.tensor(_NVFP4_MAG_LEVELS, dtype=torch.float32, device=q_u8.device)
     mag = lut[(nibbles & 0x07).long()]
     vals = torch.where((nibbles & 0x08) != 0, -mag, mag)
-    sc_2d = unpack_blocked_scales_2d(sf_blocked, rows, cols // _NVFP4_BLOCK_SIZE).float()
-    return (vals.reshape(rows, cols // _NVFP4_BLOCK_SIZE, _NVFP4_BLOCK_SIZE) * (sc_2d * pts).unsqueeze(-1)).reshape(
-        rows, cols
+    sc_2d = unpack_blocked_scales_2d(sf_blocked, rows, cols_pad // _NVFP4_BLOCK_SIZE).float()
+    deq = (vals.reshape(rows, cols_pad // _NVFP4_BLOCK_SIZE, _NVFP4_BLOCK_SIZE) * (sc_2d * pts).unsqueeze(-1)).reshape(
+        rows, cols_pad
     )
+    return deq if cols is None else deq[:, :cols]
 
 
 def sm120_dense_linear_fwd_ref(
@@ -667,7 +734,7 @@ if _HAS_TRITON:
         sc_out = tl.where(m_mask[:, None], code_u8, tl.zeros((32, 4), dtype=tl.uint8))
         tl.store(sf_ptrs, sc_out)
 
-    @triton.jit
+    @triton.jit(do_not_specialize=["M", "K", "RK", "stride_xm"])
     def _quantize_2d_nvfp4_blocked_kernel(
         x_ptr,
         pts_ptr,
@@ -677,32 +744,46 @@ if _HAS_TRITON:
         M,
         K,
         RK,
+        stride_xm,
         USE_SR: tl.constexpr,
         USE_FOUR_SIX: tl.constexpr,
+        USE_PHILOX4X: tl.constexpr = True,
+        ALIGNED_XM: tl.constexpr = False,
+        ALIGNED_K8: tl.constexpr = False,
+        ALIGNED_K64: tl.constexpr = True,
     ):
         """Quantize ``[M, K]`` bf16 directly into NVFP4 e2m1x2 + ``sm_120`` ``(rm, rk, 32, 4, 4)`` E4M3 SF.
+        Uses ``LDG.E.128``/``STG.E.64`` alignment hints and 7-round ``Philox4_32_7`` ``tl.rand4x`` SR in backward.
         Writes every byte of the blocked SF buffer including M-padding rows so callers allocate with ``torch.empty``."""
-        pid_m = tl.program_id(0)
+        pid_m = tl.program_id(0).to(tl.int64)
         rk_idx = tl.program_id(1).to(tl.int64)
-        k_i64 = tl.zeros((), dtype=tl.int64) + K
-        k_half_i64 = k_i64 // 2
+        m_i64 = tl.zeros((), dtype=tl.int64) + M
+        k_raw = tl.zeros((), dtype=tl.int64) + K
         rk_i64 = tl.zeros((), dtype=tl.int64) + RK
+        sxm_raw = tl.zeros((), dtype=tl.int64) + stride_xm
+        k_lim = tl.multiple_of(k_raw, 8) if ALIGNED_K8 else k_raw
+        sxm = tl.multiple_of(sxm_raw, 8) if ALIGNED_XM else sxm_raw
+        k_half_i64 = rk_i64 * 32
 
         inv_pts = 1.0 / tl.load(pts_ptr).to(tl.float32)
         sr_seed = tl.load(sr_seed_ptr) if USE_SR else 0
 
-        offs_r32 = tl.arange(0, 32)
+        offs_r32 = tl.arange(0, 32).to(tl.int64)
         offs_k64 = tl.arange(0, 64)
         offs_k32 = tl.arange(0, 32)
+        offs_k16 = tl.arange(0, 16)
         offs_k4 = tl.arange(0, 4)
 
-        rows = pid_m * 32 + offs_r32
-        m_mask = rows < M
-        rows_i64 = rows.to(tl.int64)
-        cols_i64 = (rk_idx * 64 + offs_k64).to(tl.int64)
+        rows_i64 = pid_m * 32 + offs_r32
+        m_mask = rows_i64 < m_i64
+        cols_i64 = rk_idx * 64 + offs_k64.to(tl.int64)
 
-        x_ptrs = x_ptr + rows_i64[:, None] * k_i64 + cols_i64[None, :]
-        x = tl.load(x_ptrs, mask=m_mask[:, None], other=0.0).to(tl.float32)
+        x_ptrs = x_ptr + rows_i64[:, None] * sxm + (rk_idx * 64) + offs_k64[None, :]
+        if ALIGNED_K64:
+            x = tl.load(x_ptrs, mask=m_mask[:, None], other=0.0).to(tl.float32)
+        else:
+            k_mask = cols_i64 < k_lim
+            x = tl.load(x_ptrs, mask=m_mask[:, None] & k_mask[None, :], other=0.0).to(tl.float32)
 
         x_blk = tl.reshape(x, [32, 4, 16])
         amax = tl.max(tl.abs(x_blk), axis=2)
@@ -724,34 +805,47 @@ if _HAS_TRITON:
             pick4 = err4 < err6
             sc_fp8 = tl.where(pick4, sc4_fp8, sc6_fp8)
             x_scaled = tl.reshape(tl.where(pick4[:, :, None], x_s4, x_s6), [32, 64])
+            lo, hi = tl.split(tl.reshape(x_scaled, [32, 32, 2]))
         else:
             sc_raw = amax * (inv_pts / 6.0)
             sc_clamped = tl.minimum(tl.maximum(sc_raw, 0.001953125), 448.0)
             sc_fp8 = sc_clamped.to(tl.float8e4nv)
             inv_sc = inv_pts / sc_fp8.to(tl.float32)
-            x_scaled = x_blk * inv_sc[:, :, None]
+            x_scaled = tl.reshape(x_blk * inv_sc[:, :, None], [32, 64])
 
             if USE_SR:
-                elem_id64 = rows_i64[:, None] * k_i64 + cols_i64[None, :]
-                lo32 = elem_id64.to(tl.uint32)
-                hi32 = (elem_id64 >> 32).to(tl.uint32)
-                elem_id = (lo32 ^ (hi32 * 0x9E3779B9)).to(tl.int32)
-                u = tl.rand(sr_seed, elem_id)
-                x_scaled = _sr_e2m1_f32(tl.reshape(x_scaled, [32, 64]), u)
+                if USE_PHILOX4X:
+                    # 4x-vectorized Philox4_32_7: 1 rand4x per 4 elements (5.7x fewer IMAD/LOP3 ops than scalar tl.rand).
+                    x_lo, x_hi = tl.split(tl.reshape(x_scaled, [32, 32, 2]))
+                    x0, x2 = tl.split(tl.reshape(x_lo, [32, 16, 2]))
+                    x1, x3 = tl.split(tl.reshape(x_hi, [32, 16, 2]))
+                    quad_id64 = rows_i64[:, None] * (rk_i64 * 16) + (rk_idx * 16 + offs_k16.to(tl.int64))[None, :]
+                    q_lo32 = (quad_id64 & 0xFFFFFFFF).to(tl.int32)
+                    q_hi32 = ((quad_id64 >> 32) & 0xFFFFFFFF).to(tl.int32)
+                    # Signed int32 form of 0x9E3779B9 (-1640531527) avoids Triton int32 literal range overflow.
+                    u0, u1, u2, u3 = tl.rand4x(sr_seed ^ (q_hi32 * -1640531527), q_lo32, n_rounds=7)
+                    lo = tl.reshape(tl.join(_sr_e2m1_f32(x0, u0), _sr_e2m1_f32(x2, u2)), [32, 32])
+                    hi = tl.reshape(tl.join(_sr_e2m1_f32(x1, u1), _sr_e2m1_f32(x3, u3)), [32, 32])
+                else:
+                    elem_id64 = rows_i64[:, None] * (rk_i64 * 64) + cols_i64[None, :]
+                    lo32 = elem_id64.to(tl.uint32)
+                    hi32 = (elem_id64 >> 32).to(tl.uint32)
+                    elem_id = (lo32 ^ (hi32 * 0x9E3779B9)).to(tl.int32)
+                    u = tl.rand(sr_seed, elem_id)
+                    x_sr = _sr_e2m1_f32(x_scaled, u)
+                    lo, hi = tl.split(tl.reshape(x_sr, [32, 32, 2]))
             else:
-                x_scaled = tl.reshape(x_scaled, [32, 64])
+                lo, hi = tl.split(tl.reshape(x_scaled, [32, 32, 2]))
 
-        x_pairs = tl.reshape(x_scaled, [32, 32, 2])
-        lo, hi = tl.split(x_pairs)
         q_u8 = _pack_e2m1x2_rn(lo, hi)
 
-        q_ptrs = q_ptr + rows_i64[:, None] * k_half_i64 + (rk_idx * 32 + offs_k32)[None, :].to(tl.int64)
+        q_ptrs = q_ptr + rows_i64[:, None] * k_half_i64 + (rk_idx * 32) + offs_k32[None, :]
         tl.store(q_ptrs, q_u8, mask=m_mask[:, None])
 
-        rm_idx = (pid_m // 4).to(tl.int64)
-        r4 = (pid_m % 4).to(tl.int64)
+        rm_idx = pid_m // 4
+        r4 = pid_m % 4
         sf_base = (rm_idx * rk_i64 + rk_idx) * 512 + r4 * 4
-        sf_ptrs = sf_ptr + sf_base + offs_r32[:, None].to(tl.int64) * 16 + offs_k4[None, :].to(tl.int64)
+        sf_ptrs = sf_ptr + sf_base + offs_r32[:, None] * 16 + offs_k4[None, :]
         sc_out = tl.where(m_mask[:, None], sc_fp8, tl.zeros((32, 4), dtype=tl.float8e4nv))
         tl.store(sf_ptrs, sc_out)
 
@@ -769,28 +863,34 @@ if _HAS_TRITON:
         INC_SEED: tl.constexpr,
         BLOCK_SIZE: tl.constexpr,
         MAX_CTAS: tl.constexpr,
+        ALIGNED_N8: tl.constexpr = False,
     ):
-        """Single-kernel ``abs().max() -> per_tensor_scale`` reduction (plus optional SR seed advance) using L2-coherent
-        last-CTA finalization so ``done_counter`` self-resets to 0 for static CUDA Graph replay with zero memset."""
+        """Single-kernel ``abs().max() -> per_tensor_scale`` reduction (plus optional SR seed advance) using
+        ``LDG.E.128`` vectorized loads and L2-coherent last-CTA finalization so ``done_counter`` self-resets to 0
+        for static CUDA Graph replay with zero memset."""
         pid = tl.program_id(0).to(tl.int64)
-        numel_i64 = tl.zeros((), dtype=tl.int64) + numel
+        numel_raw = tl.zeros((), dtype=tl.int64) + numel
+        numel_i64 = tl.multiple_of(numel_raw, 8) if ALIGNED_N8 else numel_raw
         num_ctas_i64 = tl.zeros((), dtype=tl.int64) + num_ctas
         stride_i64 = num_ctas_i64 * BLOCK_SIZE
 
-        local_max = tl.zeros((), dtype=tl.float32)
-        local_nan = tl.zeros((), dtype=tl.int32)
-        offs_blk = tl.arange(0, BLOCK_SIZE).to(tl.int64)
+        local_max_vec = tl.zeros((BLOCK_SIZE,), dtype=tl.float32)
+        offs_blk = tl.arange(0, BLOCK_SIZE)
+        offs_blk_i64 = offs_blk.to(tl.int64)
         base_idx = pid * BLOCK_SIZE
         while base_idx < numel_i64:
-            idx = base_idx + offs_blk
+            idx = base_idx + offs_blk_i64
             mask = idx < numel_i64
-            vals = tl.load(x_ptr + idx, mask=mask, other=0.0).to(tl.float32)
-            local_nan = local_nan | (tl.sum((vals != vals).to(tl.int32), axis=0) > 0).to(tl.int32)
-            chunk_max = tl.max(tl.abs(vals), axis=0)
-            local_max = tl.maximum(local_max, chunk_max)
+            vals = tl.load((x_ptr + base_idx) + offs_blk, mask=mask, other=0.0).to(tl.float32)
+            val_abs = tl.abs(vals)
+            # NaN-preserving vector max avoids CTA reductions inside the loop without extra loop-carried state.
+            is_nan = (local_max_vec != local_max_vec) | (val_abs != val_abs)
+            local_max_vec = tl.where(is_nan, local_max_vec + val_abs, tl.maximum(local_max_vec, val_abs))
             base_idx += stride_i64
 
-        if local_nan != 0:
+        local_nan = tl.sum((local_max_vec != local_max_vec).to(tl.int32), axis=0) > 0
+        local_max = tl.max(local_max_vec, axis=0)
+        if local_nan:
             # Propagate NaN deterministically without relying on literal float('nan') lowering.
             zero = tl.zeros((), dtype=tl.float32)
             local_max = zero / zero
@@ -937,6 +1037,12 @@ def compute_nvfp4_per_tensor_scale(
         seed_arg = seed_counter if seed_counter is not None else _get_sr_seed_counter(x_c.device)
         partial_amax, done_counter = _get_nvfp4_amax_scratch(x_c.device)
         num_ctas = min(_NVFP4_AMAX_MAX_CTAS, max(1, (numel + _NVFP4_AMAX_BLOCK_SIZE - 1) // _NVFP4_AMAX_BLOCK_SIZE))
+        aligned_n8 = (
+            sm120_nvfp4_philox4x_ldg128_enabled()
+            and x_c.element_size() in (2, 4)
+            and (x_c.data_ptr() % 16 == 0)
+            and (numel % 8 == 0)
+        )
         _fused_nvfp4_amax_pts_kernel[(num_ctas,)](
             x_c,
             partial_amax,
@@ -950,6 +1056,7 @@ def compute_nvfp4_per_tensor_scale(
             INC_SEED=use_sr,
             BLOCK_SIZE=_NVFP4_AMAX_BLOCK_SIZE,
             MAX_CTAS=_NVFP4_AMAX_MAX_CTAS,
+            ALIGNED_N8=aligned_n8,
             num_warps=8,
             num_stages=2,
         )
@@ -990,7 +1097,8 @@ def _quantize_2d_cuda(
 
     four_six = (sm120_dense_lowp_four_six() if use_four_six is None else bool(use_four_six)) and not use_sr
     e4m3_cap = _NVFP4_FOUR_SIX_E4M3_MAX if four_six else _FP8_E4M3_MAX
-    rk = cols // _NVFP4_K_ALIGN
+    rk = (cols + _NVFP4_K_ALIGN - 1) // _NVFP4_K_ALIGN
+    k_half_pad = rk * 32
     seed_counter = _get_sr_seed_counter(x_c.device)
     pts = compute_nvfp4_per_tensor_scale(
         x_c,
@@ -999,22 +1107,38 @@ def _quantize_2d_cuda(
         seed_counter=seed_counter,
         amax_partials=amax_partials,
     )
-    q_u8 = torch.empty((rows, cols // 2), dtype=torch.uint8, device=x_c.device)
+    q_u8 = torch.empty((rows, k_half_pad), dtype=torch.uint8, device=x_c.device)
     sf_fp8 = torch.empty((rm, rk, 32, 4, 4), dtype=torch.float8_e4m3fn, device=x_c.device)
-    _quantize_2d_nvfp4_blocked_kernel[(rm * 4, rk)](
-        x_c,
-        pts,
-        q_u8,
-        sf_fp8,
-        seed_counter,
-        rows,
-        cols,
-        rk,
-        USE_SR=use_sr,
-        USE_FOUR_SIX=four_six,
-        num_warps=4,
-        num_stages=2,
-    )
+    if rows > 0 and cols > 0:
+        use_fast = sm120_nvfp4_philox4x_ldg128_enabled()
+        aligned_xm = (
+            use_fast
+            and x_c.element_size() in (2, 4)
+            and (x_c.stride(1) == 1)
+            and (x_c.data_ptr() % 16 == 0)
+            and (x_c.stride(0) % 8 == 0)
+        )
+        aligned_k8 = use_fast and x_c.element_size() in (2, 4) and ((cols % 8) == 0)
+        aligned_k64 = (cols % _NVFP4_K_ALIGN) == 0
+        _quantize_2d_nvfp4_blocked_kernel[(rm * 4, rk)](
+            x_c,
+            pts,
+            q_u8,
+            sf_fp8,
+            seed_counter,
+            rows,
+            cols,
+            rk,
+            x_c.stride(0),
+            USE_SR=use_sr,
+            USE_FOUR_SIX=four_six,
+            USE_PHILOX4X=use_fast,
+            ALIGNED_XM=aligned_xm,
+            ALIGNED_K8=aligned_k8,
+            ALIGNED_K64=aligned_k64,
+            num_warps=4,
+            num_stages=2,
+        )
     return _QuantizedMatrix(qdata=q_u8, scale=sf_fp8, quant_format="nvfp4", per_tensor_scale=pts)
 
 
@@ -1422,7 +1546,8 @@ def _warm_sm120_dense_kernels(device: torch.device, fwd_fmt: str, bwd_fmt: str, 
     four_six = sm120_dense_lowp_four_six()
     fused_amax = sm120_fused_nvfp4_amax_enabled()
     swiglu_amax = sm120_swiglu_bwd_amax_enabled()
-    sig = (dev_idx, fwd_fmt, bwd_fmt, has_bias, use_sr, four_six, fused_amax, swiglu_amax)
+    philox4x_ldg128 = sm120_nvfp4_philox4x_ldg128_enabled()
+    sig = (dev_idx, fwd_fmt, bwd_fmt, has_bias, use_sr, four_six, fused_amax, swiglu_amax, philox4x_ldg128)
     if sig in _warmed_gemm_variants or torch.cuda.is_current_stream_capturing():
         return
     with torch.no_grad():

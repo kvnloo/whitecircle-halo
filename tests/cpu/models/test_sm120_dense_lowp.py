@@ -1423,5 +1423,459 @@ def test_sm120_edge_layer_bf16_skip_reduces_step1_loss_drift(monkeypatch):
     assert err_skip1 < 0.005, f"skip_edge=1 step1_loss rel error too large: {err_skip1:.6%}"
 
 
+# ---------------------------------------------------------------------------
+# 7. Philox4_32_7 rand4x SR + LDG.E.128 Vectorization, Tails, Safety & SwiGLU Amax Composition
+# ---------------------------------------------------------------------------
+
+
+def test_sm120_nvfp4_philox4x_ldg128_env_toggle(monkeypatch):
+    """``HALO_SM120_NVFP4_PHILOX4X_LDG128`` defaults to on, honors all boolean spellings, and keeps default on typos."""
+    from halo.env import sm120_nvfp4_philox4x_ldg128_enabled  # noqa: PLC0415
+
+    monkeypatch.delenv("HALO_SM120_NVFP4_PHILOX4X_LDG128", raising=False)
+    assert sm120_nvfp4_philox4x_ldg128_enabled() is True
+
+    for raw, expected in (
+        ("0", False),
+        ("false", False),
+        ("off", False),
+        ("no", False),
+        ("1", True),
+        ("true", True),
+        ("on", True),
+        ("yes", True),
+        ("", True),
+        ("invalid_spelling", True),
+    ):
+        with env_pinned("HALO_SM120_NVFP4_PHILOX4X_LDG128", raw):
+            assert sm120_nvfp4_philox4x_ldg128_enabled() is expected
+
+
+def test_philox4x32_7_quads_matches_scalar_triton_reference_and_is_step_deterministic():
+    """``_philox4x32_7_quads_u01_ref`` matches scalar 7-round Triton Philox4x32-7 bit-for-bit across positive and
+    negative ``int32`` seeds, stays strictly in ``[0, 1)``, and advances cleanly across consecutive seeds."""
+
+    def _scalar_philox4x32_7(seed: int, quad_id: int) -> tuple[float, float, float, float]:
+        mask32 = 0xFFFFFFFF
+        seed_i32 = ((seed + 0x80000000) & mask32) - 0x80000000
+        seed_u64 = seed_i32 & 0xFFFFFFFFFFFFFFFF
+        k0 = seed_u64 & mask32
+        k1 = (seed_u64 >> 32) & mask32
+        c0, c1, c2, c3 = quad_id & mask32, 0, 0, 0
+        for _ in range(7):
+            p0 = c0 * 0xD2511F53
+            p1 = c2 * 0xCD9E8D57
+            c0 = (((p1 >> 32) & mask32) ^ c1 ^ k0) & mask32
+            c1 = p1 & mask32
+            c2 = (((p0 >> 32) & mask32) ^ c3 ^ k1) & mask32
+            c3 = p0 & mask32
+            k0 = (k0 + 0x9E3779B9) & mask32
+            k1 = (k1 + 0xBB67AE85) & mask32
+        out = []
+        scale_f32 = torch.tensor(4.6566127342e-10, dtype=torch.float32)
+        for c_lane in (c0, c1, c2, c3):
+            nonneg = (c_lane ^ mask32) if c_lane >= 0x80000000 else c_lane
+            out.append(float((torch.tensor(nonneg, dtype=torch.float32) * scale_f32).item()))
+        return (out[0], out[1], out[2], out[3])
+
+    rows, rk = 5, 2
+    for seed in (0, 1, 42, -1, -123456789, 2**31 - 1):
+        u = sm120_dense_lowp._philox4x32_7_quads_u01_ref(seed, rows, rk, torch.device("cpu"))
+        assert u.shape == (rows, rk * 64)
+        assert u.dtype == torch.float32
+        assert bool(((u >= 0.0) & (u < 1.0)).all().item())
+        # Verify exact bit-for-bit equality against scalar Philox4x32-7 on sampled quads.
+        for r in (0, 2, rows - 1):
+            for q in (0, 1, 7, rk * 16 - 1):
+                qid = r * (rk * 16) + q
+                expected = _scalar_philox4x32_7(seed, qid)
+                actual = tuple(float(u[r, 4 * q + lane].item()) for lane in range(4))
+                assert actual == expected, f"Philox4x32-7 mismatch at seed={seed}, r={r}, q={q}"
+
+    # Determinism: same seed reproduces bit-identical outputs; consecutive steps (seed -> seed+1) differ cleanly.
+    x = torch.randn((16, 128), dtype=torch.bfloat16)
+    q1a, sf1a, pts1a = quantize_nvfp4_blocked_ref(x, use_sr=True, sr_seed=101)
+    q1b, sf1b, pts1b = quantize_nvfp4_blocked_ref(x, use_sr=True, sr_seed=101)
+    q2, sf2, pts2 = quantize_nvfp4_blocked_ref(x, use_sr=True, sr_seed=102)
+    assert torch.equal(q1a, q1b) and torch.equal(sf1a.view(torch.uint8), sf1b.view(torch.uint8))
+    assert torch.equal(pts1a, pts1b)
+    assert torch.equal(sf1a.view(torch.uint8), sf2.view(torch.uint8))
+    assert torch.equal(pts1a, pts2)
+    assert not torch.equal(q1a, q2), "consecutive SR seeds must yield distinct stochastic rounding draws"
+
+
+def test_philox4x32_7_nvfp4_sr_unbiased_expectation_midpoints_and_gaussian():
+    """Verify exact unbiasedness of 7-round ``Philox4_32_7`` NVFP4 SR across consecutive step seeds on both
+    adversarial E2M1 midpoints and realistic BF16 Gaussian gradients."""
+    # 1. Adversarial E2M1 midpoints anchored at +-6.0 (exact scale=1.0 -> zero E4M3 scale clipping).
+    base_block = torch.tensor(
+        [6.0, -6.0, 0.25, 0.75, 1.25, 1.75, 2.5, 3.5, 5.0, -0.25, -0.75, -1.25, -1.75, -2.5, -3.5, -5.0],
+        dtype=torch.float32,
+    )
+    x_mid = base_block.repeat(4).unsqueeze(0).repeat(8, 1)
+    acc_mid = torch.zeros_like(x_mid, dtype=torch.float64)
+    n_steps = 256
+    for step_seed in range(1, n_steps + 1):
+        q, sf, pts = quantize_nvfp4_blocked_ref(x_mid, use_sr=True, sr_seed=step_seed)
+        acc_mid += dequantize_nvfp4_blocked_ref(q, sf, pts).double()
+    mean_mid = (acc_mid / n_steps).float()
+    mid_bias = float((mean_mid - x_mid).abs().mean().item())
+    assert mid_bias < 0.05, f"Philox4_32_7 midpoint SR mean drifted: {mid_bias}"
+
+    # 2. Realistic BF16 Gaussian backward gradient tensor across 128 consecutive step seeds.
+    gen = torch.Generator(device="cpu").manual_seed(2026)
+    x_bf16 = torch.randn((32, 128), generator=gen, dtype=torch.bfloat16)
+    acc_g = torch.zeros((32, 128), dtype=torch.float64)
+    for step_seed in range(1, 129):
+        q, sf, pts = quantize_nvfp4_blocked_ref(x_bf16, use_sr=True, sr_seed=step_seed)
+        acc_g += dequantize_nvfp4_blocked_ref(q, sf, pts).double()
+    mean_g = (acc_g / 128).float()
+    assert _cos_sim(mean_g, x_bf16) > 0.9994
+    assert _rel_l2(mean_g, x_bf16) < 0.03
+
+
+@pytest.mark.parametrize(
+    ("m_rows", "k_cols"),
+    [(1, 1), (3, 5), (7, 13), (17, 19), (33, 65), (70, 134), (70, 152), (129, 193)],
+)
+def test_philox4x32_7_nvfp4_non_aligned_tails_exact_zero_pad_and_unbiased(m_rows: int, k_cols: int):
+    """Non-multiple-of-4/8/16/64 column and row tails must never pollute valid blocks, must emit strictly zero
+    nibbles in tail columns and zero blocked scales in padding rows, and stay unbiased under Philox4_32_7 SR."""
+    gen = torch.Generator(device="cpu").manual_seed(m_rows * 97 + k_cols * 13)
+    x = (torch.randn((m_rows, k_cols), generator=gen) * 1.5).to(torch.bfloat16)
+    rm = (m_rows + 127) // 128
+    rk = (k_cols + 63) // 64
+    cols_pad = rk * 64
+
+    # RTNE (4/6) and SR (Philox4_32_7) both produce exact shapes and zero padding outside (m_rows, k_cols).
+    for use_sr in (False, True):
+        q_u8, sf_blocked, pts = quantize_nvfp4_blocked_ref(x, use_sr=use_sr, sr_seed=(7 if use_sr else None))
+        assert q_u8.shape == (m_rows, rk * 32)
+        assert sf_blocked.shape == (rm, rk, 32, 4, 4)
+        assert pts.shape == (1,) and torch.isfinite(pts).all()
+        deq_full = dequantize_nvfp4_blocked_ref(q_u8, sf_blocked, pts)
+        assert deq_full.shape == (m_rows, cols_pad)
+        assert torch.isfinite(deq_full).all()
+        # Tail columns [k_cols:cols_pad] must be identically zero (even under stochastic rounding!).
+        if cols_pad > k_cols:
+            assert torch.all(deq_full[:, k_cols:] == 0.0), f"non-zero tail column for {(m_rows, k_cols)}, sr={use_sr}"
+        # Padding rows [m_rows:rm*128] in blocked SF must be strictly zero.
+        unpacked_all = unpack_blocked_scales_2d(sf_blocked, rm * 128, rk * 4)
+        if rm * 128 > m_rows:
+            assert torch.all(unpacked_all[m_rows:].view(torch.uint8) == 0)
+
+    # Multi-step Philox4_32_7 SR average on unaligned tail converges closely to x.
+    if m_rows * k_cols >= 64:
+        acc = torch.zeros((m_rows, k_cols), dtype=torch.float64)
+        for seed in range(1, 129):
+            q, sf, pts = quantize_nvfp4_blocked_ref(x, use_sr=True, sr_seed=seed)
+            acc += dequantize_nvfp4_blocked_ref(q, sf, pts, cols=k_cols).double()
+        mean_dq = (acc / 128).float()
+        assert _cos_sim(mean_dq, x) > 0.998
+
+
+@pytest.mark.parametrize(
+    "case",
+    ["all_pos_zero", "all_neg_zero", "mixed_signed_zero", "subnormal", "pos_inf", "neg_inf", "nan", "nan_and_inf"],
+)
+def test_philox4x32_7_nvfp4_special_floats_and_swiglu_partial_amax_safety(case: str):
+    """Verify NaN, +-Inf, +0.0, -0.0, mixed signed zero, and subnormals behave identically across full scan and
+    SwiGLU partial-amax handoff under Philox4_32_7 SR."""
+    from halo.kernels.fused_transformer import _collect_swiglu_bwd_amax_partials_ref  # noqa: PLC0415
+
+    x = torch.zeros((17, 134), dtype=torch.bfloat16)
+    if case == "all_pos_zero":
+        x.fill_(0.0)
+    elif case == "all_neg_zero":
+        x.fill_(-0.0)
+    elif case == "mixed_signed_zero":
+        x[:, 1::2] = -0.0
+    elif case == "subnormal":
+        x[0, 0] = torch.tensor(1e-38, dtype=torch.bfloat16)
+    elif case == "pos_inf":
+        x[0, 0] = float("inf")
+        x[1, 1] = 2.0
+    elif case == "neg_inf":
+        x[-1, -1] = float("-inf")
+        x[1, 1] = -2.0
+    elif case == "nan":
+        x[5, 19] = float("nan")
+        x[0, 0] = 3.0
+    elif case == "nan_and_inf":
+        x[0, 0] = float("inf")
+        x[-1, -1] = float("nan")
+
+    q_full, sf_full, pts_full = quantize_nvfp4_blocked_ref(x, use_sr=True, sr_seed=19)
+    # Emulate SwiGLU partial-amax handoff on the exact same post-BF16 tensor (even width required by SwiGLU split).
+    half = x.shape[1] // 2
+    partials = _collect_swiglu_bwd_amax_partials_ref(x[:, :half], x[:, half:])
+    q_part, sf_part, pts_part = quantize_nvfp4_blocked_ref(x, use_sr=True, sr_seed=19, amax_partials=partials)
+
+    if case in ("nan", "nan_and_inf"):
+        assert torch.isnan(pts_full).item() and torch.isnan(pts_part).item()
+    elif case in ("pos_inf", "neg_inf"):
+        assert torch.isinf(pts_full).item() and pts_full.item() > 0
+        assert torch.isinf(pts_part).item() and pts_part.item() > 0
+    else:
+        assert torch.equal(pts_full, pts_part)
+        assert torch.equal(q_full, q_part)
+        assert torch.equal(sf_full.view(torch.uint8), sf_part.view(torch.uint8))
+        deq = dequantize_nvfp4_blocked_ref(q_full, sf_full, pts_full, cols=x.shape[1])
+        assert torch.isfinite(deq).all()
+        if case in ("all_pos_zero", "all_neg_zero", "mixed_signed_zero"):
+            assert torch.all(deq == 0.0)
+            assert torch.equal(pts_full, torch.tensor([1e-12], dtype=torch.float32))
+
+
+def test_nvfp4_cuda_launch_contract_alignment_flags_toggle_and_swiglu_partials(monkeypatch):
+    """Verify ``compute_nvfp4_per_tensor_scale`` and ``_quantize_2d_cuda`` pass exact ``LDG.E.128`` alignment hints,
+    ``USE_PHILOX4X`` toggle flags, and compose cleanly with SwiGLU ``amax_partials`` without rescanning."""
+    amax_calls: list[dict[str, object]] = []
+    partial_calls: list[dict[str, object]] = []
+    quant_calls: list[dict[str, object]] = []
+
+    class _FakeKernel:
+        def __init__(self, log: list[dict[str, object]]):
+            self._log = log
+
+        def __getitem__(self, grid):
+            def _launch(*args, **kwargs):
+                self._log.append({"grid": grid, "args": args, "kwargs": kwargs})
+
+            return _launch
+
+    class _FakeCudaTensor:
+        def __init__(self, t: torch.Tensor, *, ptr: int):
+            self._t = t
+            self._ptr = ptr
+            self.device = t.device
+            self.dtype = t.dtype
+            self.shape = t.shape
+            self.ndim = t.ndim
+
+        @property
+        def is_cuda(self) -> bool:
+            return True
+
+        def contiguous(self):
+            return self
+
+        def numel(self) -> int:
+            return self._t.numel()
+
+        def element_size(self) -> int:
+            return self._t.element_size()
+
+        def data_ptr(self) -> int:
+            return self._ptr
+
+        def stride(self, dim: int | None = None):
+            return self._t.stride() if dim is None else self._t.stride(dim)
+
+    monkeypatch.setattr(sm120_dense_lowp, "_HAS_TRITON", True)
+    monkeypatch.setattr(sm120_dense_lowp, "_fused_nvfp4_amax_pts_kernel", _FakeKernel(amax_calls), raising=False)
+    monkeypatch.setattr(
+        sm120_dense_lowp, "_reduce_nvfp4_amax_partials_pts_kernel", _FakeKernel(partial_calls), raising=False
+    )
+    monkeypatch.setattr(sm120_dense_lowp, "_quantize_2d_nvfp4_blocked_kernel", _FakeKernel(quant_calls), raising=False)
+    monkeypatch.setattr(
+        sm120_dense_lowp,
+        "_get_nvfp4_amax_scratch",
+        lambda dev: (torch.empty((256,), dtype=torch.float32), torch.zeros((1,), dtype=torch.int32)),
+    )
+    seed_t = torch.tensor([1], dtype=torch.int32)
+    monkeypatch.setattr(sm120_dense_lowp, "_get_sr_seed_counter", lambda dev: seed_t)
+
+    # 1. Aligned Qwen3 shape [128, 2560], toggle ON -> ALIGNED_N8=True, ALIGNED_XM=True, ALIGNED_K8=True, ALIGNED_K64=True, USE_PHILOX4X=True.
+    x_aligned = _FakeCudaTensor(torch.zeros((128, 2560), dtype=torch.bfloat16), ptr=4096)
+    with env_pinned("HALO_SM120_NVFP4_PHILOX4X_LDG128", "1"), env_pinned("HALO_SM120_FUSED_NVFP4_AMAX", "1"):
+        sm120_dense_lowp._quantize_2d_cuda(x_aligned, "nvfp4", use_sr=True)
+    assert len(amax_calls) == 1 and amax_calls[-1]["kwargs"]["ALIGNED_N8"] is True
+    assert amax_calls[-1]["kwargs"]["INC_SEED"] is True
+    assert len(quant_calls) == 1
+    qkw = quant_calls[-1]["kwargs"]
+    assert qkw["USE_SR"] is True and qkw["USE_PHILOX4X"] is True
+    assert qkw["ALIGNED_XM"] is True and qkw["ALIGNED_K8"] is True and qkw["ALIGNED_K64"] is True
+    assert quant_calls[-1]["grid"] == (4, 40)
+
+    # 2. Same aligned shape, toggle OFF -> all LDG128/Philox4x flags cleanly disabled for 1-flag A/B!
+    with env_pinned("HALO_SM120_NVFP4_PHILOX4X_LDG128", "0"), env_pinned("HALO_SM120_FUSED_NVFP4_AMAX", "1"):
+        sm120_dense_lowp._quantize_2d_cuda(x_aligned, "nvfp4", use_sr=True)
+    assert amax_calls[-1]["kwargs"]["ALIGNED_N8"] is False
+    qkw_off = quant_calls[-1]["kwargs"]
+    assert qkw_off["USE_PHILOX4X"] is False and qkw_off["ALIGNED_XM"] is False and qkw_off["ALIGNED_K8"] is False
+
+    # 3. Unaligned tail [17, 19] -> ALIGNED_N8=False, ALIGNED_XM=False, ALIGNED_K8=False, ALIGNED_K64=False, USE_PHILOX4X=True, rk=1!
+    x_tail = _FakeCudaTensor(torch.zeros((17, 19), dtype=torch.bfloat16), ptr=4096)
+    with env_pinned("HALO_SM120_NVFP4_PHILOX4X_LDG128", "1"), env_pinned("HALO_SM120_FUSED_NVFP4_AMAX", "1"):
+        out_tail = sm120_dense_lowp._quantize_2d_cuda(x_tail, "nvfp4", use_sr=True)
+    assert amax_calls[-1]["kwargs"]["ALIGNED_N8"] is False
+    qkw_tail = quant_calls[-1]["kwargs"]
+    assert qkw_tail["USE_PHILOX4X"] is True
+    assert qkw_tail["ALIGNED_XM"] is False and qkw_tail["ALIGNED_K8"] is False and qkw_tail["ALIGNED_K64"] is False
+    assert quant_calls[-1]["grid"] == (4, 1)
+    assert out_tail.qdata.shape == (17, 32) and out_tail.scale.shape == (1, 1, 32, 4, 4)
+
+    # 4. Misaligned pointer (ptr % 16 != 0) on aligned shape -> ALIGNED_N8=False, ALIGNED_XM=False, ALIGNED_K8=True.
+    x_unaligned_ptr = _FakeCudaTensor(torch.zeros((128, 256), dtype=torch.bfloat16), ptr=4098)
+    with env_pinned("HALO_SM120_NVFP4_PHILOX4X_LDG128", "1"), env_pinned("HALO_SM120_FUSED_NVFP4_AMAX", "1"):
+        sm120_dense_lowp._quantize_2d_cuda(x_unaligned_ptr, "nvfp4", use_sr=True)
+    assert amax_calls[-1]["kwargs"]["ALIGNED_N8"] is False
+    assert quant_calls[-1]["kwargs"]["ALIGNED_XM"] is False
+    assert quant_calls[-1]["kwargs"]["ALIGNED_K8"] is True
+
+    # 5. Composition with SwiGLU partial amax: skips full-tensor amax scan, runs partial reducer with INC_SEED=True,
+    #    and still quantizes dY with LDG.E.128 + Philox4_32_7!
+    amax_count_before = len(amax_calls)
+    partials = torch.ones((16,), dtype=torch.float32)
+    with (
+        env_pinned("HALO_SM120_NVFP4_PHILOX4X_LDG128", "1"),
+        env_pinned("HALO_SM120_SWIGLU_BWD_AMAX", "1"),
+    ):
+        sm120_dense_lowp._quantize_2d_cuda(x_aligned, "nvfp4", use_sr=True, amax_partials=partials)
+    assert len(amax_calls) == amax_count_before, "SwiGLU partial amax path must skip full-tensor amax scan"
+    assert len(partial_calls) == 1 and partial_calls[-1]["kwargs"]["INC_SEED"] is True
+    assert quant_calls[-1]["kwargs"]["USE_PHILOX4X"] is True and quant_calls[-1]["kwargs"]["ALIGNED_XM"] is True
+
+
+def test_triton_nvfp4_and_amax_kernels_static_philox4x_and_ldg128_contract():
+    """Verify statically that NVFP4 quantizer and fused amax kernels use 7-round ``tl.rand4x``, ``tl.multiple_of``,
+    ``do_not_specialize``, zero-barrier vector max with NaN preservation, and intact SwiGLU partial reducer."""
+    import ast  # noqa: PLC0415
+    import inspect  # noqa: PLC0415
+
+    tree = ast.parse(inspect.getsource(sm120_dense_lowp))
+
+    def _find_fn(name: str) -> ast.FunctionDef:
+        for node in ast.walk(tree):
+            if isinstance(node, ast.FunctionDef) and node.name == name:
+                return node
+        raise AssertionError(f"missing kernel {name}")
+
+    q_src = ast.unparse(_find_fn("_quantize_2d_nvfp4_blocked_kernel"))
+    a_src = ast.unparse(_find_fn("_fused_nvfp4_amax_pts_kernel"))
+    p_src = ast.unparse(_find_fn("_reduce_nvfp4_amax_partials_pts_kernel"))
+
+    assert "tl.rand4x(" in q_src and "n_rounds=7" in q_src
+    assert "tl.multiple_of(" in q_src and "do_not_specialize" in q_src
+    assert "USE_PHILOX4X" in q_src and "ALIGNED_XM" in q_src and "ALIGNED_K8" in q_src and "ALIGNED_K64" in q_src
+    assert "tl.multiple_of(" in a_src and "ALIGNED_N8" in a_src and "local_max_vec" in a_src
+    assert "atomic_xchg(done_counter_ptr, 0" in a_src and "if INC_SEED:" in a_src
+    assert "INC_SEED" in p_src and "partials_ptr" in p_src
+
+
+@pytest.mark.skipif(
+    not (torch.cuda.is_available() and is_sm120_cuda_device()),
+    reason="Blackwell sm_120 GPU required for Philox4_32_7 + LDG.E.128 hardware verification",
+)
+def test_cuda_sm120_philox4x_ldg128_parity_tails_and_cuobjdump_sass():
+    """Verify SM120 GPU parity (bit-exact Philox4_32_7 vs CPU ref, 0-ULP RTNE/4-6 toggle parity, tail safety,
+    CUDA Graph replay seed increment) and assert ``LDG.E.128`` / zero ``LDG.E.U16`` / ``STACK:0`` via ``cuobjdump``."""
+    import re  # noqa: PLC0415
+    import shutil  # noqa: PLC0415
+    import subprocess  # noqa: PLC0415
+    import tempfile  # noqa: PLC0415
+
+    import triton  # noqa: PLC0415
+    from triton.backends.compiler import GPUTarget  # noqa: PLC0415
+    from triton.compiler import ASTSource  # noqa: PLC0415
+
+    device = torch.device("cuda")
+    torch.manual_seed(4242)
+    for m_rows, k_cols in ((128, 256), (70, 152), (17, 19)):
+        x = torch.randn((m_rows, k_cols), device=device, dtype=torch.bfloat16)
+        # 1. Bit-exact RTNE 4/6 parity between toggle ON and toggle OFF.
+        with env_pinned("HALO_SM120_NVFP4_PHILOX4X_LDG128", "1"):
+            q_on = sm120_dense_lowp._quantize_2d_cuda(x, "nvfp4", use_sr=False, use_four_six=True)
+        with env_pinned("HALO_SM120_NVFP4_PHILOX4X_LDG128", "0"):
+            q_off = sm120_dense_lowp._quantize_2d_cuda(x, "nvfp4", use_sr=False, use_four_six=True)
+        assert torch.equal(q_on.qdata, q_off.qdata)
+        assert torch.equal(q_on.scale.view(torch.uint8), q_off.scale.view(torch.uint8))
+        assert torch.equal(q_on.per_tensor_scale, q_off.per_tensor_scale)
+
+        # 2. Bit-exact Philox4_32_7 SR parity vs CPU reference!
+        seed_counter = sm120_dense_lowp._get_sr_seed_counter(device)
+        seed_counter.fill_(10)
+        with env_pinned("HALO_SM120_NVFP4_PHILOX4X_LDG128", "1"):
+            q_gpu = sm120_dense_lowp._quantize_2d_cuda(x, "nvfp4", use_sr=True)
+        assert int(seed_counter.item()) == 11
+        q_ref, sf_ref, pts_ref = quantize_nvfp4_blocked_ref(x.cpu(), use_sr=True, sr_seed=11)
+        assert torch.equal(q_gpu.qdata.cpu(), q_ref)
+        assert torch.equal(q_gpu.scale.cpu().view(torch.uint8), sf_ref.view(torch.uint8))
+        torch.testing.assert_close(q_gpu.per_tensor_scale.cpu(), pts_ref, rtol=1e-6, atol=1e-12)
+
+    if shutil.which("cuobjdump") is not None:
+        target = GPUTarget("cuda", 120, 32)
+        sig_q = {
+            "x_ptr": "*bf16",
+            "pts_ptr": "*fp32",
+            "q_ptr": "*u8",
+            "sf_ptr": "*fp8e4nv",
+            "sr_seed_ptr": "*i32",
+            "M": "i32",
+            "K": "i32",
+            "RK": "i32",
+            "stride_xm": "i32",
+        }
+        attrs_q = {(i,): [["tt.divisibility", 16]] for i, (_, v) in enumerate(sig_q.items()) if v.startswith("*")}
+        comp_q = triton.compile(
+            ASTSource(
+                sm120_dense_lowp._quantize_2d_nvfp4_blocked_kernel,
+                sig_q,
+                {
+                    "USE_SR": True,
+                    "USE_FOUR_SIX": False,
+                    "USE_PHILOX4X": True,
+                    "ALIGNED_XM": True,
+                    "ALIGNED_K8": True,
+                    "ALIGNED_K64": True,
+                },
+                attrs_q,
+            ),
+            target=target,
+            options={"num_warps": 4, "num_stages": 2},
+        )
+        with tempfile.NamedTemporaryFile(suffix=".cubin") as f:
+            f.write(comp_q.asm["cubin"])
+            f.flush()
+            res = subprocess.check_output(["cuobjdump", "--dump-resource-usage", f.name], text=True)
+            sass = subprocess.check_output(["cuobjdump", "--dump-sass", f.name], text=True)
+        assert "STACK:0" in res and "LOCAL:0" in res, f"nvfp4 bwd quantizer spilled:\n{res}"
+        assert len(re.findall(r"LDG\.E(?:\.[A-Z0-9]+)*\.128", sass)) >= 2, "nvfp4 quantizer missing LDG.E.128"
+        assert len(re.findall(r"LDG\.E(?:\.[A-Z0-9]+)*\.U16", sass)) == 0, "nvfp4 quantizer emitted scalar LDG.E.U16"
+        assert len(re.findall(r"STG\.E(?:\.[A-Z0-9]+)*\.(?:64|128)", sass)) >= 1, "nvfp4 quantizer missing STG.E.64/128"
+
+        sig_a = {
+            "x_ptr": "*bf16",
+            "partial_amax_ptr": "*fp32",
+            "done_counter_ptr": "*i32",
+            "pts_out_ptr": "*fp32",
+            "seed_counter_ptr": "*i32",
+            "numel": "i32",
+            "num_ctas": "i32",
+            "inv_denom": "fp32",
+            "min_pts": "fp32",
+        }
+        attrs_a = {(i,): [["tt.divisibility", 16]] for i, (_, v) in enumerate(sig_a.items()) if v.startswith("*")}
+        comp_a = triton.compile(
+            ASTSource(
+                sm120_dense_lowp._fused_nvfp4_amax_pts_kernel,
+                sig_a,
+                {"INC_SEED": True, "BLOCK_SIZE": 4096, "MAX_CTAS": 256, "ALIGNED_N8": True},
+                attrs_a,
+            ),
+            target=target,
+            options={"num_warps": 8, "num_stages": 2},
+        )
+        with tempfile.NamedTemporaryFile(suffix=".cubin") as f:
+            f.write(comp_a.asm["cubin"])
+            f.flush()
+            res = subprocess.check_output(["cuobjdump", "--dump-resource-usage", f.name], text=True)
+            sass = subprocess.check_output(["cuobjdump", "--dump-sass", f.name], text=True)
+        assert "STACK:0" in res and "LOCAL:0" in res, f"fused_nvfp4_amax spilled:\n{res}"
+        assert len(re.findall(r"LDG\.E(?:\.[A-Z0-9]+)*\.128", sass)) >= 2, "fused_nvfp4_amax missing LDG.E.128"
+        assert len(re.findall(r"LDG\.E(?:\.[A-Z0-9]+)*\.U16", sass)) == 0, "fused_nvfp4_amax emitted scalar LDG.E.U16"
+
+
 if __name__ == "__main__":
     raise SystemExit(pytest.main([__file__, "-v"]))
