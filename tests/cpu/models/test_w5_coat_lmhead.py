@@ -287,3 +287,209 @@ def test_resolve_lm_head_chunk_rows_2048_selection():
     # Respects small n_active <= base_chunk_rows and larger caller-supplied base_chunk_rows.
     assert resolve(512, 512, 80 * _GIB) == 512
     assert resolve(8192, 4096, 80 * _GIB) == 4096
+
+
+def test_resolve_runtime_compression_override_auto_off_general_across_gpus():
+    """Device-aware auto-COAT 'off' fits cleanly across 24/48/80/96 GiB GPUs while guarding tight shapes & fragmentation."""
+    # Iter 40/41 1024x8 / 4096x2 / 8192x1 on 95.59 GiB RTX PRO 6000:
+    # pred=63.91, B=12.78, F=10.56 -> raw=83.75 GiB <= off_ceiling (0.93*93.79 - 1.01 = 86.21 GiB) -> "off".
+    step_8k = StepMemory(
+        peak=int(42.17 * _GIB),
+        head_phase_peak=int(42.17 * _GIB),
+        backward_peak=int(42.17 * _GIB),
+        layer_recompute_bytes=int(0.50 * _GIB),
+        layer_input_bytes=int(0.04 * _GIB),
+        reserved_peak=int(43.18 * _GIB),
+        non_torch_bytes=int(1.80 * _GIB),
+        coat_bf16_saved_bytes=int(12.78 * _GIB),
+        coat_fp32_saved_bytes=int(10.56 * _GIB),
+    )
+    assert (
+        resolve_runtime_compression_override(
+            step_8k,
+            int(85.52 * _GIB),
+            int(63.91 * _GIB),
+            any_ckpt=False,
+            compress_mode="fp8",
+            total_device_bytes=int(95.59 * _GIB),
+        )
+        == "off"
+    )
+
+    # Iter 40/41 2048x5 on 95.59 GiB: raw=70.61 + 13.58 + 11.22 = 95.41 > 85.97 -> stays "fp32_only"!
+    step_10k = StepMemory(
+        peak=int(43.44 * _GIB),
+        head_phase_peak=int(43.44 * _GIB),
+        backward_peak=int(43.44 * _GIB),
+        layer_recompute_bytes=int(0.62 * _GIB),
+        layer_input_bytes=int(0.05 * _GIB),
+        reserved_peak=int(44.69 * _GIB),
+        non_torch_bytes=int(1.80 * _GIB),
+        coat_bf16_saved_bytes=int(15.98 * _GIB),
+        coat_fp32_saved_bytes=int(13.20 * _GIB),
+    )
+    assert (
+        resolve_runtime_compression_override(
+            step_10k,
+            int(85.11 * _GIB),
+            int(70.61 * _GIB),
+            any_ckpt=False,
+            compress_mode="fp8",
+            total_device_bytes=int(95.59 * _GIB),
+        )
+        == "fp32_only"
+    )
+
+    # High Step-2 allocator fragmentation (reserved - peak = 7 GiB) automatically scales off_ceiling down -> "fp32_only".
+    step_8k_frag = StepMemory(
+        peak=int(42.17 * _GIB),
+        head_phase_peak=int(42.17 * _GIB),
+        backward_peak=int(42.17 * _GIB),
+        layer_recompute_bytes=int(0.50 * _GIB),
+        layer_input_bytes=int(0.04 * _GIB),
+        reserved_peak=int(49.17 * _GIB),
+        non_torch_bytes=int(1.80 * _GIB),
+        coat_bf16_saved_bytes=int(12.78 * _GIB),
+        coat_fp32_saved_bytes=int(10.56 * _GIB),
+    )
+    assert (
+        resolve_runtime_compression_override(
+            step_8k_frag,
+            int(75.0 * _GIB),
+            int(63.91 * _GIB),
+            any_ckpt=False,
+            compress_mode="fp8",
+            total_device_bytes=int(95.59 * _GIB),
+        )
+        == "fp32_only"
+    )
+
+    # High non_torch_bytes (another process using 11 GiB) automatically refuses "off" -> "fp32_only".
+    step_8k_shared = StepMemory(
+        peak=int(42.17 * _GIB),
+        head_phase_peak=int(42.17 * _GIB),
+        backward_peak=int(42.17 * _GIB),
+        layer_recompute_bytes=int(0.50 * _GIB),
+        layer_input_bytes=int(0.04 * _GIB),
+        reserved_peak=int(43.18 * _GIB),
+        non_torch_bytes=int(11.0 * _GIB),
+        coat_bf16_saved_bytes=int(12.78 * _GIB),
+        coat_fp32_saved_bytes=int(10.56 * _GIB),
+    )
+    assert (
+        resolve_runtime_compression_override(
+            step_8k_shared,
+            int(75.63 * _GIB),
+            int(63.91 * _GIB),
+            any_ckpt=False,
+            compress_mode="fp8",
+            total_device_bytes=int(95.59 * _GIB),
+        )
+        == "fp32_only"
+    )
+
+    # 24 GiB GPU: fits comfortably -> "off"; tighter -> "fp32_only".
+    step_24g_fit = StepMemory(
+        peak=11 * _GIB,
+        head_phase_peak=11 * _GIB,
+        backward_peak=11 * _GIB,
+        layer_recompute_bytes=int(0.2 * _GIB),
+        layer_input_bytes=int(0.02 * _GIB),
+        reserved_peak=int(11.5 * _GIB),
+        non_torch_bytes=1 * _GIB,
+        coat_bf16_saved_bytes=3 * _GIB,
+        coat_fp32_saved_bytes=2 * _GIB,
+    )
+    assert (
+        resolve_runtime_compression_override(
+            step_24g_fit,
+            int(16.2 * _GIB),
+            14 * _GIB,
+            any_ckpt=False,
+            compress_mode="fp8",
+            total_device_bytes=24 * _GIB,
+        )
+        == "off"
+    )
+    assert (
+        resolve_runtime_compression_override(
+            step_24g_fit,
+            int(16.2 * _GIB),
+            17 * _GIB,
+            any_ckpt=False,
+            compress_mode="fp8",
+            total_device_bytes=24 * _GIB,
+        )
+        == "fp32_only"
+    )
+
+    # 48 GiB GPU: raw = 30 + 5.1 + 4.25 = 39.35 <= 42.71 -> "off"; 80 GiB GPU: raw = 54 + 8.5 + 6.8 = 69.3 <= 71.73 -> "off".
+    step_48g_fit = StepMemory(
+        peak=20 * _GIB,
+        head_phase_peak=20 * _GIB,
+        backward_peak=20 * _GIB,
+        layer_recompute_bytes=int(0.3 * _GIB),
+        layer_input_bytes=int(0.03 * _GIB),
+        reserved_peak=21 * _GIB,
+        non_torch_bytes=1 * _GIB,
+        coat_bf16_saved_bytes=6 * _GIB,
+        coat_fp32_saved_bytes=5 * _GIB,
+    )
+    assert (
+        resolve_runtime_compression_override(
+            step_48g_fit,
+            40 * _GIB,
+            30 * _GIB,
+            any_ckpt=False,
+            compress_mode="fp8",
+            total_device_bytes=48 * _GIB,
+        )
+        == "off"
+    )
+    step_80g_fit = StepMemory(
+        peak=36 * _GIB,
+        head_phase_peak=36 * _GIB,
+        backward_peak=36 * _GIB,
+        layer_recompute_bytes=int(0.45 * _GIB),
+        layer_input_bytes=int(0.04 * _GIB),
+        reserved_peak=37 * _GIB,
+        non_torch_bytes=int(1.8 * _GIB),
+        coat_bf16_saved_bytes=10 * _GIB,
+        coat_fp32_saved_bytes=8 * _GIB,
+    )
+    assert (
+        resolve_runtime_compression_override(
+            step_80g_fit,
+            70 * _GIB,
+            54 * _GIB,
+            any_ckpt=False,
+            compress_mode="fp8",
+            total_device_bytes=80 * _GIB,
+        )
+        == "off"
+    )
+    # Multi-GPU EP (total_device_bytes=None passed by callback): respects conservative budget_bytes (never "off"/"fp32_only")!
+    ov_ep = resolve_runtime_compression_override(
+        step_8k,
+        int(70.0 * _GIB),
+        int(63.91 * _GIB),
+        any_ckpt=False,
+        compress_mode="fp8",
+        total_device_bytes=None,
+    )
+    assert ov_ep not in ("off", "fp32_only")
+    assert (
+        resolve_runtime_compression_override(
+            step_8k,
+            int(66.5 * _GIB),
+            int(63.91 * _GIB),
+            any_ckpt=False,
+            compress_mode="fp8",
+            total_device_bytes=None,
+        )
+        is None
+    )
+
+
+if __name__ == "__main__":
+    raise SystemExit(pytest.main([__file__, "-v"]))

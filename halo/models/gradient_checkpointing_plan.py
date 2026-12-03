@@ -269,12 +269,16 @@ def resolve_layer_mask(
 # fallback relative weight used only when per-call StepMemoryProbe readings were not collected.
 _LATE_PASS_FALLBACK_WEIGHT = 1.7
 # Headroom cushions for relaxing COAT at 0/N ckpt:
-# - full COAT -> "off" keeps 2 GiB below budget_bytes (which already holds >= 6 GiB free + reserved ratio margin).
+# - full COAT -> "off" keeps >= 2 GiB below budget_bytes when device size is unknown; when single-GPU
+#   total_device_bytes is known, allows up to 93% of usable device VRAM minus Step-2 allocator reserve
+#   overhead (and at least 2 GiB below usable VRAM), matching DYNAMIC_SINGLE_GPU_BUDGET_FRACTION while
+#   Step 3+ runtime tightening (95.5% reserved ceiling) provides a 2-stage safety net.
 # - full COAT -> "fp32_only" allows up to 97% of (total_device_bytes - non_torch_bytes) because Step-2
 #   predicted_peak already over-predicts steady-state 0/N allocated peak by ~3-6 GiB and Step 3+ runtime
 #   tightening guards reserved memory at 95.5% of total_device_bytes.
 _COAT_RELAX_OFF_MARGIN_BYTES = 2 * 2**30
 _COAT_RELAX_FP32_ONLY_MARGIN_BYTES = 2 * 2**30
+_COAT_OFF_DEVICE_FRACTION = DYNAMIC_SINGLE_GPU_BUDGET_FRACTION
 _COAT_FP32_ONLY_DEVICE_FRACTION = 0.97
 # Budget-capped partial BF16 COAT skipping ("bf16_skip:<bytes>"): skips FP8 packing of BF16 activations up to
 # available headroom when full "fp32_only" does not fit, leaving headroom below the ceiling for allocator overhead.
@@ -390,9 +394,10 @@ def resolve_runtime_compression_override(
     """Decide whether to relax COAT (``'off'``, ``'fp32_only'``, or ``'bf16_skip:<bytes>'``) when ``0/N`` ckpt fits.
 
     Uses exact Step-2 measured ``(coat_bf16_saved_bytes, coat_fp32_saved_bytes)`` when available (falling back
-    to conservative activation-ratio estimates otherwise). ``'off'`` stays strictly inside ``budget_bytes``;
-    ``'fp32_only'`` and ``'bf16_skip:<bytes>'`` account for Step-2's conservative over-prediction of steady-state
-    ``0/N`` peaks while respecting ``total_device_bytes - step.non_torch_bytes`` and Step 3+ runtime tightening.
+    to conservative activation-ratio estimates otherwise). All three relaxation tiers scale cleanly with
+    ``total_device_bytes - step.non_torch_bytes`` and Step-2 allocator reserve overhead (falling back to
+    ``budget_bytes`` when device size is omitted or on multi-GPU EP), with Step 3+ runtime tightening at
+    95.5% reserved VRAM as the 2-stage safety net.
     """
     if any_ckpt or compress_mode is None:
         return None
@@ -406,8 +411,17 @@ def resolve_runtime_compression_override(
         extra_bf16 = int(0.6 * total_act)
         extra_fp32 = int(0.6 * total_act)
 
+    reserve_overhead = max(step.reserved_peak - step.peak, 0)
     estimated_raw_peak = predicted_peak + extra_bf16 + extra_fp32
-    if estimated_raw_peak + _COAT_RELAX_OFF_MARGIN_BYTES <= budget_bytes:
+    if total_device_bytes is not None and total_device_bytes > step.non_torch_bytes:
+        usable_device_bytes = total_device_bytes - step.non_torch_bytes
+        off_ceiling = min(
+            int(usable_device_bytes * _COAT_OFF_DEVICE_FRACTION) - reserve_overhead,
+            usable_device_bytes - max(_COAT_RELAX_OFF_MARGIN_BYTES, reserve_overhead),
+        )
+        if estimated_raw_peak <= off_ceiling:
+            return "off"
+    elif estimated_raw_peak + _COAT_RELAX_OFF_MARGIN_BYTES <= budget_bytes:
         return "off"
     estimated_fp32_only_peak = predicted_peak + extra_bf16
     if extra_bf16 > 0:
@@ -424,7 +438,6 @@ def resolve_runtime_compression_override(
                 return "fp32_only"
             skip_ceiling = budget_bytes
         # Budget-capped partial BF16 COAT skip: reclaim spare VRAM headroom when full "fp32_only" does not fit.
-        reserve_overhead = max(step.reserved_peak - step.peak, 0)
         headroom = max(_COAT_BF16_SKIP_HEADROOM_BYTES, reserve_overhead)
         available = skip_ceiling - predicted_peak - headroom
         if available >= _COAT_BF16_SKIP_MIN_BYTES:

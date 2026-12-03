@@ -570,7 +570,7 @@ class DynamicCheckpointingControllerCallback(TrainerCallback):
                 any_ckpt=any_ckpt,
                 compress_mode=compress_mode,
                 passes_per_layer=self.layer_passes,
-                total_device_bytes=self.total_device_bytes,
+                total_device_bytes=self.total_device_bytes if self.ep_group_size <= 1 else None,
             )
             if runtime_comp_override is not None:
                 set_runtime_compression_override(model, runtime_comp_override)
