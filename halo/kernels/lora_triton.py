@@ -166,7 +166,8 @@ if _HAS_TRITON:
         # Low-32 element offset is exact up to 4.29B elements per tensor; high-32 mixes into seed for >4B tensors.
         off32 = (elem_id64 & 0xFFFFFFFF).to(tl.int32)
         hi32 = ((elem_id64 >> 32) & 0xFFFFFFFF).to(tl.int32)
-        u = tl.rand(seed_i32 ^ (hi32 * 0x9E3779B9), off32)
+        # Signed int32 form of 0x9E3779B9 (-1640531527) avoids Triton 3.6 int32 literal range overflow.
+        u = tl.rand(seed_i32 ^ (hi32 * -1640531527), off32)
         return tl.where(u >= p, inv_keep, 0.0)
 
     @triton.jit(do_not_specialize=["numel"])

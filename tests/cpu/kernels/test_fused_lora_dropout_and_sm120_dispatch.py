@@ -3,6 +3,8 @@ fused NVFP4 per-tensor amax scaling, and Qwen3 default FA2 SDPA priority preserv
 
 from __future__ import annotations
 
+import ast
+import inspect
 from types import SimpleNamespace
 
 import pytest
@@ -382,6 +384,26 @@ def test_compute_nvfp4_per_tensor_scale_exact_and_edge_cases(e4m3_cap):
     x_nan[5, 7] = float("nan")
     pts_nan = compute_nvfp4_per_tensor_scale(x_nan, e4m3_cap=e4m3_cap, use_sr=False)
     assert torch.isnan(pts_nan).all()
+
+
+def test_philox_triton_kernel_uses_signed_int32_mix_literal():
+    """Triton 3.6 rejects unsigned literals > 2^31-1 in int32 expressions (e.g. ``hi32 * 0x9E3779B9``).
+    Ensure the Triton Philox helper uses the signed int32 constant ``-1640531527``."""
+    assert (-1640531527 & 0xFFFFFFFF) == 0x9E3779B9
+    src = inspect.getsource(lora_triton)
+    tree = ast.parse(src)
+    philox_fn = None
+    for node in ast.walk(tree):
+        if isinstance(node, ast.FunctionDef) and node.name == "_philox_dropout_mask":
+            philox_fn = node
+            break
+    assert philox_fn is not None
+    for node in ast.walk(philox_fn):
+        if isinstance(node, ast.Constant) and isinstance(node.value, int):
+            # 0xFFFFFFFF is used only for int64 bit-masking before `.to(tl.int32)`.
+            assert node.value == 0xFFFFFFFF or (-(2**31) <= node.value <= 2**31 - 1), (
+                f"Out-of-range int32 literal {hex(node.value)} in _philox_dropout_mask"
+            )
 
 
 def test_cpu_philox_u01_matches_triton_rand_spec():
