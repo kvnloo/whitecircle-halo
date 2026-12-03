@@ -172,8 +172,14 @@ def get_valid_mask(attention_mask: torch.Tensor | None) -> torch.Tensor | None:
 
 # Zero-spill SM120 (99 KiB SMEM, 188 SMs) tile configs: (BLOCK_M, BLOCK_N, num_warps, num_stages)
 DEFAULT_SM120_FWD_CFG = (64, 32, 8, 2)
-# 1.5x occupancy (12 warps/SM, REG<=156, STACK:0) on sliding layers (D<=128): +14..22% on 1024x8, +8..14% on 1k/4k.
+# 1.5x occupancy (12 warps/SM, REG<=156, STACK:0) on non-ring sliding layers (D<=128, e.g. 1024x1 bit-exact).
 DEFAULT_SM120_FWD_SLIDING_CFG = (32, 16, 4, 2)
+# Coalesced-ring SM120 forward tiles (STACK:0, 100% LDGSTS):
+# - 32x32_4w2s (REG=148, 3 CTAs/SM): +30..43% on 1024x8, 2048x5 (sliding+full), and 8192x1 full!
+# - 32x64_4w2s (REG=176, 2 CTAs/SM): +56..70% on S>=4096 sliding (4096x1, 4096x2, 8192x1, 16384x1, 32768x1)!
+DEFAULT_SM120_FWD_RING_32X32_CFG = (32, 32, 4, 2)
+DEFAULT_SM120_FWD_RING_32X64_CFG = (32, 64, 4, 2)
+_SM120_RING_LONG_SEQ_THRESHOLD = 4096
 DEFAULT_SM120_BWD_DQ_CFG = (32, 32, 4, 2)
 # 2x occupancy (16 warps/SM, REG=98, STACK:0, 100% LDGSTS.E.BYPASS.128 dS+K) pure ring dQ = scale * dS @ K kernel.
 DEFAULT_SM120_BWD_DQ_FROM_DS_CFG = (32, 64, 4, 2)
@@ -182,6 +188,8 @@ DEFAULT_SM120_BWD_DQ_FROM_DS_D256_CFG = (32, 32, 8, 2)
 DEFAULT_SM120_BWD_DKDV_CFG = (32, 32, 4, 2)
 # 1.5x occupancy (12 warps/SM, REG<=146, STACK:0, bit-exact) when 32x32 grid underfills 188 SMs (e.g. 1024x1: 128->256).
 DEFAULT_SM120_BWD_DKDV_SMALL_GRID_CFG = (32, 16, 4, 2)
+# Larger 64x64_8w2s ring dKdV tile for S>=4096 when 64-col grid still saturates 188 SMs (+5..12% on 4k/8k/16k/32k).
+DEFAULT_SM120_BWD_DKDV_LONG_SEQ_CFG = (64, 64, 8, 2)
 _SM120_DKDV_SMALL_GRID_SM_THRESHOLD = 188
 
 
@@ -198,10 +206,24 @@ def _resolve_sm120_fwd_cfg(
     fwd_cfg: tuple[int, int, int, int],
     head_dim: int,
     window_fits_extent: bool,
+    *,
+    ring_bias: bool = False,
+    seq_len: int = 0,
+    extent: int = 0,
 ) -> tuple[int, int, int, int]:
-    """Select the 1.5x-occupancy ``(32, 16, 4, 2)`` forward tile on sliding layers (``D <= 128``)."""
-    if fwd_cfg == DEFAULT_SM120_FWD_CFG and window_fits_extent and head_dim <= 128:
-        return DEFAULT_SM120_FWD_SLIDING_CFG
+    """Select the optimal SM120 zero-spill forward tile config (ring-aware for ``D <= 128``)."""
+    if fwd_cfg == DEFAULT_SM120_FWD_CFG and head_dim <= 128:
+        if ring_bias:
+            if (
+                window_fits_extent
+                and seq_len >= _SM120_RING_LONG_SEQ_THRESHOLD
+                and extent >= DEFAULT_SM120_FWD_RING_32X64_CFG[1]
+            ):
+                return DEFAULT_SM120_FWD_RING_32X64_CFG
+            if extent >= DEFAULT_SM120_FWD_RING_32X32_CFG[1]:
+                return DEFAULT_SM120_FWD_RING_32X32_CFG
+        if window_fits_extent:
+            return DEFAULT_SM120_FWD_SLIDING_CFG
     return fwd_cfg
 
 
@@ -211,14 +233,21 @@ def _resolve_sm120_dkdv_cfg(
     h_kv: int,
     seq_len: int,
     head_dim: int,
+    *,
+    ring_bias: bool = False,
+    extent: int = 0,
 ) -> tuple[int, int, int, int]:
-    """Select the bit-exact 1.5x-occupancy ``(32, 16, 4, 2)`` dKdV tile when the 32-col grid underfills 188 SMs."""
-    if (
-        bwd_dkdv_cfg == DEFAULT_SM120_BWD_DKDV_CFG
-        and head_dim <= 128
-        and triton.cdiv(seq_len, 32) * batch * h_kv < _SM120_DKDV_SMALL_GRID_SM_THRESHOLD
-    ):
-        return DEFAULT_SM120_BWD_DKDV_SMALL_GRID_CFG
+    """Select the optimal SM120 dKdV tile config (small-grid 32x16, default 32x32, or long-seq ring 64x64)."""
+    if bwd_dkdv_cfg == DEFAULT_SM120_BWD_DKDV_CFG and head_dim <= 128:
+        if triton.cdiv(seq_len, 32) * batch * h_kv < _SM120_DKDV_SMALL_GRID_SM_THRESHOLD:
+            return DEFAULT_SM120_BWD_DKDV_SMALL_GRID_CFG
+        if (
+            ring_bias
+            and seq_len >= _SM120_RING_LONG_SEQ_THRESHOLD
+            and extent >= DEFAULT_SM120_BWD_DKDV_LONG_SEQ_CFG[1]
+            and triton.cdiv(seq_len, 64) * batch * h_kv >= _SM120_DKDV_SMALL_GRID_SM_THRESHOLD
+        ):
+            return DEFAULT_SM120_BWD_DKDV_LONG_SEQ_CFG
     return bwd_dkdv_cfg
 
 
@@ -2087,11 +2116,19 @@ class _Inkling2RelativeTritonFactoredFn(torch.autograd.Function):
             and bias_bytes <= _FACTORED_RECOMPUTE_BWD_MAX_BIAS_BYTES
         )
         saved_bias: torch.Tensor | None = None
-        bm, bn, nw, ns = _resolve_sm120_fwd_cfg(DEFAULT_SM120_FWD_CFG, D, window_fits_extent)
+        fwd_ring_bn = _resolve_sm120_fwd_cfg(
+            DEFAULT_SM120_FWD_CFG, D, window_fits_extent, ring_bias=True, seq_len=S, extent=E
+        )[1]
+        dkdv_ring_bn = _resolve_sm120_dkdv_cfg(
+            DEFAULT_SM120_BWD_DKDV_CFG, B, H_KV, S, D, ring_bias=True, extent=E
+        )[1]
         dq_ds_bn = _resolve_sm120_dq_from_ds_cfg(D, E)[1] if _reuse_ds_enabled() else 0
-        max_bn = max(bn, DEFAULT_SM120_BWD_DQ_CFG[1], DEFAULT_SM120_BWD_DKDV_CFG[1], dq_ds_bn)
+        max_bn = max(fwd_ring_bn, DEFAULT_SM120_BWD_DQ_CFG[1], dkdv_ring_bn, dq_ds_bn)
         active_ring = resolve_ring_bias_mode(B * S, E, max_bn)
         use_ring = active_ring != "off"
+        bm, bn, nw, ns = _resolve_sm120_fwd_cfg(
+            DEFAULT_SM120_FWD_CFG, D, window_fits_extent, ring_bias=use_ring, seq_len=S, extent=E
+        )
         if use_recompute:
             rel_c = rel_states if rel_states.is_contiguous() else rel_states.contiguous()
             bias_bsh = torch.empty((B, S, H, E), device=query.device, dtype=rel_states.dtype)
@@ -2260,7 +2297,9 @@ class _Inkling2RelativeTritonFactoredFn(torch.autograd.Function):
             if needs_dk or needs_dv:
                 grad_k = torch.empty((B, H_KV, S, D), device=query.device, dtype=key.dtype)
                 grad_v = torch.empty((B, H_KV, S, D), device=query.device, dtype=value.dtype)
-                bm, bn, nw, ns = _resolve_sm120_dkdv_cfg(DEFAULT_SM120_BWD_DKDV_CFG, B, H_KV, S, D)
+                bm, bn, nw, ns = _resolve_sm120_dkdv_cfg(
+                    DEFAULT_SM120_BWD_DKDV_CFG, B, H_KV, S, D, ring_bias=use_ring, extent=E
+                )
                 dkdv_extra = {"maxnreg": 168} if (bm, bn, nw, ns) == DEFAULT_SM120_BWD_DKDV_SMALL_GRID_CFG else {}
                 _inkling2_attn_bwd_dkdv_kernel[(triton.cdiv(S, bn), B * H_KV)](
                     query, key, value, bias, grad_out, lse, delta, grad_k, grad_v,
