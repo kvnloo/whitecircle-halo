@@ -142,23 +142,31 @@ def _quantize_2d_mxfp8_blocked_kernel(
     RK,
     stride_xm,
     stride_xk,
+    CONTIG_K: tl.constexpr = False,
+    ALIGNED_XM: tl.constexpr = False,
+    ALIGNED_K8: tl.constexpr = False,
 ):
     """Single-pass 2D BF16 -> MXFP8 E4M3 + ``sm_120`` ``(RM, RK, 32, 4, 4)`` E8M0 blocked SF writer."""
-    pid_m = tl.program_id(0)
+    pid_m = tl.program_id(0).to(tl.int64)
     rk_idx = tl.program_id(1).to(tl.int64)
-    rm_idx = (pid_m // 4).to(tl.int64)
-    r4_idx = (pid_m % 4).to(tl.int64)
+    rm_idx = pid_m // 4
+    r4_idx = pid_m % 4
 
-    offs_r32 = tl.arange(0, 32)
+    offs_r32 = tl.arange(0, 32).to(tl.int64)
     offs_k128 = tl.arange(0, 128)
-    offs_k4 = tl.arange(0, 4)
+    offs_k4 = tl.arange(0, 4).to(tl.int64)
 
-    rows = (pid_m * 32 + offs_r32).to(tl.int64)
+    rows = pid_m * 32 + offs_r32
     cols = rk_idx * 128 + offs_k128.to(tl.int64)
     m_mask = rows < M.to(tl.int64)
-    k_mask = cols < K.to(tl.int64)
+    k_lim = tl.multiple_of(K.to(tl.int64), 8) if ALIGNED_K8 else K.to(tl.int64)
+    k_mask = cols < k_lim
 
-    x_ptrs = x_ptr + rows[:, None] * stride_xm.to(tl.int64) + cols[None, :] * stride_xk.to(tl.int64)
+    if CONTIG_K:
+        sxm = tl.multiple_of(stride_xm.to(tl.int64), 8) if ALIGNED_XM else stride_xm.to(tl.int64)
+        x_ptrs = x_ptr + rows[:, None] * sxm + (rk_idx * 128) + offs_k128[None, :]
+    else:
+        x_ptrs = x_ptr + rows[:, None] * stride_xm.to(tl.int64) + cols[None, :] * stride_xk.to(tl.int64)
     x_f32 = tl.load(x_ptrs, mask=m_mask[:, None] & k_mask[None, :], other=0.0).to(tl.float32)
 
     x_blk = tl.reshape(x_f32, [32, 4, 32])
@@ -167,11 +175,12 @@ def _quantize_2d_mxfp8_blocked_kernel(
     q_f32 = tl.reshape(x_blk * inv_scale[:, :, None], [32, 128])
     q_fp8 = tl.minimum(tl.maximum(q_f32, -448.0), 448.0).to(tl.float8e4nv)
 
-    q_ptrs = q_ptr + rows[:, None] * K_PAD.to(tl.int64) + cols[None, :]
+    k_pad_aligned = RK.to(tl.int64) * 128
+    q_ptrs = q_ptr + rows[:, None] * k_pad_aligned + (rk_idx * 128) + offs_k128[None, :]
     tl.store(q_ptrs, q_fp8, mask=m_mask[:, None])
 
     sf_base = (rm_idx * RK.to(tl.int64) + rk_idx) * 512 + r4_idx * 4
-    sf_ptrs = sf_ptr + sf_base + offs_r32[:, None].to(tl.int64) * 16 + offs_k4[None, :].to(tl.int64)
+    sf_ptrs = sf_ptr + sf_base + offs_r32[:, None] * 16 + offs_k4[None, :]
     sc_out = tl.where(m_mask[:, None], code_u8, tl.zeros((32, 4), dtype=tl.uint8))
     tl.store(sf_ptrs, sc_out)
 
@@ -318,6 +327,9 @@ def quantize_2d_mxfp8_blocked(x: torch.Tensor):
     k_pad = rk * 128
     q = torch.empty((m_rows, k_pad), device=x.device, dtype=torch.float8_e4m3fn)
     sf = torch.empty((rm, rk, 32, 4, 4), device=x.device, dtype=torch.uint8)
+    contig_k = x.stride(1) == 1
+    aligned_xm = contig_k and (x.data_ptr() % 16 == 0) and (x.stride(0) % 8 == 0)
+    aligned_k8 = (k_cols % 8) == 0
     _quantize_2d_mxfp8_blocked_kernel[(rm * 4, rk)](
         x,
         q,
@@ -329,6 +341,9 @@ def quantize_2d_mxfp8_blocked(x: torch.Tensor):
         rk,
         x.stride(0),
         x.stride(1),
+        CONTIG_K=contig_k,
+        ALIGNED_XM=aligned_xm,
+        ALIGNED_K8=aligned_k8,
         num_warps=4,
     )
     return _QuackBlockScaledOperand(q, sf.view(torch.float8_e8m0fnu), _QUACK_MXFP8_E4M3)

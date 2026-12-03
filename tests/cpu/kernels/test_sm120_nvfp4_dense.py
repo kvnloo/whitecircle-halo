@@ -215,5 +215,78 @@ def test_env_knobs_and_cpu_fallback(monkeypatch):
     assert torch.equal(out, F.linear(x, w))
 
 
+def _check_mxfp8_vectorized_zero_ulp() -> None:
+    """Verify vectorized CONTIG_K/ALIGNED_XM/ALIGNED_K8 path matches scalar fallback bit-for-bit (0-ULP)."""
+    from halo.trainers import cuda_graph_decoder as cgd  # noqa: PLC0415
+
+    for kernel in (m._quantize_2d_mxfp8_blocked_kernel, cgd._quantize_2d_mxfp8_blocked_kernel):
+        for m_rows, k_cols, transpose in ((64, 256, False), (70, 152, False), (40, 134, False), (48, 136, True)):
+            x = _make_realistic_bf16(k_cols, m_rows, seed=91).t() if transpose else _make_realistic_bf16(m_rows, k_cols, seed=91)
+            rm = (m_rows + 127) // 128
+            rk = (k_cols + 127) // 128
+            k_pad = rk * 128
+            q_ref = torch.empty((m_rows, k_pad), dtype=torch.float8_e4m3fn)
+            sf_ref = torch.empty((rm, rk, 32, 4, 4), dtype=torch.uint8)
+            kernel[(rm * 4, rk)](x, q_ref, sf_ref, m_rows, k_cols, k_pad, rm, rk, x.stride(0), x.stride(1))
+
+            contig_k = x.stride(1) == 1
+            aligned_xm = contig_k and (x.data_ptr() % 16 == 0) and (x.stride(0) % 8 == 0)
+            aligned_k8 = (k_cols % 8) == 0
+            q_vec = torch.empty_like(q_ref)
+            sf_vec = torch.empty_like(sf_ref)
+            kernel[(rm * 4, rk)](
+                x, q_vec, sf_vec, m_rows, k_cols, k_pad, rm, rk, x.stride(0), x.stride(1),
+                CONTIG_K=contig_k, ALIGNED_XM=aligned_xm, ALIGNED_K8=aligned_k8,
+            )
+            assert torch.equal(q_vec.view(torch.uint8), q_ref.view(torch.uint8))
+            assert torch.equal(sf_vec, sf_ref)
+
+
+def test_mxfp8_blocked_vectorized_matches_scalar_zero_ulp():
+    _run_in_triton_interpret("_check_mxfp8_vectorized_zero_ulp")
+
+
+def test_mxfp8_blocked_sm120_cuobjdump_vectorized_ldg128_stg128():
+    """Compile both MXFP8 quant kernels offline to sm_120 and assert LDG.E.128, STG.E.128, LDG.E.U16==0, STACK:0."""
+    import re  # noqa: PLC0415
+    import shutil  # noqa: PLC0415
+    import tempfile  # noqa: PLC0415
+
+    import triton  # noqa: PLC0415
+    from triton.backends.compiler import GPUTarget  # noqa: PLC0415
+    from triton.compiler import ASTSource  # noqa: PLC0415
+
+    from halo.trainers import cuda_graph_decoder as cgd  # noqa: PLC0415
+
+    if shutil.which("cuobjdump") is None or os.environ.get("TRITON_INTERPRET") == "1":
+        pytest.skip("cuobjdump unavailable or TRITON_INTERPRET active")
+
+    target = GPUTarget("cuda", 120, 32)
+    sig = {
+        "x_ptr": "*bf16", "q_ptr": "*fp8e4nv", "sf_ptr": "*u8",
+        "M": "i32", "K": "i32", "K_PAD": "i32", "RM": "i32", "RK": "i32",
+        "stride_xm": "i32", "stride_xk": "i32",
+    }
+    attrs = {(i,): [["tt.divisibility", 16]] for i, (_, v) in enumerate(sig.items()) if v.startswith("*")}
+    for name, fn in (
+        ("sm120_nvfp4_dense", m._quantize_2d_mxfp8_blocked_kernel),
+        ("cuda_graph_decoder", cgd._quantize_2d_mxfp8_blocked_kernel),
+    ):
+        comp = triton.compile(
+            ASTSource(fn, sig, {"CONTIG_K": True, "ALIGNED_XM": True, "ALIGNED_K8": True}, attrs),
+            target=target,
+            options={"num_warps": 4},
+        )
+        with tempfile.NamedTemporaryFile(suffix=".cubin") as f:
+            f.write(comp.asm["cubin"])
+            f.flush()
+            res = subprocess.check_output(["cuobjdump", "--dump-resource-usage", f.name], text=True)
+            sass = subprocess.check_output(["cuobjdump", "--dump-sass", f.name], text=True)
+        assert "STACK:0" in res and "LOCAL:0" in res, f"{name} spilled:\n{res}"
+        assert len(re.findall(r"LDG\.E(?:\.[A-Z0-9]+)*\.128", sass)) >= 4, f"{name} missing LDG.E.128"
+        assert len(re.findall(r"LDG\.E(?:\.[A-Z0-9]+)*\.U16", sass)) == 0, f"{name} emitted scalar LDG.E.U16"
+        assert len(re.findall(r"STG\.E(?:\.[A-Z0-9]+)*\.128", sass)) >= 2, f"{name} missing STG.E.128"
+
+
 if __name__ == "__main__":
     raise SystemExit(pytest.main([__file__, "-v"]))
