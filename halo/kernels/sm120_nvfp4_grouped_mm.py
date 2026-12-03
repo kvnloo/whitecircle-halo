@@ -42,13 +42,13 @@ try:
     import cutlass
     import cutlass.cute as cute
     import quack.utils as _quack_utils
-    from cutlass import Float32, const_expr
+    from cutlass import BFloat16, Boolean, Float32, Int64, const_expr
     from cutlass.cute.runtime import make_ptr
     from quack.compile_utils import make_fake_tensor as _quack_fake_tensor
     from quack.cute_dsl_utils import get_max_active_clusters as _quack_get_max_active_clusters
     from quack.cute_dsl_utils import mlir_namedtuple
     from quack.epilogue.mixin import ComposableEpiMixin
-    from quack.epilogue.ops import ColVecLoad, ColVecReduce, Scalar
+    from quack.epilogue.ops import ColVecLoad, ColVecReduce, EpiOp, Scalar
     from quack.gemm_sm120 import GemmSm120
     from quack.gemm_tvm_ffi_utils import (
         compile_gemm_kernel as _quack_compile_gemm_kernel,
@@ -86,6 +86,7 @@ _W4A4_IN_ALIGN = 64
 _W8A8_ALIGN = 128
 _SONICMOE_SERIALIZE_ONCE_MIN_M = 32768
 _ALGEBRAIC_DW_AUTO_MIN_M = 16384
+_SCATTER_EPILOGUE_AUTO_FWD_MIN_M = 16384
 
 # Weakref-finalized per-bank caches keyed by id(bank.data) so frozen dataclasses stay immutable.
 _w4a4_fwd_cache: dict[int, tuple[torch.Tensor, torch.Tensor, torch.Tensor]] = {}
@@ -95,6 +96,7 @@ _nvfp4_to_w8a8_fwd_cache: dict[int, tuple[torch.Tensor, torch.Tensor] | None] = 
 _w8a8_fwd_cache: dict[int, torch.Tensor] = {}
 _w8a8_bwd_cache: dict[int, tuple[torch.Tensor, torch.Tensor] | None] = {}
 _w4a4_weighted_amax_cache: dict[bool, object] = {}
+_w4a4_scatter_cache: dict[tuple[bool, bool], object] = {}
 _bank_layer_position: dict[int, tuple[int, int]] = {}
 _sr_seed_counters: dict[int, torch.Tensor] = {}
 
@@ -248,6 +250,51 @@ def moe_fused_wabs_enabled(device: torch.device | int | None = None) -> bool:
         return False
     major, _, _ = _device_sm_info(idx)
     return major == 12
+
+
+def _is_sm120_cuda_device(device: torch.device | int | None = None) -> bool:
+    """Whether ``device`` is an ``sm_120`` CUDA device with ``quack`` SM120 epilogue support."""
+    if not _HAS_QUACK_SM120_EPI or not torch.cuda.is_available():
+        return False
+    if device is None:
+        idx = torch.cuda.current_device()
+    elif isinstance(device, int):
+        idx = device
+    elif device.type == "cuda":
+        idx = device.index if device.index is not None else torch.cuda.current_device()
+    else:
+        return False
+    major, _, _ = _device_sm_info(idx)
+    return major == 12
+
+
+def moe_scatter_epilogue_mode() -> str:
+    """Mode for direct 8-way ``REDG.E.ADD.BF16x2`` MoE scatter-add epilogue: ``off``, ``bwd``, ``both``, ``auto``."""
+    raw = (env_str("HALO_MOE_SCATTER_EPILOGUE") or "auto").strip().lower()
+    if raw in ("0", "false", "off", "no", "none"):
+        return "off"
+    if raw in ("bwd", "backward"):
+        return "bwd"
+    if raw in ("1", "true", "on", "yes", "both", "all"):
+        return "both"
+    return "auto"
+
+
+def moe_scatter_epilogue_fwd_enabled(device: torch.device | int | None, total_m: int) -> bool:
+    """Whether ``down_proj`` forward fuses weighted 8-way BF16x2 scatter-add into its SM120 epilogue."""
+    mode = moe_scatter_epilogue_mode()
+    if mode == "off" or mode == "bwd" or total_m <= 0:
+        return False
+    if mode == "auto" and total_m < _SCATTER_EPILOGUE_AUTO_FWD_MIN_M:
+        return False
+    return _is_sm120_cuda_device(device)
+
+
+def moe_scatter_epilogue_bwd_enabled(device: torch.device | int | None = None) -> bool:
+    """Whether ``gate_up^T`` backward fuses unweighted 8-way BF16x2 scatter-add into its SM120 epilogue."""
+    if moe_scatter_epilogue_mode() == "off":
+        return False
+    return _is_sm120_cuda_device(device)
 
 
 def can_use_sm120_algebraic_dw(
@@ -1514,6 +1561,263 @@ def _get_or_compile_weighted_amax_nvfp4_sm120(is_dynamic_persistent: bool = True
     )
     _w4a4_weighted_amax_cache[is_dynamic_persistent] = compiled
     return compiled
+
+
+if _HAS_QUACK_SM120_EPI:
+
+    class _TokIdxRegLoad(EpiOp):
+        """Load varlen-sliced ``Int64`` token indices into registers (zero SMEM, zero barrier)."""
+
+        def param_fields(self):
+            return [(self.name, cute.Tensor, None)]
+
+        def to_params(self, gemm, args):
+            return {self.name: getattr(args, self.name)}
+
+        @cute.jit
+        def begin(self, gemm, param, smem_tensor, ctx):
+            mTokIdx = cute.domain_offset((ctx.varlen_manager.params.cu_seqlens_m[ctx.batch_idx],), param)
+            tile_M = ctx.tile_M
+            coord_m = ctx.tile_coord_mnkl[0]
+            limit_m = min(ctx.varlen_manager.len_m(ctx.batch_idx) - coord_m * tile_M, tile_M)
+            gTok = cute.local_tile(mTokIdx, (tile_M,), (coord_m,))
+            tDcD = ctx.partition_for_epilogue_fn(cute.make_identity_tensor((tile_M, ctx.tile_N)))
+            tDcD_0 = tDcD[None, None, None, 0, 0]
+            if const_expr(cute.size(tDcD, mode=[3]) == 1 and cute.size(tDcD_0) == 16):
+                rTok = cute.make_rmem_tensor(4, Int64)
+                rValidM = cute.make_rmem_tensor(4, Boolean)
+                row_idx_map = (0, 2, 8, 10)
+                for r in cutlass.range_constexpr(4):
+                    m_loc = tDcD_0[row_idx_map[r]][0]
+                    v = m_loc < limit_m
+                    rValidM[r] = v
+                    rTok[r] = Int64(gTok[m_loc]) if v else Int64(0)
+                return (gTok, limit_m, rTok, rValidM)
+            return (gTok, limit_m, None, None)
+
+        def begin_loop(self, gemm, state, epi_coord):
+            return state
+
+    class _ScatterAddBf16Out(EpiOp):
+        """Direct register-to-global ``REDG.E.ADD.BF16x2`` scatter-add into ``mOut[tok, col]`` with ``mD=None``."""
+
+        def param_fields(self):
+            return [(self.name, cute.Tensor, None)]
+
+        def to_params(self, gemm, args):
+            return {self.name: getattr(args, self.name)}
+
+        @cute.jit
+        def begin(self, gemm, param, smem_tensor, ctx):
+            tile_M = ctx.tile_M
+            tile_N = ctx.tile_N
+            coord_n = ctx.tile_coord_mnkl[1]
+            n_total = cute.size(param, mode=[1])
+            limit_n = min(n_total - coord_n * tile_N, tile_N)
+            n_base = coord_n * tile_N
+            tDcD = ctx.partition_for_epilogue_fn(cute.make_identity_tensor((tile_M, tile_N)))
+            return (tDcD, limit_n, n_base)
+
+        def begin_loop(self, gemm, state, epi_coord):
+            tDcD, limit_n, n_base = state
+            return (tDcD[None, None, None, epi_coord[0], epi_coord[1]], limit_n, n_base)
+
+        @cute.jit
+        def scatter_subtile(self, gemm, mOut, tok_state, out_state, tRS_rD):
+            gTok, limit_m, rTok, rValidM = tok_state
+            tDcD_cur, limit_n, n_base = out_state
+            total_elems = const_expr(cute.size(tRS_rD))
+            if const_expr(rTok is not None and total_elems == 16):
+                n_loc0 = tDcD_cur[0][1]
+                n_loc1 = tDcD_cur[4][1]
+                vn0 = n_loc0 < limit_n
+                vn1 = n_loc1 < limit_n
+                row_bases = (0, 2, 8, 10)
+                for r in cutlass.range_constexpr(4):
+                    if rValidM[r]:
+                        tok = rTok[r]
+                        b = const_expr(row_bases[r])
+                        if vn0:
+                            ptr0 = _quack_utils.elem_pointer(mOut, (tok, n_base + n_loc0))
+                            p0 = cute.make_rmem_tensor(2, BFloat16)
+                            p0[0] = BFloat16(tRS_rD[b])
+                            p0[1] = BFloat16(tRS_rD[b + 1])
+                            cute.arch.atomic_add(ptr0, p0.load(), sem="relaxed", scope="gpu")
+                        if vn1:
+                            ptr1 = _quack_utils.elem_pointer(mOut, (tok, n_base + n_loc1))
+                            p1 = cute.make_rmem_tensor(2, BFloat16)
+                            p1[0] = BFloat16(tRS_rD[b + 4])
+                            p1[1] = BFloat16(tRS_rD[b + 5])
+                            cute.arch.atomic_add(ptr1, p1.load(), sem="relaxed", scope="gpu")
+            else:
+                num_pairs = const_expr(total_elems // 2)
+                for p in cutlass.range_constexpr(num_pairs):
+                    i0 = const_expr(2 * p)
+                    i1 = const_expr(2 * p + 1)
+                    coord0 = tDcD_cur[i0]
+                    m_loc = coord0[0]
+                    n_loc = coord0[1]
+                    if m_loc < limit_m and n_loc < limit_n:
+                        tok = Int64(gTok[m_loc])
+                        ptr = _quack_utils.elem_pointer(mOut, (tok, n_base + n_loc))
+                        pair = cute.make_rmem_tensor(2, BFloat16)
+                        pair[0] = BFloat16(tRS_rD[i0])
+                        pair[1] = BFloat16(tRS_rD[i1])
+                        cute.arch.atomic_add(ptr, pair.load(), sem="relaxed", scope="gpu")
+
+    _scatter_bf16_out_op = _ScatterAddBf16Out("mOut")
+
+    class _ScatterAddBf16EpiMixin(ComposableEpiMixin):
+        """Fuses optional ``mRowWeights`` scale + direct ``REDG.E.ADD.BF16x2`` scatter-add into SM120 NVFP4 GEMM."""
+
+        _epi_ops = (
+            Scalar("alpha"),
+            ColVecLoad("mRowWeights"),
+            _TokIdxRegLoad("mTokIdx"),
+            _scatter_bf16_out_op,
+        )
+
+        @mlir_namedtuple
+        class EpilogueArguments(NamedTuple):
+            alpha: Optional[Float32 | cute.Tensor] = None
+            mRowWeights: Optional[cute.Tensor] = None
+            mTokIdx: Optional[cute.Tensor] = None
+            mOut: Optional[cute.Tensor] = None
+            rounding_mode: cutlass.Constexpr[int] = RoundingMode.RN
+
+        def epi_to_underlying_arguments(self, args, *, loc=None, ip=None):
+            self.rounding_mode = args.rounding_mode
+            return self.EpilogueParams(**self._epi_ops_to_params_dict(args))
+
+        @cute.jit
+        def epi_visit_subtile(self, params, epi_loop_tensors, tRS_rD, tRS_rC=None):
+            if const_expr(hasattr(params, "alpha") and params.alpha is not None):
+                a = _quack_utils.load_scalar_or_pointer(params.alpha)
+                tRS_rD.store(tRS_rD.load() * a)
+            tDrW = epi_loop_tensors.get("mRowWeights")
+            if const_expr(tDrW is not None):
+                tRS_rD.store(tRS_rD.load() * tDrW.load())
+            _scatter_bf16_out_op.scatter_subtile(
+                self, params.mOut, epi_loop_tensors["mTokIdx"], epi_loop_tensors["mOut"], tRS_rD
+            )
+            return ()
+
+    class _GemmScatterAddBf16Sm120(_ScatterAddBf16EpiMixin, GemmSm120):
+        pass
+
+
+def _get_or_compile_scatter_bf16_nvfp4_sm120(has_rw: bool, is_dynamic_persistent: bool = True):
+    """Compile and cache ``_GemmScatterAddBf16Sm120`` once with symbolic dims (safe against stream capture)."""
+    if not _HAS_QUACK_SM120_EPI:
+        return None
+    key = (has_rw, is_dynamic_persistent)
+    cached = _w4a4_scatter_cache.get(key)
+    if cached is not None:
+        return cached
+    if torch.cuda.is_available() and torch.cuda.is_current_stream_capturing():
+        return None
+    mA, mB, _, mC, m, n, _k, l_dim = _quack_make_fake_gemm_tensors(
+        cutlass.Float4E2M1FN,
+        cutlass.Float4E2M1FN,
+        None,
+        None,
+        "k",
+        "k",
+        "n",
+        None,
+        varlen_m=True,
+        varlen_k=False,
+        gather_A=False,
+        batched=True,
+        b_kn=False,
+    )
+    n_tok = cute.sym_int()
+    mOut = _quack_fake_tensor(BFloat16, (n_tok, n), 8, leading_dim=1)
+    mTokIdx = _quack_fake_tensor(Int64, (m,), 1)
+    mRW = _quack_fake_tensor(Float32, (m,), 1) if has_rw else None
+    epi_args = _GemmScatterAddBf16Sm120.EpilogueArguments(
+        alpha=make_ptr(Float32, 0, cute.AddressSpace.gmem, assumed_align=4),
+        mRowWeights=mRW,
+        mTokIdx=mTokIdx,
+        mOut=mOut,
+    )
+    sched_args = _quack_make_fake_scheduler_args(False, False, l_dim, has_ag=False)
+    varlen_args = _quack_make_fake_varlen_args(True, False, False, m)
+    mSFA = _quack_make_fake_sf_tensor(cutlass.Float8E4M3FN, 1)
+    mSFB = _quack_make_fake_sf_tensor(cutlass.Float8E4M3FN, l_dim)
+    compiled = _quack_compile_gemm_kernel(
+        _GemmScatterAddBf16Sm120,
+        cutlass.Float4E2M1FN,
+        (128, 128),
+        (1, 1, 1),
+        True,
+        True,
+        False,
+        is_dynamic_persistent,
+        (12, 0),
+        mA,
+        mB,
+        None,
+        mC,
+        epi_args,
+        sched_args,
+        varlen_args,
+        mSFA=mSFA,
+        mSFB=mSFB,
+        sf_vec_size=16,
+    )
+    _w4a4_scatter_cache[key] = compiled
+    return compiled
+
+
+def _run_quack_sm120_nvfp4_scatter_bf16(
+    qa_u8: torch.Tensor,
+    w_data_u8: torch.Tensor,
+    sfa_blocked: torch.Tensor,
+    sfb_blocked: torch.Tensor,
+    alpha_t: torch.Tensor,
+    cu_seqlens_m: torch.Tensor,
+    token_idx: torch.Tensor,
+    n_tokens: int,
+    out_features: int,
+    *,
+    row_weights: torch.Tensor | None = None,
+) -> torch.Tensor:
+    """Launch ``_GemmScatterAddBf16Sm120`` directly into zero-initialized ``[n_tokens, out_features]`` BF16 buffer."""
+    assert _QUACK_NVFP4 is not None
+    NVFP4 = _QUACK_NVFP4
+    out_bf16 = torch.zeros((n_tokens, out_features), dtype=torch.bfloat16, device=qa_u8.device)
+    if qa_u8.shape[0] == 0:
+        return out_bf16
+    has_rw = row_weights is not None
+    swizzle = env_int("HALO_SM120_NVFP4_SWIZZLE", 1)
+    is_dynamic = env_flag("HALO_SM120_NVFP4_DYNAMIC_PERSISTENT", True)
+    compiled = _get_or_compile_scatter_bf16_nvfp4_sm120(has_rw, is_dynamic)
+    assert compiled is not None
+    tok_idx_i64 = token_idx.to(torch.int64).contiguous()
+    rw_f32 = row_weights.float().contiguous() if has_rw else None
+    max_active_clusters = _quack_get_max_active_clusters(1)
+    scheduler_args = _quack_make_scheduler_args(max_active_clusters, swizzle, None, None, None)
+    varlen_args = _quack_make_varlen_args(cu_seqlens_m, None, None)
+    epi_args = _GemmScatterAddBf16Sm120.EpilogueArguments(
+        alpha=_quack_scalar_arg(alpha_t, 2, Float32),
+        mRowWeights=rw_f32,
+        mTokIdx=tok_idx_i64,
+        mOut=out_bf16,
+        rounding_mode=None,
+    )
+    compiled(
+        qa_u8.view(NVFP4.qdata_dtype),
+        w_data_u8.view(NVFP4.qdata_dtype),
+        None,
+        None,
+        epi_args,
+        scheduler_args,
+        varlen_args,
+        sfa_blocked,
+        sfb_blocked,
+    )
+    return out_bf16
 
 
 @triton.jit
@@ -2894,6 +3198,9 @@ def _run_sonicmoe_glu_down_fwd(
     *,
     fwd_to_bwd_row: torch.Tensor | None = None,
     m_bwd: int | None = None,
+    scatter_tok_idx: torch.Tensor | None = None,
+    scatter_row_weights: torch.Tensor | None = None,
+    scatter_n_tokens: int = 0,
 ) -> tuple[torch.Tensor, torch.Tensor | None, torch.Tensor | None]:
     assert _quack_gemm is not None and _QUACK_NVFP4 is not None
     NVFP4 = _QUACK_NVFP4
@@ -2903,7 +3210,10 @@ def _run_sonicmoe_glu_down_fwd(
     total_m = gate_up.shape[0]
     prepack_bwd = save_fp8_gu and fwd_to_bwd_row is not None and m_bwd is not None
     if total_m == 0:
-        out = torch.empty((0, out_features), dtype=gate_up.dtype, device=gate_up.device)
+        if scatter_tok_idx is not None:
+            out = torch.zeros((scatter_n_tokens, out_features), dtype=torch.bfloat16, device=gate_up.device)
+        else:
+            out = torch.empty((0, out_features), dtype=gate_up.dtype, device=gate_up.device)
         if not save_fp8_gu:
             return out, None, None
         gu_rows = int(m_bwd) if prepack_bwd else 0
@@ -2970,16 +3280,31 @@ def _run_sonicmoe_glu_down_fwd(
         num_stages=2,
     )
 
-    out = _quack_sm120_varlen_blockscaled_gemm(
-        qa_u8.view(NVFP4.qdata_dtype),
-        w_data_c.view(NVFP4.qdata_dtype),
-        sfa_blocked,
-        sfb_blocked,
-        cu_seqlens_m,
-        bs_format=NVFP4.name,
-        out_dtype=gu_c.dtype,
-        alpha=(pts_a * g_max).reshape(1),
-    )
+    alpha_t = (pts_a * g_max).reshape(1)
+    if scatter_tok_idx is not None:
+        out = _run_quack_sm120_nvfp4_scatter_bf16(
+            qa_u8,
+            w_data_c,
+            sfa_blocked,
+            sfb_blocked,
+            alpha_t,
+            cu_seqlens_m,
+            scatter_tok_idx,
+            scatter_n_tokens,
+            out_features,
+            row_weights=scatter_row_weights,
+        )
+    else:
+        out = _quack_sm120_varlen_blockscaled_gemm(
+            qa_u8.view(NVFP4.qdata_dtype),
+            w_data_c.view(NVFP4.qdata_dtype),
+            sfa_blocked,
+            sfb_blocked,
+            cu_seqlens_m,
+            bs_format=NVFP4.name,
+            out_dtype=gu_c.dtype,
+            alpha=alpha_t,
+        )
     return out, gu_f8, gu_sc
 
 
@@ -3163,6 +3488,183 @@ def sm120_sonicmoe_glu_down_fwd(
         return out, gu_f8, gu_sc
     out = torch.ops.halo.sm120_w4a4_softcapped_glu_down_fwd(
         gate_up, w_use, sfb_use, g_max, g_ratio, offs, float(gate_cap), float(up_cap), use_rht
+    )
+    return out, None, None
+
+
+@torch.library.custom_op("halo::sm120_w4a4_softcapped_glu_down_scatter_fwd", mutates_args=())
+def _sm120_w4a4_softcapped_glu_down_scatter_fwd_op(
+    gate_up: torch.Tensor,
+    w_data: torch.Tensor,
+    sfb_blocked: torch.Tensor,
+    g_max: torch.Tensor,
+    g_ratio: torch.Tensor,
+    offs: torch.Tensor,
+    token_idx: torch.Tensor,
+    row_weights: torch.Tensor,
+    n_tokens: int,
+    gate_cap: float,
+    up_cap: float,
+    use_rht: bool = False,
+) -> torch.Tensor:
+    out, _, _ = _run_sonicmoe_glu_down_fwd(
+        gate_up,
+        w_data,
+        sfb_blocked,
+        g_max,
+        g_ratio,
+        offs,
+        gate_cap,
+        up_cap,
+        use_rht,
+        False,
+        scatter_tok_idx=token_idx,
+        scatter_row_weights=row_weights,
+        scatter_n_tokens=int(n_tokens),
+    )
+    return out
+
+
+@_sm120_w4a4_softcapped_glu_down_scatter_fwd_op.register_fake
+def _sm120_w4a4_softcapped_glu_down_scatter_fwd_fake(
+    gate_up: torch.Tensor,
+    w_data: torch.Tensor,
+    sfb_blocked: torch.Tensor,
+    g_max: torch.Tensor,
+    g_ratio: torch.Tensor,
+    offs: torch.Tensor,
+    token_idx: torch.Tensor,
+    row_weights: torch.Tensor,
+    n_tokens: int,
+    gate_cap: float,
+    up_cap: float,
+    use_rht: bool = False,
+) -> torch.Tensor:
+    return torch.empty((int(n_tokens), w_data.shape[1]), dtype=torch.bfloat16, device=gate_up.device)
+
+
+@torch.library.custom_op("halo::sm120_w4a4_softcapped_glu_down_fp8_scatter_fwd", mutates_args=())
+def _sm120_w4a4_softcapped_glu_down_fp8_scatter_fwd_op(
+    gate_up: torch.Tensor,
+    w_data: torch.Tensor,
+    sfb_blocked: torch.Tensor,
+    g_max: torch.Tensor,
+    g_ratio: torch.Tensor,
+    offs: torch.Tensor,
+    token_idx: torch.Tensor,
+    row_weights: torch.Tensor,
+    n_tokens: int,
+    gate_cap: float,
+    up_cap: float,
+    use_rht: bool = False,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    out, gu_f8, gu_sc = _run_sonicmoe_glu_down_fwd(
+        gate_up,
+        w_data,
+        sfb_blocked,
+        g_max,
+        g_ratio,
+        offs,
+        gate_cap,
+        up_cap,
+        use_rht,
+        True,
+        scatter_tok_idx=token_idx,
+        scatter_row_weights=row_weights,
+        scatter_n_tokens=int(n_tokens),
+    )
+    assert gu_f8 is not None and gu_sc is not None
+    return out, gu_f8, gu_sc
+
+
+@_sm120_w4a4_softcapped_glu_down_fp8_scatter_fwd_op.register_fake
+def _sm120_w4a4_softcapped_glu_down_fp8_scatter_fwd_fake(
+    gate_up: torch.Tensor,
+    w_data: torch.Tensor,
+    sfb_blocked: torch.Tensor,
+    g_max: torch.Tensor,
+    g_ratio: torch.Tensor,
+    offs: torch.Tensor,
+    token_idx: torch.Tensor,
+    row_weights: torch.Tensor,
+    n_tokens: int,
+    gate_cap: float,
+    up_cap: float,
+    use_rht: bool = False,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    total_m = gate_up.shape[0]
+    in_features = w_data.shape[2] * 2
+    return (
+        torch.empty((int(n_tokens), w_data.shape[1]), dtype=torch.bfloat16, device=gate_up.device),
+        torch.empty((total_m, 2 * in_features), dtype=torch.float8_e4m3fn, device=gate_up.device),
+        torch.empty((total_m, 2 * (in_features // 64)), dtype=torch.float16, device=gate_up.device),
+    )
+
+
+def sm120_sonicmoe_glu_down_scatter_fwd(
+    gate_up: torch.Tensor,
+    w_data: torch.Tensor,
+    w_scales: torch.Tensor,
+    w_global: torch.Tensor,
+    offs: torch.Tensor,
+    token_idx: torch.Tensor,
+    row_weights: torch.Tensor,
+    n_tokens: int,
+    gate_cap: float,
+    up_cap: float,
+    *,
+    bank=None,
+    save_fp8_gu: bool = False,
+) -> tuple[torch.Tensor, torch.Tensor | None, torch.Tensor | None] | None:
+    """Fused SonicMoE ``SwiGLU -> NVFP4 down_proj`` + weighted 8-way ``REDG.E.ADD.BF16x2`` scatter-add."""
+    if gate_up.dtype != torch.bfloat16 or not moe_scatter_epilogue_fwd_enabled(gate_up.device, gate_up.shape[0]):
+        return None
+    is_dynamic = env_flag("HALO_SM120_NVFP4_DYNAMIC_PERSISTENT", True)
+    if _get_or_compile_scatter_bf16_nvfp4_sm120(True, is_dynamic) is None:
+        return None
+    use_rht = bank is not None and _use_rht_for_proj(w_data.shape[1], w_data.shape[2] * 2, False)
+    if use_rht:
+        cached_rht = get_or_build_w4a4_rht_fwd_cache(bank)
+        if cached_rht is not None:
+            w_use, sfb_use, g_max, g_ratio = cached_rht
+        else:
+            use_rht = False
+    if not use_rht:
+        cached = get_or_build_w4a4_fwd_cache(w_data, w_scales, w_global)
+        if cached is None:
+            return None
+        sfb_use, g_max, g_ratio = cached
+        w_use = w_data
+
+    if save_fp8_gu:
+        out, gu_f8, gu_sc = torch.ops.halo.sm120_w4a4_softcapped_glu_down_fp8_scatter_fwd(
+            gate_up,
+            w_use,
+            sfb_use,
+            g_max,
+            g_ratio,
+            offs,
+            token_idx,
+            row_weights,
+            int(n_tokens),
+            float(gate_cap),
+            float(up_cap),
+            use_rht,
+        )
+        return out, gu_f8, gu_sc
+    out = torch.ops.halo.sm120_w4a4_softcapped_glu_down_scatter_fwd(
+        gate_up,
+        w_use,
+        sfb_use,
+        g_max,
+        g_ratio,
+        offs,
+        token_idx,
+        row_weights,
+        int(n_tokens),
+        float(gate_cap),
+        float(up_cap),
+        use_rht,
     )
     return out, None, None
 
@@ -3918,6 +4420,351 @@ def sm120_sonicmoe_bwd_glu_gate_up_dw(
         wt_g_max,
         wt_g_ratio,
         offs,
+        float(gate_cap),
+        float(up_cap),
+        saved_fp8_gu,
+        amax_dmid_i32,
+    )
+
+
+@torch.library.custom_op("halo::sm120_w4a4_softcapped_glu_bwd_gate_up_scatter", mutates_args=())
+def _sm120_w4a4_softcapped_glu_bwd_gate_up_scatter_op(
+    gu_tensor: torch.Tensor,
+    gu_sc: torch.Tensor | None,
+    d_mid: torch.Tensor,
+    row_weights: torch.Tensor | None,
+    wt_data: torch.Tensor,
+    sfb_t_blocked: torch.Tensor,
+    wt_g_max: torch.Tensor,
+    wt_g_ratio: torch.Tensor,
+    offs: torch.Tensor,
+    token_idx: torch.Tensor,
+    n_tokens: int,
+    gate_cap: float,
+    up_cap: float,
+    saved_fp8_gu: bool,
+    amax_dmid_i32: torch.Tensor | None = None,
+) -> torch.Tensor:
+    """Reverse SonicMoE ``glu_bwd -> Philox-SR NVFP4`` + ``gate_up^T`` direct 8-way ``REDG.E.ADD.BF16x2`` scatter."""
+    num_experts, in_features, half_out = wt_data.shape
+    out_features = half_out * 2
+    k_mid = out_features // 2
+    total_m = d_mid.shape[0]
+    if total_m == 0:
+        return torch.zeros((int(n_tokens), in_features), dtype=torch.bfloat16, device=d_mid.device)
+
+    gu_c = gu_tensor.contiguous()
+    gu_sc_c = gu_sc.contiguous() if (saved_fp8_gu and gu_sc is not None) else offs
+    d_mid_c = d_mid.contiguous()
+    has_rw = row_weights is not None
+    rw_c = row_weights.contiguous() if has_rw else d_mid_c
+    wt_data_c = wt_data.contiguous()
+    offs_c = offs.to(torch.int32).contiguous()
+    cu_seqlens_m = F.pad(offs_c, (1, 0))
+
+    dev_idx = d_mid.device.index if d_mid.device.index is not None else torch.cuda.current_device()
+    _, _, num_sms = _device_sm_info(dev_idx)
+    num_progs = num_sms * 4
+    use_ms_eden = _bwd_use_ms_eden()
+    grad_bound = _softcapped_glu_grad_bound(gate_cap, up_cap)
+
+    seed_counter = _get_sr_seed_counter(d_mid.device)
+    seed_counter.add_(1)
+
+    if amax_dmid_i32 is None:
+        amax_dmid_i32 = _launch_weighted_absmax_i32(d_mid_c, row_weights if has_rw else None, num_sms)
+    pts_dgu = torch.empty((1,), dtype=torch.float32, device=d_mid.device)
+    qdgu_u8 = torch.empty((total_m, half_out), dtype=torch.uint8, device=d_mid.device)
+    total_padded_rm = (total_m + num_experts * 128) // 128
+    sfa_blocked = torch.zeros(
+        (1, total_padded_rm, out_features // 64, 32, 4, 4),
+        dtype=torch.float8_e4m3fn,
+        device=d_mid.device,
+    )
+    _fused_softcapped_glu_bwd_varlen_nvfp4_kernel[(num_progs,)](
+        gu_c,
+        gu_sc_c,
+        d_mid_c,
+        rw_c,
+        wt_g_ratio,
+        amax_dmid_i32,
+        pts_dgu,
+        qdgu_u8,
+        sfa_blocked,
+        offs_c,
+        seed_counter,
+        float(gate_cap),
+        float(up_cap),
+        float(grad_bound),
+        K=k_mid,
+        NUM_EXPERTS=num_experts,
+        NUM_PROGS=num_progs,
+        SAVED_FP8_GU=saved_fp8_gu,
+        HAS_ROW_WEIGHT=has_rw,
+        USE_G_RATIO=True,
+        USE_MS_EDEN=use_ms_eden,
+        num_warps=8,
+        num_stages=2,
+    )
+    return _run_quack_sm120_nvfp4_scatter_bf16(
+        qdgu_u8,
+        wt_data_c,
+        sfa_blocked,
+        sfb_t_blocked,
+        (pts_dgu * wt_g_max).reshape(1),
+        cu_seqlens_m,
+        token_idx,
+        int(n_tokens),
+        in_features,
+        row_weights=None,
+    )
+
+
+@_sm120_w4a4_softcapped_glu_bwd_gate_up_scatter_op.register_fake
+def _sm120_w4a4_softcapped_glu_bwd_gate_up_scatter_fake(
+    gu_tensor: torch.Tensor,
+    gu_sc: torch.Tensor | None,
+    d_mid: torch.Tensor,
+    row_weights: torch.Tensor | None,
+    wt_data: torch.Tensor,
+    sfb_t_blocked: torch.Tensor,
+    wt_g_max: torch.Tensor,
+    wt_g_ratio: torch.Tensor,
+    offs: torch.Tensor,
+    token_idx: torch.Tensor,
+    n_tokens: int,
+    gate_cap: float,
+    up_cap: float,
+    saved_fp8_gu: bool,
+    amax_dmid_i32: torch.Tensor | None = None,
+) -> torch.Tensor:
+    return torch.empty((int(n_tokens), wt_data.shape[1]), dtype=torch.bfloat16, device=d_mid.device)
+
+
+@torch.library.custom_op("halo::sm120_w4a4_softcapped_glu_bwd_gate_up_dw_scatter", mutates_args=())
+def _sm120_w4a4_softcapped_glu_bwd_gate_up_dw_scatter_op(
+    gu_tensor: torch.Tensor,
+    gu_sc: torch.Tensor | None,
+    d_mid: torch.Tensor,
+    row_weights: torch.Tensor | None,
+    wt_data: torch.Tensor,
+    sfb_t_blocked: torch.Tensor,
+    wt_g_max: torch.Tensor,
+    wt_g_ratio: torch.Tensor,
+    offs: torch.Tensor,
+    token_idx: torch.Tensor,
+    n_tokens: int,
+    gate_cap: float,
+    up_cap: float,
+    saved_fp8_gu: bool,
+    amax_dmid_i32: torch.Tensor | None = None,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Reverse SonicMoE + algebraic ``dw`` + ``gate_up^T`` direct 8-way ``REDG.E.ADD.BF16x2`` scatter."""
+    num_experts, in_features, half_out = wt_data.shape
+    out_features = half_out * 2
+    k_mid = out_features // 2
+    total_m = d_mid.shape[0]
+    if total_m == 0:
+        return (
+            torch.zeros((int(n_tokens), in_features), dtype=torch.bfloat16, device=d_mid.device),
+            torch.empty((0,), dtype=torch.float32, device=d_mid.device),
+        )
+
+    gu_c = gu_tensor.contiguous()
+    gu_sc_c = gu_sc.contiguous() if (saved_fp8_gu and gu_sc is not None) else offs
+    d_mid_c = d_mid.contiguous()
+    has_rw = row_weights is not None
+    rw_c = row_weights.contiguous() if has_rw else d_mid_c
+    wt_data_c = wt_data.contiguous()
+    offs_c = offs.to(torch.int32).contiguous()
+    cu_seqlens_m = F.pad(offs_c, (1, 0))
+
+    dev_idx = d_mid.device.index if d_mid.device.index is not None else torch.cuda.current_device()
+    _, _, num_sms = _device_sm_info(dev_idx)
+    num_progs = num_sms * 4
+    use_ms_eden = _bwd_use_ms_eden()
+    grad_bound = _softcapped_glu_grad_bound(gate_cap, up_cap)
+
+    seed_counter = _get_sr_seed_counter(d_mid.device)
+    seed_counter.add_(1)
+
+    if amax_dmid_i32 is None:
+        amax_dmid_i32 = _launch_weighted_absmax_i32(d_mid_c, row_weights if has_rw else None, num_sms)
+    pts_dgu = torch.empty((1,), dtype=torch.float32, device=d_mid.device)
+    qdgu_u8 = torch.empty((total_m, half_out), dtype=torch.uint8, device=d_mid.device)
+    dw_out = torch.empty((total_m,), dtype=torch.float32, device=d_mid.device)
+    total_padded_rm = (total_m + num_experts * 128) // 128
+    sfa_blocked = torch.zeros(
+        (1, total_padded_rm, out_features // 64, 32, 4, 4),
+        dtype=torch.float8_e4m3fn,
+        device=d_mid.device,
+    )
+    _fused_softcapped_glu_bwd_dw_rkloop_kernel[(num_progs,)](
+        gu_c,
+        gu_sc_c,
+        d_mid_c,
+        rw_c,
+        wt_g_ratio,
+        amax_dmid_i32,
+        pts_dgu,
+        qdgu_u8,
+        sfa_blocked,
+        dw_out,
+        offs_c,
+        seed_counter,
+        float(gate_cap),
+        float(up_cap),
+        float(grad_bound),
+        K=k_mid,
+        NUM_EXPERTS=num_experts,
+        NUM_PROGS=num_progs,
+        SAVED_FP8_GU=saved_fp8_gu,
+        HAS_ROW_WEIGHT=has_rw,
+        USE_G_RATIO=True,
+        USE_MS_EDEN=use_ms_eden,
+        num_warps=8,
+        num_stages=2,
+    )
+    grad_tokens = _run_quack_sm120_nvfp4_scatter_bf16(
+        qdgu_u8,
+        wt_data_c,
+        sfa_blocked,
+        sfb_t_blocked,
+        (pts_dgu * wt_g_max).reshape(1),
+        cu_seqlens_m,
+        token_idx,
+        int(n_tokens),
+        in_features,
+        row_weights=None,
+    )
+    return grad_tokens, dw_out
+
+
+@_sm120_w4a4_softcapped_glu_bwd_gate_up_dw_scatter_op.register_fake
+def _sm120_w4a4_softcapped_glu_bwd_gate_up_dw_scatter_fake(
+    gu_tensor: torch.Tensor,
+    gu_sc: torch.Tensor | None,
+    d_mid: torch.Tensor,
+    row_weights: torch.Tensor | None,
+    wt_data: torch.Tensor,
+    sfb_t_blocked: torch.Tensor,
+    wt_g_max: torch.Tensor,
+    wt_g_ratio: torch.Tensor,
+    offs: torch.Tensor,
+    token_idx: torch.Tensor,
+    n_tokens: int,
+    gate_cap: float,
+    up_cap: float,
+    saved_fp8_gu: bool,
+    amax_dmid_i32: torch.Tensor | None = None,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    return (
+        torch.empty((int(n_tokens), wt_data.shape[1]), dtype=torch.bfloat16, device=d_mid.device),
+        torch.empty((d_mid.shape[0],), dtype=torch.float32, device=d_mid.device),
+    )
+
+
+def sm120_sonicmoe_bwd_glu_gate_up_scatter(
+    gu_tensor: torch.Tensor,
+    gu_sc: torch.Tensor | None,
+    d_mid: torch.Tensor,
+    row_weights: torch.Tensor | None,
+    w_data: torch.Tensor,
+    offs: torch.Tensor,
+    token_idx: torch.Tensor,
+    n_tokens: int,
+    gate_cap: float,
+    up_cap: float,
+    quant_format: str,
+    *,
+    bank=None,
+    saved_fp8_gu: bool = False,
+    amax_dmid_i32: torch.Tensor | None = None,
+) -> torch.Tensor | None:
+    """Reverse SonicMoE ``glu_bwd`` + ``gate_up^T`` direct 8-way BF16x2 scatter-add; returns None if unavailable."""
+    if bank is None or not _sonicmoe_epilogue_enabled() or d_mid.dtype != torch.bfloat16:
+        return None
+    if not moe_scatter_epilogue_bwd_enabled(d_mid.device):
+        return None
+    is_dynamic = env_flag("HALO_SM120_NVFP4_DYNAMIC_PERSISTENT", True)
+    if _get_or_compile_scatter_bf16_nvfp4_sm120(False, is_dynamic) is None:
+        return None
+    out_features = w_data.shape[1]
+    in_features = w_data.shape[2] * 2
+    if out_features % 128 != 0 or d_mid.shape[1] * 2 != out_features:
+        return None
+    if not supports_sm120_w4a4_bwd(d_mid, offs, quant_format, out_features, in_features):
+        return None
+    cached = get_or_build_w4a4_bwd_cache(bank)
+    if cached is None:
+        return None
+    wt_data, sfb_t_blocked, wt_g_max, wt_g_ratio = cached
+    return torch.ops.halo.sm120_w4a4_softcapped_glu_bwd_gate_up_scatter(
+        gu_tensor,
+        gu_sc,
+        d_mid,
+        row_weights,
+        wt_data,
+        sfb_t_blocked,
+        wt_g_max,
+        wt_g_ratio,
+        offs,
+        token_idx,
+        int(n_tokens),
+        float(gate_cap),
+        float(up_cap),
+        saved_fp8_gu,
+        amax_dmid_i32,
+    )
+
+
+def sm120_sonicmoe_bwd_glu_gate_up_dw_scatter(
+    gu_tensor: torch.Tensor,
+    gu_sc: torch.Tensor | None,
+    d_mid: torch.Tensor,
+    row_weights: torch.Tensor | None,
+    w_data: torch.Tensor,
+    offs: torch.Tensor,
+    token_idx: torch.Tensor,
+    n_tokens: int,
+    gate_cap: float,
+    up_cap: float,
+    quant_format: str,
+    *,
+    bank=None,
+    saved_fp8_gu: bool = False,
+    amax_dmid_i32: torch.Tensor | None = None,
+) -> tuple[torch.Tensor, torch.Tensor] | None:
+    """Reverse SonicMoE + algebraic ``dw`` + ``gate_up^T`` direct 8-way BF16x2 scatter-add."""
+    if bank is None or not _sonicmoe_epilogue_enabled() or d_mid.dtype != torch.bfloat16:
+        return None
+    if not moe_scatter_epilogue_bwd_enabled(d_mid.device):
+        return None
+    is_dynamic = env_flag("HALO_SM120_NVFP4_DYNAMIC_PERSISTENT", True)
+    if _get_or_compile_scatter_bf16_nvfp4_sm120(False, is_dynamic) is None:
+        return None
+    out_features = w_data.shape[1]
+    in_features = w_data.shape[2] * 2
+    if out_features % 128 != 0 or d_mid.shape[1] * 2 != out_features:
+        return None
+    if not supports_sm120_w4a4_bwd(d_mid, offs, quant_format, out_features, in_features):
+        return None
+    cached = get_or_build_w4a4_bwd_cache(bank)
+    if cached is None:
+        return None
+    wt_data, sfb_t_blocked, wt_g_max, wt_g_ratio = cached
+    return torch.ops.halo.sm120_w4a4_softcapped_glu_bwd_gate_up_dw_scatter(
+        gu_tensor,
+        gu_sc,
+        d_mid,
+        row_weights,
+        wt_data,
+        sfb_t_blocked,
+        wt_g_max,
+        wt_g_ratio,
+        offs,
+        token_idx,
+        int(n_tokens),
         float(gate_cap),
         float(up_cap),
         saved_fp8_gu,

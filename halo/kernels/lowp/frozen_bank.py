@@ -34,6 +34,8 @@ from halo.kernels.sm120_ht_vjp_moe import (
 )
 from halo.kernels.sm120_nvfp4_grouped_mm import (
     can_use_sm120_algebraic_dw,
+    moe_scatter_epilogue_bwd_enabled,
+    moe_scatter_epilogue_fwd_enabled,
     register_frozen_banks_order,
     sm120_frozen_grouped_mm_bwd,
     sm120_frozen_grouped_mm_fwd,
@@ -41,7 +43,10 @@ from halo.kernels.sm120_nvfp4_grouped_mm import (
     sm120_sonicmoe_bwd_down_gather_wabs,
     sm120_sonicmoe_bwd_glu_gate_up,
     sm120_sonicmoe_bwd_glu_gate_up_dw,
+    sm120_sonicmoe_bwd_glu_gate_up_dw_scatter,
+    sm120_sonicmoe_bwd_glu_gate_up_scatter,
     sm120_sonicmoe_glu_down_fwd,
+    sm120_sonicmoe_glu_down_scatter_fwd,
     sm120_weighted_unpermute_dw,
     sonicmoe_fp8_gu_min_m,
     supports_sm120_frozen_grouped_mm,
@@ -496,28 +501,61 @@ class _FrozenBankSonicMoEFFN(Function):
                         seed_salt=ht_call_salt,
                     )
 
+            use_algebraic_dw = (
+                need_tokens_grad
+                and need_weights_grad
+                and ht_cfg is None
+                and can_use_sm120_algebraic_dw(tokens, offs_i32, gate_up_bank, down_bank, gate_up.shape[0])
+            )
+            need_expert_out = need_weights_grad and not use_algebraic_dw and not use_expert_replay
+
             gu_f8: torch.Tensor | None = None
             gu_sc: torch.Tensor | None = None
             saved_fp8 = False
             gu_prepacked = False
             expert_out: torch.Tensor | None = None
+            out: torch.Tensor | None = None
             if use_sonicmoe_glu_down:
                 actual_save_fp8 = want_fp8 and not discarded_ckpt_pass1
-                res = sm120_sonicmoe_glu_down_fwd(
-                    gate_up,
-                    down_bank.data,
-                    down_bank.scales,
-                    down_bank.global_scale,
-                    offs_i32,
-                    gate_cap,
-                    up_cap,
-                    bank=down_bank,
-                    save_fp8_gu=actual_save_fp8,
-                    fwd_to_bwd_row=fwd_to_bwd_row if actual_save_fp8 else None,
-                    m_bwd=m_bwd if (actual_save_fp8 and fwd_to_bwd_row is not None) else None,
-                )
-                if res is not None:
-                    expert_out, gu_f8, gu_sc = res
+                if (
+                    not need_expert_out
+                    and fwd_to_bwd_row is None
+                    and tokens.dtype == torch.bfloat16
+                    and moe_scatter_epilogue_fwd_enabled(tokens.device, gate_up.shape[0])
+                ):
+                    res_s = sm120_sonicmoe_glu_down_scatter_fwd(
+                        gate_up,
+                        down_bank.data,
+                        down_bank.scales,
+                        down_bank.global_scale,
+                        offs_i32,
+                        sorted_token_idx_c,
+                        sorted_weights_c,
+                        tokens.shape[0],
+                        gate_cap,
+                        up_cap,
+                        bank=down_bank,
+                        save_fp8_gu=actual_save_fp8,
+                    )
+                    if res_s is not None:
+                        out, gu_f8, gu_sc = res_s
+                if out is None:
+                    res = sm120_sonicmoe_glu_down_fwd(
+                        gate_up,
+                        down_bank.data,
+                        down_bank.scales,
+                        down_bank.global_scale,
+                        offs_i32,
+                        gate_cap,
+                        up_cap,
+                        bank=down_bank,
+                        save_fp8_gu=actual_save_fp8,
+                        fwd_to_bwd_row=fwd_to_bwd_row if actual_save_fp8 else None,
+                        m_bwd=m_bwd if (actual_save_fp8 and fwd_to_bwd_row is not None) else None,
+                    )
+                    if res is not None:
+                        expert_out, gu_f8, gu_sc = res
+                if out is not None or expert_out is not None:
                     if actual_save_fp8 and gu_f8 is not None and gu_sc is not None:
                         saved_fp8 = True
                         gu_prepacked = fwd_to_bwd_row is not None
@@ -535,21 +573,17 @@ class _FrozenBankSonicMoEFFN(Function):
                         saved_fp8 = True
                         gu_prepacked = preselected
 
-            if expert_out is None:
-                expert_out = _run_glu_down_fwd_fallback(gate_up, offs_i32, down_bank, gate_cap, up_cap)
-
-            expert_out_c = expert_out.to(tokens.dtype).contiguous()
-            out = gather_reduce_rows(expert_out_c, inv_map_c, sorted_weights_c)
+            if out is None:
+                if expert_out is None:
+                    expert_out = _run_glu_down_fwd_fallback(gate_up, offs_i32, down_bank, gate_cap, up_cap)
+                expert_out_c: torch.Tensor | None = expert_out.to(tokens.dtype).contiguous()
+                out = gather_reduce_rows(expert_out_c, inv_map_c, sorted_weights_c)
+            else:
+                expert_out_c = None
 
         ctx.saved_fp8 = saved_fp8
         ctx.gu_prepacked = gu_prepacked
         ctx.preselected = preselected
-        use_algebraic_dw = (
-            need_tokens_grad
-            and need_weights_grad
-            and ht_cfg is None
-            and can_use_sm120_algebraic_dw(tokens, offs_i32, gate_up_bank, down_bank, gate_up.shape[0])
-        )
         ctx.algebraic_dw = use_algebraic_dw
         if not (need_tokens_grad or need_weights_grad):
             return out
@@ -796,6 +830,14 @@ class _FrozenBankSonicMoEFFN(Function):
 
         gu_src = gu_f8 if ctx.saved_fp8 else gate_up
         assert gu_src is not None
+        grad_tokens: torch.Tensor | None = None
+        d_tokens_sorted: torch.Tensor | None = None
+        use_bwd_scatter = (
+            bwd_fwd_row_idx is None
+            and needs_tokens
+            and grad_out.dtype == torch.bfloat16
+            and moe_scatter_epilogue_bwd_enabled(grad_out.device)
+        )
         if bwd_fwd_row_idx is not None:
             d_tokens_sorted = sm120_ht_vjp_bwd_glu_gate_up(
                 gu_src,
@@ -812,41 +854,78 @@ class _FrozenBankSonicMoEFFN(Function):
                 saved_fp8_gu=ctx.saved_fp8,
             )
         elif ctx.algebraic_dw and needs_weights and row_weights is not None:
-            dw_res = sm120_sonicmoe_bwd_glu_gate_up_dw(
-                gu_src,
-                gu_sc,
-                d_mid,
-                row_weights,
-                gate_up_bank.data,
-                bwd_offs,
-                ctx.gate_cap,
-                ctx.up_cap,
-                gate_up_bank.quant_format,
-                bank=gate_up_bank,
-                saved_fp8_gu=ctx.saved_fp8,
-                amax_dmid_i32=amax_dmid_i32,
-            )
-            if dw_res is not None:
-                d_tokens_sorted, grad_weights_f32 = dw_res
-                grad_weights = grad_weights_f32.to(ctx.weights_dtype)
-            else:
-                d_tokens_sorted = None
+            if use_bwd_scatter:
+                dw_sc_res = sm120_sonicmoe_bwd_glu_gate_up_dw_scatter(
+                    gu_src,
+                    gu_sc,
+                    d_mid,
+                    row_weights,
+                    gate_up_bank.data,
+                    bwd_offs,
+                    bwd_token_idx,
+                    grad_out.shape[0],
+                    ctx.gate_cap,
+                    ctx.up_cap,
+                    gate_up_bank.quant_format,
+                    bank=gate_up_bank,
+                    saved_fp8_gu=ctx.saved_fp8,
+                    amax_dmid_i32=amax_dmid_i32,
+                )
+                if dw_sc_res is not None:
+                    grad_tokens, grad_weights_f32 = dw_sc_res
+                    grad_weights = grad_weights_f32.to(ctx.weights_dtype)
+            if grad_tokens is None:
+                dw_res = sm120_sonicmoe_bwd_glu_gate_up_dw(
+                    gu_src,
+                    gu_sc,
+                    d_mid,
+                    row_weights,
+                    gate_up_bank.data,
+                    bwd_offs,
+                    ctx.gate_cap,
+                    ctx.up_cap,
+                    gate_up_bank.quant_format,
+                    bank=gate_up_bank,
+                    saved_fp8_gu=ctx.saved_fp8,
+                    amax_dmid_i32=amax_dmid_i32,
+                )
+                if dw_res is not None:
+                    d_tokens_sorted, grad_weights_f32 = dw_res
+                    grad_weights = grad_weights_f32.to(ctx.weights_dtype)
         else:
-            d_tokens_sorted = sm120_sonicmoe_bwd_glu_gate_up(
-                gu_src,
-                gu_sc,
-                d_mid,
-                row_weights,
-                gate_up_bank.data,
-                bwd_offs,
-                ctx.gate_cap,
-                ctx.up_cap,
-                gate_up_bank.quant_format,
-                bank=gate_up_bank,
-                saved_fp8_gu=ctx.saved_fp8,
-                amax_dmid_i32=amax_dmid_i32,
-            )
-        if d_tokens_sorted is None:
+            if use_bwd_scatter:
+                grad_tokens = sm120_sonicmoe_bwd_glu_gate_up_scatter(
+                    gu_src,
+                    gu_sc,
+                    d_mid,
+                    row_weights,
+                    gate_up_bank.data,
+                    bwd_offs,
+                    bwd_token_idx,
+                    grad_out.shape[0],
+                    ctx.gate_cap,
+                    ctx.up_cap,
+                    gate_up_bank.quant_format,
+                    bank=gate_up_bank,
+                    saved_fp8_gu=ctx.saved_fp8,
+                    amax_dmid_i32=amax_dmid_i32,
+                )
+            if grad_tokens is None:
+                d_tokens_sorted = sm120_sonicmoe_bwd_glu_gate_up(
+                    gu_src,
+                    gu_sc,
+                    d_mid,
+                    row_weights,
+                    gate_up_bank.data,
+                    bwd_offs,
+                    ctx.gate_cap,
+                    ctx.up_cap,
+                    gate_up_bank.quant_format,
+                    bank=gate_up_bank,
+                    saved_fp8_gu=ctx.saved_fp8,
+                    amax_dmid_i32=amax_dmid_i32,
+                )
+        if grad_tokens is None and d_tokens_sorted is None:
             if ctx.saved_fp8:
                 assert gu_f8 is not None and gu_sc is not None
                 gu_f8_bwd = gu_f8.index_select(0, bwd_fwd_row_idx) if bwd_fwd_row_idx is not None else gu_f8
@@ -896,7 +975,9 @@ class _FrozenBankSonicMoEFFN(Function):
                         None, weight, d_gate_up, bwd_offs, needs_a=True, needs_b=False
                     )
 
-        grad_tokens = gather_reduce_rows(d_tokens_sorted, bwd_inv_map) if needs_tokens else None
+        if grad_tokens is None and needs_tokens:
+            assert d_tokens_sorted is not None
+            grad_tokens = gather_reduce_rows(d_tokens_sorted, bwd_inv_map)
         return grad_tokens, grad_weights, None, None, None, None, None, None, None, None
 
 
