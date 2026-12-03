@@ -17,6 +17,7 @@ from halo.kernels.lora_triton import (
     fused_grouped_lora_bwd_dh,
     fused_grouped_lora_bwd_dx_add,
     resolve_lora_dropout_seed,
+    should_save_lora_x_drops,
     supports_fused_lora_triton,
 )
 from halo.kernels.sm120_dense_lowp import sm120_dense_linear_bwd_dx, sm120_dense_linear_fwd
@@ -1420,7 +1421,17 @@ def _down_proj_forward_and_meta(
     lora_b_bias: torch.Tensor | None,
     scaling: float,
     dropout_p: float = 0.0,
-) -> tuple[torch.Tensor, torch.Tensor | None, torch.Tensor | None, bool, torch.dtype, torch.dtype]:
+    *,
+    need_w_a_fwd: bool = False,
+) -> tuple[
+    torch.Tensor,
+    torch.Tensor | None,
+    torch.Tensor | None,
+    torch.Tensor | None,
+    bool,
+    torch.dtype,
+    torch.dtype,
+]:
     autocast_enabled = torch.is_autocast_enabled(act.device.type)
     autocast_dtype = torch.get_autocast_dtype(act.device.type) if autocast_enabled else None
     base_dtype = autocast_dtype if autocast_enabled else down_weight.dtype
@@ -1432,7 +1443,7 @@ def _down_proj_forward_and_meta(
         out = (
             sm120_dense_linear_fwd(act_base, w_base, b_base) if base_is_frozen else F.linear(act_base, w_base, b_base)
         )
-        return out, None, None, False, base_dtype, base_dtype
+        return out, None, None, None, False, base_dtype, base_dtype
 
     lora_dtype = autocast_dtype if autocast_enabled else lora_a_weight.dtype
     use_fused_triton = dropout_p > 0.0 and (
@@ -1443,6 +1454,19 @@ def _down_proj_forward_and_meta(
     )
     if use_fused_triton:
         seed_src, advance_counter = resolve_lora_dropout_seed(act.device, use_dropout=dropout_p > 0.0)
+        saved_x_drops = (
+            []
+            if (
+                not down_weight.requires_grad
+                and should_save_lora_x_drops(
+                    act.shape[0],
+                    grad_enabled=need_w_a_fwd,
+                    device=act.device,
+                    extra_bytes=act.shape[0] * act.shape[1] * lora_dtype.itemsize,
+                )
+            )
+            else None
+        )
         h, seed_snap = fused_dropout_lora_a_fwd(
             act_base,
             (lora_a_weight,),
@@ -1450,6 +1474,7 @@ def _down_proj_forward_and_meta(
             lora_dtype=lora_dtype,
             seed_source=seed_src,
             save_seed_snap=advance_counter,
+            saved_x_drops_out=saved_x_drops,
         )
         out = (
             sm120_dense_linear_fwd(act_base, w_base, b_base) if base_is_frozen else F.linear(act_base, w_base, b_base)
@@ -1464,7 +1489,8 @@ def _down_proj_forward_and_meta(
             seed_counter=seed_src,
             advance_seed_counter=advance_counter,
         )
-        return out, h, seed_snap, True, base_dtype, lora_dtype
+        cached_x_drop = saved_x_drops[0] if saved_x_drops else None
+        return out, h, seed_snap, cached_x_drop, True, base_dtype, lora_dtype
 
     out = sm120_dense_linear_fwd(act_base, w_base, b_base) if base_is_frozen else F.linear(act_base, w_base, b_base)
     act_lora = act_base if base_dtype == lora_dtype else (act if act.dtype == lora_dtype else act.to(lora_dtype))
@@ -1486,7 +1512,7 @@ def _down_proj_forward_and_meta(
         if b_b is not None:
             out_lora.add_(b_b, alpha=scaling)
         out = out_lora.to(base_dtype)
-    return out, h, None, False, base_dtype, lora_dtype
+    return out, h, None, None, False, base_dtype, lora_dtype
 
 
 def _down_proj_backward_dact(
@@ -1601,6 +1627,7 @@ def _down_proj_backward_weight_grads(
     dropout_p: float,
     use_fused_triton: bool,
     seed_snap: torch.Tensor | None,
+    saved_x_drops: torch.Tensor | None = None,
     need_w_base: bool,
     need_w_a: bool,
 ) -> tuple[torch.Tensor | None, torch.Tensor | None]:
@@ -1612,12 +1639,24 @@ def _down_proj_backward_weight_grads(
             grad_w_base = grad_w_base.to(down_weight_dtype)
 
     grad_w_a = None
-    if need_w_a and act is not None and grad_h is not None and lora_a_dtype is not None:
+    if need_w_a and grad_h is not None and lora_a_dtype is not None:
         if use_fused_triton:
-            grad_w_a = fused_grouped_lora_bwd_da(
-                grad_h, act, (dropout_p,), (lora_a_dtype,), (True,), seed_snap=seed_snap
-            )[0]
-        else:
+            if saved_x_drops is not None or act is not None:
+                act_bwd = (
+                    None
+                    if saved_x_drops is not None
+                    else (act if act.dtype == base_dtype else act.to(base_dtype))
+                )
+                grad_w_a = fused_grouped_lora_bwd_da(
+                    grad_h,
+                    act_bwd,
+                    (dropout_p,),
+                    (lora_a_dtype,),
+                    (True,),
+                    seed_snap=seed_snap,
+                    saved_x_drops=saved_x_drops,
+                )[0]
+        elif act is not None:
             act_lora = act if act.dtype == lora_dtype else act.to(lora_dtype)
             grad_w_a = torch.mm(grad_h.t(), act_lora)
             if grad_w_a.dtype != lora_a_dtype:
@@ -1628,7 +1667,7 @@ def _down_proj_backward_weight_grads(
 
 class _FusedSwiGLUDownProjFunction(torch.autograd.Function):
     """Computes ``down_proj(silu(gate) * up)`` without retaining the ``[N, M]`` activated tensor across backward;
-    the SwiGLU backward kernel recomputes ``act`` in registers only when ``down_proj`` or its LoRA-A needs gradients."""
+    the SwiGLU backward kernel recomputes ``act`` in registers only when ``down_proj`` or uncached LoRA-A needs it."""
 
     @staticmethod
     def forward(
@@ -1647,12 +1686,24 @@ class _FusedSwiGLUDownProjFunction(torch.autograd.Function):
         gate_2d = _as_last_dim_contiguous_2d(gate)
         up_2d = _as_last_dim_contiguous_2d(up)
         act = _swiglu_forward_2d(gate_2d, up_2d)
-        out, h, seed_snap, use_fused_triton, base_dtype, lora_dtype = _down_proj_forward_and_meta(
-            act, down_weight, down_bias, lora_a_weight, lora_b_weight, lora_b_bias, scaling, dropout_p
+        grad_active = bool(ctx.next_functions)
+        need_w_a_fwd = grad_active and lora_a_weight is not None and bool(ctx.needs_input_grad[4])
+        out, h, seed_snap, cached_x_drop, use_fused_triton, base_dtype, lora_dtype = _down_proj_forward_and_meta(
+            act,
+            down_weight,
+            down_bias,
+            lora_a_weight,
+            lora_b_weight,
+            lora_b_bias,
+            scaling,
+            dropout_p,
+            need_w_a_fwd=need_w_a_fwd,
         )
-        # Drop `act` immediately; backward recomputes it alongside dgate/dup when needed.
+        # Drop `act` immediately; backward recomputes it alongside dgate/dup only when needed.
         if lora_a_weight is not None and lora_b_weight is not None:
-            ctx.save_for_backward(gate_2d, up_2d, down_weight, h, lora_a_weight, lora_b_weight, seed_snap)
+            ctx.save_for_backward(
+                gate_2d, up_2d, down_weight, h, lora_a_weight, lora_b_weight, seed_snap, cached_x_drop
+            )
             ctx.has_lora = True
         else:
             ctx.save_for_backward(gate_2d, up_2d, down_weight)
@@ -1674,10 +1725,12 @@ class _FusedSwiGLUDownProjFunction(torch.autograd.Function):
     @once_differentiable
     def backward(ctx, grad_out: torch.Tensor):
         if ctx.has_lora:
-            gate_2d, up_2d, down_weight, h, lora_a_weight, lora_b_weight, seed_snap = ctx.saved_tensors
+            gate_2d, up_2d, down_weight, h, lora_a_weight, lora_b_weight, seed_snap, cached_x_drop = (
+                ctx.saved_tensors
+            )
         else:
             gate_2d, up_2d, down_weight = ctx.saved_tensors
-            h = lora_a_weight = lora_b_weight = seed_snap = None
+            h = lora_a_weight = lora_b_weight = seed_snap = cached_x_drop = None
         need_gate, need_up, need_w_base, need_b_base, need_w_a, need_w_b, need_b_b, _, _ = ctx.needs_input_grad
         grad_out_2d = grad_out.reshape(-1, grad_out.shape[-1])
         need_dact = need_gate or need_up
@@ -1702,7 +1755,7 @@ class _FusedSwiGLUDownProjFunction(torch.autograd.Function):
             need_w_b=need_w_b,
             need_b_b=need_b_b,
         )
-        need_act = need_w_base or need_w_a
+        need_act = need_w_base or (need_w_a and cached_x_drop is None)
         if need_dact:
             dgate_2d = torch.empty(gate_2d.shape, device=gate_2d.device, dtype=gate_2d.dtype)
             dup_2d = torch.empty(up_2d.shape, device=up_2d.device, dtype=up_2d.dtype)
@@ -1723,6 +1776,7 @@ class _FusedSwiGLUDownProjFunction(torch.autograd.Function):
             dropout_p=ctx.dropout_p,
             use_fused_triton=ctx.use_fused_triton,
             seed_snap=seed_snap,
+            saved_x_drops=cached_x_drop,
             need_w_base=need_w_base,
             need_w_a=need_w_a,
         )
@@ -1731,7 +1785,7 @@ class _FusedSwiGLUDownProjFunction(torch.autograd.Function):
 
 class _FusedPackedSwiGLUDownProjFunction(torch.autograd.Function):
     """Packed ``gate_up [..., 2M]`` variant: reads halves in place, writes one contiguous ``d_gate_up [..., 2M]``,
-    and recomputes ``act`` in backward instead of retaining it across the layer."""
+    and recomputes ``act`` in backward only when needed."""
 
     @staticmethod
     def forward(
@@ -1749,11 +1803,21 @@ class _FusedPackedSwiGLUDownProjFunction(torch.autograd.Function):
         rows_2d = _as_last_dim_contiguous_2d(gate_up)
         width = rows_2d.shape[-1] // 2
         act = _swiglu_forward_2d(rows_2d[:, :width], rows_2d[:, width:])
-        out, h, seed_snap, use_fused_triton, base_dtype, lora_dtype = _down_proj_forward_and_meta(
-            act, down_weight, down_bias, lora_a_weight, lora_b_weight, lora_b_bias, scaling, dropout_p
+        grad_active = bool(ctx.next_functions)
+        need_w_a_fwd = grad_active and lora_a_weight is not None and bool(ctx.needs_input_grad[3])
+        out, h, seed_snap, cached_x_drop, use_fused_triton, base_dtype, lora_dtype = _down_proj_forward_and_meta(
+            act,
+            down_weight,
+            down_bias,
+            lora_a_weight,
+            lora_b_weight,
+            lora_b_bias,
+            scaling,
+            dropout_p,
+            need_w_a_fwd=need_w_a_fwd,
         )
         if lora_a_weight is not None and lora_b_weight is not None:
-            ctx.save_for_backward(rows_2d, down_weight, h, lora_a_weight, lora_b_weight, seed_snap)
+            ctx.save_for_backward(rows_2d, down_weight, h, lora_a_weight, lora_b_weight, seed_snap, cached_x_drop)
             ctx.has_lora = True
         else:
             ctx.save_for_backward(rows_2d, down_weight)
@@ -1776,10 +1840,10 @@ class _FusedPackedSwiGLUDownProjFunction(torch.autograd.Function):
     @once_differentiable
     def backward(ctx, grad_out: torch.Tensor):
         if ctx.has_lora:
-            rows_2d, down_weight, h, lora_a_weight, lora_b_weight, seed_snap = ctx.saved_tensors
+            rows_2d, down_weight, h, lora_a_weight, lora_b_weight, seed_snap, cached_x_drop = ctx.saved_tensors
         else:
             rows_2d, down_weight = ctx.saved_tensors
-            h = lora_a_weight = lora_b_weight = seed_snap = None
+            h = lora_a_weight = lora_b_weight = seed_snap = cached_x_drop = None
         need_gate_up, need_w_base, need_b_base, need_w_a, need_w_b, need_b_b, _, _ = ctx.needs_input_grad
         grad_out_2d = grad_out.reshape(-1, grad_out.shape[-1])
         width = rows_2d.shape[-1] // 2
@@ -1804,7 +1868,7 @@ class _FusedPackedSwiGLUDownProjFunction(torch.autograd.Function):
             need_w_b=need_w_b,
             need_b_b=need_b_b,
         )
-        need_act = need_w_base or need_w_a
+        need_act = need_w_base or (need_w_a and cached_x_drop is None)
         if need_gate_up:
             d_gate_up_2d = torch.empty(rows_2d.shape, device=rows_2d.device, dtype=rows_2d.dtype)
             act = _swiglu_backward_recompute_2d(
@@ -1830,6 +1894,7 @@ class _FusedPackedSwiGLUDownProjFunction(torch.autograd.Function):
             dropout_p=ctx.dropout_p,
             use_fused_triton=ctx.use_fused_triton,
             seed_snap=seed_snap,
+            saved_x_drops=cached_x_drop,
             need_w_base=need_w_base,
             need_w_a=need_w_a,
         )

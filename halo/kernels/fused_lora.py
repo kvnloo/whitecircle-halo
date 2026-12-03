@@ -123,7 +123,19 @@ class _FusedLoraLinearFunction(torch.autograd.Function):
             seed_src, advance_counter = resolve_lora_dropout_seed(x_2d.device, use_dropout=dropout_p > 0.0)
             grad_active = bool(ctx.next_functions)
             need_w_a_fwd = grad_active and bool(ctx.needs_input_grad[3])
-            saved_x_drops = [] if should_save_lora_x_drops(x_2d.shape[0], grad_enabled=need_w_a_fwd) else None
+            saved_x_drops = (
+                []
+                if (
+                    not base_weight.requires_grad
+                    and should_save_lora_x_drops(
+                        x_2d.shape[0],
+                        grad_enabled=need_w_a_fwd,
+                        device=x_2d.device,
+                        extra_bytes=x_2d.shape[0] * in_features * lora_dtype.itemsize,
+                    )
+                )
+                else None
+            )
             packed_wa_out = [] if (grad_active and bool(ctx.needs_input_grad[0])) else None
             packed_wb_runs_out = [] if (grad_active and (bool(ctx.needs_input_grad[0]) or need_w_a_fwd)) else None
             h, seed_snap = fused_dropout_lora_a_fwd(
@@ -239,9 +251,14 @@ class _FusedLoraLinearFunction(torch.autograd.Function):
 
             grad_w_a: torch.Tensor | None = None
             if need_w_a and grad_h is not None:
+                x_bwd = (
+                    None
+                    if (cached_x_drop is not None or x_2d is None)
+                    else (x_2d if x_2d.dtype == base_dtype else x_2d.to(base_dtype))
+                )
                 grad_w_a = fused_grouped_lora_bwd_da(
                     grad_h,
-                    x_2d,
+                    x_bwd,
                     (dropout_p,),
                     (ctx.lora_a_dtype,),
                     (True,),
@@ -752,7 +769,19 @@ class _FusedGroupedLoraLinearFunction(torch.autograd.Function):
             grad_active = bool(ctx.next_functions)
             need_x_fwd = grad_active and bool(ctx.needs_input_grad[0])
             any_need_w_a_fwd = grad_active and any(ctx.needs_input_grad[8 : 8 + count])
-            saved_x_drops = [] if should_save_lora_x_drops(x_2d.shape[0], grad_enabled=any_need_w_a_fwd) else None
+            saved_x_drops = (
+                []
+                if (
+                    not packed_base_weight.requires_grad
+                    and should_save_lora_x_drops(
+                        x_2d.shape[0],
+                        grad_enabled=any_need_w_a_fwd,
+                        device=x_2d.device,
+                        extra_bytes=count * x_2d.shape[0] * in_features * lora_dtype.itemsize,
+                    )
+                )
+                else None
+            )
             packed_wa_out = [] if need_x_fwd else None
             packed_wb_runs_out = [] if (need_x_fwd or any_need_w_a_fwd) else None
             h_all, seed_snap = fused_dropout_lora_a_fwd(
@@ -904,9 +933,14 @@ class _FusedGroupedLoraLinearFunction(torch.autograd.Function):
 
             grad_w_a_list: list[torch.Tensor | None]
             if any_need_w_a and grad_h_all is not None:
+                x_bwd = (
+                    None
+                    if (cached_x_drops is not None or x_2d is None)
+                    else (x_2d if x_2d.dtype == base_dtype else x_2d.to(base_dtype))
+                )
                 grad_w_a_list = fused_grouped_lora_bwd_da(
                     grad_h_all,
-                    x_2d,
+                    x_bwd,
                     dropout_ps,
                     ctx.lora_a_dtypes,
                     need_w_a,

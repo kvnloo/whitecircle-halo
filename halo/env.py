@@ -184,6 +184,11 @@ def qwen3_fused_lora_dropout_enabled() -> bool:
     return env_flag("HALO_QWEN3_FUSED_LORA_DROPOUT", default=True)
 
 
+def lora_retain_dropped_operands_enabled() -> bool:
+    """Retain forward LoRA-A dropped operands for backward ``dW_A`` on frozen, uncompressed layers up to 8192 rows."""
+    return env_flag("HALO_LORA_RETAIN_DROPPED_OPERANDS", default=True)
+
+
 def sm120_fused_nvfp4_amax_enabled() -> bool:
     """Fused single-kernel ``abs().max() -> per_tensor_scale`` and SR seed advance for ``sm_120`` NVFP4 quantization."""
     return env_flag("HALO_SM120_FUSED_NVFP4_AMAX", default=True)

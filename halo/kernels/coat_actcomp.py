@@ -14,6 +14,7 @@ import torch.nn as nn
 
 from halo.env import coat_actcomp_mode
 from halo.kernels.fused_lora import packed_weight_storage_ptrs
+from halo.kernels.lora_triton import lora_x_drops_disabled_context
 
 try:
     import triton
@@ -436,5 +437,5 @@ def coat_actcomp_context(
             return payload  # type: ignore[return-value]
         return unpack_coat_fp8_to_bf16(payload)  # type: ignore[arg-type]
 
-    with torch.autograd.graph.saved_tensors_hooks(_pack_hook, _unpack_hook):
+    with lora_x_drops_disabled_context(), torch.autograd.graph.saved_tensors_hooks(_pack_hook, _unpack_hook):
         yield

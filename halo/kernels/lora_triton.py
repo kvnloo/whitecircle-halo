@@ -11,7 +11,7 @@ from collections.abc import Iterator, Sequence
 
 import torch
 
-from halo.env import qwen3_fused_lora_dropout_enabled
+from halo.env import lora_retain_dropped_operands_enabled, qwen3_fused_lora_dropout_enabled
 
 try:
     import triton
@@ -35,10 +35,15 @@ _PHILOX_CTA_ELEMS = _PHILOX_GROUPS_PER_CTA * _PHILOX_GROUP
 _DX_FUSED_BLOCK_M = 32
 _DX_FUSED_BLOCK_R = 32
 _PACK_CAST_BLOCK = 2048
+_MAX_RETAINED_X_DROPS_ROWS = 8192
+_MIN_X_DROPS_VRAM_HEADROOM_BYTES = 16 * 10**9
+_MIN_X_DROPS_VRAM_HEADROOM_FRACTION = 0.2
 
 # Per-device GPU Philox epoch counters for static-CUDA-Graph-safe dropout.
 _lora_dropout_seed_counters: dict[int, torch.Tensor] = {}
-# Thread-local flag telling LoRA dropout to draw seeds from PyTorch RNG inside activation checkpointing.
+# Cached per-device total GPU memory in bytes for zero-sync headroom checks.
+_device_total_memory: dict[int, int] = {}
+# Thread-local flags for checkpoint RNG routing and activation-compression opt-out.
 _rng_local = threading.local()
 # Warmed Triton kernel signatures so load-time warmup compiles each variant once.
 _warmed_lora_triton_sigs: set[tuple] = set()
@@ -46,6 +51,10 @@ _warmed_lora_triton_sigs: set[tuple] = set()
 
 def _use_torch_rng_active() -> bool:
     return bool(getattr(_rng_local, "use_torch_rng", False))
+
+
+def _x_drops_disabled_active() -> bool:
+    return bool(getattr(_rng_local, "disable_x_drops", False))
 
 
 @contextlib.contextmanager
@@ -57,6 +66,17 @@ def lora_dropout_checkpoint_rng_context() -> Iterator[None]:
         yield
     finally:
         _rng_local.use_torch_rng = prev
+
+
+@contextlib.contextmanager
+def lora_x_drops_disabled_context() -> Iterator[None]:
+    """Disable retaining forward LoRA dropped operands in this thread (e.g. under activation compression)."""
+    prev = getattr(_rng_local, "disable_x_drops", False)
+    _rng_local.disable_x_drops = True
+    try:
+        yield
+    finally:
+        _rng_local.disable_x_drops = prev
 
 
 def _get_lora_dropout_seed_counter(device: torch.device) -> torch.Tensor:
@@ -122,21 +142,60 @@ def _dropout_inv_keep(p: float) -> tuple[float, float]:
     return float(p), float(1.0 / (1.0 - p))
 
 
-def should_save_lora_x_drops(m_rows: int, *, grad_enabled: bool | None = None) -> bool:
-    """Whether caching forward ``x_drops`` for backward ``dW_A`` avoids recomputation within tight VRAM bounds.
+def _is_checkpoint_or_offload_hook_active() -> bool:
+    hooks = torch._C._autograd._top_saved_tensors_default_hooks(True)
+    if hooks is None:
+        return False
+    return getattr(hooks[0], "__module__", "") in ("torch.utils.checkpoint", "torch.autograd.graph")
 
-    Outside activation checkpointing (e.g. ``1024x1`` full-step CUDA Graph), caches up to ``M <= 2048`` (~1.25 GB).
-    Inside Halo's recompute scope (``lora_dropout_checkpoint_rng_context``, active identically on both Pass 1 and
-    Pass 2 of ``use_reentrant=False`` checkpointing), caches up to ``M <= 8192`` (~0.28 GB per live layer).
-    Long-context runs (``16384x1`` / ``32768x1``) always recompute with zero extra VRAM.
+
+def _get_device_total_memory(device: torch.device) -> int:
+    idx = device.index if device.index is not None else torch.cuda.current_device()
+    total = _device_total_memory.get(idx)
+    if total is None:
+        total = int(torch.cuda.get_device_properties(idx).total_memory)
+        _device_total_memory[idx] = total
+    return total
+
+
+def _has_x_drops_vram_headroom(device: torch.device, extra_bytes: int) -> bool:
+    total_bytes = _get_device_total_memory(device)
+    allocated_bytes = int(torch.cuda.memory_allocated(device))
+    min_headroom = min(_MIN_X_DROPS_VRAM_HEADROOM_BYTES, int(total_bytes * _MIN_X_DROPS_VRAM_HEADROOM_FRACTION))
+    return total_bytes - allocated_bytes - max(extra_bytes, 0) >= min_headroom
+
+
+def should_save_lora_x_drops(
+    m_rows: int,
+    *,
+    grad_enabled: bool | None = None,
+    device: torch.device | None = None,
+    extra_bytes: int = 0,
+) -> bool:
+    """Whether retaining forward ``x_drops`` for backward ``dW_A`` avoids recomputation within safe VRAM bounds.
+
+    Enabled on uncompressed, non-checkpointed training layers up to ``M <= 8192`` rows while sufficient GPU VRAM
+    headroom remains. Strictly opts out when ``HALO_LORA_RETAIN_DROPPED_OPERANDS`` is disabled, activation
+    compression or checkpointing/offload hooks are active, or ``M > 8192`` so long-context peak VRAM never regresses.
 
     Callers inside ``torch.autograd.Function.forward`` must pass ``grad_enabled`` (e.g. ``bool(ctx.next_functions)``
     gated on ``lora_A`` needing grad) because PyTorch disables ``torch.is_grad_enabled()`` inside ``Function.forward``.
     """
-    is_grad = torch.is_grad_enabled() if grad_enabled is None else grad_enabled
-    if not is_grad:
+    if not lora_retain_dropped_operands_enabled():
         return False
-    return m_rows <= 8192 if _use_torch_rng_active() else m_rows <= 2048
+    is_grad = torch.is_grad_enabled() if grad_enabled is None else grad_enabled
+    if not is_grad or m_rows <= 0 or m_rows > _MAX_RETAINED_X_DROPS_ROWS:
+        return False
+    if (
+        _x_drops_disabled_active()
+        or _use_torch_rng_active()
+        or torch._C._current_graph_task_id() != -1
+        or _is_checkpoint_or_offload_hook_active()
+    ):
+        return False
+    if device is not None and device.type == "cuda":
+        return _has_x_drops_vram_headroom(device, extra_bytes)
+    return True
 
 
 def _cpu_philox_u01(seed: int, n_elems: int, device: torch.device) -> torch.Tensor:
@@ -799,7 +858,7 @@ def _philox_dropout_multi(
     for idx in range(n_branches):
         if dropout_ps[idx] > 0.0:
             dmask = _cpu_philox_mask(seed_int * 3 + idx, m_rows, k_dim, dropout_ps[idx], x_2d.device)
-            outs.append((x_f32 * dmask).to(out_dtype))
+            outs.append(torch.where(dmask > 0.0, x_f32 * dmask, 0.0).to(out_dtype))
         else:
             outs.append(x_2d if x_2d.dtype == out_dtype else x_2d.to(out_dtype))
     out_buf = outs[0] if n_branches == 1 else torch.stack(outs, dim=0).contiguous()
