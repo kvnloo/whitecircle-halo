@@ -39,10 +39,10 @@ def _dummy_bank(quant_format: str, num_experts: int, out_features: int, in_featu
 
 def test_env_var_mode_parsing_and_layer_selection(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.delenv("HALO_MOE_MXFP8_BWD_NVFP4", raising=False)
-    assert gmm.moe_mxfp8_bwd_nvfp4_mode() == "off"
-    assert not gmm.moe_mxfp8_bwd_nvfp4_enabled(65536)
+    assert gmm.moe_mxfp8_bwd_nvfp4_mode() == "on"
+    assert gmm.moe_mxfp8_bwd_nvfp4_enabled(65536)
 
-    for raw in ("0", "false", "no", "none", "off", "invalid", "-1", "0"):
+    for raw in ("0", "false", "no", "none", "off", "invalid", "-1"):
         monkeypatch.setenv("HALO_MOE_MXFP8_BWD_NVFP4", raw)
         assert gmm.moe_mxfp8_bwd_nvfp4_mode() == "off"
         assert not gmm.moe_mxfp8_bwd_nvfp4_enabled(65536)
@@ -81,14 +81,14 @@ def test_dispatch_gating_keeps_mxfp8_fwd_exact_and_enables_nvfp4_bwd(monkeypatch
     monkeypatch.setattr(gmm, "supports_sm120_frozen_grouped_mm", lambda *_a, **_k: True)
     monkeypatch.setattr(gmm, "get_or_build_w4a4_bwd_cache", lambda _b: ("wt", "sf", "gm", "gr"))
 
-    # Default "off": MXFP8 SonicMoE / W4A4 bwd completely disabled.
-    monkeypatch.delenv("HALO_MOE_MXFP8_BWD_NVFP4", raising=False)
+    # Explicit "off": MXFP8 SonicMoE / W4A4 bwd completely disabled.
+    monkeypatch.setenv("HALO_MOE_MXFP8_BWD_NVFP4", "off")
     assert not gmm.supports_sm120_w4a4_bwd(tokens, offs, "mxfp8", 2304, 1152, total_m=65536, w_data=dn_banks[0].data)
     assert not gmm.supports_sm120_sonicmoe_ffn(tokens, offs, gu_banks[0], dn_banks[0], total_m=65536)
     assert not gmm.can_use_sm120_algebraic_dw(tokens, offs, gu_banks[0], dn_banks[0], 65536)
 
-    # Mode "on": NVFP4 bwd + Reverse SonicMoE + algebraic_dw enabled while forward stays strictly MXFP8.
-    monkeypatch.setenv("HALO_MOE_MXFP8_BWD_NVFP4", "on")
+    # Default (unset -> "on"): NVFP4 bwd + Reverse SonicMoE + algebraic_dw enabled while forward stays strictly MXFP8.
+    monkeypatch.delenv("HALO_MOE_MXFP8_BWD_NVFP4", raising=False)
     assert not gmm.supports_sm120_w4a4_fwd(tokens, offs, "mxfp8", 2304, 2304, has_a_idx=True)
     assert not gmm.supports_sm120_sonicmoe_glu_down_fwd(
         torch.zeros((8192, 2304), dtype=torch.bfloat16), offs, "mxfp8", dn_banks[0].data, dn_banks[0].global_scale
