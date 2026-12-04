@@ -8082,9 +8082,7 @@ if _HAS_QUACK_SM120_EPI and _HAS_QUACK_SM120_GLU_EPI:
             rY[i] = yv
             amax_y = cute.arch.fmax(amax_y, cute.math.absf(yv))
 
-        yy = _cute_ptx_sumsq8_f32(
-            rY[0], rY[1], rY[2], rY[3], rY[4], rY[5], rY[6], rY[7]
-        ) + _cute_ptx_sumsq8_f32(
+        yy = _cute_ptx_sumsq8_f32(rY[0], rY[1], rY[2], rY[3], rY[4], rY[5], rY[6], rY[7]) + _cute_ptx_sumsq8_f32(
             rY[8], rY[9], rY[10], rY[11], rY[12], rY[13], rY[14], rY[15]
         )
 
@@ -8094,12 +8092,24 @@ if _HAS_QUACK_SM120_EPI and _HAS_QUACK_SM120_GLU_EPI:
         sc6_f32 = _cute_ptx_e4m3_u8_to_f32(sc6_u8)
         inv_sc6 = _cute_ptx_rcp_full_f32(sc6_f32)
         q6_lo = _cute_ptx_pack_8xe2m1_to_u32(
-            rY[0] * inv_sc6, rY[1] * inv_sc6, rY[2] * inv_sc6, rY[3] * inv_sc6,
-            rY[4] * inv_sc6, rY[5] * inv_sc6, rY[6] * inv_sc6, rY[7] * inv_sc6,
+            rY[0] * inv_sc6,
+            rY[1] * inv_sc6,
+            rY[2] * inv_sc6,
+            rY[3] * inv_sc6,
+            rY[4] * inv_sc6,
+            rY[5] * inv_sc6,
+            rY[6] * inv_sc6,
+            rY[7] * inv_sc6,
         )
         q6_hi = _cute_ptx_pack_8xe2m1_to_u32(
-            rY[8] * inv_sc6, rY[9] * inv_sc6, rY[10] * inv_sc6, rY[11] * inv_sc6,
-            rY[12] * inv_sc6, rY[13] * inv_sc6, rY[14] * inv_sc6, rY[15] * inv_sc6,
+            rY[8] * inv_sc6,
+            rY[9] * inv_sc6,
+            rY[10] * inv_sc6,
+            rY[11] * inv_sc6,
+            rY[12] * inv_sc6,
+            rY[13] * inv_sc6,
+            rY[14] * inv_sc6,
+            rY[15] * inv_sc6,
         )
 
         q_out_lo = q6_lo
@@ -8113,8 +8123,22 @@ if _HAS_QUACK_SM120_EPI and _HAS_QUACK_SM120_GLU_EPI:
             err6_lo = _cute_ptx_sumsq8_f32(e0, e1, e2, e3, e4, e5, e6, e7)
             qq6_lo = _cute_ptx_sumsq8_f32(d0, d1, d2, d3, d4, d5, d6, d7)
             yq6_lo = _cute_ptx_dot8_f32(
-                rY[0], rY[1], rY[2], rY[3], rY[4], rY[5], rY[6], rY[7],
-                d0, d1, d2, d3, d4, d5, d6, d7,
+                rY[0],
+                rY[1],
+                rY[2],
+                rY[3],
+                rY[4],
+                rY[5],
+                rY[6],
+                rY[7],
+                d0,
+                d1,
+                d2,
+                d3,
+                d4,
+                d5,
+                d6,
+                d7,
             )
 
             d0, d1, d2, d3, d4, d5, d6, d7 = _cute_ptx_decode_8xe2m1_u32_to_f32x8(q6_hi)
@@ -8123,8 +8147,22 @@ if _HAS_QUACK_SM120_EPI and _HAS_QUACK_SM120_GLU_EPI:
             err6 = err6_lo + _cute_ptx_sumsq8_f32(e0, e1, e2, e3, e4, e5, e6, e7)
             qq6 = qq6_lo + _cute_ptx_sumsq8_f32(d0, d1, d2, d3, d4, d5, d6, d7)
             yq6 = yq6_lo + _cute_ptx_dot8_f32(
-                rY[8], rY[9], rY[10], rY[11], rY[12], rY[13], rY[14], rY[15],
-                d0, d1, d2, d3, d4, d5, d6, d7,
+                rY[8],
+                rY[9],
+                rY[10],
+                rY[11],
+                rY[12],
+                rY[13],
+                rY[14],
+                rY[15],
+                d0,
+                d1,
+                d2,
+                d3,
+                d4,
+                d5,
+                d6,
+                d7,
             )
 
             sc4_u8 = _cute_ptx_f32_to_e4m3_u8(
@@ -8133,12 +8171,24 @@ if _HAS_QUACK_SM120_EPI and _HAS_QUACK_SM120_GLU_EPI:
             sc4_f32 = _cute_ptx_e4m3_u8_to_f32(sc4_u8)
             inv_sc4 = _cute_ptx_rcp_full_f32(sc4_f32)
             q4_lo = _cute_ptx_pack_8xe2m1_to_u32(
-                rY[0] * inv_sc4, rY[1] * inv_sc4, rY[2] * inv_sc4, rY[3] * inv_sc4,
-                rY[4] * inv_sc4, rY[5] * inv_sc4, rY[6] * inv_sc4, rY[7] * inv_sc4,
+                rY[0] * inv_sc4,
+                rY[1] * inv_sc4,
+                rY[2] * inv_sc4,
+                rY[3] * inv_sc4,
+                rY[4] * inv_sc4,
+                rY[5] * inv_sc4,
+                rY[6] * inv_sc4,
+                rY[7] * inv_sc4,
             )
             q4_hi = _cute_ptx_pack_8xe2m1_to_u32(
-                rY[8] * inv_sc4, rY[9] * inv_sc4, rY[10] * inv_sc4, rY[11] * inv_sc4,
-                rY[12] * inv_sc4, rY[13] * inv_sc4, rY[14] * inv_sc4, rY[15] * inv_sc4,
+                rY[8] * inv_sc4,
+                rY[9] * inv_sc4,
+                rY[10] * inv_sc4,
+                rY[11] * inv_sc4,
+                rY[12] * inv_sc4,
+                rY[13] * inv_sc4,
+                rY[14] * inv_sc4,
+                rY[15] * inv_sc4,
             )
             d0, d1, d2, d3, d4, d5, d6, d7 = _cute_ptx_decode_8xe2m1_u32_to_f32x8(q4_lo)
             e0, e1, e2, e3 = rY[0] - d0 * sc4_f32, rY[1] - d1 * sc4_f32, rY[2] - d2 * sc4_f32, rY[3] - d3 * sc4_f32
@@ -8146,8 +8196,22 @@ if _HAS_QUACK_SM120_EPI and _HAS_QUACK_SM120_GLU_EPI:
             err4_lo = _cute_ptx_sumsq8_f32(e0, e1, e2, e3, e4, e5, e6, e7)
             qq4_lo = _cute_ptx_sumsq8_f32(d0, d1, d2, d3, d4, d5, d6, d7)
             yq4_lo = _cute_ptx_dot8_f32(
-                rY[0], rY[1], rY[2], rY[3], rY[4], rY[5], rY[6], rY[7],
-                d0, d1, d2, d3, d4, d5, d6, d7,
+                rY[0],
+                rY[1],
+                rY[2],
+                rY[3],
+                rY[4],
+                rY[5],
+                rY[6],
+                rY[7],
+                d0,
+                d1,
+                d2,
+                d3,
+                d4,
+                d5,
+                d6,
+                d7,
             )
 
             d0, d1, d2, d3, d4, d5, d6, d7 = _cute_ptx_decode_8xe2m1_u32_to_f32x8(q4_hi)
@@ -8156,8 +8220,22 @@ if _HAS_QUACK_SM120_EPI and _HAS_QUACK_SM120_GLU_EPI:
             err4 = err4_lo + _cute_ptx_sumsq8_f32(e0, e1, e2, e3, e4, e5, e6, e7)
             qq4 = qq4_lo + _cute_ptx_sumsq8_f32(d0, d1, d2, d3, d4, d5, d6, d7)
             yq4 = yq4_lo + _cute_ptx_dot8_f32(
-                rY[8], rY[9], rY[10], rY[11], rY[12], rY[13], rY[14], rY[15],
-                d0, d1, d2, d3, d4, d5, d6, d7,
+                rY[8],
+                rY[9],
+                rY[10],
+                rY[11],
+                rY[12],
+                rY[13],
+                rY[14],
+                rY[15],
+                d0,
+                d1,
+                d2,
+                d3,
+                d4,
+                d5,
+                d6,
+                d7,
             )
 
             use4 = err4 < err6
@@ -8168,9 +8246,7 @@ if _HAS_QUACK_SM120_EPI and _HAS_QUACK_SM120_GLU_EPI:
             if const_expr(scale_mode == 1):
                 qq = qq4 if use4 else qq6
                 sc_raw = (
-                    _cute_ptx_sqrt_approx_ftz_f32(_cute_ptx_div_full_f32(yy, qq))
-                    if qq > Float32(1e-12)
-                    else sc_init
+                    _cute_ptx_sqrt_approx_ftz_f32(_cute_ptx_div_full_f32(yy, qq)) if qq > Float32(1e-12) else sc_init
                 )
                 sc_out_u8 = _cute_ptx_f32_to_e4m3_u8(
                     cute.arch.fmin(cute.arch.fmax(sc_raw, Float32(0.001953125)), Float32(448.0))
@@ -8337,13 +8413,11 @@ if _HAS_QUACK_SM120_EPI and _HAS_QUACK_SM120_GLU_EPI:
                             row, col = coord[0], coord[1]
                             if (row >> 6) == Int32(stage_half):
                                 sStage[_glu_stage_word(row - Int32(64 * stage_half), col >> 1)] = rPairs[p]
-                        if const_expr(self.save_bf16_gu and stage_half == 0):
-                            for p in cutlass.range_constexpr(cute.size(rPairs)):
-                                coord = tDcD_cur[2 * p]
-                                row, col = coord[0], coord[1]
-                                if row < limit_m:
+                                # Each pass stores its own 64 rows; ``unit`` maps them back to the gate/up layout.
+                                if const_expr(self.save_bf16_gu):
                                     unit = coord_n * 64 + (col & 63) + (col >> 6) * self.k_dim
-                                    params.mGuBf16[m_start + coord_m * tile_m + row, unit >> 1] = rPairs[p]
+                                    if row < limit_m:
+                                        params.mGuBf16[m_start + coord_m * tile_m + row, unit >> 1] = rPairs[p]
                 epilogue_barrier.arrive_and_wait()
 
                 if tidx < Int32(64):
@@ -8869,7 +8943,7 @@ def sm120_sonicmoe_gemm_glu_down_fwd(
     use_scatter = (
         scatter_tok_idx is not None and _get_or_compile_scatter_bf16_nvfp4_sm120(True, total_m, is_dynamic) is not None
     )
-    gate_up, qa_u8, sfa_blocked, pts_a, gu_f8, gu_sc = torch.ops.halo.sm120_w4a4_gemm_glu_fwd(
+    qa_u8, sfa_blocked, pts_a, gate_up, gu_f8, gu_sc = torch.ops.halo.sm120_w4a4_gemm_glu_fwd(
         tokens,
         a_idx,
         gate_up_bank.data,

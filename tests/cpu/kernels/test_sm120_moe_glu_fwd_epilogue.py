@@ -5,6 +5,7 @@ from __future__ import annotations
 import ast
 from itertools import product
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 import torch
@@ -340,6 +341,262 @@ def test_moe_gemm_glu_fwd_stays_ineligible_without_the_flag(monkeypatch: pytest.
     assert gmm.supports_sm120_moe_gemm_glu_fwd(tokens, a_idx, offs, bank, down) is False
     monkeypatch.setenv("HALO_MOE_FUSED_GLU_FWD_EPILOGUE", "1")
     assert gmm.supports_sm120_moe_gemm_glu_fwd(tokens, a_idx, offs, bank, down) is False
+
+
+def _op_return_names(tree: ast.Module) -> list[str]:
+    op = next(
+        node
+        for node in ast.walk(tree)
+        if isinstance(node, ast.FunctionDef) and node.name == "_sm120_w4a4_gemm_glu_fwd_op"
+    )
+    orders = {tuple(elt.id for elt in stmt.value.elts) for stmt in ast.walk(op) if isinstance(stmt, ast.Return)}
+    assert len(orders) == 1
+    return list(orders.pop())
+
+
+def test_gemm_glu_op_outputs_are_consumed_in_the_order_the_op_returns_them() -> None:
+    tree = ast.parse(SOURCE.read_text())
+    returned = _op_return_names(tree)
+    unpacks = [
+        tuple(elt.id for elt in node.targets[0].elts)
+        for node in ast.walk(tree)
+        if isinstance(node, ast.Assign)
+        and isinstance(node.targets[0], ast.Tuple)
+        and isinstance(node.value, ast.Call)
+        and ast.unparse(node.value.func) == "torch.ops.halo.sm120_w4a4_gemm_glu_fwd"
+    ]
+    assert unpacks == [tuple(returned)]
+    meta = torch.empty
+    shapes_by_name = {
+        "qa_u8": (16, 64),
+        "sfa_blocked": (1, 2, 2, 32, 4, 4),
+        "pts_a": (1,),
+        "gate_up": (16, 256),
+        "gu_f8": (0, 256),
+        "gu_sc": (0, 4),
+    }
+    out = gmm._sm120_w4a4_gemm_glu_fwd_fake(
+        meta((16, 128), dtype=torch.bfloat16, device="meta"),
+        meta((16,), dtype=torch.int64, device="meta"),
+        meta((2, 256, 64), device="meta"),
+        meta((2, 256, 128), dtype=torch.float8_e4m3fn, device="meta"),
+        meta((2,), dtype=torch.float32, device="meta"),
+        meta((2,), dtype=torch.float32, device="meta"),
+        meta((2,), dtype=torch.float32, device="meta"),
+        meta((2,), dtype=torch.int32, device="meta"),
+        4.0,
+        25.0,
+        gmm._GLU_SAVE_BF16,
+        None,
+        0,
+    )
+    assert {name: tuple(tensor.shape) for name, tensor in zip(returned, out, strict=True)} == shapes_by_name
+
+
+def test_gemm_glu_runner_feeds_the_down_gemm_with_the_quantized_activation(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    returned = _op_return_names(ast.parse(SOURCE.read_text()))
+    dtypes = {
+        "qa_u8": torch.uint8,
+        "sfa_blocked": torch.float8_e4m3fn,
+        "pts_a": torch.float32,
+        "gate_up": torch.bfloat16,
+        "gu_f8": torch.float8_e4m3fn,
+        "gu_sc": torch.float16,
+    }
+    # Each sentinel holds its own position in the op's return tuple; ``pts_a`` is the op's one-element scalar.
+    sentinels = {
+        name: torch.tensor([float(pos + 1)] * (1 if name == "pts_a" else 2)).to(dtypes[name])
+        for pos, name in enumerate(returned)
+    }
+    op_calls: list[tuple] = []
+    down_calls: list[dict] = []
+    compile_keys: list[tuple] = []
+    expert_out = torch.zeros((16, 128), dtype=torch.bfloat16)
+    g_max_down = torch.tensor([[2.0]])
+    g_ratio_gu, g_ratio_down = (torch.tensor([1.0, 2.0]) for _ in range(2))
+
+    def same_bits(actual: torch.Tensor, expected: torch.Tensor) -> None:
+        assert torch.equal(actual.view(torch.uint8), expected.view(torch.uint8))  # no CPU `equal` for FP8
+
+    def fake_op(*args: object) -> tuple[torch.Tensor, ...]:
+        op_calls.append(args)
+        return tuple(sentinels[name] for name in returned)
+
+    def fake_down_gemm(a, b, sfa, sfb, cu, **kwargs):
+        down_calls.append({"a": a, "sfa": sfa, "cu": cu, "alpha": kwargs["alpha"]})
+        return expert_out
+
+    monkeypatch.setattr(gmm, "_HAS_QUACK_SM120_EPI", True)
+    monkeypatch.setattr(gmm, "_HAS_QUACK_SM120_GLU_EPI", True)
+    monkeypatch.setattr(gmm, "_QUACK_NVFP4", SimpleNamespace(name="nvfp4", qdata_dtype=torch.uint8))
+    monkeypatch.setattr(gmm, "get_or_build_w4a4_glu_interleaved_fwd_cache", lambda bank: (None, None, g_ratio_gu))
+    monkeypatch.setattr(gmm, "get_or_build_w4a4_fwd_cache", lambda *args: (None, g_max_down, g_ratio_down))
+    monkeypatch.setattr(
+        gmm, "_get_or_compile_glu_fwd_ragged_tail_nvfp4_sm120", lambda *key: compile_keys.append(key) or object()
+    )
+    monkeypatch.setattr(gmm, "_quack_sm120_varlen_blockscaled_gemm", fake_down_gemm)
+    monkeypatch.setattr(torch.ops.halo, "sm120_w4a4_gemm_glu_fwd", fake_op)
+
+    experts, out_features, in_features = 2, 256, 128
+
+    def frozen_bank(rows: int) -> FrozenExpertBank:
+        return FrozenExpertBank(
+            "nvfp4",
+            torch.zeros((experts, rows, in_features // 2), dtype=torch.uint8),
+            torch.ones((experts, rows, in_features // 16), dtype=torch.float8_e4m3fn),
+            torch.ones((experts,)),
+        )
+
+    bank, down = frozen_bank(out_features), frozen_bank(in_features)
+    tokens = torch.zeros((16, in_features), dtype=torch.bfloat16)
+    a_idx = torch.zeros((16,), dtype=torch.long)
+    offs = torch.tensor([7, 16], dtype=torch.int32)
+
+    gate_up, out, returned_expert_out, gu_f8, gu_sc = gmm.sm120_sonicmoe_gemm_glu_down_fwd(
+        tokens, a_idx, offs, bank, down, 4.0, 25.0, save_fp8_gu=False, save_bf16_gu=True
+    )
+    assert op_calls[0][6] is g_ratio_down
+    assert compile_keys[0][:5] == (in_features, gmm._four_over_six_enabled(), gmm._fwd_scale_mode(), False, False)
+    assert compile_keys[0][6] is True
+    assert len(down_calls) == 1
+    same_bits(down_calls[0]["a"], sentinels["qa_u8"])
+    same_bits(down_calls[0]["sfa"], sentinels["sfa_blocked"])
+    assert torch.equal(down_calls[0]["cu"], torch.tensor([0, 7, 16], dtype=torch.int32))
+    assert down_calls[0]["alpha"].item() == pytest.approx(6.0)  # pts_a * g_max_down
+    assert gate_up is sentinels["gate_up"]
+    assert out is None and returned_expert_out is expert_out and gu_f8 is None and gu_sc is None
+
+    fwd_to_bwd_row = torch.zeros((10,), dtype=torch.int32)
+    gate_up, out, returned_expert_out, gu_f8, gu_sc = gmm.sm120_sonicmoe_gemm_glu_down_fwd(
+        tokens,
+        a_idx,
+        offs,
+        bank,
+        down,
+        4.0,
+        25.0,
+        save_fp8_gu=True,
+        save_bf16_gu=False,
+        m_bwd=10,
+        fwd_to_bwd_row=fwd_to_bwd_row,
+    )
+    assert compile_keys[1][3:5] == (True, True)
+    assert compile_keys[1][6] is False
+    assert op_calls[1][11] is fwd_to_bwd_row and op_calls[1][12] == 10
+    assert gate_up is None and out is None and returned_expert_out is expert_out
+    assert gu_f8 is sentinels["gu_f8"] and gu_sc is sentinels["gu_sc"]
+    same_bits(down_calls[1]["a"], sentinels["qa_u8"])
+    same_bits(down_calls[1]["sfa"], sentinels["sfa_blocked"])
+
+    # The scatter `down_proj` takes the same quantized activation and scale buffers.
+    scatter_calls: list[dict] = []
+
+    def fake_scatter(qa, w_data, sfa, sfb, alpha, cu, token_idx, n_tokens, out_features, **kwargs):
+        scatter_calls.append({"a": qa, "sfa": sfa, "token_idx": token_idx, "n_tokens": n_tokens})
+        return expert_out
+
+    monkeypatch.setattr(gmm, "_get_or_compile_scatter_bf16_nvfp4_sm120", lambda *key: object())
+    monkeypatch.setattr(gmm, "_run_quack_sm120_nvfp4_scatter_bf16", fake_scatter)
+    scatter_tok_idx = torch.arange(16, dtype=torch.int32)
+    gate_up, out, returned_expert_out, gu_f8, gu_sc = gmm.sm120_sonicmoe_gemm_glu_down_fwd(
+        tokens,
+        a_idx,
+        offs,
+        bank,
+        down,
+        4.0,
+        25.0,
+        save_fp8_gu=False,
+        save_bf16_gu=True,
+        scatter_tok_idx=scatter_tok_idx,
+        scatter_n_tokens=16,
+    )
+    assert len(down_calls) == 2  # the scatter path runs no expert `down_proj`
+    assert gate_up is sentinels["gate_up"] and out is expert_out and returned_expert_out is None
+    same_bits(scatter_calls[0]["a"], sentinels["qa_u8"])
+    same_bits(scatter_calls[0]["sfa"], sentinels["sfa_blocked"])
+    assert scatter_calls[0]["token_idx"] is scatter_tok_idx and scatter_calls[0]["n_tokens"] == 16
+
+
+def _bf16_gate_up_store(tree: ast.Module) -> tuple[list[ast.For], list[ast.expr], ast.Assign, ast.FunctionDef]:
+    """The loops and `if` tests on the path from the epilogue body to the BF16 ``gate_up`` store."""
+    kernel = next(
+        node for node in ast.walk(tree) if isinstance(node, ast.ClassDef) and node.name == "_GemmGluFwdRaggedTailSm120"
+    )
+    epilogue = next(node for node in kernel.body if isinstance(node, ast.FunctionDef) and node.name == "epilogue")
+    found: list[tuple[list[ast.For], list[ast.expr], ast.Assign]] = []
+    loops: list[ast.For] = []
+    guards: list[ast.expr] = []
+
+    def visit(node: ast.AST) -> None:
+        if (
+            isinstance(node, ast.Assign)
+            and isinstance(node.targets[0], ast.Subscript)
+            and ast.unparse(node.targets[0].value) == "params.mGuBf16"
+        ):
+            found.append((list(loops), list(guards), node))
+        if isinstance(node, ast.If):
+            guards.append(node.test)
+            for stmt in node.body:
+                visit(stmt)
+            guards.pop()
+            for stmt in node.orelse:
+                visit(stmt)
+        elif isinstance(node, ast.For):
+            loops.append(node)
+            for stmt in node.body:
+                visit(stmt)
+            loops.pop()
+        else:
+            for child in ast.iter_child_nodes(node):
+                visit(child)
+
+    visit(ast.Module(body=epilogue.body, type_ignores=[]))
+    assert len(found) == 1
+    loops, guards, store = found[0]
+    return loops, guards, store, epilogue
+
+
+def test_glu_epilogue_saves_every_valid_gate_up_row_of_both_tile_halves_exactly_once() -> None:
+    tree = ast.parse(SOURCE.read_text())
+    loops, guards, store, epilogue = _bf16_gate_up_store(tree)
+    # The store sits under the two half passes and the full subtile nest, so each pass visits every row.
+    assert [loop.target.id for loop in loops] == ["stage_half", "epi_m", "epi_n", "p"]
+    assert ast.unparse(loops[0].iter) == "cutlass.range_constexpr(2)"
+    kernel = SimpleNamespace(save_bf16_gu=True, k_dim=1152)
+
+    def evaluate(expression: ast.expr, **names: object) -> object:
+        namespace = {"Int32": int, "const_expr": lambda value: value, "self": kernel, **names}
+        return eval(compile(ast.Expression(expression), "<guard>", "eval"), namespace)
+
+    def rows_written(stage_half: int, limit_m: int) -> set[int]:
+        return {
+            row
+            for row in range(TILE_ROWS)
+            if all(evaluate(guard, row=row, stage_half=stage_half, limit_m=limit_m) for guard in guards)
+        }
+
+    for limit_m in (1, 63, 64, 65, 127, 128):
+        first, second = rows_written(0, limit_m), rows_written(1, limit_m)
+        assert first | second == set(range(limit_m))
+        assert not first & second
+    # The stored row is the tile row itself: a half offset on top would write rows 64..127 past the expert.
+    stored_row = store.targets[0].slice.elts[0]
+    for row, stage_half in product(range(TILE_ROWS), range(2)):
+        assert evaluate(stored_row, m_start=1000, coord_m=3, tile_m=128, row=row, stage_half=stage_half) == 1384 + row
+    # Its column follows the shared gate/up interleaving: unit i sits at gate column 64*t + i%64 or up column 64*t + 64 + i%64.
+    units = [
+        node.value
+        for node in ast.walk(epilogue)
+        if isinstance(node, ast.Assign) and isinstance(node.targets[0], ast.Name) and node.targets[0].id == "unit"
+    ]
+    assert len(units) == 1
+    for tile in (0, 3, 17):
+        assert [evaluate(units[0], coord_n=tile, col=col) for col in range(STAGE_COLS)] == [
+            gmm._glu_interleave_source_row(2304, 128 * tile + col) for col in range(STAGE_COLS)
+        ]
 
 
 if __name__ == "__main__":
