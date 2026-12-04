@@ -4,6 +4,7 @@ Compiles once per ``(dtype, head_dim, gqa_groups, window_fits_extent, has_valid_
 shapes and dynamic strides via TVM-FFI (``REG:168 STACK:0 LOCAL:0``, CUDA Graph safe).
 """
 
+import contextlib
 import logging
 import math
 import os
@@ -880,6 +881,11 @@ def can_use_sm120_warpspec_fwd(
     if not query.is_cuda or not is_sm120_gpu(query.device):
         return False
     if not _check_cute_deps():
+        return False
+    if any(
+        t.device != query.device
+        for t in (key, value, bias_bsh, sinks_3d, first_k, out, lse)
+    ) or (valid is not None and valid.device != query.device):
         return False
     if query.dtype not in _SUPPORTED_DTYPES:
         return False
@@ -1888,6 +1894,11 @@ def can_use_sm120_warpspec_factored_fwd(
         return False
     if not _check_cute_deps():
         return False
+    if any(
+        t.device != query.device
+        for t in (key, value, rel_states, proj, sinks_3d, first_k, out, lse)
+    ) or (valid is not None and valid.device != query.device):
+        return False
     if query.dtype not in _SUPPORTED_DTYPES:
         return False
     if (
@@ -1931,10 +1942,12 @@ def can_use_sm120_warpspec_factored_fwd(
         and _tma_aligned_bf16_fp16(out)
     ):
         return False
-    if torch.cuda.is_current_stream_capturing():
-        cache_key = (query.dtype, D, D_REL, H // H_KV, window_fits_extent, valid is not None)
-        if cache_key not in _factored_fwd_compile_cache:
-            return False
+    dev_ctx = torch.cuda.device(query.device) if query.device.type == "cuda" else contextlib.nullcontext()
+    with dev_ctx:
+        if torch.cuda.is_current_stream_capturing():
+            cache_key = (query.dtype, D, D_REL, H // H_KV, window_fits_extent, valid is not None)
+            if cache_key not in _factored_fwd_compile_cache:
+                return False
     return True
 
 
@@ -1957,15 +1970,17 @@ def launch_sm120_warpspec_factored_fwd(
     _, H, _, D = query.shape
     H_KV = key.shape[1]
     D_REL = proj.shape[0]
-    compiled = compile_sm120_warpspec_factored_fwd(
-        dtype=query.dtype,
-        head_dim=D,
-        d_rel=D_REL,
-        gqa_groups=H // H_KV,
-        window_fits_extent=window_fits_extent,
-        has_valid_mask=valid is not None,
-    )
-    compiled(query, key, value, rel_states, proj, sinks_3d, first_k, valid, out, lse, float(scaling))
+    dev_ctx = torch.cuda.device(query.device) if query.device.type == "cuda" else contextlib.nullcontext()
+    with dev_ctx:
+        compiled = compile_sm120_warpspec_factored_fwd(
+            dtype=query.dtype,
+            head_dim=D,
+            d_rel=D_REL,
+            gqa_groups=H // H_KV,
+            window_fits_extent=window_fits_extent,
+            has_valid_mask=valid is not None,
+        )
+        compiled(query, key, value, rel_states, proj, sinks_3d, first_k, valid, out, lse, float(scaling))
 
 
 def warm_sm120_warpspec_factored_fwd(
@@ -1976,7 +1991,7 @@ def warm_sm120_warpspec_factored_fwd(
     gqa_groups: int,
     device: torch.device,
 ) -> None:
-    """Pre-compile symbolic SM120 warp-specialized factored forward kernels (sliding + full, unmasked)."""
+    """Pre-compile symbolic SM120 warp-specialized factored forward kernels (sliding + full, unmasked + masked)."""
     if (
         warpspec_factored_fwd_mode() == "off"
         or not warpspec_fwd_enabled()
@@ -1987,12 +2002,15 @@ def warm_sm120_warpspec_factored_fwd(
         return
     if not is_sm120_gpu(device) or not _check_cute_deps():
         return
-    for window_fits_extent in (True, False):
-        compile_sm120_warpspec_factored_fwd(
-            dtype=dtype,
-            head_dim=head_dim,
-            d_rel=d_rel,
-            gqa_groups=gqa_groups,
-            window_fits_extent=window_fits_extent,
-            has_valid_mask=False,
-        )
+    dev_ctx = torch.cuda.device(device) if device.type == "cuda" else contextlib.nullcontext()
+    with dev_ctx:
+        for window_fits_extent in (True, False):
+            for has_valid_mask in (False, True):
+                compile_sm120_warpspec_factored_fwd(
+                    dtype=dtype,
+                    head_dim=head_dim,
+                    d_rel=d_rel,
+                    gqa_groups=gqa_groups,
+                    window_fits_extent=window_fits_extent,
+                    has_valid_mask=has_valid_mask,
+                )

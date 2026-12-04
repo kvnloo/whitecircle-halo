@@ -180,6 +180,47 @@ def test_warpspec_dkdv_guards_threshold_layouts_and_capture(monkeypatch: pytest.
             )
 
 
+def test_warpspec_dkdv_warmup_covers_masked_and_sliding_no_ds_variants(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.delenv("HALO_INKLING2_WARPSPEC_DKDV", raising=False)
+    compiled: list[tuple[bool, bool, bool]] = []
+
+    def _fake_compile(**kwargs):
+        compiled.append((kwargs["window_fits_extent"], kwargs["write_ds"], kwargs["has_valid_mask"]))
+        return object()
+
+    with (
+        mock.patch.object(wsdkdv, "is_sm120_gpu", return_value=True),
+        mock.patch.object(wsdkdv, "_check_cute_deps", return_value=True),
+        mock.patch.object(wsdkdv, "compile_sm120_warpspec_factored_dkdv", side_effect=_fake_compile),
+    ):
+        wsdkdv.warm_sm120_warpspec_factored_dkdv(
+            dtype=torch.bfloat16, head_dim=128, d_rel=16, gqa_groups=3, device=torch.device("cpu")
+        )
+        assert compiled == [
+            (True, True, False),
+            (True, True, True),
+            (False, False, False),
+            (False, False, True),
+        ]
+        compiled.clear()
+        wsdkdv.warm_sm120_warpspec_factored_dkdv(
+            dtype=torch.bfloat16,
+            head_dim=128,
+            d_rel=16,
+            gqa_groups=3,
+            device=torch.device("cpu"),
+            include_sliding_no_ds=True,
+        )
+        assert compiled == [
+            (True, True, False),
+            (True, True, True),
+            (False, False, False),
+            (False, False, True),
+            (True, False, False),
+            (True, False, True),
+        ]
+
+
 @pytest.mark.skipif(shutil.which("cuobjdump") is None, reason="cuobjdump not available")
 def test_warpspec_dkdv_offline_sm120a_sass_zero_spill() -> None:
     if not wsdkdv._check_cute_deps():

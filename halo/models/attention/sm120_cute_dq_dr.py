@@ -1916,7 +1916,7 @@ def warm_sm120_warpspec_factored_dq_dr(
     gqa_groups: int,
     device: torch.device,
 ) -> None:
-    """Pre-compile symbolic SM120 warp-specialized factored ``bwd_dq + dR`` kernels (full attention)."""
+    """Pre-compile symbolic SM120 warp-specialized factored ``bwd_dq + dR`` kernels (sliding + full, unmasked + masked)."""
     if warpspec_dqdr_mode() == "off" or dtype not in _SUPPORTED_DTYPES:
         return
     if head_dim not in _SUPPORTED_HEAD_DIMS or d_rel not in _SUPPORTED_D_RELS:
@@ -1925,12 +1925,13 @@ def warm_sm120_warpspec_factored_dq_dr(
         return
     dev_ctx = torch.cuda.device(device) if device.type == "cuda" else contextlib.nullcontext()
     with dev_ctx:
-        for has_valid_mask in (False, True):
-            compile_sm120_warpspec_factored_dq_dr(
-                dtype=dtype,
-                head_dim=head_dim,
-                d_rel=d_rel,
-                gqa_groups=gqa_groups,
-                window_fits_extent=False,
-                has_valid_mask=has_valid_mask,
-            )
+        for window_fits_extent in (True, False):
+            for has_valid_mask in (False, True):
+                compile_sm120_warpspec_factored_dq_dr(
+                    dtype=dtype,
+                    head_dim=head_dim,
+                    d_rel=d_rel,
+                    gqa_groups=gqa_groups,
+                    window_fits_extent=window_fits_extent,
+                    has_valid_mask=has_valid_mask,
+                )

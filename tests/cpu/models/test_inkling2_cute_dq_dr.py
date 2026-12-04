@@ -165,7 +165,9 @@ def test_warpspec_factored_dqdr_guards(monkeypatch: pytest.MonkeyPatch) -> None:
         ) is False
 
 
-def test_warpspec_factored_dqdr_warmup_covers_valid_mask_variants(monkeypatch: pytest.MonkeyPatch) -> None:
+def test_warpspec_factored_dqdr_warmup_covers_sliding_full_and_valid_mask_variants(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
     monkeypatch.delenv("HALO_INKLING2_WARPSPEC_DQDR", raising=False)
     compiled: list[tuple[bool, bool]] = []
 
@@ -181,7 +183,95 @@ def test_warpspec_factored_dqdr_warmup_covers_valid_mask_variants(monkeypatch: p
         dqdr.warm_sm120_warpspec_factored_dq_dr(
             dtype=torch.bfloat16, head_dim=128, d_rel=16, gqa_groups=3, device=torch.device("cpu")
         )
-    assert compiled == [(False, False), (False, True)]
+    assert compiled == [(True, False), (True, True), (False, False), (False, True)]
+
+
+def test_forced_warpspec_dqdr_bypasses_auto_ds_reuse_at_1024x1(monkeypatch: pytest.MonkeyPatch) -> None:
+    pytest.importorskip("triton")
+    from types import SimpleNamespace  # noqa: PLC0415
+
+    from halo.models.attention import inkling2_relative_triton as irt  # noqa: PLC0415
+
+    monkeypatch.setenv("HALO_INKLING2_WARPSPEC_DQDR", "on")
+    monkeypatch.delenv("HALO_INKLING2_REUSE_DS", raising=False)
+    monkeypatch.delenv("HALO_INKLING_CUTE_FULL_DQ", raising=False)
+    monkeypatch.delenv("HALO_INKLING2_RING_BIAS", raising=False)
+
+    B, H, H_KV, S, D, D_REL, E = 1, 24, 8, 1024, 128, 16, 1024
+    dtype = torch.bfloat16
+    query = torch.empty((B, H, S, D), dtype=dtype)
+    key = torch.empty((B, H_KV, S, D), dtype=dtype)
+    value = torch.empty((B, H_KV, S, D), dtype=dtype)
+    rel_states = torch.empty((B, S, H, D_REL), dtype=dtype)
+    proj = torch.empty((D_REL, E), dtype=dtype)
+    sinks_3d = torch.empty((B, H, S), dtype=dtype)
+    out = torch.empty((B, S, H, D), dtype=dtype)
+    lse = torch.empty((B, H, S), dtype=torch.float32)
+    first_k = torch.zeros((B, S), dtype=torch.int32)
+    last_q = torch.full((B, S), S - 1, dtype=torch.int32)
+    grad_out = torch.empty((B, S, H, D), dtype=dtype)
+
+    ctx = SimpleNamespace(
+        saved_tensors=(
+            query,
+            key,
+            value,
+            rel_states,
+            proj,
+            sinks_3d,
+            out,
+            lse,
+            first_k,
+            last_q,
+            torch.empty(0, dtype=torch.int8),
+            torch.empty(0, dtype=dtype),
+        ),
+        has_valid=False,
+        has_saved_bias=False,
+        ring_mode="off",
+        scaling=D**-0.5,
+        window_fits_extent=True,
+        needs_input_grad=(True, True, True, True, False, False, False, False, False, False, False, False, False, False),
+    )
+
+    events: list[tuple[str, dict]] = []
+
+    class _NoOpKernel:
+        def __getitem__(self, _grid):
+            return lambda *args, **kwargs: None
+
+    with (
+        mock.patch.object(irt, "_inkling2_attn_bwd_preprocess_kernel", _NoOpKernel()),
+        mock.patch.object(irt, "can_use_sm120_warpspec_factored_dq_dr", return_value=True),
+        mock.patch.object(irt, "can_use_sm120_warpspec_factored_dkdv", return_value=True),
+        mock.patch.object(
+            irt,
+            "launch_sm120_warpspec_factored_dkdv",
+            side_effect=lambda *args, **kwargs: events.append(("dkdv", kwargs)),
+        ),
+        mock.patch.object(
+            irt,
+            "launch_sm120_warpspec_factored_dq_dr",
+            side_effect=lambda *args, **kwargs: events.append(("dqdr", kwargs)),
+        ),
+        mock.patch.object(
+            irt,
+            "launch_sm120_cute_dq_dr",
+            side_effect=AssertionError("automatic dS reuse should be bypassed when HALO_INKLING2_WARPSPEC_DQDR=on"),
+        ),
+        mock.patch.object(
+            irt,
+            "_launch_causal_panel_bias_prod",
+            side_effect=AssertionError("bias_prod should be skipped when both factored dkdv and dqdr run"),
+        ),
+    ):
+        grads = irt._Inkling2RelativeTritonFactoredFn.backward(ctx, grad_out)
+
+    assert events == [
+        ("dkdv", {"window_fits_extent": True, "write_ds": False}),
+        ("dqdr", {"window_fits_extent": True}),
+    ]
+    assert grads[0] is not None and grads[1] is not None and grads[2] is not None and grads[3] is not None
 
 
 def test_warpspec_factored_dqdr_offline_sm120a_sass_zero_spill() -> None:

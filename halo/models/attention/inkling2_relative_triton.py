@@ -85,6 +85,16 @@ def _factored_bias_mode() -> str:
     return (env_str("HALO_INKLING2_FACTORED_BIAS", "auto") or "auto").strip().lower()
 
 
+def _reuse_ds_mode() -> str:
+    """Return normalized mode for ``HALO_INKLING2_REUSE_DS`` (``auto``/``on``/``off``)."""
+    raw = (env_str("HALO_INKLING2_REUSE_DS", "auto") or "auto").strip().lower()
+    if raw in ("0", "false", "no", "none", "off"):
+        return "off"
+    if raw in ("1", "true", "on", "yes"):
+        return "on"
+    return "auto"
+
+
 def _reuse_ds_enabled() -> bool:
     """In-place ring ``dS`` reuse from ``bwd_dkdv`` into pure ``dQ = scale * dS @ K`` (``auto`` default).
 
@@ -92,10 +102,7 @@ def _reuse_ds_enabled() -> bool:
     ``WINDOW_FITS_EXTENT`` are active (automatically off below ``2048`` tokens under default
     ``HALO_INKLING2_RING_BIAS="auto"`` so ``1024x1`` stays bit-exact); ``0``/``off``/``false``/``no`` disables.
     """
-    raw = (env_str("HALO_INKLING2_REUSE_DS", "auto") or "auto").strip().lower()
-    if raw in ("0", "false", "no", "none", "off"):
-        return False
-    return raw in ("auto", "1", "true", "on", "yes")
+    return _reuse_ds_mode() != "off"
 
 
 def _factored_dkdv_ds_enabled() -> bool:
@@ -1421,12 +1428,16 @@ def warm_inkling2_relative_triton_kernels(calls, *, dtype: torch.dtype, device: 
                     gqa_groups=call.heads // call.kv_heads,
                     device=device,
                 )
+                full_dq_m = cute_full_dq_mode()
+                ws_dqdr_m = warpspec_dqdr_mode()
+                need_sliding_no_ds = (ws_dqdr_m == "on" and _reuse_ds_mode() != "on") or (not _reuse_ds_enabled())
                 warm_sm120_warpspec_factored_dkdv(
                     dtype=dtype,
                     head_dim=call.head_dim,
                     d_rel=16,
                     gqa_groups=call.heads // call.kv_heads,
                     device=device,
+                    include_sliding_no_ds=need_sliding_no_ds,
                 )
                 warm_sm120_cute_dq_dr(
                     dtype=dtype,
@@ -1436,8 +1447,6 @@ def warm_inkling2_relative_triton_kernels(calls, *, dtype: torch.dtype, device: 
                     gqa_groups=call.heads // call.kv_heads,
                     device=device,
                 )
-                full_dq_m = cute_full_dq_mode()
-                ws_dqdr_m = warpspec_dqdr_mode()
                 if full_dq_m == "on" or (full_dq_m == "auto" and ws_dqdr_m != "on"):
                     warm_sm120_warpspec_factored_bwd_dq(
                         dtype=dtype,
@@ -2767,8 +2776,15 @@ class _Inkling2RelativeTritonFactoredFn(torch.autograd.Function):
             # Opt-in ring dS-reuse path (RING_BIAS + WINDOW_FITS_EXTENT only):
             # bwd_dkdv writes ring BF16 dS via coalesced STG.E.128 (+ explicit 0.0 on invalid/padded keys),
             # and pure dQ = scale * dS @ K consumes it via 100% LDGSTS.E.BYPASS.128!
+            # Forced HALO_INKLING2_WARPSPEC_DQDR=on bypasses automatic dS reuse so 1-flag testing works at every shape.
+            force_warpspec_dqdr = (
+                warpspec_dqdr_mode() == "on"
+                and (not use_warpspec_full_dq)
+                and (_reuse_ds_mode() != "on")
+            )
             use_ds_reuse = (
                 _reuse_ds_enabled()
+                and (not force_warpspec_dqdr)
                 and effective_ring
                 and ctx.window_fits_extent
                 and (needs_dk or needs_dv)

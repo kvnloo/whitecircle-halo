@@ -4,6 +4,7 @@ Computes exact BF16/FP16 ``dK`` and ``dV`` with on-the-fly rank-16 ``R @ P`` rel
 ``STG.E.128`` ring ``dS`` output (``REG:168 STACK:0 LOCAL:0 STL:0 LDL:0``, symbolic shapes, TVM-FFI).
 """
 
+import contextlib
 import logging
 import math
 import os
@@ -1352,21 +1353,28 @@ def warm_sm120_warpspec_factored_dkdv(
     d_rel: int,
     gqa_groups: int,
     device: torch.device,
+    include_sliding_no_ds: bool = False,
 ) -> None:
-    """Pre-compile symbolic SM120 warp-specialized factored ``bwd_dkdv`` kernels (sliding + full)."""
+    """Pre-compile symbolic SM120 warp-specialized factored ``bwd_dkdv`` kernels (sliding + full, unmasked + masked)."""
     if warpspec_dkdv_mode() == "off" or dtype not in _SUPPORTED_DTYPES:
         return
     if head_dim not in _SUPPORTED_HEAD_DIMS or d_rel not in _SUPPORTED_D_RELS:
         return
     if not is_sm120_gpu(device) or not _check_cute_deps():
         return
-    for window_fits_extent, write_ds in ((True, True), (False, False)):
-        compile_sm120_warpspec_factored_dkdv(
-            dtype=dtype,
-            head_dim=head_dim,
-            d_rel=d_rel,
-            gqa_groups=gqa_groups,
-            window_fits_extent=window_fits_extent,
-            write_ds=write_ds,
-            has_valid_mask=False,
-        )
+    dkdv_modes = [(True, True), (False, False)]
+    if include_sliding_no_ds:
+        dkdv_modes.append((True, False))
+    dev_ctx = torch.cuda.device(device) if device.type == "cuda" else contextlib.nullcontext()
+    with dev_ctx:
+        for window_fits_extent, write_ds in dkdv_modes:
+            for has_valid_mask in (False, True):
+                compile_sm120_warpspec_factored_dkdv(
+                    dtype=dtype,
+                    head_dim=head_dim,
+                    d_rel=d_rel,
+                    gqa_groups=gqa_groups,
+                    window_fits_extent=window_fits_extent,
+                    write_ds=write_ds,
+                    has_valid_mask=has_valid_mask,
+                )
