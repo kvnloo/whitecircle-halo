@@ -76,6 +76,11 @@ def test_nvfp4_attention_reuse_rounding_and_layer_policy(monkeypatch: pytest.Mon
     assert inkling_nvfp4_attn_layer_policy() == "hybrid_full_pvbwd"
     assert attn._nvfp4_layer_allowed(4, True) is True
     assert attn._nvfp4_layer_allowed(5, False) is True
+    monkeypatch.setenv("HALO_INKLING_NVFP4_ATTN_LAYER_POLICY", "full_only")
+    assert inkling_nvfp4_attn_layer_policy() == "full_only"
+    assert sum(attn._nvfp4_layer_allowed(i, i % 6 != 5) for i in range(48)) == 8
+    assert attn._nvfp4_layer_allowed(5, True) is True
+    assert attn._nvfp4_layer_allowed(None, False) is False
     monkeypatch.setenv("HALO_INKLING_NVFP4_ATTN_P_SR", "all")
     assert inkling_nvfp4_attn_p_sr_mode() == "all"
     monkeypatch.setenv("HALO_INKLING_NVFP4_ATTN_P_SR", "off")

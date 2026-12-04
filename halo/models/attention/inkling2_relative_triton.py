@@ -2405,6 +2405,7 @@ def _nvfp4_layer_allowed(layer_idx: int | None, window_fits_extent: bool) -> boo
     return not (
         (policy == "sliding_only" and (layer_idx is None or layer_idx % 6 == 5 or not window_fits_extent))
         or (policy == "skip_ends" and (layer_idx is None or layer_idx in (0, 46, 47)))
+        or (policy == "full_only" and (layer_idx is None or layer_idx % 6 != 5))
     )
 
 

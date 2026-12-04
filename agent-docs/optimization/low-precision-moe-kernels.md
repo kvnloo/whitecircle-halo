@@ -123,6 +123,8 @@ The native path requires the `deep_gemm` wheel, built into the **Blackwell** ima
 
 Under `frozen_quantized_experts` an EP layer keeps a release's NVFP4/MXFP8 experts packed and dequantizes each bank to bf16 for every expert GEMM (`FrozenExpertBank`, `halo/kernels/lowp/frozen_bank.py`; [Inkling 2 → Frozen quantized experts](../models/inkling2.md#frozen-quantized-experts)). This is the release's own precision, not QAT, so low precision on those experts is refused: set `lowp_precision: bf16` or `lowp_apply_moe_experts: false`.
 
+On SM120, NVFP4 grouped GEMMs skip upper-64-row MMA atoms whose activation scales are all zero, including padded expert tail rows, from 2,048 Inkling tokens onward at top-8 routing. `HALO_MOE_RAGGED_TAIL_MIN_TOKENS=4096` raises the threshold; `0`/`off` or `HALO_MOE_RAGGED_TAIL_TILE=0` disables the path. The 128-row CTA and each nonzero-scaled row's K accumulation stay unchanged; padding scales are finite zero bytes, and the warp checks them on device without a host synchronization. MXFP8 GEMMs are unchanged.
+
 On CUDA a bank whose input width `K` is a multiple of 256 dequantizes in one fused Triton kernel, `dequantize_bank_triton` (`halo/kernels/lowp/dequant_triton.py`), bit-identical to the eager `dequantize`. `supports_fused_dequant` is the rule; a CUDA bank at any other `K` takes the eager path and logs one warning per format and `K`, and a CPU bank is always eager. The kernel has one binary per format and `K`, which the load-time warm-up (`warm_attention_kernels`) compiles on every rank behind its barrier, so no rank compiles between a dispatch and its combine. Timing: [Inkling 2 → Measured](../models/inkling2.md#measured).
 
 ## Formats — MX vs NV

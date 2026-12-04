@@ -11,6 +11,7 @@ import functools
 import math
 import os
 import weakref
+from collections.abc import Callable
 from pathlib import Path
 from typing import NamedTuple
 
@@ -20,7 +21,7 @@ import triton
 import triton.language as tl
 from triton.language.extra.libdevice import tanh
 
-from halo.env import env_flag, env_float, env_int, env_non_negative_int, env_str
+from halo.env import env_flag, env_float, env_int, env_non_negative_int, env_str, moe_ragged_tail_tile_enabled
 from halo.kernels.jit_cache import cached_free_vram_bytes, ensure_persistent_jit_cache_env, load_or_compile_cute_dsl
 from halo.kernels.lowp.dequant_triton import _e2m1
 from halo.kernels.lowp.fake_quant_triton import mul_rn
@@ -112,8 +113,9 @@ _w4a4_bwd_cache: dict[int, tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch
 _nvfp4_to_w8a8_fwd_cache: dict[int, tuple[torch.Tensor, torch.Tensor] | None] = {}
 _w8a8_fwd_cache: dict[int, torch.Tensor] = {}
 _w8a8_bwd_cache: dict[int, tuple[torch.Tensor, torch.Tensor] | None] = {}
-_w4a4_weighted_amax_cache: dict[bool, object] = {}
-_w4a4_scatter_cache: dict[tuple[bool, bool], object] = {}
+_w4a4_weighted_amax_cache: dict[tuple[bool, bool], object] = {}
+_w4a4_scatter_cache: dict[tuple[bool, bool, bool], object] = {}
+_w4a4_ragged_gemm_cache: dict[bool, object] = {}
 _w4a4_gather_cute_cache: dict[tuple[int, int, bool, bool, bool], object] = {}
 _w4a4_glu_fwd_cute_cache: dict[tuple[int, int, bool, bool, int, bool, bool, bool], object] = {}
 _w4a4_glu_bwd_cute_cache: dict[tuple[int, int, bool, bool, bool, bool, bool], object] = {}
@@ -1096,6 +1098,7 @@ def _gather_nvfp4_varlen_blocked_kernel(
     RK_PER_TILE: tl.constexpr,
     USE_G_RATIO: tl.constexpr,
     USE_SF_SR: tl.constexpr,
+    SF_PAD: tl.constexpr = 0,
 ):
     """Gather compact ``[N, K//2]`` NVFP4 + ``[N, K//16]`` fp32 scales into varlen ``qa`` + ``sm_120`` blocked SF."""
     pid = tl.program_id(0)
@@ -1168,7 +1171,7 @@ def _gather_nvfp4_varlen_blocked_kernel(
                             sc_fp8 = _e4m3_sr_nonneg(sc_scaled, u_blk)
                         else:
                             sc_fp8 = tl.minimum(tl.maximum(sc_scaled, 0.001953125), 448.0).to(tl.float8e4nv)
-                        sf_u32 = tl.where(m_mask, _pack_4xfp8_to_u32(sc_fp8), 0)
+                        sf_u32 = tl.where(m_mask, _pack_4xfp8_to_u32(sc_fp8), SF_PAD)
                         tl.store(sfa_u32_ptr + (rm_idx * RK + rk_idx) * 128 + r4 + offs_r32.to(tl.int64) * 4, sf_u32)
 
                     next_tile += NUM_PROGS
@@ -1324,6 +1327,7 @@ def _fused_softcapped_glu_bwd_varlen_nvfp4_kernel(
     USE_G_RATIO: tl.constexpr,
     USE_MS_EDEN: tl.constexpr,
     USE_PTX: tl.constexpr = True,
+    SF_PAD: tl.constexpr = 0,
 ):
     """Reverse SonicMoE: fused SoftcappedSwiGLU bwd (FMA tanh + ``w_i``) -> Philox-SR NVFP4 + ``sm_120`` blocked SF."""
     pid = tl.program_id(0)
@@ -1428,7 +1432,7 @@ def _fused_softcapped_glu_bwd_varlen_nvfp4_kernel(
                         qg_u8,
                         mask=m_mask[:, None],
                     )
-                    sfg_u32 = tl.where(m_mask, _pack_4xfp8_to_u32(scg_fp8), 0)
+                    sfg_u32 = tl.where(m_mask, _pack_4xfp8_to_u32(scg_fp8), SF_PAD)
                     tl.store(
                         sfa_u32_ptr + (rm_idx * TWO_RK + rk_half_i64) * 128 + r4 + offs_r32.to(tl.int64) * 4,
                         sfg_u32,
@@ -1444,7 +1448,7 @@ def _fused_softcapped_glu_bwd_varlen_nvfp4_kernel(
                         qu_u8,
                         mask=m_mask[:, None],
                     )
-                    sfu_u32 = tl.where(m_mask, _pack_4xfp8_to_u32(scu_fp8), 0)
+                    sfu_u32 = tl.where(m_mask, _pack_4xfp8_to_u32(scu_fp8), SF_PAD)
                     tl.store(
                         sfa_u32_ptr + (rm_idx * TWO_RK + RK + rk_half_i64) * 128 + r4 + offs_r32.to(tl.int64) * 4,
                         sfu_u32,
@@ -1504,6 +1508,7 @@ def _fused_softcapped_glu_bwd_dw_rkloop_kernel(
     USE_MS_EDEN: tl.constexpr,
     USE_PTX: tl.constexpr = True,
     RK_NUM_STAGES: tl.constexpr = 2,
+    SF_PAD: tl.constexpr = 0,
 ):
     """Deterministic 0-atomic Reverse SonicMoE + algebraic ``dw[r] = <d_mid_unscaled[r], A[r]>``.
 
@@ -1618,7 +1623,7 @@ def _fused_softcapped_glu_bwd_dw_rkloop_kernel(
                                 qg_u8,
                                 mask=m_mask[:, None],
                             )
-                            sfg_u32 = tl.where(m_mask, _pack_4xfp8_to_u32(scg_fp8), 0)
+                            sfg_u32 = tl.where(m_mask, _pack_4xfp8_to_u32(scg_fp8), SF_PAD)
                             tl.store(
                                 sfa_u32_ptr + (rm_idx * TWO_RK + rk_half) * 128 + r4 + offs_r32.to(tl.int64) * 4,
                                 sfg_u32,
@@ -1633,7 +1638,7 @@ def _fused_softcapped_glu_bwd_dw_rkloop_kernel(
                                 qu_u8,
                                 mask=m_mask[:, None],
                             )
-                            sfu_u32 = tl.where(m_mask, _pack_4xfp8_to_u32(scu_fp8), 0)
+                            sfu_u32 = tl.where(m_mask, _pack_4xfp8_to_u32(scu_fp8), SF_PAD)
                             tl.store(
                                 sfa_u32_ptr + (rm_idx * TWO_RK + RK + rk_half) * 128 + r4 + offs_r32.to(tl.int64) * 4,
                                 sfu_u32,
@@ -1651,7 +1656,7 @@ def _fused_softcapped_glu_bwd_dw_rkloop_kernel(
                                 qg_u8,
                                 mask=m_mask[:, None],
                             )
-                            sfg_u32 = tl.where(m_mask, _pack_4xfp8_to_u32(scg_fp8), 0)
+                            sfg_u32 = tl.where(m_mask, _pack_4xfp8_to_u32(scg_fp8), SF_PAD)
                             tl.store(
                                 sfa_u32_ptr + (rm_idx * TWO_RK + rk_half) * 128 + r4 + offs_r32.to(tl.int64) * 4,
                                 sfg_u32,
@@ -1664,7 +1669,7 @@ def _fused_softcapped_glu_bwd_dw_rkloop_kernel(
                                 qu_u8,
                                 mask=m_mask[:, None],
                             )
-                            sfu_u32 = tl.where(m_mask, _pack_4xfp8_to_u32(scu_fp8), 0)
+                            sfu_u32 = tl.where(m_mask, _pack_4xfp8_to_u32(scu_fp8), SF_PAD)
                             tl.store(
                                 sfa_u32_ptr + (rm_idx * TWO_RK + RK + rk_half) * 128 + r4 + offs_r32.to(tl.int64) * 4,
                                 sfu_u32,
@@ -1701,6 +1706,7 @@ def _fused_softcapped_glu_bwd_dw_rkloop_1tile_kernel(
     USE_MS_EDEN: tl.constexpr,
     USE_PTX: tl.constexpr = True,
     RK_NUM_STAGES: tl.constexpr = 2,
+    SF_PAD: tl.constexpr = 0,
 ):
     """1-tile-per-CTA algebraic-``dw`` glu_bwd (REG=61, 32/48 occ, zero persistent tail imbalance)."""
     pid = tl.program_id(0)
@@ -1813,7 +1819,7 @@ def _fused_softcapped_glu_bwd_dw_rkloop_1tile_kernel(
             yg_blk = tl.reshape(dout_scaled * up_val * dact_dg, [32, 4, 16])
             qg_u8, scg_fp8 = _quantize_bwd_nvfp4_tile(yg_blk, row_i32, rk_half * 64, TWO_K, sr_seed, True, USE_PTX)
             tl.store(tl.multiple_of(qa_ptr + row_k + cols32[None, :], [1, 32]), qg_u8, mask=m_mask[:, None])
-            sfg_u32 = tl.where(m_mask, _pack_4xfp8_to_u32(scg_fp8), 0)
+            sfg_u32 = tl.where(m_mask, _pack_4xfp8_to_u32(scg_fp8), SF_PAD)
             tl.store(sfa_u32_ptr + (rm_idx * TWO_RK + rk_half) * 128 + r4 + offs_r32.to(tl.int64) * 4, sfg_u32)
 
             yu_blk = tl.reshape(dout_scaled * act * (1.0 - tu * tu), [32, 4, 16])
@@ -1823,7 +1829,7 @@ def _fused_softcapped_glu_bwd_dw_rkloop_1tile_kernel(
                 qu_u8,
                 mask=m_mask[:, None],
             )
-            sfu_u32 = tl.where(m_mask, _pack_4xfp8_to_u32(scu_fp8), 0)
+            sfu_u32 = tl.where(m_mask, _pack_4xfp8_to_u32(scu_fp8), SF_PAD)
             tl.store(sfa_u32_ptr + (rm_idx * TWO_RK + RK + rk_half) * 128 + r4 + offs_r32.to(tl.int64) * 4, sfu_u32)
         else:
             rand_id = (row_i32[:, None] * K_HALF + cols32[None, :].to(tl.int32)).to(tl.int32)
@@ -1834,7 +1840,7 @@ def _fused_softcapped_glu_bwd_dw_rkloop_1tile_kernel(
             yg_blk = tl.reshape(dout_scaled * up_val * dact_dg, [32, 4, 16])
             qg_u8, scg_fp8 = _quantize_bwd_nvfp4_tile_fast(yg_blk, ug, USE_PTX)
             tl.store(tl.multiple_of(qa_ptr + row_k + cols32[None, :], [1, 32]), qg_u8, mask=m_mask[:, None])
-            sfg_u32 = tl.where(m_mask, _pack_4xfp8_to_u32(scg_fp8), 0)
+            sfg_u32 = tl.where(m_mask, _pack_4xfp8_to_u32(scg_fp8), SF_PAD)
             tl.store(sfa_u32_ptr + (rm_idx * TWO_RK + rk_half) * 128 + r4 + offs_r32.to(tl.int64) * 4, sfg_u32)
 
             yu_blk = tl.reshape(dout_scaled * act * (1.0 - tu * tu), [32, 4, 16])
@@ -1844,7 +1850,7 @@ def _fused_softcapped_glu_bwd_dw_rkloop_1tile_kernel(
                 qu_u8,
                 mask=m_mask[:, None],
             )
-            sfu_u32 = tl.where(m_mask, _pack_4xfp8_to_u32(scu_fp8), 0)
+            sfu_u32 = tl.where(m_mask, _pack_4xfp8_to_u32(scu_fp8), SF_PAD)
             tl.store(sfa_u32_ptr + (rm_idx * TWO_RK + RK + rk_half) * 128 + r4 + offs_r32.to(tl.int64) * 4, sfu_u32)
 
     tl.store(dw_ptr + out_row, dw_acc, mask=m_mask)
@@ -1953,6 +1959,7 @@ def _launch_fused_softcapped_glu_bwd_dw_rkloop(
             USE_G_RATIO=True,
             USE_MS_EDEN=use_ms_eden,
             RK_NUM_STAGES=rk_stages,
+            SF_PAD=0,
             num_warps=8,
             num_stages=2,
         )
@@ -1981,6 +1988,7 @@ def _launch_fused_softcapped_glu_bwd_dw_rkloop(
             USE_G_RATIO=True,
             USE_MS_EDEN=use_ms_eden,
             RK_NUM_STAGES=rk_stages,
+            SF_PAD=0,
             num_warps=8,
             num_stages=2,
         )
@@ -2006,6 +2014,137 @@ def _reduce_f32_amax_to_i32_kernel(
         local_max = tl.maximum(local_max, tl.max(vals, axis=0))
         base += stride
     tl.atomic_max(out_i32_ptr, local_max.to(tl.int32, bitcast=True))
+
+
+if _HAS_QUACK_SM120_EPI:
+
+    class _Nvfp4EpiMixin(ComposableEpiMixin):
+        """Apply the ordinary NVFP4 GEMM's scalar alpha in the register epilogue."""
+
+        _epi_ops = (Scalar("alpha"),)
+
+        @mlir_namedtuple
+        class EpilogueArguments(NamedTuple):
+            alpha: Float32 | cute.Tensor | None = None
+            rounding_mode: cutlass.Constexpr[int] = RoundingMode.RN
+
+        def epi_to_underlying_arguments(self, args, *, loc=None, ip=None):
+            self.rounding_mode = args.rounding_mode
+            return self.EpilogueParams(**self._epi_ops_to_params_dict(args))
+
+        @cute.jit
+        def epi_visit_subtile(self, params, epi_loop_tensors, tRS_rD, tRS_rC=None):
+            if const_expr(hasattr(params, "alpha") and params.alpha is not None):
+                a = _quack_utils.load_scalar_or_pointer(params.alpha)
+                tRS_rD.store(tRS_rD.load() * a)
+            return ()
+
+    class _GemmNvfp4Sm120(_Nvfp4EpiMixin, GemmSm120):
+        pass
+
+    class _RaggedTailMmaMixin:
+        """Skip upper-64-row MMA atoms when their activation scales are all zero."""
+
+        @cute.jit
+        def _ragged_gemm_kblock(self, tiled_mma, acc, tCrA, tCrSFA, tCrB, tCrSFB, k):
+            m_atoms = cute.size(acc, mode=[1])
+            n_atoms = cute.size(acc, mode=[2])
+            for m in cutlass.range_constexpr(m_atoms):
+                skip_m = Boolean(False)
+                if const_expr(m >= m_atoms // 2):
+                    scale_bits = cute.recast_tensor(tCrSFA[None, m, k], cutlass.Uint8)
+                    scale_or = Int32(0)
+                    for i in cutlass.range_constexpr(cute.size(scale_bits)):
+                        scale_or |= scale_bits[i].to(Int32)
+                    skip_m = cute.arch.vote_all_sync(scale_or == 0)
+                if not skip_m:
+                    for n in cutlass.range_constexpr(n_atoms):
+                        acc_mn = acc[None, m, n]
+                        cute.gemm(
+                            tiled_mma,
+                            acc_mn,
+                            [tCrA[None, m, k], tCrSFA[None, m, k]],
+                            [tCrB[None, n, k], tCrSFB[None, n, k]],
+                            acc_mn,
+                        )
+
+        @cute.jit
+        def mma(
+            self,
+            ab_pipeline: cutlass.pipeline.PipelineAsync,
+            ab_read_state: cutlass.pipeline.PipelineState,
+            tiled_mma: cute.TiledMma,
+            acc: cute.Tensor,
+            k_tile_cnt: Int32,
+            copy_block: Callable,
+            smem_tiled_copy_B: cute.TiledCopy,
+            tCsB_copy_view: cute.Tensor,
+            tCrA: cute.Tensor,
+            tCrB: cute.Tensor,
+            k_tile_start: Int32 = 0,
+            tCrSFA: cute.Tensor | None = None,
+            tCrSFB: cute.Tensor | None = None,
+            copy_sf_block: Callable | None = None,
+            sf_valid_insts_last_tile: Int32 | None = None,
+        ) -> cutlass.pipeline.PipelineState:
+            """Run the stock K pipeline while removing only zero-scaled upper MMA atoms."""
+            acc.fill(0.0)
+            tCrB_copy_view = self._retile_b(smem_tiled_copy_B, tCrB)
+            load_sB = functools.partial(cute.copy, smem_tiled_copy_B)
+
+            num_k_blocks = cute.size(tCrA, mode=[2])
+            kt = Int32(k_tile_start)
+            peek_ab_full_status = Boolean(True)
+            if k_tile_cnt > 0:
+                peek_ab_full_status = ab_pipeline.consumer_try_wait(ab_read_state)
+            ab_pipeline.consumer_wait(ab_read_state, peek_ab_full_status)
+
+            stage = ab_read_state.index
+            tCsB_p = tCsB_copy_view[None, None, None, stage]
+            copy_block(stage, 0, kt)
+            load_sB(tCsB_p[None, None, 0], tCrB_copy_view[None, None, 0])
+            if const_expr(copy_sf_block is not None):
+                copy_sf_block(stage, 0)
+
+            for _k_tile in cutlass.range(k_tile_cnt - 1, unroll=1):
+                for k in cutlass.range_constexpr(num_k_blocks):
+                    k_next = 0 if k + 1 == num_k_blocks else k + 1
+                    if const_expr(k == num_k_blocks - 1):
+                        cute.arch.fence_view_async_shared()
+                        cute.arch.sync_warp()
+                        ab_pipeline.consumer_release(ab_read_state)
+                        ab_read_state.advance()
+                        peek_ab_full_status = ab_pipeline.consumer_try_wait(ab_read_state)
+                        stage = ab_read_state.index
+                        tCsB_p = tCsB_copy_view[None, None, None, stage]
+                        ab_pipeline.consumer_wait(ab_read_state, peek_ab_full_status)
+                    copy_block(stage, k_next, kt + 1 if k == num_k_blocks - 1 else kt)
+                    load_sB(tCsB_p[None, None, k_next], tCrB_copy_view[None, None, k_next])
+                    if const_expr(copy_sf_block is not None):
+                        copy_sf_block(stage, k_next)
+                    self._ragged_gemm_kblock(tiled_mma, acc, tCrA, tCrSFA, tCrB, tCrSFB, k)
+                kt += 1
+
+            if k_tile_cnt > 0:
+                for k in cutlass.range_constexpr(num_k_blocks):
+                    k_next = 0 if k + 1 == num_k_blocks else k + 1
+                    if const_expr(k == num_k_blocks - 1):
+                        cute.arch.fence_view_async_shared()
+                        cute.arch.sync_warp()
+                        ab_pipeline.consumer_release(ab_read_state)
+                        ab_read_state.advance()
+                    if const_expr(k_next > 0):
+                        copy_block(stage, k_next, kt)
+                        load_sB(tCsB_p[None, None, k_next], tCrB_copy_view[None, None, k_next])
+                        if const_expr(copy_sf_block is not None):
+                            copy_sf_block(stage, k_next)
+                    if const_expr(sf_valid_insts_last_tile is None) or k < sf_valid_insts_last_tile:
+                        self._ragged_gemm_kblock(tiled_mma, acc, tCrA, tCrSFA, tCrB, tCrSFB, k)
+
+            return ab_read_state
+
+    class _GemmRaggedTailSm120(_RaggedTailMmaMixin, _GemmNvfp4Sm120):
+        pass
 
 
 if _HAS_QUACK_SM120_EPI:
@@ -2046,6 +2185,9 @@ if _HAS_QUACK_SM120_EPI:
     class _GemmWeightedAmaxSm120(_WeightedAmaxEpiMixin, GemmSm120):
         pass
 
+    class _GemmWeightedAmaxRaggedTailSm120(_RaggedTailMmaMixin, _GemmWeightedAmaxSm120):
+        pass
+
 
 def _sm120_zero_spill_reg_post_init(gemm_obj) -> None:
     """Rebalance SM120 CTA registers (24 load + 240 mma = 64,512 = 384*168) to eliminate stack spills."""
@@ -2060,17 +2202,87 @@ def _quack_source_paths() -> list[Path]:
     return paths
 
 
-def _get_or_compile_weighted_amax_nvfp4_sm120(is_dynamic_persistent: bool = True):
-    """Compile and cache ``_GemmWeightedAmaxSm120`` once with symbolic dims (safe against stream capture)."""
+def _get_or_compile_ragged_tail_nvfp4_sm120(is_dynamic_persistent: bool = True):
+    """Compile the ordinary BF16-output NVFP4 GEMM with padded upper-tail MMA removal."""
     if not _HAS_QUACK_SM120_EPI:
         return None
-    cached = _w4a4_weighted_amax_cache.get(is_dynamic_persistent)
+    cached = _w4a4_ragged_gemm_cache.get(is_dynamic_persistent)
     if cached is not None:
         return cached
     if torch.cuda.is_available() and torch.cuda.is_current_stream_capturing():
         return None
 
     def _compile():
+        mA, mB, mD, mC, _m, _n, _k, l_dim = _quack_make_fake_gemm_tensors(
+            cutlass.Float4E2M1FN,
+            cutlass.Float4E2M1FN,
+            cutlass.BFloat16,
+            None,
+            "k",
+            "k",
+            "n",
+            None,
+            varlen_m=True,
+            varlen_k=False,
+            gather_A=False,
+            batched=True,
+            b_kn=False,
+        )
+        epi_args = _GemmRaggedTailSm120.EpilogueArguments(
+            alpha=make_ptr(Float32, 0, cute.AddressSpace.gmem, assumed_align=4),
+            rounding_mode=None,
+        )
+        sched_args = _quack_make_fake_scheduler_args(False, False, l_dim, has_ag=False)
+        varlen_args = _quack_make_fake_varlen_args(True, False, False, _m)
+        mSFA = _quack_make_fake_sf_tensor(cutlass.Float8E4M3FN, 1)
+        mSFB = _quack_make_fake_sf_tensor(cutlass.Float8E4M3FN, l_dim)
+        return _quack_compile_gemm_kernel(
+            _GemmRaggedTailSm120,
+            cutlass.Float4E2M1FN,
+            (128, 128),
+            (1, 1, 1),
+            True,
+            True,
+            False,
+            is_dynamic_persistent,
+            (12, 0),
+            mA,
+            mB,
+            mD,
+            mC,
+            epi_args,
+            sched_args,
+            varlen_args,
+            post_init=_sm120_zero_spill_reg_post_init,
+            mSFA=mSFA,
+            mSFB=mSFB,
+            sf_vec_size=16,
+        )
+
+    compiled = load_or_compile_cute_dsl(
+        "sm120_w4a4_ragged_tail",
+        (is_dynamic_persistent, "r24_240"),
+        _quack_source_paths(),
+        _compile,
+    )
+    _w4a4_ragged_gemm_cache[is_dynamic_persistent] = compiled
+    return compiled
+
+
+def _get_or_compile_weighted_amax_nvfp4_sm120(total_m: int, is_dynamic_persistent: bool = True):
+    """Compile and cache ``_GemmWeightedAmaxSm120`` once with symbolic dims (safe against stream capture)."""
+    if not _HAS_QUACK_SM120_EPI:
+        return None
+    ragged = moe_ragged_tail_tile_enabled(total_m)
+    key = (is_dynamic_persistent, ragged)
+    cached = _w4a4_weighted_amax_cache.get(key)
+    if cached is not None:
+        return cached
+    if torch.cuda.is_available() and torch.cuda.is_current_stream_capturing():
+        return None
+
+    def _compile():
+        gemm_cls = _GemmWeightedAmaxRaggedTailSm120 if ragged else _GemmWeightedAmaxSm120
         mA, mB, mD, mC, m, _n, _k, l_dim = _quack_make_fake_gemm_tensors(
             cutlass.Float4E2M1FN,
             cutlass.Float4E2M1FN,
@@ -2091,13 +2303,14 @@ def _get_or_compile_weighted_amax_nvfp4_sm120(is_dynamic_persistent: bool = True
             alpha=make_ptr(Float32, 0, cute.AddressSpace.gmem, assumed_align=4),
             mRowWeights=_quack_fake_tensor(Float32, (m,), 1),
             mRowAmax=_quack_fake_tensor(Float32, (m, n_tiles), 1, leading_dim=0),
+            rounding_mode=None,
         )
         sched_args = _quack_make_fake_scheduler_args(False, False, l_dim, has_ag=False)
         varlen_args = _quack_make_fake_varlen_args(True, False, False, m)
         mSFA = _quack_make_fake_sf_tensor(cutlass.Float8E4M3FN, 1)
         mSFB = _quack_make_fake_sf_tensor(cutlass.Float8E4M3FN, l_dim)
         return _quack_compile_gemm_kernel(
-            _GemmWeightedAmaxSm120,
+            gemm_cls,
             cutlass.Float4E2M1FN,
             (128, 128),
             (1, 1, 1),
@@ -2121,11 +2334,11 @@ def _get_or_compile_weighted_amax_nvfp4_sm120(is_dynamic_persistent: bool = True
 
     compiled = load_or_compile_cute_dsl(
         "sm120_w4a4_weighted_amax",
-        (is_dynamic_persistent, "r24_240"),
+        (is_dynamic_persistent, ragged, "r24_240"),
         _quack_source_paths(),
         _compile,
     )
-    _w4a4_weighted_amax_cache[is_dynamic_persistent] = compiled
+    _w4a4_weighted_amax_cache[key] = compiled
     return compiled
 
 
@@ -2355,11 +2568,16 @@ if _HAS_QUACK_SM120_EPI:
                 )
             return epi_read_state, epi_producer_state
 
-def _get_or_compile_scatter_bf16_nvfp4_sm120(has_rw: bool, is_dynamic_persistent: bool = True):
+    class _GemmScatterAddBf16RaggedTailSm120(_RaggedTailMmaMixin, _GemmScatterAddBf16Sm120):
+        pass
+
+
+def _get_or_compile_scatter_bf16_nvfp4_sm120(has_rw: bool, total_m: int, is_dynamic_persistent: bool = True):
     """Compile and cache ``_GemmScatterAddBf16Sm120`` once with symbolic dims (safe against stream capture)."""
     if not _HAS_QUACK_SM120_EPI:
         return None
-    key = (has_rw, is_dynamic_persistent)
+    ragged = moe_ragged_tail_tile_enabled(total_m)
+    key = (has_rw, is_dynamic_persistent, ragged)
     cached = _w4a4_scatter_cache.get(key)
     if cached is not None:
         return cached
@@ -2367,6 +2585,7 @@ def _get_or_compile_scatter_bf16_nvfp4_sm120(has_rw: bool, is_dynamic_persistent
         return None
 
     def _compile():
+        gemm_cls = _GemmScatterAddBf16RaggedTailSm120 if ragged else _GemmScatterAddBf16Sm120
         mA, mB, _, mC, m, n, _k, l_dim = _quack_make_fake_gemm_tensors(
             cutlass.Float4E2M1FN,
             cutlass.Float4E2M1FN,
@@ -2391,13 +2610,14 @@ def _get_or_compile_scatter_bf16_nvfp4_sm120(has_rw: bool, is_dynamic_persistent
             mRowWeights=mRW,
             mTokIdx=mTokIdx,
             mOut=mOut,
+            rounding_mode=None,
         )
         sched_args = _quack_make_fake_scheduler_args(False, False, l_dim, has_ag=False)
         varlen_args = _quack_make_fake_varlen_args(True, False, False, m)
         mSFA = _quack_make_fake_sf_tensor(cutlass.Float8E4M3FN, 1)
         mSFB = _quack_make_fake_sf_tensor(cutlass.Float8E4M3FN, l_dim)
         return _quack_compile_gemm_kernel(
-            _GemmScatterAddBf16Sm120,
+            gemm_cls,
             cutlass.Float4E2M1FN,
             (128, 128),
             (1, 1, 1),
@@ -2421,7 +2641,7 @@ def _get_or_compile_scatter_bf16_nvfp4_sm120(has_rw: bool, is_dynamic_persistent
 
     compiled = load_or_compile_cute_dsl(
         "sm120_w4a4_scatter_bf16",
-        (has_rw, is_dynamic_persistent, "r24_240"),
+        (has_rw, is_dynamic_persistent, ragged, "r24_240"),
         _quack_source_paths(),
         _compile,
     )
@@ -2451,7 +2671,7 @@ def _run_quack_sm120_nvfp4_scatter_bf16(
     has_rw = row_weights is not None
     swizzle = env_int("HALO_SM120_NVFP4_SWIZZLE", 1)
     is_dynamic = env_flag("HALO_SM120_NVFP4_DYNAMIC_PERSISTENT", True)
-    compiled = _get_or_compile_scatter_bf16_nvfp4_sm120(has_rw, is_dynamic)
+    compiled = _get_or_compile_scatter_bf16_nvfp4_sm120(has_rw, qa_u8.shape[0], is_dynamic)
     assert compiled is not None
     tok_idx_i64 = token_idx.to(torch.int64).contiguous()
     rw_f32 = row_weights.float().contiguous() if has_rw else None
@@ -3979,6 +4199,7 @@ def _launch_gather_nvfp4_varlen_blocked(
         RK_PER_TILE=_pick_rk_per_tile(k_dim),
         USE_G_RATIO=use_g_ratio,
         USE_SF_SR=use_sf_sr,
+        SF_PAD=0,
         num_warps=4,
         num_stages=2,
     )
@@ -4060,6 +4281,7 @@ def _launch_fused_softcapped_glu_varlen_nvfp4(
         SAVE_FP8_GU=save_fp8_gu,
         PREPACK_BWD_MAP=prepack_bwd,
         USE_HW_TANH=use_hw_tanh,
+        SF_PAD=0,
         num_warps=4 if total_m >= 32768 else 8,
         num_stages=2,
     )
@@ -4148,6 +4370,7 @@ def _launch_fused_softcapped_glu_bwd_varlen_nvfp4(
         HAS_ROW_WEIGHT=has_rw,
         USE_G_RATIO=True,
         USE_MS_EDEN=use_ms_eden,
+        SF_PAD=0,
         num_warps=8,
         num_stages=2,
     )
@@ -4175,6 +4398,7 @@ def _quantize_varlen_nvfp4_kernel(
     USE_MS_EDEN: tl.constexpr,
     SCALE_MODE: tl.constexpr = 0,
     USE_PTX: tl.constexpr = True,
+    SF_PAD: tl.constexpr = 0,
 ):
     """Single-launch zero-sync varlen_m Quartet II NVFP4 quantizer + direct ``sm_120`` blocked-SF writer."""
     pid = tl.program_id(0)
@@ -4272,7 +4496,8 @@ def _quantize_varlen_nvfp4_kernel(
                     r4 = (pid_m % 4).to(tl.int64)
                     sf_base = (rm_idx * RK + rk_idx) * 512 + r4 * 4
                     sf_ptrs = sfa_ptr + sf_base + offs_r32[:, None].to(tl.int64) * 16 + offs_k4[None, :].to(tl.int64)
-                    sc_out = tl.where(m_mask[:, None], sc_fp8, tl.zeros((32, 4), dtype=tl.float8e4nv))
+                    pad_sc = tl.full((32, 4), SF_PAD, tl.uint8).to(tl.float8e4nv, bitcast=True)
+                    sc_out = tl.where(m_mask[:, None], sc_fp8, pad_sc)
                     tl.store(sf_ptrs, sc_out)
 
                     next_tile += NUM_PROGS
@@ -4304,6 +4529,7 @@ def _fused_softcapped_glu_varlen_nvfp4_kernel(
     PREPACK_BWD_MAP: tl.constexpr = False,
     USE_PTX: tl.constexpr = True,
     USE_HW_TANH: tl.constexpr = False,
+    SF_PAD: tl.constexpr = 0,
 ):
     """SonicMoE fused SoftcappedSwiGLU -> Quartet II 4/6 NVFP4 + sm_120 blocked-SF (+ optional FP8 ``gate_up`` save)."""
     pid = tl.program_id(0)
@@ -4434,7 +4660,7 @@ def _fused_softcapped_glu_varlen_nvfp4_kernel(
 
                     rm_idx = (base_rm + (pid_m // 4)).to(tl.int64)
                     r4 = (pid_m % 4).to(tl.int64)
-                    sf_u32 = tl.where(m_mask, _pack_4xfp8_to_u32(sc_fp8), 0)
+                    sf_u32 = tl.where(m_mask, _pack_4xfp8_to_u32(sc_fp8), SF_PAD)
                     tl.store(sfa_u32_ptr + (rm_idx * RK + rk_idx) * 128 + r4 + offs_r32.to(tl.int64) * 4, sf_u32)
 
                     next_tile += NUM_PROGS
@@ -5552,6 +5778,28 @@ def _quack_sm120_varlen_blockscaled_gemm(
         return out
     swizzle = env_int("HALO_SM120_NVFP4_SWIZZLE", 1)
     is_dynamic = env_flag("HALO_SM120_NVFP4_DYNAMIC_PERSISTENT", True)
+    if _QUACK_NVFP4 is not None and bs_format == _QUACK_NVFP4.name and moe_ragged_tail_tile_enabled(total_m):
+        compiled = _get_or_compile_ragged_tail_nvfp4_sm120(is_dynamic)
+        assert compiled is not None
+        assert isinstance(alpha, torch.Tensor)
+        scheduler_args = _quack_make_scheduler_args(_quack_get_max_active_clusters(1), swizzle, None, None, None)
+        varlen_args = _quack_make_varlen_args(cu_seqlens_m, None, None)
+        epi_args = _GemmRaggedTailSm120.EpilogueArguments(
+            alpha=_quack_scalar_arg(alpha, 2, Float32),
+            rounding_mode=None,
+        )
+        compiled(
+            a_q,
+            b_q,
+            out,
+            None,
+            epi_args,
+            scheduler_args,
+            varlen_args,
+            sfa,
+            sfb,
+        )
+        return out
     _quack_gemm.gemm(
         a_q,
         b_q,
@@ -5769,6 +6017,7 @@ def _sm120_w4a4_grouped_mm_fwd_op(
             USE_RHT=use_rht,
             USE_MS_EDEN=False,
             SCALE_MODE=scale_mode,
+            SF_PAD=0,
             num_warps=8,
             num_stages=2,
         )
@@ -6235,7 +6484,7 @@ def sm120_sonicmoe_glu_down_scatter_fwd(
     if gate_up.dtype != torch.bfloat16 or not moe_scatter_epilogue_fwd_enabled(gate_up.device, gate_up.shape[0]):
         return None
     is_dynamic = env_flag("HALO_SM120_NVFP4_DYNAMIC_PERSISTENT", True)
-    if _get_or_compile_scatter_bf16_nvfp4_sm120(True, is_dynamic) is None:
+    if _get_or_compile_scatter_bf16_nvfp4_sm120(True, gate_up.shape[0], is_dynamic) is None:
         return None
     use_rht = bank is not None and _use_rht_for_proj(w_data.shape[1], w_data.shape[2] * 2, False)
     if use_rht:
@@ -6343,6 +6592,7 @@ def _sm120_w4a4_grouped_mm_bwd_op(
         USE_46=False,
         USE_RHT=False,
         USE_MS_EDEN=use_ms_eden,
+        SF_PAD=0,
         num_warps=4,
         num_stages=2,
     )
@@ -6603,7 +6853,7 @@ def _sm120_w4a4_grouped_mm_bwd_gather_wabs_op(
 
     swizzle = env_int("HALO_SM120_NVFP4_SWIZZLE", 1)
     is_dynamic = env_flag("HALO_SM120_NVFP4_DYNAMIC_PERSISTENT", True)
-    compiled = _get_or_compile_weighted_amax_nvfp4_sm120(is_dynamic)
+    compiled = _get_or_compile_weighted_amax_nvfp4_sm120(total_m, is_dynamic)
     assert compiled is not None
 
     n_tiles = (in_features + 127) // 128
@@ -6706,7 +6956,7 @@ def sm120_sonicmoe_bwd_down_gather_wabs(
     ):
         return None
     is_dynamic = env_flag("HALO_SM120_NVFP4_DYNAMIC_PERSISTENT", True)
-    if _get_or_compile_weighted_amax_nvfp4_sm120(is_dynamic) is None:
+    if _get_or_compile_weighted_amax_nvfp4_sm120(a_idx.shape[0], is_dynamic) is None:
         return None
     cached = get_or_build_w4a4_bwd_cache(bank)
     if cached is None:
@@ -7292,7 +7542,7 @@ def sm120_sonicmoe_bwd_glu_gate_up_scatter(
     if not moe_scatter_epilogue_bwd_enabled(d_mid.device, d_mid.shape[0]):
         return None
     is_dynamic = env_flag("HALO_SM120_NVFP4_DYNAMIC_PERSISTENT", True)
-    if _get_or_compile_scatter_bf16_nvfp4_sm120(False, is_dynamic) is None:
+    if _get_or_compile_scatter_bf16_nvfp4_sm120(False, d_mid.shape[0], is_dynamic) is None:
         return None
     out_features = w_data.shape[1]
     in_features = w_data.shape[2] * (2 if quant_format == "nvfp4" else 1)
@@ -7348,7 +7598,7 @@ def sm120_sonicmoe_bwd_glu_gate_up_dw_scatter(
     if not moe_scatter_epilogue_bwd_enabled(d_mid.device, d_mid.shape[0]):
         return None
     is_dynamic = env_flag("HALO_SM120_NVFP4_DYNAMIC_PERSISTENT", True)
-    if _get_or_compile_scatter_bf16_nvfp4_sm120(False, is_dynamic) is None:
+    if _get_or_compile_scatter_bf16_nvfp4_sm120(False, d_mid.shape[0], is_dynamic) is None:
         return None
     out_features = w_data.shape[1]
     in_features = w_data.shape[2] * (2 if quant_format == "nvfp4" else 1)

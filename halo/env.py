@@ -203,6 +203,15 @@ def inkling_router_lora_opt_enabled() -> bool:
     return env_flag("HALO_INKLING_ROUTER_LORA_OPT", default=True)
 
 
+def moe_ragged_tail_tile_enabled(total_m: int) -> bool:
+    """Use ragged NVFP4 GEMMs from 2048 Inkling tokens (eight routed rows per token)."""
+    if not env_flag("HALO_MOE_RAGGED_TAIL_TILE", default=True):
+        return False
+    if (env_str("HALO_MOE_RAGGED_TAIL_MIN_TOKENS", "2048") or "").strip().lower() in ("0", "off"):
+        return False
+    return total_m >= 8 * env_positive_int("HALO_MOE_RAGGED_TAIL_MIN_TOKENS", 2048)
+
+
 def lm_head_nvfp4_bwd_min_tokens() -> int:
     """Keep short frozen LM-head backward on MXFP8; NVFP4 starts at this active-token count."""
     return env_positive_int("HALO_LM_HEAD_NVFP4_BWD_MIN_TOKENS", 2048)
@@ -237,11 +246,11 @@ def inkling_nvfp4_attn_p_sr_mode() -> str:
 
 
 def inkling_nvfp4_attn_layer_policy() -> str:
-    """Select all layers, sliding layers, end-excluded layers, or mixed full-layer precision."""
+    """Select all, sliding, full, end-excluded, or mixed-precision layers."""
     raw = (env_str("HALO_INKLING_NVFP4_ATTN_LAYER_POLICY", "all") or "all").strip().lower()
-    if raw not in ("all", "sliding_only", "skip_ends", "hybrid_full_pvbwd"):
+    if raw not in ("all", "sliding_only", "full_only", "skip_ends", "hybrid_full_pvbwd"):
         raise ValueError(
-            "HALO_INKLING_NVFP4_ATTN_LAYER_POLICY must be all, sliding_only, skip_ends, "
-            f"or hybrid_full_pvbwd, got {raw!r}"
+            "HALO_INKLING_NVFP4_ATTN_LAYER_POLICY must be all, sliding_only, full_only, "
+            f"skip_ends, or hybrid_full_pvbwd, got {raw!r}"
         )
     return raw

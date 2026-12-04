@@ -89,7 +89,7 @@ def nvfp4_warpspec_p_sr_mode() -> str:
 
 
 def nvfp4_warpspec_layer_policy() -> str:
-    """Return layer-selection policy (``all`` / ``sliding_only`` / ``skip_ends``)."""
+    """Return layer policy, including ``full_only`` and ``hybrid_full_pvbwd``."""
     return inkling_nvfp4_attn_layer_policy()
 
 
