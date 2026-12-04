@@ -14,7 +14,7 @@ import torch
 import triton
 import triton.language as tl
 
-from halo.env import env_flag, env_str
+from halo.env import env_flag, env_str, inkling_nvfp4_attn_layer_policy
 from halo.hardware import is_sm120_gpu
 from halo.models.attention.sm120_cute_dq_dr import (
     can_use_sm120_cute_dq_dr,
@@ -25,6 +25,14 @@ from halo.models.attention.sm120_cute_dq_dr import (
     warm_sm120_cute_dq_dr,
     warm_sm120_warpspec_factored_dq_dr,
     warpspec_dqdr_mode,
+)
+from halo.models.attention.sm120_nvfp4_warpspec_attn import (
+    can_use_sm120_nvfp4_warpspec_attn,
+    launch_sm120_nvfp4_warpspec_bwd,
+    launch_sm120_nvfp4_warpspec_fwd,
+    nvfp4_warpspec_attn_mode,
+    nvfp4_warpspec_reuse_max_seq,
+    warm_sm120_nvfp4_warpspec_attn,
 )
 from halo.models.attention.sm120_warpspec_factored_bwd_dq import (
     can_use_sm120_warpspec_factored_bwd_dq,
@@ -1414,6 +1422,13 @@ def warm_inkling2_relative_triton_kernels(calls, *, dtype: torch.dtype, device: 
             out.sum().backward()
             ws_key = (call.head_dim, call.heads // call.kv_heads)
             if ws_key not in warmed_warpspec:
+                warm_sm120_nvfp4_warpspec_attn(
+                    dtype=dtype,
+                    head_dim=call.head_dim,
+                    d_rel=16,
+                    gqa_groups=call.heads // call.kv_heads,
+                    device=device,
+                )
                 warmed_warpspec.add(ws_key)
                 warm_sm120_warpspec_fwd(
                     dtype=dtype,
@@ -2384,6 +2399,15 @@ def _launch_causal_panel_dr_contract(
     )
 
 
+def _nvfp4_layer_allowed(layer_idx: int | None, window_fits_extent: bool) -> bool:
+    """Select eligible NVFP4 layers; unknown logical indices stay BF16 for selective policies."""
+    policy = inkling_nvfp4_attn_layer_policy()
+    return not (
+        (policy == "sliding_only" and (layer_idx is None or layer_idx % 6 == 5 or not window_fits_extent))
+        or (policy == "skip_ends" and (layer_idx is None or layer_idx in (0, 46, 47)))
+    )
+
+
 class _Inkling2RelativeTritonFactoredFn(torch.autograd.Function):
     @staticmethod
     def forward(
@@ -2399,6 +2423,7 @@ class _Inkling2RelativeTritonFactoredFn(torch.autograd.Function):
         valid: torch.Tensor | None,
         scaling: float,
         window_fits_extent: bool,
+        layer_idx: int | None,
         fwd_cfg: tuple[int, int, int, int],
         bwd_dq_cfg: tuple[int, int, int, int],
         bwd_dkdv_cfg: tuple[int, int, int, int],
@@ -2423,6 +2448,35 @@ class _Inkling2RelativeTritonFactoredFn(torch.autograd.Function):
 
         has_valid = valid is not None
         valid_buf = valid if has_valid else first_k
+
+        if can_use_sm120_nvfp4_warpspec_attn(
+            query, key, value, rel_states, proj_c, sinks_3d, first_k, valid
+        ) and _nvfp4_layer_allowed(layer_idx, window_fits_extent):
+            nvfp4_qk = nvfp4_warpspec_attn_mode() == "all"
+            dev_ctx = torch.cuda.device(query.device) if query.is_cuda else contextlib.nullcontext()
+            with dev_ctx:
+                fwd_prep = launch_sm120_nvfp4_warpspec_fwd(
+                    query, key, value, rel_states, proj_c, sinks_3d, first_k, valid, out, lse, scaling,
+                    window_fits_extent=window_fits_extent, nvfp4_qk=nvfp4_qk,
+                )
+            ctx.save_for_backward(
+                query, key, value, rel_states, proj_c, sinks_3d, out, lse, first_k, last_q,
+                valid if has_valid else torch.empty(0, device=query.device, dtype=torch.int8),
+                torch.empty(0, device=query.device, dtype=rel_states.dtype),
+                *(fwd_prep if nvfp4_warpspec_reuse_max_seq() >= S else ()),
+            )
+            ctx.has_valid = has_valid
+            ctx.has_saved_bias = False
+            ctx.used_nvfp4_warpspec = True
+            ctx.nvfp4_qk = nvfp4_qk
+            ctx.ring_mode = "off"
+            ctx.scaling = scaling
+            ctx.window_fits_extent = window_fits_extent
+            ctx.bwd_dq_cfg = bwd_dq_cfg
+            ctx.bwd_dkdv_cfg = bwd_dkdv_cfg
+            return out
+
+        ctx.used_nvfp4_warpspec = False
 
         # Causal-panel transient-bias forward: computes only reachable bias columns (0..max_d) in a single
         # zero-spill Triton kernel, runs the fast non-factored forward kernel, and drops bias for large batches
@@ -2626,7 +2680,7 @@ class _Inkling2RelativeTritonFactoredFn(torch.autograd.Function):
     def backward(ctx, grad_out: torch.Tensor):
         (
             query, key, value, rel_states, proj_c, sinks_3d, out, lse, first_k, last_q, valid_saved, bias_saved,
-        ) = ctx.saved_tensors
+        ) = ctx.saved_tensors[:12]
         B, H, S, D = query.shape
         H_KV = key.shape[1]
         gqa_groups = H // H_KV
@@ -2643,6 +2697,27 @@ class _Inkling2RelativeTritonFactoredFn(torch.autograd.Function):
         needs_dv = ctx.needs_input_grad[2]
         needs_dr = ctx.needs_input_grad[3]
         needs_dsinks = ctx.needs_input_grad[5]
+        if ctx.used_nvfp4_warpspec:
+            if not (needs_dq or needs_dk or needs_dv or needs_dr or needs_dsinks):
+                return (None,) * 16
+            dev_ctx = torch.cuda.device(query.device) if query.is_cuda else contextlib.nullcontext()
+            with dev_ctx:
+                grad_q_nv, grad_k_nv, grad_v_nv, grad_r_nv, grad_sinks_3d_nv = launch_sm120_nvfp4_warpspec_bwd(
+                    query, key, value, rel_states, proj_c, sinks_3d, out, lse, grad_out,
+                    first_k, last_q, valid_opt, ctx.scaling,
+                    window_fits_extent=ctx.window_fits_extent,
+                    needs_dq=needs_dq, needs_dk=needs_dk, needs_dv=needs_dv, needs_dr=needs_dr,
+                    needs_dsinks=needs_dsinks, fwd_prep=ctx.saved_tensors[12:] or None,
+                    nvfp4_qk=ctx.nvfp4_qk,
+                )
+            grad_sinks_nv = (
+                grad_sinks_3d_nv.unsqueeze(-1) if needs_dsinks and grad_sinks_3d_nv is not None else None
+            )
+            return (
+                grad_q_nv, grad_k_nv, grad_v_nv, grad_r_nv, None, grad_sinks_nv,
+                None, None, None, None, None, None, None, None, None, None,
+            )
+
 
         delta = torch.empty((B, H, S), device=query.device, dtype=torch.float32)
         grad_sinks_3d = torch.empty((B, H, S), device=query.device, dtype=sinks_3d.dtype) if needs_dsinks else delta
@@ -2740,7 +2815,7 @@ class _Inkling2RelativeTritonFactoredFn(torch.autograd.Function):
                             grad_v_fast = None
                         return (
                             grad_q_fast, grad_k_fast, grad_v_fast, grad_r_fast, None, grad_sinks,
-                            None, None, None, None, None, None, None, None,
+                            None, None, None, None, None, None, None, None, None, None,
                         )
 
         # Causal-panel zero-memset in-place backward:
@@ -3242,7 +3317,7 @@ class _Inkling2RelativeTritonFactoredFn(torch.autograd.Function):
             if not needs_dv:
                 grad_v = None
 
-        return grad_q, grad_k, grad_v, grad_r, None, grad_sinks, None, None, None, None, None, None, None, None, None
+        return grad_q, grad_k, grad_v, grad_r, None, grad_sinks, None, None, None, None, None, None, None, None, None, None
 
 
 def inkling2_relative_triton_factored_attention(
@@ -3257,6 +3332,7 @@ def inkling2_relative_triton_factored_attention(
     attention_mask: torch.Tensor | None = None,
     position_ids: torch.Tensor | None = None,
     *,
+    layer_idx: int | None = None,
     fwd_cfg: tuple[int, int, int, int] = DEFAULT_SM120_FACTORED_FWD_CFG,
     bwd_dq_cfg: tuple[int, int, int, int] = DEFAULT_SM120_FACTORED_BWD_DQ_CFG,
     bwd_dkdv_cfg: tuple[int, int, int, int] = DEFAULT_SM120_FACTORED_BWD_DKDV_CFG,
@@ -3286,6 +3362,7 @@ def inkling2_relative_triton_factored_attention(
         valid,
         float(scaling),
         bool(window_fits_extent),
+        layer_idx,
         fwd_cfg,
         bwd_dq_cfg,
         bwd_dkdv_cfg,

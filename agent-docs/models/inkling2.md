@@ -19,6 +19,8 @@ Per-axis support: [Compatibility matrix](README.md#compatibility-matrix). EP run
 - **Attention residual cost.** On transformers 5.24.1 both peak at 8.02 GiB, and the patch takes 14.6 ms against upstream's 17.4 ms. Both numbers come from one call with three queries (a full-attention layer's attention input) over eight blocks at width 4608 and 8,192 tokens, forward and backward on one B300, in two runs. `tests/gpu/models/test_inkling2_block_residual.py` holds the patch's outputs and input gradients to upstream's and its peak to no higher.
 - **Head.** The logits are softcapped at `final_logit_softcapping` (30) and cut from the padded 201024 columns to `unpadded_vocab_size` (200058).
 
+On SM120, `HALO_INKLING_NVFP4_ATTN` opts factored relative-bias attention into native 4-bit GEMMs for eligible sequence rows. The causal diagonal stays BF16; the default keeps the existing attention dispatch ([environment variables](../reference/configuration-reference.md#environment-variables)).
+
 ## EP layer
 
 `EPInkling2MoELayer` (`halo/distributed/expert_parallel/families/inkling2.py`) claims `Inkling2SparseMoeBlock` / `model_type: inkling2`, `inkling2_text`. It is the group-limited template at one group with no shared expert. The router logits run in fp32 even when a loader cast the router weight to the run dtype. The expert combine is the module's own `Inkling2SoftcappedSwiGLU`, so the two softcaps stay in the EP path.

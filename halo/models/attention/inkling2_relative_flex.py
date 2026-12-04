@@ -155,6 +155,7 @@ def inkling2_relative_flex_attention(
     position_bias: torch.Tensor | None = None,
     sinks: torch.Tensor | None = None,
     position_ids: torch.Tensor | None = None,
+    layer_idx: int | None = None,
     **kwargs,
 ) -> tuple[torch.Tensor, None]:
     """``query`` ``[B, H, Q, D]``, ``key``/``value`` ``[B, KV, Q, D]``, ``position_bias`` the compact
@@ -168,6 +169,8 @@ def inkling2_relative_flex_attention(
     A KV-cache decode step (fewer queries than keys) arrives with the eager mask and the dense relative bias, and runs
     the eager attention. So does the composite's vision tower, whose config carries the same implementation name and
     whose attention passes neither a relative bias nor sinks."""
+    if layer_idx is None:
+        layer_idx = getattr(module, "layer_idx", None)
     if position_bias is None and sinks is None:
         return inkling2_modeling.eager_attention_forward(
             module, query, key, value, attention_mask, scaling, dropout=dropout, **kwargs
@@ -212,6 +215,7 @@ def inkling2_relative_flex_attention(
                     sliding_window=sliding_window,
                     attention_mask=attention_mask,
                     position_ids=position_ids,
+                    layer_idx=layer_idx,
                 ),
                 None,
             )

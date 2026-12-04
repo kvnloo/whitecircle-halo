@@ -206,3 +206,39 @@ def inkling_router_lora_opt_enabled() -> bool:
 def lm_head_nvfp4_bwd_min_tokens() -> int:
     """Keep short frozen LM-head backward on MXFP8; NVFP4 starts at this active-token count."""
     return env_positive_int("HALO_LM_HEAD_NVFP4_BWD_MIN_TOKENS", 2048)
+
+
+def inkling_nvfp4_attn_mode() -> str:
+    """Opt-in SM120 factored attention: off, mixed-precision PV/backward, or all NVFP4."""
+    raw = (env_str("HALO_INKLING_NVFP4_ATTN", "off") or "off").strip().lower()
+    if raw in ("0", "false", "no", "none", "off"):
+        return "off"
+    if raw in ("all", "full", "9of9"):
+        return "all"
+    return "pv_bwd"
+
+
+def inkling_nvfp4_attn_min_seq() -> int:
+    """Minimum sequence length per row for opt-in NVFP4 attention."""
+    return env_positive_int("HALO_INKLING_NVFP4_ATTN_MIN_SEQ", 2048)
+
+
+def inkling_nvfp4_attn_reuse_max_seq() -> int:
+    """Longest sequence that retains NVFP4 forward quantization for backward; zero recomputes."""
+    return env_non_negative_int("HALO_INKLING_NVFP4_ATTN_REUSE_MAX_SEQ", 8192)
+
+
+def inkling_nvfp4_attn_p_sr_mode() -> str:
+    """Positive-P stochastic rounding: off, backward only, or forward and backward."""
+    raw = (env_str("HALO_INKLING_NVFP4_ATTN_P_SR", "off") or "off").strip().lower()
+    if raw not in ("off", "bwd", "all"):
+        raise ValueError(f"HALO_INKLING_NVFP4_ATTN_P_SR must be off, bwd, or all, got {raw!r}")
+    return raw
+
+
+def inkling_nvfp4_attn_layer_policy() -> str:
+    """Select all layers, sliding layers, or all except the first and last two."""
+    raw = (env_str("HALO_INKLING_NVFP4_ATTN_LAYER_POLICY", "all") or "all").strip().lower()
+    if raw not in ("all", "sliding_only", "skip_ends"):
+        raise ValueError(f"HALO_INKLING_NVFP4_ATTN_LAYER_POLICY must be all, sliding_only, or skip_ends, got {raw!r}")
+    return raw
