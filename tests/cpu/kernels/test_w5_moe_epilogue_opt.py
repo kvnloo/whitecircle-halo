@@ -15,11 +15,14 @@ import torch
 import triton
 from triton.backends.compiler import GPUTarget
 
+from halo.kernels.moe_permute import _gather_reduce_kernel
 from halo.kernels.sm120_nvfp4_grouped_mm import (
     _SONICMOE_FFN_MIN_M,
     _SONICMOE_SERIALIZE_ONCE_MIN_M,
     _fused_softcapped_glu_bwd_dw_rkloop_1tile_kernel,
     _fused_softcapped_glu_bwd_dw_rkloop_kernel,
+    _fused_softcapped_glu_varlen_nvfp4_kernel,
+    _gather_nvfp4_varlen_blocked_kernel,
     _reduce_f32_amax_to_i32_kernel,
     _resolve_glu_bwd_dw_rkloop_schedule,
     can_use_sm120_algebraic_dw,
@@ -72,10 +75,10 @@ def test_glu_bwd_dw_rkloop_schedule_selection() -> None:
     assert _resolve_glu_bwd_dw_rkloop_schedule(16384, 128, 188) == ("1tile", 512 + 128, 3)
     assert _resolve_glu_bwd_dw_rkloop_schedule(32768, 128, 188) == ("1tile", 1024 + 128, 2)
     assert _resolve_glu_bwd_dw_rkloop_schedule(49151, 128, 188) == ("1tile", 1536 + 128, 2)
-    assert _resolve_glu_bwd_dw_rkloop_schedule(49152, 128, 188) == ("persistent", 564, 2)
-    assert _resolve_glu_bwd_dw_rkloop_schedule(65536, 128, 188) == ("persistent", 564, 2)
-    assert _resolve_glu_bwd_dw_rkloop_schedule(81920, 128, 80) == ("persistent", 240, 2)
-    assert _resolve_glu_bwd_dw_rkloop_schedule(81920, 128, 256) == ("persistent", 564, 2)
+    assert _resolve_glu_bwd_dw_rkloop_schedule(49152, 128, 188) == ("persistent", 564, 1)
+    assert _resolve_glu_bwd_dw_rkloop_schedule(65536, 128, 188) == ("persistent", 564, 1)
+    assert _resolve_glu_bwd_dw_rkloop_schedule(81920, 128, 80) == ("persistent", 240, 1)
+    assert _resolve_glu_bwd_dw_rkloop_schedule(81920, 128, 256) == ("persistent", 564, 1)
 
 
 def test_glu_bwd_dw_rkloop_and_reduce_triton_interpret_parity() -> None:
@@ -330,6 +333,129 @@ def test_sm120_cubin_zero_stack_spills() -> None:
         assert "STACK:0" in out_res and "LOCAL:0" in out_res, out_res
     finally:
         os.unlink(cubin)
+
+
+def test_sm120_moe_glu_gather_zero_scalar_sass() -> None:
+    """Offline SM120 SASS check: vectorized GLU fwd/bwd, gather_nvfp4_blocked, and gather_reduce emit 0 scalar U8/U16."""
+    cuobjdump = shutil.which("cuobjdump") or "/usr/local/cuda/bin/cuobjdump"
+    if not os.path.exists(cuobjdump):
+        pytest.skip("cuobjdump unavailable")
+
+    cases = [
+        (
+            "glu_bwd_rkloop",
+            _fused_softcapped_glu_bwd_dw_rkloop_kernel,
+            {
+                "gu_ptr": "*fp8e4nv",
+                "gu_sc_ptr": "*fp16",
+                "dmid_ptr": "*bf16",
+                "row_weights_ptr": "*fp32",
+                "g_ratio_ptr": "*fp32",
+                "amax_dmid_i32_ptr": "*i32",
+                "pts_a_out_ptr": "*fp32",
+                "qa_ptr": "*u8",
+                "sfa_ptr": "*fp8e4nv",
+                "dw_ptr": "*fp32",
+                "offs_ptr": "*i32",
+                "sr_seed_ptr": "*i32",
+                "gate_cap": "fp32",
+                "up_cap": "fp32",
+                "grad_bound": "fp32",
+            },
+            {
+                "K": 1152,
+                "NUM_EXPERTS": 128,
+                "NUM_PROGS": 564,
+                "SAVED_FP8_GU": True,
+                "HAS_ROW_WEIGHT": True,
+                "USE_G_RATIO": True,
+                "USE_MS_EDEN": False,
+                "USE_PTX": True,
+                "RK_NUM_STAGES": 1,
+            },
+            8,
+            2,
+            ("LDG.E.U8", "STG.E.U8"),
+        ),
+        (
+            "glu_varlen_nvfp4",
+            _fused_softcapped_glu_varlen_nvfp4_kernel,
+            {
+                "gu_ptr": "*bf16",
+                "g_ratio_ptr": "*fp32",
+                "pts_a_out_ptr": "*fp32",
+                "qa_ptr": "*u8",
+                "sfa_ptr": "*fp8e4nv",
+                "gu_f8_ptr": "*fp8e4nv",
+                "gu_sc_ptr": "*fp16",
+                "offs_ptr": "*i32",
+                "fwd_to_bwd_row_ptr": "*i32",
+                "gate_cap": "fp32",
+                "up_cap": "fp32",
+            },
+            {
+                "K": 1152,
+                "NUM_EXPERTS": 128,
+                "NUM_PROGS": 752,
+                "USE_G_RATIO": True,
+                "USE_46": True,
+                "USE_RHT": False,
+                "SCALE_MODE": 2,
+                "SAVE_FP8_GU": True,
+                "PREPACK_BWD_MAP": True,
+                "USE_PTX": True,
+                "USE_HW_TANH": True,
+            },
+            4,
+            2,
+            ("LDG.E.U16", "STG.E.U8"),
+        ),
+        (
+            "gather_nvfp4_blocked",
+            _gather_nvfp4_varlen_blocked_kernel,
+            {
+                "q_tok_ptr": "*u8",
+                "sc_tok_ptr": "*fp32",
+                "a_idx_ptr": "*i32",
+                "g_ratio_ptr": "*fp32",
+                "qa_ptr": "*u8",
+                "sfa_ptr": "*fp8e4nv",
+                "offs_ptr": "*i32",
+                "sr_seed_ptr": "*i32",
+            },
+            {"K": 2304, "NUM_EXPERTS": 128, "NUM_PROGS": 564, "RK_PER_TILE": 2, "USE_G_RATIO": True, "USE_SF_SR": False},
+            4,
+            2,
+            ("LDG.E.U8", "STG.E.U8"),
+        ),
+        (
+            "gather_reduce_256",
+            _gather_reduce_kernel,
+            {"src_ptr": "*bf16", "weight_ptr": "*fp32", "inv_map_ptr": "*i64", "out_ptr": "*bf16", "n_src": "i32", "hidden": "i32"},
+            {"TOP_K": 8, "HAS_WEIGHT": True, "BLOCK_H": 256, "EVEN_H": True},
+            2,
+            3,
+            ("LDG.E.U16",),
+        ),
+    ]
+    for name, fn, sig, ce, nw, stg, forbidden in cases:
+        res = triton.compile(
+            triton.compiler.ASTSource(fn=fn, signature=sig, constexprs=ce),
+            target=GPUTarget("cuda", 120, 32),
+            options={"num_warps": nw, "num_stages": stg},
+        )
+        with tempfile.NamedTemporaryFile(suffix=".cubin", delete=False) as f:
+            f.write(res.asm["cubin"])
+            cubin = f.name
+        try:
+            out_res = subprocess.run([cuobjdump, "-res-usage", cubin], capture_output=True, text=True, check=True).stdout
+            out_sass = subprocess.run([cuobjdump, "-sass", cubin], capture_output=True, text=True, check=True).stdout
+            assert "STACK:0" in out_res and "LOCAL:0" in out_res, f"{name}:\n{out_res}"
+            assert "STL" not in out_sass and "LDL" not in out_sass, f"{name} spilled"
+            for op in forbidden:
+                assert op not in out_sass, f"{name} emitted {op}"
+        finally:
+            os.unlink(cubin)
 
 
 if __name__ == "__main__":

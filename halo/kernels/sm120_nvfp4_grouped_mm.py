@@ -1099,6 +1099,7 @@ def _gather_nvfp4_varlen_blocked_kernel(
     offs_r32 = tl.arange(0, 32)
     offs_q = tl.arange(0, Q_TILE_COLS)
     offs_k4 = tl.arange(0, 4)
+    sfa_u32_ptr = sfa_ptr.to(tl.pointer_type(tl.uint32))
 
     m_start = 0
     for e in range(NUM_EXPERTS):
@@ -1121,16 +1122,31 @@ def _gather_nvfp4_varlen_blocked_kernel(
                     out_row = (m_start + r_local).to(tl.int64)
                     src_row = tl.load(a_idx_ptr + out_row, mask=m_mask, other=0).to(tl.int64)
 
-                    q_col_base = (rk_group * Q_TILE_COLS + offs_q)[None, :].to(tl.int64)
-                    q_u8 = tl.load(q_tok_ptr + src_row[:, None] * K_HALF + q_col_base, mask=m_mask[:, None], other=0)
-                    tl.store(qa_ptr + out_row[:, None] * K_HALF + q_col_base, q_u8, mask=m_mask[:, None])
+                    q_col_base = tl.max_contiguous(
+                        tl.multiple_of(rk_group * Q_TILE_COLS + offs_q, Q_TILE_COLS), Q_TILE_COLS
+                    )[None, :].to(tl.int64)
+                    q_u8 = tl.load(
+                        tl.multiple_of(q_tok_ptr + tl.multiple_of(src_row[:, None] * K_HALF, [1, 32]) + q_col_base, [1, 32]),
+                        mask=m_mask[:, None],
+                        other=0,
+                    )
+                    tl.store(
+                        tl.multiple_of(qa_ptr + tl.multiple_of(out_row[:, None] * K_HALF, [1, 32]) + q_col_base, [1, 32]),
+                        q_u8,
+                        mask=m_mask[:, None],
+                    )
 
                     rm_idx = (base_rm + (pid_m // 4)).to(tl.int64)
                     r4 = (pid_m % 4).to(tl.int64)
                     rk_group_i64 = rk_group.to(tl.int64)
                     for rk_off in tl.static_range(RK_PER_TILE):
                         rk_idx = rk_group_i64 * RK_PER_TILE + rk_off
-                        sc_ptrs = sc_tok_ptr + src_row[:, None] * S_K + (rk_idx * 4 + offs_k4)[None, :].to(tl.int64)
+                        sc_cols = tl.max_contiguous(tl.multiple_of(rk_idx.to(tl.int32) * 4 + offs_k4, 4), 4)[None, :].to(
+                            tl.int64
+                        )
+                        sc_ptrs = tl.multiple_of(
+                            sc_tok_ptr + tl.multiple_of(src_row[:, None] * S_K, [1, 4]) + sc_cols, [1, 4]
+                        )
                         sc_raw = tl.load(sc_ptrs, mask=m_mask[:, None], other=0.0)
                         sc_scaled = sc_raw * g_ratio if USE_G_RATIO else sc_raw
                         if USE_SF_SR:
@@ -1139,12 +1155,8 @@ def _gather_nvfp4_varlen_blocked_kernel(
                             sc_fp8 = _e4m3_sr_nonneg(sc_scaled, u_blk)
                         else:
                             sc_fp8 = tl.minimum(tl.maximum(sc_scaled, 0.001953125), 448.0).to(tl.float8e4nv)
-                        sf_base = (rm_idx * RK + rk_idx) * 512 + r4 * 4
-                        sf_ptrs = (
-                            sfa_ptr + sf_base + offs_r32[:, None].to(tl.int64) * 16 + offs_k4[None, :].to(tl.int64)
-                        )
-                        sc_out = tl.where(m_mask[:, None], sc_fp8, tl.zeros((32, 4), dtype=tl.float8e4nv))
-                        tl.store(sf_ptrs, sc_out)
+                        sf_u32 = tl.where(m_mask, _pack_4xfp8_to_u32(sc_fp8), 0)
+                        tl.store(sfa_u32_ptr + (rm_idx * RK + rk_idx) * 128 + r4 + offs_r32.to(tl.int64) * 4, sf_u32)
 
                     next_tile += NUM_PROGS
             tile_cursor = expert_end_tile
@@ -1481,8 +1493,8 @@ def _fused_softcapped_glu_bwd_dw_rkloop_kernel(
     sr_seed = tl.load(sr_seed_ptr)
 
     offs_r32 = tl.arange(0, 32)
-    offs_k64 = tl.max_contiguous(tl.multiple_of(tl.arange(0, 64), 64), 64)
-    offs_k32 = tl.max_contiguous(tl.multiple_of(tl.arange(0, 32), 32), 32)
+    offs_k64 = tl.arange(0, 64)
+    offs_k32 = tl.arange(0, 32)
     sfa_u32_ptr = sfa_ptr.to(tl.pointer_type(tl.uint32))
 
     m_start = 0
@@ -1510,30 +1522,42 @@ def _fused_softcapped_glu_bwd_dw_rkloop_kernel(
                     rm_idx = (base_rm + (pid_m // 4)).to(tl.int64)
                     r4 = (pid_m % 4).to(tl.int64)
                     dw_acc = tl.zeros((32,), dtype=tl.float32)
-                    row_k = out_row[:, None] * K
-                    row_2k = out_row[:, None] * TWO_K
+                    row_k = tl.multiple_of(out_row[:, None] * K, [1, 64])
+                    row_2k = tl.multiple_of(out_row[:, None] * TWO_K, [1, 64])
 
                     for rk_half in tl.range(0, RK, num_stages=RK_NUM_STAGES, loop_unroll_factor=1):
-                        cols = rk_half * 64 + offs_k64.to(tl.int64)
+                        cols = tl.max_contiguous(tl.multiple_of(rk_half * 64 + offs_k64, 64), 64).to(tl.int64)
+                        cols32 = tl.max_contiguous(tl.multiple_of(rk_half * 32 + offs_k32, 32), 32).to(tl.int64)
 
                         dout_unscaled = tl.load(
-                            dmid_ptr + row_k + cols[None, :], mask=m_mask[:, None], other=0.0
+                            tl.multiple_of(dmid_ptr + row_k + cols[None, :], [1, 64]),
+                            mask=m_mask[:, None],
+                            other=0.0,
+                            eviction_policy="evict_first",
                         ).to(tl.float32)
                         if HAS_ROW_WEIGHT:
                             dout_scaled = (dout_unscaled * rw[:, None]) * scale_e
                         else:
                             dout_scaled = dout_unscaled * scale_e
 
-                        gate = tl.load(gu_ptr + row_2k + cols[None, :], mask=m_mask[:, None], other=0.0).to(tl.float32)
+                        gate = tl.load(
+                            tl.multiple_of(gu_ptr + row_2k + cols[None, :], [1, 64]),
+                            mask=m_mask[:, None],
+                            other=0.0,
+                            eviction_policy="evict_first",
+                        ).to(tl.float32)
                         if SAVED_FP8_GU:
                             g_sc = tl.load(gu_sc_ptr + out_row * TWO_RK + rk_half, mask=m_mask, other=0.0).to(
                                 tl.float32
                             )
                             gate = gate * g_sc[:, None]
 
-                        up = tl.load(gu_ptr + row_2k + K + cols[None, :], mask=m_mask[:, None], other=0.0).to(
-                            tl.float32
-                        )
+                        up = tl.load(
+                            tl.multiple_of(gu_ptr + row_2k + K + cols[None, :], [1, 64]),
+                            mask=m_mask[:, None],
+                            other=0.0,
+                            eviction_policy="evict_first",
+                        ).to(tl.float32)
                         if SAVED_FP8_GU:
                             u_sc = tl.load(gu_sc_ptr + out_row * TWO_RK + RK + rk_half, mask=m_mask, other=0.0).to(
                                 tl.float32
@@ -1554,7 +1578,7 @@ def _fused_softcapped_glu_bwd_dw_rkloop_kernel(
                                 yg_blk, row_i32, rk_half * 64, TWO_K, sr_seed, True, USE_PTX
                             )
                             tl.store(
-                                qa_ptr + row_k + (rk_half * 32 + offs_k32.to(tl.int64))[None, :],
+                                tl.multiple_of(qa_ptr + row_k + cols32[None, :], [1, 32]),
                                 qg_u8,
                                 mask=m_mask[:, None],
                             )
@@ -1569,7 +1593,7 @@ def _fused_softcapped_glu_bwd_dw_rkloop_kernel(
                                 yu_blk, row_i32, K + rk_half * 64, TWO_K, sr_seed, True, USE_PTX
                             )
                             tl.store(
-                                qa_ptr + row_k + (K_HALF + rk_half * 32 + offs_k32.to(tl.int64))[None, :],
+                                tl.multiple_of(qa_ptr + row_k + K_HALF + cols32[None, :], [1, 32]),
                                 qu_u8,
                                 mask=m_mask[:, None],
                             )
@@ -1579,7 +1603,7 @@ def _fused_softcapped_glu_bwd_dw_rkloop_kernel(
                                 sfu_u32,
                             )
                         else:
-                            rand_id = (row_i32[:, None] * K_HALF + (rk_half * 32 + offs_k32)[None, :]).to(tl.int32)
+                            rand_id = (row_i32[:, None] * K_HALF + cols32[None, :].to(tl.int32)).to(tl.int32)
                             u0, u1, u2, u3 = tl.rand4x(sr_seed, rand_id, n_rounds=7)
                             ug = tl.reshape(tl.join(u0, u1), [32, 64])
                             uu = tl.reshape(tl.join(u2, u3), [32, 64])
@@ -1587,7 +1611,7 @@ def _fused_softcapped_glu_bwd_dw_rkloop_kernel(
                             yg_blk = tl.reshape(dout_scaled * up_val * dact_dg, [32, 4, 16])
                             qg_u8, scg_fp8 = _quantize_bwd_nvfp4_tile_fast(yg_blk, ug, USE_PTX)
                             tl.store(
-                                qa_ptr + row_k + (rk_half * 32 + offs_k32.to(tl.int64))[None, :],
+                                tl.multiple_of(qa_ptr + row_k + cols32[None, :], [1, 32]),
                                 qg_u8,
                                 mask=m_mask[:, None],
                             )
@@ -1600,7 +1624,7 @@ def _fused_softcapped_glu_bwd_dw_rkloop_kernel(
                             yu_blk = tl.reshape(dout_scaled * act * (1.0 - tu * tu), [32, 4, 16])
                             qu_u8, scu_fp8 = _quantize_bwd_nvfp4_tile_fast(yu_blk, uu, USE_PTX)
                             tl.store(
-                                qa_ptr + row_k + (K_HALF + rk_half * 32 + offs_k32.to(tl.int64))[None, :],
+                                tl.multiple_of(qa_ptr + row_k + K_HALF + cols32[None, :], [1, 32]),
                                 qu_u8,
                                 mask=m_mask[:, None],
                             )
@@ -1689,8 +1713,8 @@ def _fused_softcapped_glu_bwd_dw_rkloop_1tile_kernel(
     base_rm = (target_m_start // 128) + target_e
 
     offs_r32 = tl.arange(0, 32)
-    offs_k64 = tl.max_contiguous(tl.multiple_of(tl.arange(0, 64), 64), 64)
-    offs_k32 = tl.max_contiguous(tl.multiple_of(tl.arange(0, 32), 32), 32)
+    offs_k64 = tl.arange(0, 64)
+    offs_k32 = tl.arange(0, 32)
     sfa_u32_ptr = sfa_ptr.to(tl.pointer_type(tl.uint32))
 
     r_local = target_pid_m * 32 + offs_r32
@@ -1704,23 +1728,39 @@ def _fused_softcapped_glu_bwd_dw_rkloop_1tile_kernel(
     rm_idx = (base_rm + (target_pid_m // 4)).to(tl.int64)
     r4 = (target_pid_m % 4).to(tl.int64)
     dw_acc = tl.zeros((32,), dtype=tl.float32)
-    row_k = out_row[:, None] * K
-    row_2k = out_row[:, None] * TWO_K
+    row_k = tl.multiple_of(out_row[:, None] * K, [1, 64])
+    row_2k = tl.multiple_of(out_row[:, None] * TWO_K, [1, 64])
 
     for rk_half in tl.range(0, RK, num_stages=RK_NUM_STAGES, loop_unroll_factor=1):
-        cols = rk_half * 64 + offs_k64.to(tl.int64)
-        dout_unscaled = tl.load(dmid_ptr + row_k + cols[None, :], mask=m_mask[:, None], other=0.0).to(tl.float32)
+        cols = tl.max_contiguous(tl.multiple_of(rk_half * 64 + offs_k64, 64), 64).to(tl.int64)
+        cols32 = tl.max_contiguous(tl.multiple_of(rk_half * 32 + offs_k32, 32), 32).to(tl.int64)
+        dout_unscaled = tl.load(
+            tl.multiple_of(dmid_ptr + row_k + cols[None, :], [1, 64]),
+            mask=m_mask[:, None],
+            other=0.0,
+            eviction_policy="evict_first",
+        ).to(tl.float32)
         if HAS_ROW_WEIGHT:  # noqa: SIM108
             dout_scaled = (dout_unscaled * rw[:, None]) * scale_e
         else:
             dout_scaled = dout_unscaled * scale_e
 
-        gate = tl.load(gu_ptr + row_2k + cols[None, :], mask=m_mask[:, None], other=0.0).to(tl.float32)
+        gate = tl.load(
+            tl.multiple_of(gu_ptr + row_2k + cols[None, :], [1, 64]),
+            mask=m_mask[:, None],
+            other=0.0,
+            eviction_policy="evict_first",
+        ).to(tl.float32)
         if SAVED_FP8_GU:
             g_sc = tl.load(gu_sc_ptr + out_row * TWO_RK + rk_half, mask=m_mask, other=0.0).to(tl.float32)
             gate = gate * g_sc[:, None]
 
-        up = tl.load(gu_ptr + row_2k + K + cols[None, :], mask=m_mask[:, None], other=0.0).to(tl.float32)
+        up = tl.load(
+            tl.multiple_of(gu_ptr + row_2k + K + cols[None, :], [1, 64]),
+            mask=m_mask[:, None],
+            other=0.0,
+            eviction_policy="evict_first",
+        ).to(tl.float32)
         if SAVED_FP8_GU:
             u_sc = tl.load(gu_sc_ptr + out_row * TWO_RK + RK + rk_half, mask=m_mask, other=0.0).to(tl.float32)
             up = up * u_sc[:, None]
@@ -1736,35 +1776,35 @@ def _fused_softcapped_glu_bwd_dw_rkloop_1tile_kernel(
         if USE_MS_EDEN:
             yg_blk = tl.reshape(dout_scaled * up_val * dact_dg, [32, 4, 16])
             qg_u8, scg_fp8 = _quantize_bwd_nvfp4_tile(yg_blk, row_i32, rk_half * 64, TWO_K, sr_seed, True, USE_PTX)
-            tl.store(qa_ptr + row_k + (rk_half * 32 + offs_k32.to(tl.int64))[None, :], qg_u8, mask=m_mask[:, None])
+            tl.store(tl.multiple_of(qa_ptr + row_k + cols32[None, :], [1, 32]), qg_u8, mask=m_mask[:, None])
             sfg_u32 = tl.where(m_mask, _pack_4xfp8_to_u32(scg_fp8), 0)
             tl.store(sfa_u32_ptr + (rm_idx * TWO_RK + rk_half) * 128 + r4 + offs_r32.to(tl.int64) * 4, sfg_u32)
 
             yu_blk = tl.reshape(dout_scaled * act * (1.0 - tu * tu), [32, 4, 16])
             qu_u8, scu_fp8 = _quantize_bwd_nvfp4_tile(yu_blk, row_i32, K + rk_half * 64, TWO_K, sr_seed, True, USE_PTX)
             tl.store(
-                qa_ptr + row_k + (K_HALF + rk_half * 32 + offs_k32.to(tl.int64))[None, :],
+                tl.multiple_of(qa_ptr + row_k + K_HALF + cols32[None, :], [1, 32]),
                 qu_u8,
                 mask=m_mask[:, None],
             )
             sfu_u32 = tl.where(m_mask, _pack_4xfp8_to_u32(scu_fp8), 0)
             tl.store(sfa_u32_ptr + (rm_idx * TWO_RK + RK + rk_half) * 128 + r4 + offs_r32.to(tl.int64) * 4, sfu_u32)
         else:
-            rand_id = (row_i32[:, None] * K_HALF + (rk_half * 32 + offs_k32)[None, :]).to(tl.int32)
+            rand_id = (row_i32[:, None] * K_HALF + cols32[None, :].to(tl.int32)).to(tl.int32)
             u0, u1, u2, u3 = tl.rand4x(sr_seed, rand_id, n_rounds=7)
             ug = tl.reshape(tl.join(u0, u1), [32, 64])
             uu = tl.reshape(tl.join(u2, u3), [32, 64])
 
             yg_blk = tl.reshape(dout_scaled * up_val * dact_dg, [32, 4, 16])
             qg_u8, scg_fp8 = _quantize_bwd_nvfp4_tile_fast(yg_blk, ug, USE_PTX)
-            tl.store(qa_ptr + row_k + (rk_half * 32 + offs_k32.to(tl.int64))[None, :], qg_u8, mask=m_mask[:, None])
+            tl.store(tl.multiple_of(qa_ptr + row_k + cols32[None, :], [1, 32]), qg_u8, mask=m_mask[:, None])
             sfg_u32 = tl.where(m_mask, _pack_4xfp8_to_u32(scg_fp8), 0)
             tl.store(sfa_u32_ptr + (rm_idx * TWO_RK + rk_half) * 128 + r4 + offs_r32.to(tl.int64) * 4, sfg_u32)
 
             yu_blk = tl.reshape(dout_scaled * act * (1.0 - tu * tu), [32, 4, 16])
             qu_u8, scu_fp8 = _quantize_bwd_nvfp4_tile_fast(yu_blk, uu, USE_PTX)
             tl.store(
-                qa_ptr + row_k + (K_HALF + rk_half * 32 + offs_k32.to(tl.int64))[None, :],
+                tl.multiple_of(qa_ptr + row_k + K_HALF + cols32[None, :], [1, 32]),
                 qu_u8,
                 mask=m_mask[:, None],
             )
@@ -1780,13 +1820,13 @@ def _resolve_glu_bwd_dw_rkloop_schedule(total_m: int, num_experts: int, num_sms:
     Matches RTX PRO 6000 Blackwell silicon winners:
     - ``total_m <= 16384`` (``1024x1``/``2048x1``): 1-tile-per-CTA, ``RK_NUM_STAGES=3``
     - ``16384 < total_m < 49152`` (``4096x1``): 1-tile-per-CTA, ``RK_NUM_STAGES=2``
-    - ``total_m >= 49152`` (``1024x8``/``2048x5``/``16k``/``32k``): persistent ``min(564, 3 * num_sms)``, ``RK_NUM_STAGES=2``
+    - ``total_m >= 49152`` (``1024x8``/``2048x5``/``16k``/``32k``): persistent ``min(564, 3 * num_sms)``, ``RK_NUM_STAGES=1``
     """
     if total_m <= 16384:
         return ("1tile", triton.cdiv(total_m, 32) + num_experts, 3)
     if total_m < 49152:
         return ("1tile", triton.cdiv(total_m, 32) + num_experts, 2)
-    return ("persistent", max(1, min(564, 3 * num_sms)), 2)
+    return ("persistent", max(1, min(564, 3 * num_sms)), 1)
 
 
 def _launch_fused_softcapped_glu_bwd_dw_rkloop(
@@ -1933,6 +1973,12 @@ if _HAS_QUACK_SM120_EPI:
         pass
 
 
+def _sm120_zero_spill_reg_post_init(gemm_obj) -> None:
+    """Rebalance SM120 CTA registers (24 load + 240 mma = 64,512 = 384*168) to eliminate stack spills."""
+    gemm_obj.num_regs_load = 24
+    gemm_obj.num_regs_mma = 240
+
+
 def _quack_source_paths() -> list[Path]:
     paths = [Path(__file__)]
     if _quack_gemm is not None and getattr(_quack_gemm, "__file__", None):
@@ -1993,6 +2039,7 @@ def _get_or_compile_weighted_amax_nvfp4_sm120(is_dynamic_persistent: bool = True
             epi_args,
             sched_args,
             varlen_args,
+            post_init=_sm120_zero_spill_reg_post_init,
             mSFA=mSFA,
             mSFB=mSFB,
             sf_vec_size=16,
@@ -2000,7 +2047,7 @@ def _get_or_compile_weighted_amax_nvfp4_sm120(is_dynamic_persistent: bool = True
 
     compiled = load_or_compile_cute_dsl(
         "sm120_w4a4_weighted_amax",
-        (is_dynamic_persistent,),
+        (is_dynamic_persistent, "r24_240"),
         _quack_source_paths(),
         _compile,
     )
@@ -2209,6 +2256,7 @@ def _get_or_compile_scatter_bf16_nvfp4_sm120(has_rw: bool, is_dynamic_persistent
             epi_args,
             sched_args,
             varlen_args,
+            post_init=_sm120_zero_spill_reg_post_init,
             mSFA=mSFA,
             mSFB=mSFB,
             sf_vec_size=16,
@@ -2216,7 +2264,7 @@ def _get_or_compile_scatter_bf16_nvfp4_sm120(has_rw: bool, is_dynamic_persistent
 
     compiled = load_or_compile_cute_dsl(
         "sm120_w4a4_scatter_bf16",
-        (has_rw, is_dynamic_persistent),
+        (has_rw, is_dynamic_persistent, "r24_240"),
         _quack_source_paths(),
         _compile,
     )
@@ -2447,7 +2495,7 @@ def _fused_softcapped_glu_varlen_nvfp4_kernel(
     offs_r32 = tl.arange(0, 32)
     offs_k64 = tl.arange(0, 64)
     offs_k32 = tl.arange(0, 32)
-    offs_k4 = tl.arange(0, 4)
+    sfa_u32_ptr = sfa_ptr.to(tl.pointer_type(tl.uint32))
 
     m_start = 0
     for e in range(NUM_EXPERTS):
@@ -2468,8 +2516,10 @@ def _fused_softcapped_glu_varlen_nvfp4_kernel(
                     r_local = pid_m * 32 + offs_r32
                     m_mask = r_local < m_len
                     out_row = (m_start + r_local).to(tl.int64)
-                    cols = (rk_idx * 64 + offs_k64).to(tl.int64)
-                    row_base = out_row[:, None] * TWO_K
+                    cols = tl.max_contiguous(tl.multiple_of(rk_idx * 64 + offs_k64, 64), 64).to(tl.int64)
+                    cols32 = tl.max_contiguous(tl.multiple_of(rk_idx * 32 + offs_k32, 32), 32).to(tl.int64)
+                    row_base = tl.multiple_of(out_row[:, None] * TWO_K, [1, 64])
+                    row_kh = tl.multiple_of(out_row[:, None] * K_HALF, [1, 32])
 
                     if SAVE_FP8_GU:
                         if PREPACK_BWD_MAP:
@@ -2479,8 +2529,14 @@ def _fused_softcapped_glu_varlen_nvfp4_kernel(
                         else:
                             pack_mask = m_mask
                             dst_row_safe = out_row
+                        dst_base = tl.multiple_of(dst_row_safe[:, None] * TWO_K, [1, 64])
 
-                    gate = tl.load(gu_ptr + row_base + cols[None, :], mask=m_mask[:, None], other=0.0).to(tl.float32)
+                    gate = tl.load(
+                        tl.multiple_of(gu_ptr + row_base + cols[None, :], [1, 64]),
+                        mask=m_mask[:, None],
+                        other=0.0,
+                        eviction_policy="evict_first",
+                    ).to(tl.float32)
                     if SAVE_FP8_GU:
                         # Clamp >= 2^-14 (exact FP16 min normal) so FP16 scales never underflow and match bwd bit-for-bit.
                         g_sc = tl.maximum(tl.max(tl.abs(gate), axis=1) * (1.0 / 448.0), 6.103515625e-5).to(tl.float16)
@@ -2488,7 +2544,9 @@ def _fused_softcapped_glu_varlen_nvfp4_kernel(
                             tl.float8e4nv
                         )
                         tl.store(
-                            gu_f8_ptr + dst_row_safe[:, None] * TWO_K + cols[None, :], g_f8, mask=pack_mask[:, None]
+                            tl.multiple_of(gu_f8_ptr + dst_base + cols[None, :], [1, 64]),
+                            g_f8,
+                            mask=pack_mask[:, None],
                         )
                         tl.store(gu_sc_ptr + dst_row_safe * TWO_RK + rk_idx, g_sc, mask=pack_mask)
                     if USE_HW_TANH:
@@ -2498,14 +2556,21 @@ def _fused_softcapped_glu_varlen_nvfp4_kernel(
                         tg_fwd = tanh(gate * inv_gate_cap) if USE_PTX else _fast_tanh_f32(gate * inv_gate_cap)
                         act = (gate_cap * tg_fwd) * tl.sigmoid(gate)
 
-                    up = tl.load(gu_ptr + row_base + K + cols[None, :], mask=m_mask[:, None], other=0.0).to(tl.float32)
+                    up = tl.load(
+                        tl.multiple_of(gu_ptr + row_base + K + cols[None, :], [1, 64]),
+                        mask=m_mask[:, None],
+                        other=0.0,
+                        eviction_policy="evict_first",
+                    ).to(tl.float32)
                     if SAVE_FP8_GU:
                         u_sc = tl.maximum(tl.max(tl.abs(up), axis=1) * (1.0 / 448.0), 6.103515625e-5).to(tl.float16)
                         u_f8 = tl.minimum(tl.maximum(up * (1.0 / u_sc.to(tl.float32)[:, None]), -448.0), 448.0).to(
                             tl.float8e4nv
                         )
                         tl.store(
-                            gu_f8_ptr + dst_row_safe[:, None] * TWO_K + K + cols[None, :], u_f8, mask=pack_mask[:, None]
+                            tl.multiple_of(gu_f8_ptr + dst_base + K + cols[None, :], [1, 64]),
+                            u_f8,
+                            mask=pack_mask[:, None],
                         )
                         tl.store(gu_sc_ptr + dst_row_safe * TWO_RK + RK + rk_idx, u_sc, mask=pack_mask)
                     if USE_HW_TANH:
@@ -2530,15 +2595,16 @@ def _fused_softcapped_glu_varlen_nvfp4_kernel(
                         lo, hi = tl.split(tl.reshape(y_blk * inv_sc[:, :, None], [32, 32, 2]))
                         q_u8 = _pack_e2m1x2(lo, hi, USE_PTX)
 
-                    qa_ptrs = qa_ptr + out_row[:, None] * K_HALF + (rk_idx * 32 + offs_k32)[None, :].to(tl.int64)
-                    tl.store(qa_ptrs, q_u8, mask=m_mask[:, None])
+                    tl.store(
+                        tl.multiple_of(qa_ptr + row_kh + cols32[None, :], [1, 32]),
+                        q_u8,
+                        mask=m_mask[:, None],
+                    )
 
                     rm_idx = (base_rm + (pid_m // 4)).to(tl.int64)
                     r4 = (pid_m % 4).to(tl.int64)
-                    sf_base = (rm_idx * RK + rk_idx) * 512 + r4 * 4
-                    sf_ptrs = sfa_ptr + sf_base + offs_r32[:, None].to(tl.int64) * 16 + offs_k4[None, :].to(tl.int64)
-                    sc_out = tl.where(m_mask[:, None], sc_fp8, tl.zeros((32, 4), dtype=tl.float8e4nv))
-                    tl.store(sf_ptrs, sc_out)
+                    sf_u32 = tl.where(m_mask, _pack_4xfp8_to_u32(sc_fp8), 0)
+                    tl.store(sfa_u32_ptr + (rm_idx * RK + rk_idx) * 128 + r4 + offs_r32.to(tl.int64) * 4, sf_u32)
 
                     next_tile += NUM_PROGS
             tile_cursor = expert_end_tile
@@ -3998,7 +4064,7 @@ def _run_sonicmoe_glu_down_fwd(
         SAVE_FP8_GU=save_fp8_gu,
         PREPACK_BWD_MAP=prepack_bwd,
         USE_HW_TANH=(total_m >= 16384),
-        num_warps=8,
+        num_warps=4 if total_m >= 32768 else 8,
         num_stages=2,
     )
 

@@ -10,6 +10,7 @@ import triton.language as tl
 from halo.kernels.histogram import sync_free_bincount
 
 _BLOCK_H = 1024
+_VEC_BLOCK_H = 256
 # index_select reads an index of up to this many rows with a kernel of its own, and a longer one through gather's.
 _SMALL_INDEX_ROWS = 16
 
@@ -26,19 +27,38 @@ def _gather_reduce_kernel(
     TOP_K: tl.constexpr,
     HAS_WEIGHT: tl.constexpr,
     BLOCK_H: tl.constexpr,
+    EVEN_H: tl.constexpr = False,
 ):
     row = tl.program_id(0).to(tl.int64)
-    cols = tl.program_id(1) * BLOCK_H + tl.arange(0, BLOCK_H)
-    col_mask = cols < hidden
+    col_base = tl.program_id(1) * BLOCK_H
+    cols = tl.max_contiguous(tl.multiple_of(col_base + tl.arange(0, BLOCK_H), 16), 16)
+    h64 = hidden.to(tl.int64)
+    if EVEN_H:
+        tl.assume(hidden % 8 == 0)
+        h64 = tl.multiple_of(h64, 8)
+    col_mask = None if EVEN_H else (cols < hidden)
     acc = tl.zeros((BLOCK_H,), dtype=tl.float32)
     for k in tl.static_range(TOP_K):
         src_row = tl.load(inv_map_ptr + row * TOP_K + k)
         valid = src_row < n_src
-        vals = tl.load(src_ptr + src_row * hidden + cols, mask=col_mask & valid, other=0.0).to(tl.float32)
+        src_base = src_ptr + (
+            tl.multiple_of(src_row.to(tl.int64) * h64, 8) if EVEN_H else src_row.to(tl.int64) * h64
+        )
+        if EVEN_H:
+            vals = tl.load(src_base + cols, mask=valid, other=0.0, eviction_policy="evict_first").to(tl.float32)
+        else:
+            vals = tl.load(src_base + cols, mask=col_mask & valid, other=0.0, eviction_policy="evict_first").to(
+                tl.float32
+            )
         if HAS_WEIGHT:
             vals = vals * tl.load(weight_ptr + src_row, mask=valid, other=0.0).to(tl.float32)
         acc += vals
-    tl.store(out_ptr + row * hidden + cols, acc, mask=col_mask)
+    out_base = out_ptr + (tl.multiple_of(row * h64, 8) if EVEN_H else row * h64)
+    out_vals = acc.to(out_ptr.dtype.element_ty)
+    if EVEN_H:
+        tl.store(out_base + cols, out_vals)
+    else:
+        tl.store(out_base + cols, out_vals, mask=col_mask)
 
 
 # ``weight_grad`` is a runtime branch, so the one binary the EP warm-up compiles serves both cases.
@@ -97,7 +117,15 @@ def _gather_reduce(src: torch.Tensor, inv_map: torch.Tensor, weight: torch.Tenso
     if n_out == 0:
         return out
     src = src.contiguous()
-    grid = (n_out, triton.cdiv(hidden, _BLOCK_H))
+    if hidden % _VEC_BLOCK_H == 0 and src.data_ptr() % 16 == 0 and out.data_ptr() % 16 == 0:
+        block_h = _VEC_BLOCK_H
+        even_h = True
+        num_warps = 2
+    else:
+        block_h = _BLOCK_H
+        even_h = hidden % _BLOCK_H == 0 and src.data_ptr() % 16 == 0 and out.data_ptr() % 16 == 0
+        num_warps = 4
+    grid = (n_out, triton.cdiv(hidden, block_h))
     _gather_reduce_kernel[grid](
         src,
         weight.contiguous() if weight is not None else src,
@@ -107,7 +135,10 @@ def _gather_reduce(src: torch.Tensor, inv_map: torch.Tensor, weight: torch.Tenso
         hidden,
         TOP_K=top_k,
         HAS_WEIGHT=weight is not None,
-        BLOCK_H=_BLOCK_H,
+        BLOCK_H=block_h,
+        EVEN_H=even_h,
+        num_warps=num_warps,
+        num_stages=3,
     )
     return out
 
