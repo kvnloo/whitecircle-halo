@@ -913,6 +913,54 @@
    ],
    "delegates_to_upstream": false,
    "upstream_off": []
+  },
+  {
+   "model_types": [
+    "muse_glimmer_text",
+    "muse_glimmer"
+   ],
+   "modeling_module": "transformers.models.muse_glimmer.modeling_muse_glimmer",
+   "rms_norm": [
+    "MuseGlimmerTextCenteredRMSNorm"
+   ],
+   "rms_norm_casting_mode": "gemma",
+   "rms_norm_offset": 1.0,
+   "rms_norm_kernel": "liger",
+   "gated_rms_norm": [],
+   "glu_mlp": [
+    "MuseGlimmerTextMLP"
+   ],
+   "causal_lm": [],
+   "fp32_logits": false,
+   "router_aux_loss_in_head": false,
+   "rope": false,
+   "flce_default": false,
+   "remote_classes": [],
+   "delegates_to_upstream": false,
+   "upstream_off": []
+  },
+  {
+   "model_types": [
+    "muse_spark_text",
+    "muse_spark"
+   ],
+   "modeling_module": "transformers.models.muse_spark.modeling_muse_spark",
+   "rms_norm": [],
+   "rms_norm_casting_mode": "llama",
+   "rms_norm_offset": 0.0,
+   "rms_norm_kernel": "liger",
+   "gated_rms_norm": [],
+   "glu_mlp": [
+    "MuseSparkTextMLP"
+   ],
+   "causal_lm": [],
+   "fp32_logits": false,
+   "router_aux_loss_in_head": false,
+   "rope": false,
+   "flce_default": false,
+   "remote_classes": [],
+   "delegates_to_upstream": false,
+   "upstream_off": []
   }
  ],
  "sequence-classification heads": {

@@ -356,4 +356,24 @@ LIGER_FAMILY_SPECS: tuple[LigerFamilySpec, ...] = (
         rms_norm=("BailingMoeV3RMSNorm",),
         glu_mlp=("BailingMoeV3MLP",),
     ),
+    # Meta Muse Glimmer. `MuseGlimmerTextCenteredRMSNorm` multiplies `(1 + w.float())` in fp32 (gemma mode,
+    # offset 1.0); `MuseGlimmerRMSNorm` runs weightless (`with_scale=False`) on qk/embed norms and offset 0 on
+    # `model.norm`, so it stays off. The head applies `output_multiplier` and `final_logit_softcapping`, and
+    # NoPE layers omit rotary.
+    LigerFamilySpec(
+        model_types=("muse_glimmer_text", "muse_glimmer"),
+        modeling_module="transformers.models.muse_glimmer.modeling_muse_glimmer",
+        rms_norm=("MuseGlimmerTextCenteredRMSNorm",),
+        rms_norm_casting_mode="gemma",
+        rms_norm_offset=1.0,
+        glu_mlp=("MuseGlimmerTextMLP",),
+    ),
+    # Meta Muse Spark. Dense layers use canonical `MuseSparkTextMLP`; `MuseSparkTextCenteredRMSNorm` rounds
+    # `(1 + w)` before `.float()` (not bit-exact in bf16), `MuseSparkRMSNorm` runs weightless at multiple sites,
+    # `MuseSparkTextInputScaledRMSNorm` scales before normalizing, and the head applies `final_logit_softcapping`.
+    LigerFamilySpec(
+        model_types=("muse_spark_text", "muse_spark"),
+        modeling_module="transformers.models.muse_spark.modeling_muse_spark",
+        glu_mlp=("MuseSparkTextMLP",),
+    ),
 )

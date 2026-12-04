@@ -57,6 +57,11 @@ UNDECLARABLE_NORMS = {
     # No parity test covers the swap. The loaders cast the fp32-pinned weight to the run dtype, where the eager norm
     # returns the input dtype as Liger's kernel does.
     "deepseek_v4": {"DeepseekV4RMSNorm"},
+    # Instantiated with `with_scale=False` (weightless) on qk_norm / embed_norm, and uses offset=0.0 when
+    # `with_scale=True` while `MuseGlimmerTextCenteredRMSNorm` uses offset=1.0.
+    "muse_glimmer_text": {"MuseGlimmerRMSNorm"},
+    # Instantiated with `with_scale=False` (weightless) on qk_norm / o_norm / embed_norm / post_attention_layernorm.
+    "muse_spark_text": {"MuseSparkRMSNorm"},
 }
 
 # A clamp, trained output scale or differently named projection means the fused kernel would not compute what the

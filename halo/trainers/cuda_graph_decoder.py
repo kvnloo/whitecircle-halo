@@ -1,12 +1,12 @@
-"""Static-shape 48L CUDA Graph capture (0..48 checkpointed layers, zero-sync B >= 1), regional
-``torch.compile``, fused ``addmm`` LoRA, SM120 MXFP8 dense base GEMM (``M >= 4096``), small-M
-message mixing, and TF32 router projection for ``Inkling2LoopTextModel``."""
+"""Static-shape decoder CUDA Graph capture, regional ``torch.compile``, and SM120 LoRA acceleration
+for ``Inkling2LoopTextModel`` and standard HuggingFace causal/multimodal text decoders."""
 
 from __future__ import annotations
 
 import contextlib
 import functools
 import gc
+import inspect
 import logging
 import math
 import operator
@@ -19,7 +19,7 @@ import torch.nn as nn
 import torch.nn.functional as F
 import triton
 import triton.language as tl
-from transformers.modeling_outputs import MoeModelOutputWithPast
+from transformers.modeling_outputs import BaseModelOutputWithPast, MoeModelOutputWithPast
 
 from halo.env import env_flag, env_int
 from halo.hardware import is_sm120_gpu
@@ -33,6 +33,7 @@ from halo.kernels.lorafusion_attn import (
     fused_sigmoid_mxfp8_quant_and_lora_a,
     record_lora_tile_meta_refs,
 )
+from halo.kernels.sm120_dense_adapter import install_sm120_dense_lora_adapters, set_aux_stream_provider
 from halo.kernels.sm120_ht_vjp_moe import get_runtime_moe_expert_replay_override
 from halo.kernels.sm120_nvfp4_dense import (
     DenseLowpWeightPair,
@@ -2746,3 +2747,683 @@ def install_inkling2_decoder_cuda_graphs(
     backbone.forward = types.MethodType(graphed_forward, backbone)
     backbone._halo_cuda_graph_installed = True
     return True
+
+
+_SAFE_STANDARD_DECODER_KWARGS = frozenset(
+    {"past_key_values", "output_router_logits", "output_attentions", "output_hidden_states", "return_dict"}
+)
+_MULTIMODAL_ACTIVE_KWARGS = (
+    "pixel_values",
+    "pixel_values_videos",
+    "image_grid_thw",
+    "video_grid_thw",
+    "input_values",
+    "input_values_mask",
+    "mm_encoder_outputs",
+)
+
+
+class StandardCausalDecoderAdapter:
+    """Adapter generalizing static-shape CUDA Graph capture to standard HF causal/multimodal text decoders."""
+
+    def __init__(self, backbone: nn.Module, *, mm_parent: nn.Module | None = None) -> None:
+        self.backbone = backbone
+        self.mm_parent = mm_parent
+        cfg = getattr(backbone, "config", None)
+        raw_layer_types = getattr(cfg, "layer_types", None)
+        self.layer_types: tuple[str, ...] | None = tuple(raw_layer_types) if raw_layer_types else None
+        self.has_layer_types = self.layer_types is not None
+        raw_rope_theta = getattr(cfg, "layer_rope_theta", None)
+        self.layer_rope_theta: tuple[float | int, ...] | None = tuple(raw_rope_theta) if raw_rope_theta else None
+        self.is_moe = bool(cfg is not None and (hasattr(cfg, "num_local_experts") or hasattr(cfg, "num_experts")))
+
+    @classmethod
+    def find_backbone(cls, model: nn.Module) -> StandardCausalDecoderAdapter | None:
+        """Locate a standard HF text decoder backbone (``.layers``, ``.embed_tokens``, ``.norm``, ``.rotary_emb``)."""
+        backbone: nn.Module | None = None
+        for mod in model.modules():
+            if type(mod).__name__.startswith(("Inkling2", "InklingText")):
+                continue
+            layers = getattr(mod, "layers", None)
+            if not isinstance(layers, nn.ModuleList) or len(layers) == 0:
+                continue
+            if not isinstance(getattr(mod, "embed_tokens", None), nn.Module):
+                continue
+            if not isinstance(getattr(mod, "norm", None), nn.Module):
+                continue
+            if not isinstance(getattr(mod, "rotary_emb", None), nn.Module):
+                continue
+            if getattr(mod, "config", None) is None:
+                continue
+            if hasattr(mod, "vision_tower") or hasattr(mod, "visual"):
+                continue
+            try:
+                params = inspect.signature(mod.forward).parameters
+            except (TypeError, ValueError):
+                continue
+            if not {"input_ids", "attention_mask", "position_ids", "inputs_embeds", "use_cache"} <= set(params):
+                continue
+            backbone = mod
+            break
+        if backbone is None:
+            return None
+
+        mm_parent: nn.Module | None = None
+        for mod in model.modules():
+            if getattr(mod, "language_model", None) is backbone:
+                try:
+                    p_params = inspect.signature(mod.forward).parameters
+                except (TypeError, ValueError):
+                    p_params = {}
+                if "pixel_values" in p_params:
+                    mm_parent = mod
+                    break
+        return cls(backbone, mm_parent=mm_parent)
+
+    def build_mask_mapping(
+        self,
+        attention_mask: torch.Tensor | dict | None,
+        position_ids: torch.Tensor,
+        inputs_embeds_fn,
+    ) -> dict[str, torch.Tensor | None] | None:
+        """Precompute SWA/Full causal masks outside CUDA Graph capture; return ``None`` if unsupported."""
+        if isinstance(attention_mask, dict):
+            if any(v is not None and not isinstance(v, torch.Tensor) for v in attention_mask.values()):
+                return None
+            return attention_mask
+
+        from transformers.masking_utils import (  # noqa: PLC0415
+            create_causal_mask,
+            create_sliding_window_causal_mask,
+        )
+
+        if self.layer_types is not None and any(
+            lt not in ("full_attention", "sliding_attention") for lt in self.layer_types
+        ):
+            return None
+
+        mask_kwargs = {
+            "config": self.backbone.config,
+            "inputs_embeds": inputs_embeds_fn(),
+            "attention_mask": attention_mask,
+            "cache": None,
+            "position_ids": position_ids,
+        }
+        mask_map: dict[str, torch.Tensor | None] = {"full_attention": create_causal_mask(**mask_kwargs)}
+        if self.layer_types is not None and "sliding_attention" in self.layer_types:
+            mask_map["sliding_attention"] = create_sliding_window_causal_mask(**mask_kwargs)
+        if any(v is not None and not isinstance(v, torch.Tensor) for v in mask_map.values()):
+            return None
+        return mask_map
+
+    def run_backbone(
+        self,
+        orig_forward,
+        embeds: torch.Tensor,
+        position_ids: torch.Tensor,
+        static_mask_map: dict[str, torch.Tensor | None],
+    ) -> torch.Tensor:
+        """Execute one decoder forward inside CUDA Graph capture."""
+        if self.has_layer_types:
+            return orig_forward(
+                input_ids=None,
+                attention_mask=static_mask_map,
+                position_ids=position_ids,
+                cache=None,
+                inputs_embeds=embeds,
+                use_cache=False,
+            ).last_hidden_state
+
+        hidden_states = embeds
+        position_embeddings = self.backbone.rotary_emb(hidden_states, position_ids)
+        num_layers = getattr(self.backbone.config, "num_hidden_layers", len(self.backbone.layers))
+        full_mask = static_mask_map.get("full_attention")
+        for idx, decoder_layer in enumerate(self.backbone.layers[:num_layers]):
+            pos_emb = position_embeddings if (self.layer_rope_theta is None or self.layer_rope_theta[idx]) else None
+            out = decoder_layer(
+                hidden_states,
+                attention_mask=full_mask,
+                position_embeddings=pos_emb,
+                position_ids=position_ids,
+                cache=None,
+            )
+            hidden_states = out[0] if isinstance(out, tuple) else out
+        return self.backbone.norm(hidden_states)
+
+    def make_output(self, last_hidden: torch.Tensor):
+        if self.is_moe:
+            return MoeModelOutputWithPast(last_hidden_state=last_hidden, cache=None)
+        return BaseModelOutputWithPast(last_hidden_state=last_hidden, cache=None)
+
+
+def _install_mm_parent_guard(module: nn.Module, backbone: nn.Module) -> None:
+    """Force eager fallback on ``backbone`` whenever a multimodal wrapper call passes vision/audio inputs."""
+    if getattr(module, "_halo_mm_guard_installed", False):
+        return
+    orig_mm_forward = module.forward
+
+    def guarded_mm_forward(self, *args, **kwargs):
+        has_mm = any(kwargs.get(k) is not None for k in _MULTIMODAL_ACTIVE_KWARGS)
+        if not has_mm:
+            return orig_mm_forward(*args, **kwargs)
+        prev = getattr(backbone, "_halo_mm_eager_fallback", False)
+        backbone._halo_mm_eager_fallback = True
+        try:
+            return orig_mm_forward(*args, **kwargs)
+        finally:
+            backbone._halo_mm_eager_fallback = prev
+
+    module.forward = types.MethodType(guarded_mm_forward, module)
+    module._halo_mm_guard_installed = True
+
+
+def _has_unsupported_standard_kwargs(kwargs: dict[str, Any]) -> bool:
+    for k, v in kwargs.items():
+        if k in _MULTIMODAL_ACTIVE_KWARGS and v is not None:
+            return True
+        if k not in _SAFE_STANDARD_DECODER_KWARGS and v is not None:
+            return True
+    return False
+
+
+def _install_standard_decoder_cuda_graphs(
+    model: nn.Module,
+    adapter: StandardCausalDecoderAdapter,
+    *,
+    clone_grads: bool = False,
+    install_dense_adapters: bool = True,
+    exact_fwd: bool = True,
+) -> bool:
+    """Install SM120 dense LoRA adapters and static-shape CUDA Graphs on a standard HF text decoder."""
+    backbone = adapter.backbone
+    if install_dense_adapters:
+        set_aux_stream_provider(_get_aux_stream)
+        dense_counts = install_sm120_dense_lora_adapters(model, exact_fwd=exact_fwd)
+        if any(dense_counts.values()):
+            logger.info(
+                "✓ Installed SM120 dense LoRA adapters on %s: %s",
+                type(backbone).__name__,
+                dense_counts,
+            )
+
+    if not env_flag("HALO_DECODER_CUDA_GRAPHS", True):
+        return False
+    if getattr(backbone, "_halo_cuda_graph_installed", False):
+        return True
+    if adapter.mm_parent is not None:
+        _install_mm_parent_guard(adapter.mm_parent, backbone)
+
+    orig_forward = backbone.forward
+    _graph_cache: dict[tuple, Any] = {}
+    _arange_pos_cache: dict[tuple[int, torch.device], torch.Tensor] = {}
+    _last_ckpt_state: list[tuple[Any, str | None] | None] = [None]
+    _cached_trainable: list[tuple[tuple[torch.Tensor, ...], tuple[int, ...]] | None] = [None]
+
+    def _release_captured_graphs() -> None:
+        had_captured = any(isinstance(v, _CapturedEntry) for v in _graph_cache.values())
+        _graph_cache.clear()
+        _arange_pos_cache.clear()
+        _cached_trainable[0] = None
+        if had_captured and torch.cuda.is_available():
+            gc.collect()
+            torch.cuda.synchronize()
+            torch.cuda.empty_cache()
+            invalidate_vram_free_cache()
+
+    def _capture_entry(
+        primary_input: torch.Tensor,
+        embed_in_graph: bool,
+        position_ids: torch.Tensor,
+        full_mask: torch.Tensor | None,
+        sliding_mask: torch.Tensor | None,
+        use_ckpt_graph: bool,
+        trainable_params: tuple[torch.Tensor, ...],
+    ) -> _CapturedEntry:
+        device = primary_input.device
+        if not trainable_params:
+            raise RuntimeError(f"No trainable parameters inside {type(backbone).__name__}")
+
+        torch.cuda.synchronize(device)
+        torch.cuda.empty_cache()
+
+        if embed_in_graph:
+            w_input_ids = primary_input.detach().clone()
+            w_embeds = None
+        else:
+            w_input_ids = None
+            w_embeds = primary_input.detach().clone().requires_grad_(primary_input.requires_grad)
+        w_pos = position_ids.detach().clone()
+        w_full = full_mask.detach().clone() if full_mask is not None else None
+        w_sliding = (
+            w_full
+            if sliding_mask is full_mask
+            else (sliding_mask.detach().clone() if sliding_mask is not None else None)
+        )
+        w_mask_map: dict[str, torch.Tensor | None] = {"full_attention": w_full}
+        if adapter.layer_types is not None and "sliding_attention" in adapter.layer_types:
+            w_mask_map["sliding_attention"] = w_sliding
+        w_grad_targets = ([w_embeds] if (w_embeds is not None and w_embeds.requires_grad) else []) + list(trainable_params)
+
+        autocast_enabled = torch.is_autocast_enabled("cuda")
+        autocast_dtype = torch.get_autocast_dtype("cuda") if autocast_enabled else torch.bfloat16
+        ckpt_ctx = _graph_safe_checkpoint_context(backbone) if use_ckpt_graph else contextlib.nullcontext()
+        aux_stream = _ensure_aux_stream(device)
+
+        side_stream = torch.cuda.Stream(device=device)
+        side_stream.wait_stream(torch.cuda.current_stream(device))
+        with (
+            ckpt_ctx,
+            torch.cuda.stream(side_stream),
+            _in_graph_dual_stream_scope(aux_stream is not None),
+            torch.amp.autocast("cuda", enabled=autocast_enabled, dtype=autocast_dtype, cache_enabled=False),
+        ):
+            if use_ckpt_graph:
+                reset_pass_checkpoint_counters(backbone)
+            if embed_in_graph:
+                with torch.no_grad():
+                    w_emb_run = backbone.embed_tokens(w_input_ids)
+            else:
+                w_emb_run = w_embeds
+            w_out = adapter.run_backbone(orig_forward, w_emb_run, w_pos, w_mask_map)
+            w_grad_out = torch.zeros_like(w_out)
+            _ = torch.autograd.grad(w_out, w_grad_targets, grad_outputs=w_grad_out, allow_unused=True)
+            if aux_stream is not None:
+                side_stream.wait_stream(aux_stream)
+            del w_out, w_grad_out, w_emb_run, w_embeds, w_input_ids, w_pos, w_full, w_sliding, w_mask_map, w_grad_targets
+        torch.cuda.current_stream(device).wait_stream(side_stream)
+        if aux_stream is not None:
+            torch.cuda.current_stream(device).wait_stream(aux_stream)
+        torch.cuda.synchronize(device)
+        torch.cuda.empty_cache()
+
+        free_bytes, _ = torch.cuda.mem_get_info(device)
+        if free_bytes < _MIN_FREE_VRAM_BYTES:
+            raise RuntimeError(
+                f"Insufficient free VRAM after empty_cache ({free_bytes / 2**30:.1f} GiB < "
+                f"{_MIN_FREE_VRAM_BYTES / 2**30:.1f} GiB)"
+            )
+
+        if embed_in_graph:
+            s_input_ids = primary_input.detach().clone()
+            s_embeds = None
+            static_user: list[torch.Tensor] = [s_input_ids]
+        else:
+            s_input_ids = None
+            s_embeds = primary_input.detach().clone().requires_grad_(primary_input.requires_grad)
+            static_user = [s_embeds]
+        s_pos = position_ids.detach().clone()
+        static_user.append(s_pos)
+
+        s_full = full_mask.detach().clone() if full_mask is not None else None
+        if s_full is not None:
+            static_user.append(s_full)
+        if sliding_mask is full_mask:
+            s_sliding = s_full
+        elif sliding_mask is not None:
+            s_sliding = sliding_mask.detach().clone()
+            static_user.append(s_sliding)
+        else:
+            s_sliding = None
+
+        static_mask_map: dict[str, torch.Tensor | None] = {"full_attention": s_full}
+        if adapter.layer_types is not None and "sliding_attention" in adapter.layer_types:
+            static_mask_map["sliding_attention"] = s_sliding
+
+        grad_targets: list[torch.Tensor] = []
+        target_slots: list[int] = []
+        for idx, t in enumerate(static_user):
+            if t.requires_grad:
+                grad_targets.append(t)
+                target_slots.append(idx)
+        param_offset = len(static_user)
+        for idx, p in enumerate(trainable_params):
+            grad_targets.append(p)
+            target_slots.append(param_offset + idx)
+        total_slots = len(static_user) + len(trainable_params)
+
+        def _run_fwd() -> torch.Tensor:
+            if embed_in_graph:
+                with torch.no_grad():
+                    embeds = backbone.embed_tokens(s_input_ids)
+            else:
+                embeds = s_embeds
+            return adapter.run_backbone(orig_forward, embeds, s_pos, static_mask_map)
+
+        pool = torch.cuda.graph_pool_handle()
+        fwd_graph = torch.cuda.CUDAGraph()
+        bwd_graph = torch.cuda.CUDAGraph()
+        capture_ckpt_ctx = _graph_safe_checkpoint_context(backbone) if use_ckpt_graph else contextlib.nullcontext()
+        with (
+            capture_ckpt_ctx,
+            _in_graph_dual_stream_scope(aux_stream is not None),
+            record_lora_tile_meta_refs() as captured_meta_refs,
+            torch.amp.autocast("cuda", enabled=autocast_enabled, dtype=autocast_dtype, cache_enabled=False),
+        ):
+            if use_ckpt_graph:
+                reset_pass_checkpoint_counters(backbone)
+            with torch.cuda.graph(fwd_graph, pool=pool):
+                static_out = _run_fwd()
+            static_out_detached = static_out.detach()
+            static_grad_out = torch.zeros_like(static_out_detached)
+            with torch.cuda.graph(bwd_graph, pool=pool):
+                raw_grads = torch.autograd.grad(
+                    static_out, grad_targets, grad_outputs=static_grad_out, allow_unused=True
+                )
+            del static_out
+
+        pinned_meta_tensors = tuple({id(t): t for t in captured_meta_refs}.values())
+        if use_ckpt_graph:
+            total_bytes = torch.cuda.get_device_properties(device).total_memory
+            reserved_bytes = torch.cuda.memory_reserved(device)
+            if reserved_bytes > int(total_bytes * _MAX_POST_CAPTURE_RESERVED_FRACTION):
+                del (
+                    fwd_graph,
+                    bwd_graph,
+                    raw_grads,
+                    static_out_detached,
+                    static_grad_out,
+                    static_user,
+                    pinned_meta_tensors,
+                )
+                raise RuntimeError(
+                    f"Checkpointed CUDA Graph reserved VRAM {reserved_bytes / 2**30:.2f} GiB exceeds "
+                    f"{_MAX_POST_CAPTURE_RESERVED_FRACTION * 100:.0f}% safety ceiling "
+                    f"({total_bytes / 2**30:.2f} GiB total)"
+                )
+
+        invalidate_vram_free_cache(device)
+        full_grads: list[torch.Tensor | None] = [None] * total_slots
+        for slot, g in zip(target_slots, raw_grads, strict=True):
+            full_grads[slot] = g
+
+        return _CapturedEntry(
+            fwd_graph=fwd_graph,
+            bwd_graph=bwd_graph,
+            static_user_inputs=tuple(static_user),
+            static_out=static_out_detached,
+            static_grad_out=static_grad_out,
+            static_grads=tuple(full_grads),
+            trainable_params=trainable_params,
+            clone_grads=clone_grads,
+            pinned_meta_tensors=pinned_meta_tensors,
+        )
+
+    def graphed_forward(
+        self,
+        input_ids: torch.LongTensor | None = None,
+        attention_mask: torch.Tensor | dict | None = None,
+        position_ids: torch.LongTensor | None = None,
+        cache=None,
+        inputs_embeds: torch.Tensor | None = None,
+        use_cache: bool | None = None,
+        **kwargs,
+    ):
+        ckpt_mask = _layer_checkpoint_mask(self)
+        any_ckpt = any(flag for flag, _ in ckpt_mask)
+        comp_override = getattr(self, "_halo_act_compress_override", None)
+        ckpt_state = (ckpt_mask, comp_override)
+        if _last_ckpt_state[0] is not None and ckpt_state != _last_ckpt_state[0]:
+            _release_captured_graphs()
+        _last_ckpt_state[0] = ckpt_state
+
+        allow_ckpt_graph = env_flag("HALO_DECODER_CUDA_GRAPHS_CKPT", True) and not _has_active_dropout(self)
+        probe_active = _is_memory_probe_active(self)
+
+        cfg = getattr(self, "config", None)
+        eff_use_cache = bool(use_cache if use_cache is not None else getattr(cfg, "use_cache", False))
+        eff_router_logits = bool(
+            kwargs.get("output_router_logits")
+            if kwargs.get("output_router_logits") is not None
+            else getattr(cfg, "output_router_logits", False)
+        )
+        eff_attentions = bool(
+            kwargs.get("output_attentions")
+            if kwargs.get("output_attentions") is not None
+            else getattr(cfg, "output_attentions", False)
+        )
+        eff_hidden_states = bool(
+            kwargs.get("output_hidden_states")
+            if kwargs.get("output_hidden_states") is not None
+            else getattr(cfg, "output_hidden_states", False)
+        )
+
+        if (
+            probe_active
+            or (any_ckpt and not allow_ckpt_graph)
+            or not self.training
+            or not torch.is_grad_enabled()
+            or getattr(self, "_halo_mm_eager_fallback", False)
+            or _has_unsupported_standard_kwargs(kwargs)
+            or cache is not None
+            or kwargs.get("past_key_values") is not None
+            or eff_use_cache
+            or eff_router_logits
+            or eff_attentions
+            or eff_hidden_states
+            or kwargs.get("return_dict", True) is False
+            or torch.compiler.is_compiling()
+            or (inputs_embeds is not None and not inputs_embeds.is_cuda)
+            or (input_ids is not None and not input_ids.is_cuda)
+            or getattr(self, "_forward_hooks", None)
+            or getattr(self, "_forward_pre_hooks", None)
+        ):
+            return orig_forward(
+                input_ids=input_ids,
+                attention_mask=attention_mask,
+                position_ids=position_ids,
+                cache=cache,
+                inputs_embeds=inputs_embeds,
+                use_cache=use_cache,
+                **kwargs,
+            )
+
+        embed_in_graph = (
+            env_flag("HALO_DECODER_CUDA_GRAPHS_EMBED", True)
+            and inputs_embeds is None
+            and input_ids is not None
+            and (input_ids.shape[0] * input_ids.shape[1])
+            <= env_int("HALO_DECODER_CUDA_GRAPHS_EMBED_MAX_TOKENS", 2048)
+            and _can_run_embed_in_graph(self)
+        )
+        if embed_in_graph:
+            assert input_ids is not None
+            b_size, seq_len = input_ids.shape[0], input_ids.shape[1]
+            in_device = input_ids.device
+            lazy_embeds: list[torch.Tensor | None] = [None]
+
+            def _ensure_embeds() -> torch.Tensor:
+                if lazy_embeds[0] is None:
+                    lazy_embeds[0] = self.embed_tokens(input_ids)
+                return lazy_embeds[0]
+
+            def _eager_fallback_inputs() -> tuple[torch.Tensor | None, torch.Tensor | None]:
+                if any_ckpt:
+                    return None, _ensure_embeds()
+                return input_ids, None
+        else:
+            from_frozen_embed = False
+            if inputs_embeds is None:
+                inputs_embeds = self.embed_tokens(input_ids)
+                embed_w = getattr(getattr(self, "embed_tokens", None), "weight", None)
+                from_frozen_embed = input_ids is not None and embed_w is not None and not embed_w.requires_grad
+            raw_inputs_embeds = inputs_embeds
+            if from_frozen_embed and inputs_embeds.is_leaf and inputs_embeds.grad_fn is None and inputs_embeds.requires_grad:
+                graph_inputs_embeds = inputs_embeds.detach()
+                if not any_ckpt:
+                    raw_inputs_embeds = graph_inputs_embeds
+            else:
+                graph_inputs_embeds = inputs_embeds
+            b_size, seq_len = graph_inputs_embeds.shape[0], graph_inputs_embeds.shape[1]
+            in_device = graph_inputs_embeds.device
+
+            def _ensure_embeds() -> torch.Tensor:
+                return graph_inputs_embeds
+
+            def _eager_fallback_inputs() -> tuple[torch.Tensor | None, torch.Tensor | None]:
+                return None, raw_inputs_embeds
+
+        if position_ids is None:
+            pos_key = (seq_len, in_device)
+            position_ids = _arange_pos_cache.get(pos_key)
+            if position_ids is None:
+                position_ids = torch.arange(pos_key[0], device=pos_key[1]).unsqueeze(0)
+                if len(_arange_pos_cache) < 8:
+                    _arange_pos_cache[pos_key] = position_ids
+
+        mask_map = adapter.build_mask_mapping(attention_mask, position_ids, _ensure_embeds)
+        if mask_map is None:
+            fb_ids, fb_embs = _eager_fallback_inputs()
+            return orig_forward(
+                input_ids=fb_ids,
+                attention_mask=attention_mask,
+                position_ids=position_ids,
+                cache=None,
+                inputs_embeds=fb_embs,
+                use_cache=False,
+                **kwargs,
+            )
+        full_mask = mask_map.get("full_attention")
+        sliding_mask = mask_map.get("sliding_attention")
+
+        cached_t = _cached_trainable[0]
+        if cached_t is not None and all(p.requires_grad for p in cached_t[0]):
+            trainable_params, param_sig = cached_t
+        else:
+            trainable_params = tuple(p for p in self.parameters() if p.requires_grad)
+            param_sig = tuple(id(p) for p in trainable_params)
+            if cached_t is not None:
+                _cached_trainable[0] = None
+
+        primary_in = input_ids if embed_in_graph else graph_inputs_embeds
+        assert primary_in is not None
+        key = (
+            embed_in_graph,
+            tuple(primary_in.shape),
+            primary_in.dtype,
+            bool(primary_in.requires_grad),
+            tuple(position_ids.shape),
+            position_ids.dtype,
+            ckpt_mask,
+            comp_override,
+            param_sig,
+            tuple(full_mask.shape) if full_mask is not None else None,
+            sliding_mask is full_mask,
+            tuple(sliding_mask.shape) if sliding_mask is not None else None,
+        )
+
+        entry = _graph_cache.get(key)
+        fwd_attn_arg = mask_map if adapter.has_layer_types else attention_mask
+        if entry is _FAILED:
+            fb_ids, fb_embs = _eager_fallback_inputs()
+            return orig_forward(
+                input_ids=fb_ids,
+                attention_mask=fwd_attn_arg,
+                position_ids=position_ids,
+                cache=None,
+                inputs_embeds=fb_embs,
+                use_cache=False,
+                **kwargs,
+            )
+
+        if entry is None:
+            if len(_graph_cache) >= _MAX_CACHED_SHAPES:
+                fb_ids, fb_embs = _eager_fallback_inputs()
+                return orig_forward(
+                    input_ids=fb_ids,
+                    attention_mask=fwd_attn_arg,
+                    position_ids=position_ids,
+                    cache=None,
+                    inputs_embeds=fb_embs,
+                    use_cache=False,
+                    **kwargs,
+                )
+            _graph_cache[key] = 1
+            fb_ids, fb_embs = _eager_fallback_inputs()
+            return orig_forward(
+                input_ids=fb_ids,
+                attention_mask=fwd_attn_arg,
+                position_ids=position_ids,
+                cache=None,
+                inputs_embeds=fb_embs,
+                use_cache=False,
+                **kwargs,
+            )
+
+        if isinstance(entry, int):
+            try:
+                entry = _capture_entry(
+                    primary_in,
+                    embed_in_graph,
+                    position_ids,
+                    full_mask,
+                    sliding_mask,
+                    use_ckpt_graph=any_ckpt,
+                    trainable_params=trainable_params,
+                )
+                _cached_trainable[0] = (trainable_params, param_sig)
+                _graph_cache[key] = entry
+                ckpt_phys = sum(1 for flag, _ in ckpt_mask if flag)
+                logger.info(
+                    f"✓ Captured {type(backbone).__name__} CUDA Graph for shape={(b_size, seq_len)} "
+                    f"(embed_in_graph={embed_in_graph}, ckpt_phys={ckpt_phys}/{len(ckpt_mask)}, "
+                    f"{len(entry.trainable_params)} trainable params, clone_grads={clone_grads})"
+                )
+            except Exception as exc:
+                logger.warning(
+                    f"{type(backbone).__name__} CUDA Graph capture skipped for shape={(b_size, seq_len)} "
+                    f"(falling back to eager): {type(exc).__name__}: {exc}"
+                )
+                _graph_cache[key] = _FAILED
+                gc.collect()
+                if torch.cuda.is_available():
+                    torch.cuda.synchronize()
+                    torch.cuda.empty_cache()
+                fb_ids, fb_embs = _eager_fallback_inputs()
+                return orig_forward(
+                    input_ids=fb_ids,
+                    attention_mask=fwd_attn_arg,
+                    position_ids=position_ids,
+                    cache=None,
+                    inputs_embeds=fb_embs,
+                    use_cache=False,
+                    **kwargs,
+                )
+
+        live_user: list[torch.Tensor] = [primary_in, position_ids]
+        if full_mask is not None:
+            live_user.append(full_mask)
+        if sliding_mask is not None and sliding_mask is not full_mask:
+            live_user.append(sliding_mask)
+
+        last_hidden = entry.fn_cls.apply(*live_user, *entry.trainable_params)
+        return adapter.make_output(last_hidden)
+
+    backbone.forward = types.MethodType(graphed_forward, backbone)
+    backbone._halo_cuda_graph_installed = True
+    return True
+
+
+def install_decoder_cuda_graphs(
+    model: nn.Module,
+    *,
+    clone_grads: bool = False,
+    install_dense_adapters: bool = True,
+    exact_fwd: bool = True,
+) -> bool:
+    """Install SM120 optimizations and static-shape decoder CUDA Graphs across Inkling2 and standard HF decoders."""
+    if not is_sm120_gpu():
+        return False
+
+    if _find_inkling2_text_model(model) is not None:
+        return install_inkling2_decoder_cuda_graphs(model, clone_grads=clone_grads)
+
+    adapter = StandardCausalDecoderAdapter.find_backbone(model)
+    if adapter is None:
+        return False
+    return _install_standard_decoder_cuda_graphs(
+        model,
+        adapter,
+        clone_grads=clone_grads,
+        install_dense_adapters=install_dense_adapters,
+        exact_fwd=exact_fwd,
+    )

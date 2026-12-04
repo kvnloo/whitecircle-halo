@@ -83,7 +83,7 @@ from halo.trainers.construction.training_args_overrides import (
     disable_trl_liger,
     uses_evaluation,
 )
-from halo.trainers.cuda_graph_decoder import install_inkling2_decoder_cuda_graphs
+from halo.trainers.cuda_graph_decoder import install_decoder_cuda_graphs
 from halo.trainers.loop.checkpointing import CheckpointingMixin
 from halo.trainers.loop.dataloaders import DataParallelLoaderMixin
 from halo.trainers.loop.evaluation import EvaluationMixin
@@ -584,7 +584,7 @@ class DistributedTrainerMixin(
             and not config.is_pp_mode
             and not getattr(self.args, "torch_compile", False)
         ):
-            install_inkling2_decoder_cuda_graphs(
+            install_decoder_cuda_graphs(
                 self._top_level_model(),
                 clone_grads=getattr(self.args, "gradient_accumulation_steps", 1) > 1,
             )
