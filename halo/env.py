@@ -195,17 +195,17 @@ def inkling_cute_full_dq_mode() -> str:
 
 def inkling_dkdv_lpt_enabled() -> bool:
     """Schedule SM120 dK/dV key tiles on persistent CTAs, heaviest columns first."""
-    return env_flag("HALO_INKLING_DKDV_LPT")
+    return env_flag("HALO_INKLING_DKDV_LPT", default=True)
 
 
 def inkling_dkdv_interior_fast_enabled() -> bool:
     """Skip elementwise masks only on SM120 dK/dV tiles wholly within one attention band."""
-    return env_flag("HALO_INKLING_DKDV_INTERIOR_FAST")
+    return env_flag("HALO_INKLING_DKDV_INTERIOR_FAST", default=True)
 
 
 def inkling_attn_fwd_interior_fast_enabled() -> bool:
     """Skip attention forward elementwise masks only on fully in-band tiles."""
-    return env_flag("HALO_INKLING_ATTN_FWD_INTERIOR_FAST")
+    return env_flag("HALO_INKLING_ATTN_FWD_INTERIOR_FAST", default=True)
 
 
 def inkling_attn_dq_interior_fast_enabled() -> bool:

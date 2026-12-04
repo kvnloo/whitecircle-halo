@@ -55,6 +55,23 @@ def test_env_flag_default_when_absent():
     assert env_flag("HALO_TEST_A", default=True) is True
 
 
+@pytest.mark.parametrize(
+    ("variable", "reader", "default"),
+    [
+        ("HALO_INKLING_DKDV_LPT", env_mod.inkling_dkdv_lpt_enabled, True),
+        ("HALO_INKLING_DKDV_INTERIOR_FAST", env_mod.inkling_dkdv_interior_fast_enabled, True),
+        ("HALO_INKLING_ATTN_FWD_INTERIOR_FAST", env_mod.inkling_attn_fwd_interior_fast_enabled, True),
+        ("HALO_INKLING_ATTN_DQ_INTERIOR_FAST", env_mod.inkling_attn_dq_interior_fast_enabled, False),
+    ],
+)
+def test_inkling_exact_math_fast_path_defaults_and_overrides(monkeypatch, variable, reader, default):
+    monkeypatch.delenv(variable, raising=False)
+    assert reader() is default
+    for raw, expected in (("1", True), ("0", False), ("off", False)):
+        monkeypatch.setenv(variable, raw)
+        assert reader() is expected
+
+
 def test_env_flag_empty_value_falls_back_to_default():
     """Compose's ``${HALO_FOO:-}`` and a blank ``--env-file`` line export the name empty; reading that as False would
     disable every default-on knob."""

@@ -81,12 +81,12 @@ the default.
 - **Dataset map and packing workers:** `HALO_DATASET_NUM_PROC` overrides the default (three
   quarters of the CPUs the process may use, at most 64; all but two in
   `prepare_dataset.py`), for example on a memory-tight host.
-- **SM120 Inkling 2 BF16 attention experiments:** set
-  `HALO_INKLING_ATTN_FWD_INTERIOR_FAST=1` or `HALO_INKLING_ATTN_DQ_INTERIOR_FAST=1`
-  to skip per-element checks only on whole in-band forward or backward query tiles.
-  `HALO_INKLING_DKDV_LPT=1` launches earlier key columns first with one CTA per tile;
-  `HALO_INKLING_DKDV_INTERIOR_FAST=1` skips checks on whole backward key tiles.
-  Leave the switches unset to keep the current kernels
+- **SM120 Inkling 2 BF16 attention switches:** set
+  `HALO_INKLING_ATTN_FWD_INTERIOR_FAST=0` to restore per-element checks on whole
+  in-band forward tiles, `HALO_INKLING_DKDV_LPT=0` to use the original launch grid,
+  or `HALO_INKLING_DKDV_INTERIOR_FAST=0` to restore checks on whole backward key tiles.
+  Set `HALO_INKLING_ATTN_DQ_INTERIOR_FAST=1` to skip per-element checks only on whole
+  in-band backward query tiles; `0` keeps those checks
   ([Configuration Reference](../agent-docs/reference/configuration-reference.md#environment-variables)).
 - **A fused kernel fails on your GPU:** turn off the one that fails
   ([Turning off a fused kernel](../agent-docs/reference/troubleshooting.md#turning-off-a-fused-kernel) ↗).
