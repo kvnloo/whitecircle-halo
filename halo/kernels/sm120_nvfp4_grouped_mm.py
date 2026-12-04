@@ -8330,7 +8330,8 @@ if _HAS_QUACK_SM120_EPI and _HAS_QUACK_SM120_GLU_EPI:
         def epi_get_smem_struct(self, params):
             @cute.struct
             class GluStage:
-                sGlu: cute.struct.Align[cute.struct.MemRange[Uint32, _GLU_EPI_STAGE_WORDS], 1024]
+                # This module's `from __future__ import annotations` would leave an annotated field a string.
+                __annotations__ = {"sGlu": cute.struct.Align[cute.struct.MemRange[Uint32, _GLU_EPI_STAGE_WORDS], 1024]}
 
             return GluStage
 

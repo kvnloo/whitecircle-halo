@@ -1,6 +1,7 @@
 """CPU index math, AST mirrors and switches of the opt-in SM120 MoE gate/up GEMM GLU-forward epilogue."""
 
 from __future__ import annotations
+import __future__
 
 import ast
 import logging
@@ -666,6 +667,71 @@ def test_glu_epilogue_compile_failure_is_logged_once_with_its_traceback(
     assert "AttributeError" in records[0].getMessage() and "_epi_ops" in records[0].getMessage()
     assert records[0].exc_info and isinstance(records[0].exc_info[1], AttributeError)  # the compile error itself
     assert "_epi_ops" in logging.Formatter().format(records[0])  # the traceback follows the one-line reason
+
+
+class _StructStub:
+    """Stands in for `cute.struct`: it reads the field types off `__annotations__` as is, without evaluating them."""
+
+    def __init__(self, cls):
+        self.fields = dict(cls.__annotations__)
+
+    class MemRange:
+        def __class_getitem__(cls, params):
+            return ("MemRange", *params)
+
+    class Align:
+        def __class_getitem__(cls, params):
+            return ("Align", *params)
+
+
+def test_glu_epilogue_struct_hands_cute_a_field_type_and_not_a_string() -> None:
+    """The module's `from __future__ import annotations` leaves an annotated field a string, so the method is run here
+    under that same future import."""
+    kernel = _kernel_class(ast.parse(SOURCE.read_text()), "_GemmGluFwdRaggedTailSm120")
+    method = next(
+        node for node in kernel.body if isinstance(node, ast.FunctionDef) and node.name == "epi_get_smem_struct"
+    )
+    uint32 = type("Uint32", (), {})
+    namespace = {
+        "cute": SimpleNamespace(struct=_StructStub),
+        "Uint32": uint32,
+        "_GLU_EPI_STAGE_WORDS": gmm._GLU_EPI_STAGE_WORDS,
+    }
+    module = ast.Module(body=[method], type_ignores=[])
+    code = compile(
+        module, "<epi_get_smem_struct>", "exec", flags=__future__.annotations.compiler_flag, dont_inherit=True
+    )
+    exec(code, namespace)
+    stage = namespace["epi_get_smem_struct"](None, None)
+    assert isinstance(stage, _StructStub)
+    words = gmm._GLU_EPI_STAGE_WORDS
+    assert stage.fields == {"sGlu": ("Align", ("MemRange", uint32, words), 1024)}
+
+
+def _decorated(node: ast.FunctionDef | ast.ClassDef, decorator: str) -> bool:
+    return any(ast.unparse(item).split("(")[0] == decorator for item in node.decorator_list)
+
+
+def _plain_structs(node: ast.AST, traced: bool = False) -> list[ast.ClassDef]:
+    """Every `@cute.struct` class outside a `@cute.jit` or `@cute.kernel` body, which the DSL compiles on its own."""
+    traced = traced or (
+        isinstance(node, ast.FunctionDef) and (_decorated(node, "cute.jit") or _decorated(node, "cute.kernel"))
+    )
+    found = [node] if isinstance(node, ast.ClassDef) and _decorated(node, "cute.struct") and not traced else []
+    return found + [item for child in ast.iter_child_nodes(node) for item in _plain_structs(child, traced)]
+
+
+def test_cute_structs_outside_traced_bodies_do_not_annotate_their_fields() -> None:
+    for struct_class in _plain_structs(ast.parse(SOURCE.read_text())):
+        annotated = [node.target.id for node in struct_class.body if isinstance(node, ast.AnnAssign)]
+        declared = [
+            isinstance(node, ast.Assign)
+            and isinstance(node.targets[0], ast.Name)
+            and node.targets[0].id == "__annotations__"
+            for node in struct_class.body
+        ]
+        assert not annotated, f"{struct_class.name}: an annotated field stays a string under the future import"
+        assert any(declared), f"{struct_class.name}: set __annotations__ instead"
 
 
 if __name__ == "__main__":
