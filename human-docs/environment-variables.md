@@ -81,6 +81,11 @@ the default.
 - **Dataset map and packing workers:** `HALO_DATASET_NUM_PROC` overrides the default (three
   quarters of the CPUs the process may use, at most 64; all but two in
   `prepare_dataset.py`), for example on a memory-tight host.
+- **SM120 Inkling 2 factored backward experiments:** set
+  `HALO_INKLING_DKDV_LPT=1` for the persistent key-tile schedule, then
+  `HALO_INKLING_DKDV_INTERIOR_FAST=1` to skip masking on whole interior tiles.
+  Leave them unset to keep the current kernel
+  ([Configuration Reference](../agent-docs/reference/configuration-reference.md#environment-variables)).
 - **A fused kernel fails on your GPU:** turn off the one that fails
   ([Turning off a fused kernel](../agent-docs/reference/troubleshooting.md#turning-off-a-fused-kernel) ↗).
   - `HALO_FUSED_GLU=0`: the GLU kernels.
