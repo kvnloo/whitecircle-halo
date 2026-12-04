@@ -70,10 +70,15 @@ def warn_once(
     key: Hashable,
     message: str,
     *args: Any,
+    exc_info: Any = False,
 ) -> bool:
-    """Log at WARNING the first time ``key`` enters ``seen``; return whether it did."""
+    """Log at WARNING the first time ``key`` enters ``seen``; return whether it did.
+
+    ``exc_info`` goes to ``logger.warning`` unchanged, so a swallowed exception can be named on the line and traced
+    below it.
+    """
     if key in seen:
         return False
     seen.add(key)
-    logger.warning(message, *args)
+    logger.warning(message, *args, exc_info=exc_info)
     return True

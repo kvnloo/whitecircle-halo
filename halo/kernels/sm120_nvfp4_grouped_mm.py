@@ -8270,6 +8270,10 @@ if _HAS_QUACK_SM120_EPI and _HAS_QUACK_SM120_GLU_EPI:
         where one thread owns a whole row and runs the unfused kernel's arithmetic unchanged.
         """
 
+        # QuACK's `_setup_attributes` reads `type(self)._epi_ops` with no default. This epilogue composes no QuACK op
+        # and carries its tensors in `EpilogueArguments`.
+        _epi_ops = ()
+
         def __init__(
             self,
             acc_dtype,
@@ -8526,6 +8530,8 @@ if _HAS_QUACK_SM120_EPI and _HAS_QUACK_SM120_GLU_EPI:
                 if const_expr(stage_half == 0):
                     epilogue_barrier.arrive_and_wait()
 
+            # The next tile's first pass overwrites the staging tile, so every thread stops reading it first.
+            epilogue_barrier.arrive_and_wait()
             return epi_read_state, epi_producer_state
 
 
@@ -8627,6 +8633,7 @@ def _get_or_compile_glu_fwd_ragged_tail_nvfp4_sm120(
             "(%s: %s); the unfused gate/up GEMM and GLU kernel run instead.",
             type(exc).__name__,
             exc,
+            exc_info=True,
         )
         return None
     _w4a4_glu_fwd_ragged_cache[key] = compiled
@@ -8788,7 +8795,7 @@ def _sm120_w4a4_gemm_glu_fwd_op(
         save_mode == _GLU_SAVE_BF16,
         is_dynamic,
     )
-    assert compiled is not None
+    assert compiled is not None, "the fused GLU epilogue GEMM did not compile; its warning holds the traceback"
     swizzle = env_int("HALO_SM120_NVFP4_SWIZZLE", 1)
     scheduler_args = _quack_make_scheduler_args(_quack_get_max_active_clusters(1), swizzle, None, None, None)
     varlen_args = _quack_make_varlen_args(cu_seqlens_m, None, None)

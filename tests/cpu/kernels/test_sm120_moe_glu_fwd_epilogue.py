@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import ast
+import logging
 from itertools import product
 from pathlib import Path
 from types import SimpleNamespace
@@ -597,6 +598,74 @@ def test_glu_epilogue_saves_every_valid_gate_up_row_of_both_tile_halves_exactly_
         assert [evaluate(units[0], coord_n=tile, col=col) for col in range(STAGE_COLS)] == [
             gmm._glu_interleave_source_row(2304, 128 * tile + col) for col in range(STAGE_COLS)
         ]
+
+
+def _kernel_class(tree: ast.Module, name: str) -> ast.ClassDef:
+    return next(node for node in ast.walk(tree) if isinstance(node, ast.ClassDef) and node.name == name)
+
+
+def _own_names(node: ast.ClassDef) -> set[str]:
+    names = {item.name for item in node.body if isinstance(item, (ast.FunctionDef, ast.ClassDef))}
+    for item in node.body:
+        if isinstance(item, ast.Assign):
+            names.update(target.id for target in item.targets if isinstance(target, ast.Name))
+    return names
+
+
+# QuACK's `GemmSm90.__call__` and `GemmSm120.kernel` call these on the kernel object. Its defaults allocate no epilogue
+# SMEM and carry no arguments, and `GemmSm120._setup_attributes` reads `_epi_ops` with no default at all.
+QUACK_EPILOGUE_HOOKS = frozenset(
+    {
+        "_epi_ops",
+        "EpilogueArguments",
+        "epi_to_underlying_arguments",
+        "epi_smem_bytes",
+        "epi_get_smem_struct",
+        "epi_get_smem_tensors",
+        "make_tma_load_atoms_and_tensors",
+        "epilogue",
+    }
+)
+
+
+def test_glu_epilogue_kernel_declares_every_hook_quack_calls_on_it() -> None:
+    kernel = _kernel_class(ast.parse(SOURCE.read_text()), "_GemmGluFwdRaggedTailSm120")
+    assert _own_names(kernel) >= QUACK_EPILOGUE_HOOKS
+    epi_ops = next(
+        node.value for node in kernel.body if isinstance(node, ast.Assign) and node.targets[0].id == "_epi_ops"
+    )
+    assert (
+        isinstance(epi_ops, ast.Tuple) and not epi_ops.elts
+    )  # no composable op: the epilogue carries its own tensors
+    if gmm._HAS_QUACK_SM120_EPI and gmm._HAS_QUACK_SM120_GLU_EPI:  # the live class, where QuACK imports
+        kernel_class = gmm._GemmGluFwdRaggedTailSm120
+        assert kernel_class._epi_ops == ()
+        assert all(hasattr(kernel_class, hook) for hook in QUACK_EPILOGUE_HOOKS)
+
+
+def test_glu_epilogue_compile_failure_is_logged_once_with_its_traceback(
+    monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    monkeypatch.setattr(gmm, "_HAS_QUACK_SM120_EPI", True)
+    monkeypatch.setattr(gmm, "_HAS_QUACK_SM120_GLU_EPI", True)
+    monkeypatch.setattr(gmm, "_w4a4_glu_fwd_ragged_cache", {})
+    monkeypatch.setattr(gmm, "_glu_epi_compile_failures", set())
+
+    def fail_to_compile(name, key, paths, compile_fn):
+        raise AttributeError("type object '_GemmGluFwdRaggedTailSm120' has no attribute '_epi_ops'")
+
+    monkeypatch.setattr(gmm, "load_or_compile_cute_dsl", fail_to_compile)
+    key = (1152, False, 1, True, False, False, False, True)
+    logger = "halo.kernels.sm120_nvfp4_grouped_mm"
+    with caplog.at_level(logging.WARNING, logger=logger):
+        assert gmm._get_or_compile_glu_fwd_ragged_tail_nvfp4_sm120(*key) is None
+        assert gmm._get_or_compile_glu_fwd_ragged_tail_nvfp4_sm120(*key) is None
+    assert gmm._w4a4_glu_fwd_ragged_cache[key] is False
+    records = [record for record in caplog.records if "fused GLU epilogue GEMM did not compile" in record.getMessage()]
+    assert len(records) == 1
+    assert "AttributeError" in records[0].getMessage() and "_epi_ops" in records[0].getMessage()
+    assert records[0].exc_info and isinstance(records[0].exc_info[1], AttributeError)  # the compile error itself
+    assert "_epi_ops" in logging.Formatter().format(records[0])  # the traceback follows the one-line reason
 
 
 if __name__ == "__main__":
