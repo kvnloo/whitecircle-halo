@@ -39,11 +39,13 @@ from halo.kernels.sm120_nvfp4_grouped_mm import (
     sm120_sonicmoe_bwd_glu_gate_up_dw,
     sm120_sonicmoe_bwd_glu_gate_up_dw_scatter,
     sm120_sonicmoe_bwd_glu_gate_up_scatter,
+    sm120_sonicmoe_gemm_glu_down_fwd,
     sm120_sonicmoe_glu_down_fwd,
     sm120_sonicmoe_glu_down_scatter_fwd,
     sm120_weighted_unpermute_dw,
     sonicmoe_fp8_gu_min_m,
     supports_sm120_frozen_grouped_mm,
+    supports_sm120_moe_gemm_glu_fwd,
     supports_sm120_sonicmoe_glu_down_fwd,
 )
 from halo.log import warn_once
@@ -422,12 +424,21 @@ class _FrozenBankSonicMoEFFN(Function):
         ctx.expert_replay = use_expert_replay
 
         with torch.no_grad():
-            gate_up = _run_gate_up_fwd(tokens, sorted_token_idx_c, offs_i32, gate_up_bank)
+            total_m = sorted_token_idx_c.shape[0]
+            use_gemm_glu = not use_expert_replay and supports_sm120_moe_gemm_glu_fwd(
+                tokens, sorted_token_idx_c, offs_i32, gate_up_bank, down_bank
+            )
+            gate_up: torch.Tensor | None = (
+                None if use_gemm_glu else _run_gate_up_fwd(tokens, sorted_token_idx_c, offs_i32, gate_up_bank)
+            )
 
             use_sonicmoe_glu_down = (
                 down_bank.global_scale is not None
-                and supports_sm120_sonicmoe_glu_down_fwd(
-                    gate_up, offs_i32, down_bank.quant_format, down_bank.data, down_bank.global_scale
+                and (
+                    use_gemm_glu
+                    or supports_sm120_sonicmoe_glu_down_fwd(
+                        gate_up, offs_i32, down_bank.quant_format, down_bank.data, down_bank.global_scale
+                    )
                 )
             )
             min_m = sonicmoe_fp8_gu_min_m()
@@ -436,13 +447,13 @@ class _FrozenBankSonicMoEFFN(Function):
                 and use_sonicmoe_glu_down
                 and need_tokens_grad
                 and min_m > 0
-                and gate_up.shape[0] >= min_m
+                and total_m >= min_m
             )
 
             use_algebraic_dw = (
                 need_tokens_grad
                 and need_weights_grad
-                and can_use_sm120_algebraic_dw(tokens, offs_i32, gate_up_bank, down_bank, gate_up.shape[0])
+                and can_use_sm120_algebraic_dw(tokens, offs_i32, gate_up_bank, down_bank, total_m)
             )
             need_expert_out = need_weights_grad and not use_algebraic_dw and not use_expert_replay
 
@@ -453,11 +464,31 @@ class _FrozenBankSonicMoEFFN(Function):
             out: torch.Tensor | None = None
             if use_sonicmoe_glu_down:
                 actual_save_fp8 = want_fp8 and not discarded_ckpt_pass1
-                if (
+                use_scatter_fwd = (
                     not need_expert_out
                     and tokens.dtype == torch.bfloat16
-                    and moe_scatter_epilogue_fwd_enabled(tokens.device, gate_up.shape[0])
-                ):
+                    and moe_scatter_epilogue_fwd_enabled(tokens.device, total_m)
+                )
+                if use_gemm_glu:
+                    res_g = sm120_sonicmoe_gemm_glu_down_fwd(
+                        tokens,
+                        sorted_token_idx_c,
+                        offs_i32,
+                        gate_up_bank,
+                        down_bank,
+                        gate_cap,
+                        up_cap,
+                        save_fp8_gu=actual_save_fp8,
+                        save_bf16_gu=need_tokens_grad and not want_fp8,
+                        scatter_tok_idx=sorted_token_idx_c if use_scatter_fwd else None,
+                        scatter_row_weights=sorted_weights_c,
+                        scatter_n_tokens=tokens.shape[0],
+                    )
+                    if res_g is not None:
+                        gate_up, out, expert_out, gu_f8, gu_sc = res_g
+                if use_gemm_glu and out is None and expert_out is None:
+                    gate_up = _run_gate_up_fwd(tokens, sorted_token_idx_c, offs_i32, gate_up_bank)
+                if use_scatter_fwd and out is None and expert_out is None:
                     res_s = sm120_sonicmoe_glu_down_scatter_fwd(
                         gate_up,
                         down_bank.data,
@@ -495,11 +526,11 @@ class _FrozenBankSonicMoEFFN(Function):
                         # Non-reentrant checkpoint Pass 1: _CheckpointFrame immediately discards saved tensors, so
                         # emit 1-byte expanded stubs matching Pass 2's exact (shape, dtype, device) with zero writes.
                         in_features = down_bank.in_features
-                        gu_rows = gate_up.shape[0]
-                        gu_f8 = torch.empty((1,), dtype=torch.float8_e4m3fn, device=gate_up.device).expand(
+                        gu_rows = total_m
+                        gu_f8 = torch.empty((1,), dtype=torch.float8_e4m3fn, device=tokens.device).expand(
                             gu_rows, 2 * in_features
                         )
-                        gu_sc = torch.empty((1,), dtype=torch.float16, device=gate_up.device).expand(
+                        gu_sc = torch.empty((1,), dtype=torch.float16, device=tokens.device).expand(
                             gu_rows, 2 * (in_features // 64)
                         )
                         saved_fp8 = True

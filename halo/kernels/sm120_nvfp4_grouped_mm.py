@@ -8,6 +8,7 @@ optional 16x16 Bent-Sign RHT, and model-agnostic entry/exit boundary-layer prote
 from __future__ import annotations
 
 import functools
+import logging
 import math
 import os
 import weakref
@@ -21,10 +22,19 @@ import triton
 import triton.language as tl
 from triton.language.extra.libdevice import tanh
 
-from halo.env import env_flag, env_float, env_int, env_non_negative_int, env_str, moe_ragged_tail_tile_enabled
+from halo.env import (
+    env_flag,
+    env_float,
+    env_int,
+    env_non_negative_int,
+    env_str,
+    moe_fused_glu_fwd_epilogue_enabled,
+    moe_ragged_tail_tile_enabled,
+)
 from halo.kernels.jit_cache import cached_free_vram_bytes, ensure_persistent_jit_cache_env, load_or_compile_cute_dsl
 from halo.kernels.lowp.dequant_triton import _e2m1
 from halo.kernels.lowp.fake_quant_triton import mul_rn
+from halo.log import warn_once
 
 ensure_persistent_jit_cache_env()
 
@@ -95,6 +105,19 @@ try:
 except Exception:
     _HAS_QUACK_SM120_EPI = False
 
+
+try:
+    from quack.epilogue.ops import EpiSmemBytes as _QuackEpiSmemBytes
+    from quack.sm90_utils import partition_for_epilogue as _quack_partition_for_epilogue
+
+    _HAS_QUACK_SM120_GLU_EPI = True
+except Exception:
+    _QuackEpiSmemBytes = None
+    _quack_partition_for_epilogue = None
+    _HAS_QUACK_SM120_GLU_EPI = False
+
+logger = logging.getLogger(__name__)
+
 _BLOCK_ALIGN = 64
 _W4A4_OUT_ALIGN = 128
 _W4A4_IN_ALIGN = 64
@@ -105,6 +128,11 @@ _ALGEBRAIC_DW_AUTO_MIN_M = 8192
 _SCATTER_EPILOGUE_AUTO_BWD_MIN_M = 16384
 _SCATTER_EPILOGUE_AUTO_FWD_MIN_M = 131072
 _MXFP8_W8A8_DOWN_AUTO_MIN_M = 16384
+_GLU_FWD_HW_TANH_MIN_M = 16384
+_GLU_SAVE_NONE = 0
+_GLU_SAVE_BF16 = 1
+_GLU_SAVE_FP8 = 2
+_GLU_EPI_STAGE_WORDS = 64 * 64
 
 # Weakref-finalized per-bank caches keyed by id(bank.data) so frozen dataclasses stay immutable.
 _w4a4_fwd_cache: dict[int, tuple[torch.Tensor, torch.Tensor, torch.Tensor]] = {}
@@ -121,6 +149,9 @@ _w4a4_glu_fwd_cute_cache: dict[tuple[int, int, bool, bool, int, bool, bool, bool
 _w4a4_glu_bwd_cute_cache: dict[tuple[int, int, bool, bool, bool, bool, bool], object] = {}
 _bank_layer_position: dict[int, tuple[int, int]] = {}
 _sr_seed_counters: dict[int, torch.Tensor] = {}
+_w4a4_glu_interleaved_fwd_cache: dict[int, tuple[torch.Tensor, torch.Tensor, torch.Tensor]] = {}
+_w4a4_glu_fwd_ragged_cache: dict[tuple, object] = {}
+_glu_epi_compile_failures: set[tuple] = set()
 
 
 def register_frozen_banks_order(banks) -> None:
@@ -7858,4 +7889,1033 @@ def sm120_frozen_grouped_mm_bwd(
             return torch.ops.halo.sm120_w8a8_mxfp8_grouped_mm(grad_output, wt_f8, sfb_t, offs, None)
     return torch.ops.halo.sm120_frozen_grouped_mm_bwd(
         grad_output, w_data, w_scales, w_global, offs, quant_format
+    )
+
+
+# ---------------------------------------------------------------------------
+# SoftcappedSwiGLU -> NVFP4 forward folded into the gate/up GEMM epilogue
+# ---------------------------------------------------------------------------
+
+
+def _glu_interleave_source_row(out_features: int, row: int) -> int:
+    """Row of a ``[gate; up]`` weight that the 64-column-interleaved gate/up GEMM reads at virtual ``row``.
+
+    Virtual tile ``row // 128`` holds gate units ``64 * (row // 128) .. +64``, then the up units of the same index.
+    """
+    return 64 * (row // 128) + row % 64 + (out_features // 2) * ((row // 64) % 2)
+
+
+def _glu_stage_word(row: int, word: int) -> int:
+    """Index of 16-bit ``word`` in ``row`` of the GLU epilogue's 64 x 128 BF16 staging tile.
+
+    The tile XORs the 8-word unit with ``row % 8`` and rotates the word inside the unit by ``row``'s bits 2-4, which
+    puts a warp's MMA-fragment stores and its row-per-thread loads on 32 distinct banks.
+    """
+    return row * 64 + (((word >> 3) ^ (row & 7)) << 3) + ((word & 7) + ((row >> 2) & 1) * 4 + ((row >> 3) & 3) & 7)
+
+
+if _HAS_QUACK_SM120_EPI and _HAS_QUACK_SM120_GLU_EPI:
+
+    def _cute_interleave_gate_up_b(mB):
+        """``(n, k, l)`` ``[gate; up]`` weights as the ``((64, 2, n // 128), k, l)`` view: tile ``t`` is gate units
+        ``64t .. 64t+63``, then the matching up units."""
+        n = cute.size(mB, mode=[0])
+        s_n = mB.stride[0]
+        return cute.make_tensor(
+            mB.iterator,
+            cute.make_layout(
+                ((64, 2, n // 128), mB.shape[1], mB.shape[2]),
+                stride=((s_n, (n // 2) * s_n, s_n * 64), mB.stride[1], mB.stride[2]),
+            ),
+        )
+
+    @cute.jit
+    def _cute_glu_fwd_block_absmax(rWords):
+        """``max |x|`` over the 16 BF16 values of eight packed words: one block's share of a block-64 FP8 scale."""
+        gp0, gp1, gp2, gp3 = rWords[0], rWords[1], rWords[2], rWords[3]
+        gp4, gp5, gp6, gp7 = rWords[4], rWords[5], rWords[6], rWords[7]
+        g0, g1 = _cute_ptx_unpack_bf16x2_to_f32x2(gp0)
+        g2, g3 = _cute_ptx_unpack_bf16x2_to_f32x2(gp1)
+        g4, g5 = _cute_ptx_unpack_bf16x2_to_f32x2(gp2)
+        g6, g7 = _cute_ptx_unpack_bf16x2_to_f32x2(gp3)
+        g8, g9 = _cute_ptx_unpack_bf16x2_to_f32x2(gp4)
+        g10, g11 = _cute_ptx_unpack_bf16x2_to_f32x2(gp5)
+        g12, g13 = _cute_ptx_unpack_bf16x2_to_f32x2(gp6)
+        g14, g15 = _cute_ptx_unpack_bf16x2_to_f32x2(gp7)
+        g_vals = (g0, g1, g2, g3, g4, g5, g6, g7, g8, g9, g10, g11, g12, g13, g14, g15)
+        gmax = Float32(0.0)
+        for i in cutlass.range_constexpr(16):
+            gmax = cute.arch.fmax(gmax, cute.math.absf(g_vals[i]))
+        return gmax
+
+    @cute.jit
+    def _cute_glu_fwd_block(
+        rG,
+        rU,
+        inv_pts_a: Float32,
+        inv_gate_cap: Float32,
+        inv_up_cap: Float32,
+        gate_cap: Float32,
+        up_cap: Float32,
+        g_ratio: Float32,
+        inv_g_sc: Float32,
+        inv_u_sc: Float32,
+        use_g_ratio: cutlass.Constexpr,
+        use_46: cutlass.Constexpr,
+        scale_mode: cutlass.Constexpr,
+        use_hw_tanh: cutlass.Constexpr,
+        save_fp8_gu: cutlass.Constexpr,
+    ):
+        """NVFP4 words, E4M3 scale byte and block-64 FP8 words of one 16-unit GLU block from its packed BF16 inputs.
+
+        The arithmetic is ``_FusedSoftcappedGluFwdSm120``'s, statement for statement, on BF16 values this kernel
+        rounded itself.
+        """
+        gf0 = Uint32(0)
+        gf1 = Uint32(0)
+        gf2 = Uint32(0)
+        gf3 = Uint32(0)
+        uf0 = Uint32(0)
+        uf1 = Uint32(0)
+        uf2 = Uint32(0)
+        uf3 = Uint32(0)
+        gp0, gp1, gp2, gp3 = rG[0], rG[1], rG[2], rG[3]
+        gp4, gp5, gp6, gp7 = rG[4], rG[5], rG[6], rG[7]
+        g0, g1 = _cute_ptx_unpack_bf16x2_to_f32x2(gp0)
+        g2, g3 = _cute_ptx_unpack_bf16x2_to_f32x2(gp1)
+        g4, g5 = _cute_ptx_unpack_bf16x2_to_f32x2(gp2)
+        g6, g7 = _cute_ptx_unpack_bf16x2_to_f32x2(gp3)
+        g8, g9 = _cute_ptx_unpack_bf16x2_to_f32x2(gp4)
+        g10, g11 = _cute_ptx_unpack_bf16x2_to_f32x2(gp5)
+        g12, g13 = _cute_ptx_unpack_bf16x2_to_f32x2(gp6)
+        g14, g15 = _cute_ptx_unpack_bf16x2_to_f32x2(gp7)
+        g_vals = (g0, g1, g2, g3, g4, g5, g6, g7, g8, g9, g10, g11, g12, g13, g14, g15)
+
+        if const_expr(save_fp8_gu):
+            gf0 = _cute_ptx_pack_4xe4m3_to_u32(
+                cute.arch.fmin(cute.arch.fmax(g0 * inv_g_sc, Float32(-448.0)), Float32(448.0)),
+                cute.arch.fmin(cute.arch.fmax(g1 * inv_g_sc, Float32(-448.0)), Float32(448.0)),
+                cute.arch.fmin(cute.arch.fmax(g2 * inv_g_sc, Float32(-448.0)), Float32(448.0)),
+                cute.arch.fmin(cute.arch.fmax(g3 * inv_g_sc, Float32(-448.0)), Float32(448.0)),
+            )
+            gf1 = _cute_ptx_pack_4xe4m3_to_u32(
+                cute.arch.fmin(cute.arch.fmax(g4 * inv_g_sc, Float32(-448.0)), Float32(448.0)),
+                cute.arch.fmin(cute.arch.fmax(g5 * inv_g_sc, Float32(-448.0)), Float32(448.0)),
+                cute.arch.fmin(cute.arch.fmax(g6 * inv_g_sc, Float32(-448.0)), Float32(448.0)),
+                cute.arch.fmin(cute.arch.fmax(g7 * inv_g_sc, Float32(-448.0)), Float32(448.0)),
+            )
+            gf2 = _cute_ptx_pack_4xe4m3_to_u32(
+                cute.arch.fmin(cute.arch.fmax(g8 * inv_g_sc, Float32(-448.0)), Float32(448.0)),
+                cute.arch.fmin(cute.arch.fmax(g9 * inv_g_sc, Float32(-448.0)), Float32(448.0)),
+                cute.arch.fmin(cute.arch.fmax(g10 * inv_g_sc, Float32(-448.0)), Float32(448.0)),
+                cute.arch.fmin(cute.arch.fmax(g11 * inv_g_sc, Float32(-448.0)), Float32(448.0)),
+            )
+            gf3 = _cute_ptx_pack_4xe4m3_to_u32(
+                cute.arch.fmin(cute.arch.fmax(g12 * inv_g_sc, Float32(-448.0)), Float32(448.0)),
+                cute.arch.fmin(cute.arch.fmax(g13 * inv_g_sc, Float32(-448.0)), Float32(448.0)),
+                cute.arch.fmin(cute.arch.fmax(g14 * inv_g_sc, Float32(-448.0)), Float32(448.0)),
+                cute.arch.fmin(cute.arch.fmax(g15 * inv_g_sc, Float32(-448.0)), Float32(448.0)),
+            )
+
+        rY = cute.make_rmem_tensor((16,), Float32)
+
+        for i in cutlass.range_constexpr(16):
+            gv = g_vals[i]
+            if const_expr(use_hw_tanh):
+                tg = _cute_ptx_tanh_approx(gv * inv_gate_cap)
+                s = Float32(0.5) + Float32(0.5) * _cute_ptx_tanh_approx(gv * Float32(0.5))
+            else:
+                tg = _cute_ptx_libdevice_tanh_f32(gv * inv_gate_cap)
+                s = _cute_ptx_triton_sigmoid_f32(gv)
+            rY[i] = (gate_cap * tg) * s
+
+        up0, up1, up2, up3 = rU[0], rU[1], rU[2], rU[3]
+        up4, up5, up6, up7 = rU[4], rU[5], rU[6], rU[7]
+        u0, u1 = _cute_ptx_unpack_bf16x2_to_f32x2(up0)
+        u2, u3 = _cute_ptx_unpack_bf16x2_to_f32x2(up1)
+        u4, u5 = _cute_ptx_unpack_bf16x2_to_f32x2(up2)
+        u6, u7 = _cute_ptx_unpack_bf16x2_to_f32x2(up3)
+        u8, u9 = _cute_ptx_unpack_bf16x2_to_f32x2(up4)
+        u10, u11 = _cute_ptx_unpack_bf16x2_to_f32x2(up5)
+        u12, u13 = _cute_ptx_unpack_bf16x2_to_f32x2(up6)
+        u14, u15 = _cute_ptx_unpack_bf16x2_to_f32x2(up7)
+        u_vals = (u0, u1, u2, u3, u4, u5, u6, u7, u8, u9, u10, u11, u12, u13, u14, u15)
+
+        if const_expr(save_fp8_gu):
+            uf0 = _cute_ptx_pack_4xe4m3_to_u32(
+                cute.arch.fmin(cute.arch.fmax(u0 * inv_u_sc, Float32(-448.0)), Float32(448.0)),
+                cute.arch.fmin(cute.arch.fmax(u1 * inv_u_sc, Float32(-448.0)), Float32(448.0)),
+                cute.arch.fmin(cute.arch.fmax(u2 * inv_u_sc, Float32(-448.0)), Float32(448.0)),
+                cute.arch.fmin(cute.arch.fmax(u3 * inv_u_sc, Float32(-448.0)), Float32(448.0)),
+            )
+            uf1 = _cute_ptx_pack_4xe4m3_to_u32(
+                cute.arch.fmin(cute.arch.fmax(u4 * inv_u_sc, Float32(-448.0)), Float32(448.0)),
+                cute.arch.fmin(cute.arch.fmax(u5 * inv_u_sc, Float32(-448.0)), Float32(448.0)),
+                cute.arch.fmin(cute.arch.fmax(u6 * inv_u_sc, Float32(-448.0)), Float32(448.0)),
+                cute.arch.fmin(cute.arch.fmax(u7 * inv_u_sc, Float32(-448.0)), Float32(448.0)),
+            )
+            uf2 = _cute_ptx_pack_4xe4m3_to_u32(
+                cute.arch.fmin(cute.arch.fmax(u8 * inv_u_sc, Float32(-448.0)), Float32(448.0)),
+                cute.arch.fmin(cute.arch.fmax(u9 * inv_u_sc, Float32(-448.0)), Float32(448.0)),
+                cute.arch.fmin(cute.arch.fmax(u10 * inv_u_sc, Float32(-448.0)), Float32(448.0)),
+                cute.arch.fmin(cute.arch.fmax(u11 * inv_u_sc, Float32(-448.0)), Float32(448.0)),
+            )
+            uf3 = _cute_ptx_pack_4xe4m3_to_u32(
+                cute.arch.fmin(cute.arch.fmax(u12 * inv_u_sc, Float32(-448.0)), Float32(448.0)),
+                cute.arch.fmin(cute.arch.fmax(u13 * inv_u_sc, Float32(-448.0)), Float32(448.0)),
+                cute.arch.fmin(cute.arch.fmax(u14 * inv_u_sc, Float32(-448.0)), Float32(448.0)),
+                cute.arch.fmin(cute.arch.fmax(u15 * inv_u_sc, Float32(-448.0)), Float32(448.0)),
+            )
+
+        amax_y = Float32(0.0)
+
+        for i in cutlass.range_constexpr(16):
+            tu = (
+                _cute_ptx_tanh_approx(u_vals[i] * inv_up_cap)
+                if const_expr(use_hw_tanh)
+                else _cute_ptx_libdevice_tanh_f32(u_vals[i] * inv_up_cap)
+            )
+            xv = rY[i] * (up_cap * tu)
+            if const_expr(use_g_ratio):
+                xv = xv * g_ratio
+            yv = xv * inv_pts_a
+            rY[i] = yv
+            amax_y = cute.arch.fmax(amax_y, cute.math.absf(yv))
+
+        yy = _cute_ptx_sumsq8_f32(
+            rY[0], rY[1], rY[2], rY[3], rY[4], rY[5], rY[6], rY[7]
+        ) + _cute_ptx_sumsq8_f32(
+            rY[8], rY[9], rY[10], rY[11], rY[12], rY[13], rY[14], rY[15]
+        )
+
+        sc6_u8 = _cute_ptx_f32_to_e4m3_u8(
+            cute.arch.fmin(cute.arch.fmax(amax_y * Float32(1.0 / 6.0), Float32(0.001953125)), Float32(448.0))
+        )
+        sc6_f32 = _cute_ptx_e4m3_u8_to_f32(sc6_u8)
+        inv_sc6 = _cute_ptx_rcp_full_f32(sc6_f32)
+        q6_lo = _cute_ptx_pack_8xe2m1_to_u32(
+            rY[0] * inv_sc6, rY[1] * inv_sc6, rY[2] * inv_sc6, rY[3] * inv_sc6,
+            rY[4] * inv_sc6, rY[5] * inv_sc6, rY[6] * inv_sc6, rY[7] * inv_sc6,
+        )
+        q6_hi = _cute_ptx_pack_8xe2m1_to_u32(
+            rY[8] * inv_sc6, rY[9] * inv_sc6, rY[10] * inv_sc6, rY[11] * inv_sc6,
+            rY[12] * inv_sc6, rY[13] * inv_sc6, rY[14] * inv_sc6, rY[15] * inv_sc6,
+        )
+
+        q_out_lo = q6_lo
+        q_out_hi = q6_hi
+        sc_out_u8 = sc6_u8
+
+        if const_expr(use_46):
+            d0, d1, d2, d3, d4, d5, d6, d7 = _cute_ptx_decode_8xe2m1_u32_to_f32x8(q6_lo)
+            e0, e1, e2, e3 = rY[0] - d0 * sc6_f32, rY[1] - d1 * sc6_f32, rY[2] - d2 * sc6_f32, rY[3] - d3 * sc6_f32
+            e4, e5, e6, e7 = rY[4] - d4 * sc6_f32, rY[5] - d5 * sc6_f32, rY[6] - d6 * sc6_f32, rY[7] - d7 * sc6_f32
+            err6_lo = _cute_ptx_sumsq8_f32(e0, e1, e2, e3, e4, e5, e6, e7)
+            qq6_lo = _cute_ptx_sumsq8_f32(d0, d1, d2, d3, d4, d5, d6, d7)
+            yq6_lo = _cute_ptx_dot8_f32(
+                rY[0], rY[1], rY[2], rY[3], rY[4], rY[5], rY[6], rY[7],
+                d0, d1, d2, d3, d4, d5, d6, d7,
+            )
+
+            d0, d1, d2, d3, d4, d5, d6, d7 = _cute_ptx_decode_8xe2m1_u32_to_f32x8(q6_hi)
+            e0, e1, e2, e3 = rY[8] - d0 * sc6_f32, rY[9] - d1 * sc6_f32, rY[10] - d2 * sc6_f32, rY[11] - d3 * sc6_f32
+            e4, e5, e6, e7 = rY[12] - d4 * sc6_f32, rY[13] - d5 * sc6_f32, rY[14] - d6 * sc6_f32, rY[15] - d7 * sc6_f32
+            err6 = err6_lo + _cute_ptx_sumsq8_f32(e0, e1, e2, e3, e4, e5, e6, e7)
+            qq6 = qq6_lo + _cute_ptx_sumsq8_f32(d0, d1, d2, d3, d4, d5, d6, d7)
+            yq6 = yq6_lo + _cute_ptx_dot8_f32(
+                rY[8], rY[9], rY[10], rY[11], rY[12], rY[13], rY[14], rY[15],
+                d0, d1, d2, d3, d4, d5, d6, d7,
+            )
+
+            sc4_u8 = _cute_ptx_f32_to_e4m3_u8(
+                cute.arch.fmin(cute.arch.fmax(amax_y * Float32(0.25), Float32(0.001953125)), Float32(448.0))
+            )
+            sc4_f32 = _cute_ptx_e4m3_u8_to_f32(sc4_u8)
+            inv_sc4 = _cute_ptx_rcp_full_f32(sc4_f32)
+            q4_lo = _cute_ptx_pack_8xe2m1_to_u32(
+                rY[0] * inv_sc4, rY[1] * inv_sc4, rY[2] * inv_sc4, rY[3] * inv_sc4,
+                rY[4] * inv_sc4, rY[5] * inv_sc4, rY[6] * inv_sc4, rY[7] * inv_sc4,
+            )
+            q4_hi = _cute_ptx_pack_8xe2m1_to_u32(
+                rY[8] * inv_sc4, rY[9] * inv_sc4, rY[10] * inv_sc4, rY[11] * inv_sc4,
+                rY[12] * inv_sc4, rY[13] * inv_sc4, rY[14] * inv_sc4, rY[15] * inv_sc4,
+            )
+            d0, d1, d2, d3, d4, d5, d6, d7 = _cute_ptx_decode_8xe2m1_u32_to_f32x8(q4_lo)
+            e0, e1, e2, e3 = rY[0] - d0 * sc4_f32, rY[1] - d1 * sc4_f32, rY[2] - d2 * sc4_f32, rY[3] - d3 * sc4_f32
+            e4, e5, e6, e7 = rY[4] - d4 * sc4_f32, rY[5] - d5 * sc4_f32, rY[6] - d6 * sc4_f32, rY[7] - d7 * sc4_f32
+            err4_lo = _cute_ptx_sumsq8_f32(e0, e1, e2, e3, e4, e5, e6, e7)
+            qq4_lo = _cute_ptx_sumsq8_f32(d0, d1, d2, d3, d4, d5, d6, d7)
+            yq4_lo = _cute_ptx_dot8_f32(
+                rY[0], rY[1], rY[2], rY[3], rY[4], rY[5], rY[6], rY[7],
+                d0, d1, d2, d3, d4, d5, d6, d7,
+            )
+
+            d0, d1, d2, d3, d4, d5, d6, d7 = _cute_ptx_decode_8xe2m1_u32_to_f32x8(q4_hi)
+            e0, e1, e2, e3 = rY[8] - d0 * sc4_f32, rY[9] - d1 * sc4_f32, rY[10] - d2 * sc4_f32, rY[11] - d3 * sc4_f32
+            e4, e5, e6, e7 = rY[12] - d4 * sc4_f32, rY[13] - d5 * sc4_f32, rY[14] - d6 * sc4_f32, rY[15] - d7 * sc4_f32
+            err4 = err4_lo + _cute_ptx_sumsq8_f32(e0, e1, e2, e3, e4, e5, e6, e7)
+            qq4 = qq4_lo + _cute_ptx_sumsq8_f32(d0, d1, d2, d3, d4, d5, d6, d7)
+            yq4 = yq4_lo + _cute_ptx_dot8_f32(
+                rY[8], rY[9], rY[10], rY[11], rY[12], rY[13], rY[14], rY[15],
+                d0, d1, d2, d3, d4, d5, d6, d7,
+            )
+
+            use4 = err4 < err6
+            q_out_lo = q4_lo if use4 else q6_lo
+            q_out_hi = q4_hi if use4 else q6_hi
+            sc_init = sc4_f32 if use4 else sc6_f32
+
+            if const_expr(scale_mode == 1):
+                qq = qq4 if use4 else qq6
+                sc_raw = (
+                    _cute_ptx_sqrt_approx_ftz_f32(_cute_ptx_div_full_f32(yy, qq))
+                    if qq > Float32(1e-12)
+                    else sc_init
+                )
+                sc_out_u8 = _cute_ptx_f32_to_e4m3_u8(
+                    cute.arch.fmin(cute.arch.fmax(sc_raw, Float32(0.001953125)), Float32(448.0))
+                )
+            elif const_expr(scale_mode == 2):
+                yq = yq4 if use4 else yq6
+                sc_raw = _cute_ptx_div_full_f32(yy, yq) if yq > Float32(1e-12) else sc_init
+                sc_out_u8 = _cute_ptx_f32_to_e4m3_u8(
+                    cute.arch.fmin(cute.arch.fmax(sc_raw, Float32(0.001953125)), Float32(448.0))
+                )
+            else:
+                sc_out_u8 = sc4_u8 if use4 else sc6_u8
+
+        return q_out_lo, q_out_hi, sc_out_u8, gf0, gf1, gf2, gf3, uf0, uf1, uf2, uf3
+
+    class _GemmGluFwdRaggedTailSm120(_RaggedTailMmaMixin, GemmSm120):
+        """NVFP4 ``gate_up`` GEMM whose epilogue runs SoftcappedSwiGLU -> NVFP4 on the tile it just produced.
+
+        B loads in the 64-column-interleaved order, so a 128-wide tile holds each GLU unit's gate and up value in
+        one thread's registers. The accumulators round to BF16 in registers and meet through a 64 x 128 SMEM tile,
+        where one thread owns a whole row and runs the unfused kernel's arithmetic unchanged.
+        """
+
+        def __init__(
+            self,
+            acc_dtype,
+            a_dtype,
+            tile_shape_mnk,
+            cluster_shape_mnk,
+            *,
+            k_dim: int,
+            use_46: bool,
+            scale_mode: int,
+            save_fp8_gu: bool,
+            prepack_bwd_map: bool,
+            use_hw_tanh: bool,
+            save_bf16_gu: bool,
+            **kwargs,
+        ):
+            super().__init__(acc_dtype, a_dtype, tile_shape_mnk, cluster_shape_mnk, **kwargs)
+            if tile_shape_mnk[:2] != (128, 128) or k_dim % 128 != 0:
+                raise ValueError(
+                    f"_GemmGluFwdRaggedTailSm120 needs a 128x128 tile and an intermediate width that is a multiple "
+                    f"of 128, got tile {tile_shape_mnk[:2]} and width {k_dim}"
+                )
+            self.k_dim = k_dim
+            self.n_blk = k_dim // 16
+            self.rk = k_dim // 64
+            self.use_46 = use_46
+            self.scale_mode = scale_mode
+            self.save_fp8_gu = save_fp8_gu
+            self.prepack_bwd_map = prepack_bwd_map
+            self.use_hw_tanh = use_hw_tanh
+            self.save_bf16_gu = save_bf16_gu
+
+        @mlir_namedtuple
+        class EpilogueArguments(NamedTuple):
+            gate_cap: Float32 = Float32(0.0)
+            up_cap: Float32 = Float32(0.0)
+            alpha: Float32 | cute.Tensor | None = None
+            mGRatio: cute.Tensor | None = None
+            mPtsOut: cute.Tensor | None = None
+            mQOut: cute.Tensor | None = None
+            mSFOut: cute.Tensor | None = None
+            mGuF8: cute.Tensor | None = None
+            mGuScF16: cute.Tensor | None = None
+            mFwdToBwd: cute.Tensor | None = None
+            mGuBf16: cute.Tensor | None = None
+
+        def epi_to_underlying_arguments(self, args, *, loc=None, ip=None):
+            return args
+
+        @staticmethod
+        def epi_smem_bytes(args, cta_tile_shape_mnk, epi_tile, warp_shape_mnk=None):
+            return _QuackEpiSmemBytes(unstaged=4 * _GLU_EPI_STAGE_WORDS)
+
+        def epi_get_smem_struct(self, params):
+            @cute.struct
+            class GluStage:
+                sGlu: cute.struct.Align[cute.struct.MemRange[Uint32, _GLU_EPI_STAGE_WORDS], 1024]
+
+            return GluStage
+
+        def epi_get_smem_tensors(self, params, storage):
+            return {"sGlu": storage.epi.sGlu.get_tensor(cute.make_layout(_GLU_EPI_STAGE_WORDS))}
+
+        def make_tma_load_atoms_and_tensors(
+            self,
+            mA,
+            mB,
+            a_smem_layout,
+            b_smem_layout,
+            varlen_k,
+            a_internal_type=None,
+            b_internal_type=None,
+            varlen_m_zero_fill=False,
+        ):
+            return super().make_tma_load_atoms_and_tensors(
+                mA,
+                _cute_interleave_gate_up_b(mB),
+                a_smem_layout,
+                b_smem_layout,
+                varlen_k,
+                a_internal_type=a_internal_type,
+                b_internal_type=b_internal_type,
+                varlen_m_zero_fill=varlen_m_zero_fill,
+            )
+
+        @cute.jit
+        def epilogue(
+            self,
+            params,
+            epi_smem_tensors,
+            epi_pipeline,
+            epi_store_pipeline,
+            epi_read_state,
+            epi_producer_state,
+            epi_tile,
+            load_acc_subtile,
+            tRS_rD,
+            tRS_rC,
+            tiled_copy_t2r,
+            tiled_copy_r2s,
+            tRS_sD,
+            tiled_copy_s2r,
+            tSR_rC,
+            tSR_sC,
+            copy_D,
+            copy_C,
+            tile_coord_mnkl,
+            varlen_manager,
+            epilogue_barrier,
+            tile_scheduler,
+            tidx,
+            is_tma_warp,
+        ):
+            """Round the tile to BF16 through SMEM, then run one row of the GLU forward per thread (``mD=None``)."""
+            sStage = epi_smem_tensors["sGlu"]
+            tile_m, tile_n = self.cta_tile_shape_mnk[0], self.cta_tile_shape_mnk[1]
+            batch_idx, coord_m, coord_n = tile_coord_mnkl[3], tile_coord_mnkl[0], tile_coord_mnkl[1]
+            m_start = varlen_manager.params.cu_seqlens_m[batch_idx]
+            limit_m = min(varlen_manager.len_m(batch_idx) - coord_m * tile_m, tile_m)
+            alpha = _quack_utils.load_scalar_or_pointer(params.alpha)
+            tDcD = _quack_partition_for_epilogue(
+                cute.make_identity_tensor((tile_m, tile_n)), epi_tile, tiled_copy_r2s, tidx, True
+            )
+
+            pts_a = cute.arch.fmax((params.gate_cap * params.up_cap) * Float32(1.0 / (448.0 * 6.0)), Float32(1e-12))
+            if tidx == Int32(0):
+                params.mPtsOut[0] = pts_a
+            inv_pts_a = _cute_ptx_rcp_full_f32(pts_a)
+            inv_gate_cap = _cute_ptx_rcp_full_f32(params.gate_cap)
+            inv_up_cap = _cute_ptx_rcp_full_f32(params.up_cap)
+
+            for stage_half in cutlass.range_constexpr(2):
+                for epi_m in cutlass.range_constexpr(cute.size(tDcD, mode=[3])):
+                    for epi_n in cutlass.range_constexpr(cute.size(tDcD, mode=[4])):
+                        load_acc_subtile(tRS_rD, (epi_m, epi_n))
+                        tRS_rD.store(tRS_rD.load() * alpha)
+                        rPairs = cute.recast_tensor(tRS_rD.to(BFloat16), Uint32)
+                        tDcD_cur = tDcD[None, None, None, epi_m, epi_n]
+                        for p in cutlass.range_constexpr(cute.size(rPairs)):
+                            coord = tDcD_cur[2 * p]
+                            row, col = coord[0], coord[1]
+                            if (row >> 6) == Int32(stage_half):
+                                sStage[_glu_stage_word(row - Int32(64 * stage_half), col >> 1)] = rPairs[p]
+                        if const_expr(self.save_bf16_gu and stage_half == 0):
+                            for p in cutlass.range_constexpr(cute.size(rPairs)):
+                                coord = tDcD_cur[2 * p]
+                                row, col = coord[0], coord[1]
+                                if row < limit_m:
+                                    unit = coord_n * 64 + (col & 63) + (col >> 6) * self.k_dim
+                                    params.mGuBf16[m_start + coord_m * tile_m + row, unit >> 1] = rPairs[p]
+                epilogue_barrier.arrive_and_wait()
+
+                if tidx < Int32(64):
+                    m_loc = tidx + Int32(64 * stage_half)
+                    if m_loc < limit_m:
+                        out_row = m_start + coord_m * tile_m + m_loc
+                        g_ratio = params.mGRatio[batch_idx]
+                        pack_valid = Boolean(True)
+                        dst_row = out_row
+                        if const_expr(self.prepack_bwd_map):
+                            dst_i32 = params.mFwdToBwd[out_row]
+                            pack_valid = dst_i32 >= Int32(0)
+                            dst_row = dst_i32 if pack_valid else Int32(0)
+
+                        g_sc_f16 = Float16(0.0)
+                        u_sc_f16 = Float16(0.0)
+                        inv_g_sc = Float32(1.0)
+                        inv_u_sc = Float32(1.0)
+                        rG = cute.make_rmem_tensor((8,), Uint32)
+                        rU = cute.make_rmem_tensor((8,), Uint32)
+                        if const_expr(self.save_fp8_gu):
+                            gmax = Float32(0.0)
+                            umax = Float32(0.0)
+                            for b in cutlass.range_constexpr(4):
+                                for j in cutlass.range_constexpr(8):
+                                    rG[j] = sStage[_glu_stage_word(tidx, Int32(8 * b) + j)]
+                                    rU[j] = sStage[_glu_stage_word(tidx, Int32(32 + 8 * b) + j)]
+                                gmax = cute.arch.fmax(gmax, _cute_glu_fwd_block_absmax(rG))
+                                umax = cute.arch.fmax(umax, _cute_glu_fwd_block_absmax(rU))
+                            g_sc_f16 = Float16(cute.arch.fmax(gmax * Float32(1.0 / 448.0), Float32(6.103515625e-5)))
+                            inv_g_sc = _cute_ptx_rcp_full_f32(Float32(g_sc_f16))
+                            u_sc_f16 = Float16(cute.arch.fmax(umax * Float32(1.0 / 448.0), Float32(6.103515625e-5)))
+                            inv_u_sc = _cute_ptx_rcp_full_f32(Float32(u_sc_f16))
+
+                        rSc = cute.make_rmem_tensor((4,), Uint32)
+                        rk = coord_n
+                        for b in cutlass.range_constexpr(4):
+                            for j in cutlass.range_constexpr(8):
+                                rG[j] = sStage[_glu_stage_word(tidx, Int32(8 * b) + j)]
+                                rU[j] = sStage[_glu_stage_word(tidx, Int32(32 + 8 * b) + j)]
+                            blk = coord_n * Int32(4) + Int32(b)
+                            (
+                                q_out_lo,
+                                q_out_hi,
+                                sc_out_u8,
+                                gf0,
+                                gf1,
+                                gf2,
+                                gf3,
+                                uf0,
+                                uf1,
+                                uf2,
+                                uf3,
+                            ) = _cute_glu_fwd_block(
+                                rG,
+                                rU,
+                                inv_pts_a,
+                                inv_gate_cap,
+                                inv_up_cap,
+                                params.gate_cap,
+                                params.up_cap,
+                                g_ratio,
+                                inv_g_sc,
+                                inv_u_sc,
+                                True,
+                                self.use_46,
+                                self.scale_mode,
+                                self.use_hw_tanh,
+                                self.save_fp8_gu,
+                            )
+                            rQOut = cute.make_rmem_tensor((2,), Uint32)
+                            rQOut[0] = q_out_lo
+                            rQOut[1] = q_out_hi
+                            cute.local_tile(params.mQOut[out_row, None], (2,), (blk,)).store(rQOut.load())
+
+                            if const_expr(self.save_fp8_gu):
+                                f8_row_u32 = Int64(dst_row) * Int64(self.k_dim // 2)
+                                if pack_valid:
+                                    _cute_ptx_st_v4_u32_cs(
+                                        params.mGuF8.iterator + f8_row_u32 + Int64(blk * Int32(4)),
+                                        gf0,
+                                        gf1,
+                                        gf2,
+                                        gf3,
+                                    )
+                                    params.mGuScF16[dst_row, rk] = g_sc_f16
+                                if pack_valid:
+                                    _cute_ptx_st_v4_u32_cs(
+                                        params.mGuF8.iterator
+                                        + f8_row_u32
+                                        + Int64((Int32(self.n_blk) + blk) * Int32(4)),
+                                        uf0,
+                                        uf1,
+                                        uf2,
+                                        uf3,
+                                    )
+                                    params.mGuScF16[dst_row, Int32(self.rk) + rk] = u_sc_f16
+                            rSc[b] = sc_out_u8
+
+                        r_local = out_row - m_start
+                        rm_idx = (m_start >> Int32(7)) + batch_idx + (r_local >> Int32(7))
+                        r4 = (r_local >> Int32(5)) & Int32(3)
+                        r32 = r_local & Int32(31)
+                        sf_u32 = rSc[0] | (rSc[1] << Uint32(8)) | (rSc[2] << Uint32(16)) | (rSc[3] << Uint32(24))
+                        params.mSFOut[(rm_idx * Int32(self.rk) + rk) * Int32(128) + r32 * Int32(4) + r4] = sf_u32
+                if const_expr(stage_half == 0):
+                    epilogue_barrier.arrive_and_wait()
+
+            return epi_read_state, epi_producer_state
+
+
+def _get_or_compile_glu_fwd_ragged_tail_nvfp4_sm120(
+    k_dim: int,
+    use_46: bool,
+    scale_mode: int,
+    save_fp8_gu: bool,
+    prepack_bwd_map: bool,
+    use_hw_tanh: bool,
+    save_bf16_gu: bool,
+    is_dynamic_persistent: bool,
+):
+    """Compile and cache ``_GemmGluFwdRaggedTailSm120`` once (safe against stream capture), or ``None``."""
+    if not _HAS_QUACK_SM120_EPI or not _HAS_QUACK_SM120_GLU_EPI:
+        return None
+    key = (k_dim, use_46, scale_mode, save_fp8_gu, prepack_bwd_map, use_hw_tanh, save_bf16_gu, is_dynamic_persistent)
+    cached = _w4a4_glu_fwd_ragged_cache.get(key)
+    if cached is not None:
+        return cached if cached is not False else None
+    if torch.cuda.is_available() and torch.cuda.is_current_stream_capturing():
+        return None
+
+    def _compile():
+        mA, mB, _, _, m, _n, _k, l_dim = _quack_make_fake_gemm_tensors(
+            cutlass.Float4E2M1FN,
+            cutlass.Float4E2M1FN,
+            None,
+            None,
+            "k",
+            "k",
+            "n",
+            None,
+            varlen_m=True,
+            varlen_k=False,
+            gather_A=False,
+            batched=True,
+            b_kn=False,
+        )
+        rows_sym = cute.sym_int()
+        epi_args = _GemmGluFwdRaggedTailSm120.EpilogueArguments(
+            gate_cap=Float32(4.0),
+            up_cap=Float32(25.0),
+            alpha=make_ptr(Float32, 0, cute.AddressSpace.gmem, assumed_align=4),
+            mGRatio=_quack_fake_tensor(Float32, (l_dim,), 1),
+            mPtsOut=_quack_fake_tensor(Float32, (1,), 1),
+            mQOut=_quack_fake_tensor(Uint32, (m, k_dim // 8), 4, leading_dim=1),
+            mSFOut=_quack_fake_tensor(Uint32, (cute.sym_int(),), 4),
+            mGuF8=_quack_fake_tensor(Uint32, (rows_sym, k_dim // 2), 4, leading_dim=1) if save_fp8_gu else None,
+            mGuScF16=_quack_fake_tensor(Float16, (rows_sym, k_dim // 32), 2, leading_dim=1) if save_fp8_gu else None,
+            mFwdToBwd=_quack_fake_tensor(Int32, (m,), 1) if prepack_bwd_map else None,
+            mGuBf16=_quack_fake_tensor(Uint32, (m, k_dim), 4, leading_dim=1) if save_bf16_gu else None,
+        )
+        sched_args = _quack_make_fake_scheduler_args(False, False, l_dim, has_ag=False)
+        varlen_args = _quack_make_fake_varlen_args(True, False, False, m)
+        mSFA = _quack_make_fake_sf_tensor(cutlass.Float8E4M3FN, 1)
+        mSFB = _quack_make_fake_sf_tensor(cutlass.Float8E4M3FN, l_dim)
+        return _quack_compile_gemm_kernel(
+            functools.partial(
+                _GemmGluFwdRaggedTailSm120,
+                k_dim=k_dim,
+                use_46=use_46,
+                scale_mode=scale_mode,
+                save_fp8_gu=save_fp8_gu,
+                prepack_bwd_map=prepack_bwd_map,
+                use_hw_tanh=use_hw_tanh,
+                save_bf16_gu=save_bf16_gu,
+            ),
+            cutlass.Float4E2M1FN,
+            (128, 128),
+            (1, 1, 1),
+            True,
+            True,
+            False,
+            is_dynamic_persistent,
+            (12, 0),
+            mA,
+            mB,
+            None,
+            None,
+            epi_args,
+            sched_args,
+            varlen_args,
+            post_init=_sm120_zero_spill_reg_post_init,
+            mSFA=mSFA,
+            mSFB=mSFB,
+            sf_vec_size=16,
+        )
+
+    try:
+        compiled = load_or_compile_cute_dsl("sm120_w4a4_glu_fwd_ragged_tail", key, _quack_source_paths(), _compile)
+    except Exception as exc:
+        _w4a4_glu_fwd_ragged_cache[key] = False
+        warn_once(
+            logger,
+            _glu_epi_compile_failures,
+            key,
+            "HALO_MOE_FUSED_GLU_FWD_EPILOGUE is on but the fused GLU epilogue GEMM did not compile "
+            "(%s: %s); the unfused gate/up GEMM and GLU kernel run instead.",
+            type(exc).__name__,
+            exc,
+        )
+        return None
+    _w4a4_glu_fwd_ragged_cache[key] = compiled
+    return compiled
+
+
+def get_or_build_w4a4_glu_interleaved_fwd_cache(bank) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor] | None:
+    """Return ``(sfb_interleaved, g_max, g_ratio)`` for an NVFP4 ``gate_up_proj`` bank in the GLU epilogue's row order."""
+    key = id(bank.data)
+    cached = _w4a4_glu_interleaved_fwd_cache.get(key)
+    if cached is not None:
+        return cached
+    if torch.cuda.is_available() and torch.cuda.is_current_stream_capturing():
+        return None
+    assert _quack_pack_scale_2d_to_blocked_contig is not None
+
+    with torch.no_grad():
+        rows = torch.tensor(
+            [_glu_interleave_source_row(bank.out_features, row) for row in range(bank.out_features)],
+            device=bank.scales.device,
+        )
+        sfb_interleaved = _quack_pack_scale_2d_to_blocked_contig(bank.scales.view(torch.uint8)[:, rows, :]).view(
+            torch.float8_e4m3fn
+        )
+        g_f32 = bank.global_scale.float().contiguous()
+        g_max = g_f32.max().clamp(min=1e-12).reshape(1).contiguous()
+        g_ratio = (g_f32 / g_max).contiguous()
+    entry = (sfb_interleaved, g_max, g_ratio)
+    _w4a4_glu_interleaved_fwd_cache[key] = entry
+    weakref.finalize(bank.data, _w4a4_glu_interleaved_fwd_cache.pop, key, None)
+    return entry
+
+
+@torch.library.custom_op("halo::sm120_w4a4_gemm_glu_fwd", mutates_args=())
+def _sm120_w4a4_gemm_glu_fwd_op(
+    mat_a: torch.Tensor,
+    a_idx: torch.Tensor,
+    w_data: torch.Tensor,
+    sfb_interleaved: torch.Tensor,
+    g_max: torch.Tensor,
+    g_ratio: torch.Tensor,
+    glu_g_ratio: torch.Tensor,
+    offs: torch.Tensor,
+    gate_cap: float,
+    up_cap: float,
+    save_mode: int,
+    fwd_to_bwd_row: torch.Tensor | None,
+    m_bwd: int,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+    assert _quack_gemm is not None and _QUACK_NVFP4 is not None
+    NVFP4 = _QUACK_NVFP4
+
+    num_experts, out_features, half_k = w_data.shape
+    in_features = half_k * 2
+    k_dim = out_features // 2
+    total_m = a_idx.shape[0]
+    save_fp8 = save_mode == _GLU_SAVE_FP8
+    prepack = save_fp8 and fwd_to_bwd_row is not None
+    gu_rows = int(m_bwd) if prepack else total_m
+    device = mat_a.device
+    gate_up = torch.empty(
+        (total_m if save_mode == _GLU_SAVE_BF16 else 0, out_features), dtype=torch.bfloat16, device=device
+    )
+    gu_f8 = torch.empty((gu_rows if save_fp8 else 0, out_features), dtype=torch.float8_e4m3fn, device=device)
+    gu_sc = torch.empty((gu_rows if save_fp8 else 0, k_dim // 32), dtype=torch.float16, device=device)
+    qa_u8 = torch.empty((total_m, k_dim // 2), dtype=torch.uint8, device=device)
+    pts_a = torch.empty((1,), dtype=torch.float32, device=device)
+    sfa_blocked = torch.zeros(
+        (1, (total_m + num_experts * 128) // 128, k_dim // 64, 32, 4, 4), dtype=torch.float8_e4m3fn, device=device
+    )
+    if total_m == 0:
+        return qa_u8, sfa_blocked, pts_a, gate_up, gu_f8, gu_sc
+
+    mat_a_c = mat_a.contiguous()
+    a_idx_c = a_idx.contiguous()
+    offs_c = offs.to(torch.int32).contiguous()
+    cu_seqlens_m = F.pad(offs_c, (1, 0))
+    dev_idx = mat_a.device.index if mat_a.device.index is not None else torch.cuda.current_device()
+    _, _, num_sms = _device_sm_info(dev_idx)
+    num_progs = num_sms * 4
+    use_46 = _four_over_six_enabled()
+    scale_mode = _fwd_scale_mode()
+
+    amax_i32 = _launch_absmax_i32(mat_a_c, num_sms)
+    alpha_gu = torch.empty((1,), dtype=torch.float32, device=device)
+    qa_gu_u8 = torch.empty((total_m, half_k), dtype=torch.uint8, device=device)
+    sfa_gu_blocked = torch.zeros(
+        (1, (total_m + num_experts * 128) // 128, in_features // 64, 32, 4, 4),
+        dtype=torch.float8_e4m3fn,
+        device=device,
+    )
+    if _sonicmoe_epilogue_enabled() and total_m >= _SONICMOE_SERIALIZE_ONCE_MIN_M and total_m > mat_a_c.shape[0]:
+        n_tokens = mat_a_c.shape[0]
+        q_tok = torch.empty((n_tokens, half_k), dtype=torch.uint8, device=device)
+        sc_tok = torch.empty((n_tokens, in_features // 16), dtype=torch.float32, device=device)
+        _quantize_tokens_nvfp4_fwd_kernel[(triton.cdiv(n_tokens, 32), in_features // 64)](
+            mat_a_c,
+            amax_i32,
+            alpha_gu,
+            q_tok,
+            sc_tok,
+            n_tokens,
+            K=in_features,
+            USE_46=use_46,
+            USE_RHT=False,
+            SCALE_MODE=scale_mode,
+            num_warps=4,
+            num_stages=2,
+        )
+        _launch_gather_nvfp4_varlen_blocked(
+            q_tok,
+            sc_tok,
+            a_idx_c,
+            g_ratio,
+            qa_gu_u8,
+            sfa_gu_blocked,
+            offs_c,
+            offs_c,
+            k_dim=in_features,
+            num_experts=num_experts,
+            num_progs=num_progs,
+            use_g_ratio=True,
+            use_sf_sr=False,
+        )
+    else:
+        _quantize_varlen_nvfp4_kernel[(num_progs,)](
+            mat_a_c,
+            a_idx_c,
+            g_ratio,
+            amax_i32,
+            alpha_gu,
+            qa_gu_u8,
+            sfa_gu_blocked,
+            offs_c,
+            offs_c,
+            K=in_features,
+            NUM_EXPERTS=num_experts,
+            NUM_PROGS=num_progs,
+            USE_A_IDX=True,
+            USE_G_RATIO=True,
+            USE_SR=False,
+            USE_46=use_46,
+            USE_RHT=False,
+            USE_MS_EDEN=False,
+            SCALE_MODE=scale_mode,
+            SF_PAD=0,
+            num_warps=8,
+            num_stages=2,
+        )
+
+    is_dynamic = env_flag("HALO_SM120_NVFP4_DYNAMIC_PERSISTENT", True)
+    compiled = _get_or_compile_glu_fwd_ragged_tail_nvfp4_sm120(
+        k_dim,
+        use_46,
+        scale_mode,
+        save_fp8,
+        prepack,
+        total_m >= _GLU_FWD_HW_TANH_MIN_M,
+        save_mode == _GLU_SAVE_BF16,
+        is_dynamic,
+    )
+    assert compiled is not None
+    swizzle = env_int("HALO_SM120_NVFP4_SWIZZLE", 1)
+    scheduler_args = _quack_make_scheduler_args(_quack_get_max_active_clusters(1), swizzle, None, None, None)
+    varlen_args = _quack_make_varlen_args(cu_seqlens_m, None, None)
+    epi_args = _GemmGluFwdRaggedTailSm120.EpilogueArguments(
+        gate_cap=Float32(gate_cap),
+        up_cap=Float32(up_cap),
+        alpha=_quack_scalar_arg((alpha_gu * g_max).reshape(1), 2, Float32),
+        mGRatio=glu_g_ratio,
+        mPtsOut=pts_a,
+        mQOut=qa_u8.view(torch.uint32),
+        mSFOut=sfa_blocked.view(torch.uint8).view(torch.uint32).reshape(-1),
+        mGuF8=gu_f8.view(torch.uint8).view(torch.uint32) if save_fp8 else None,
+        mGuScF16=gu_sc if save_fp8 else None,
+        mFwdToBwd=fwd_to_bwd_row.to(torch.int32).contiguous() if prepack else None,
+        mGuBf16=gate_up.view(torch.uint32) if save_mode == _GLU_SAVE_BF16 else None,
+    )
+    compiled(
+        qa_gu_u8.view(NVFP4.qdata_dtype),
+        w_data.view(NVFP4.qdata_dtype),
+        None,
+        None,
+        epi_args,
+        scheduler_args,
+        varlen_args,
+        sfa_gu_blocked,
+        sfb_interleaved,
+    )
+    return qa_u8, sfa_blocked, pts_a, gate_up, gu_f8, gu_sc
+
+
+@_sm120_w4a4_gemm_glu_fwd_op.register_fake
+def _sm120_w4a4_gemm_glu_fwd_fake(
+    mat_a: torch.Tensor,
+    a_idx: torch.Tensor,
+    w_data: torch.Tensor,
+    sfb_interleaved: torch.Tensor,
+    g_max: torch.Tensor,
+    g_ratio: torch.Tensor,
+    glu_g_ratio: torch.Tensor,
+    offs: torch.Tensor,
+    gate_cap: float,
+    up_cap: float,
+    save_mode: int,
+    fwd_to_bwd_row: torch.Tensor | None,
+    m_bwd: int,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+    num_experts, out_features, half_k = w_data.shape
+    total_m = a_idx.shape[0]
+    k_dim = out_features // 2
+    gu_rows = int(m_bwd) if (save_mode == _GLU_SAVE_FP8 and fwd_to_bwd_row is not None) else total_m
+    padded_rm = (total_m + num_experts * 128) // 128
+    device = mat_a.device
+    return (
+        torch.empty((total_m, half_k), dtype=torch.uint8, device=device),
+        torch.empty((1, padded_rm, k_dim // 64, 32, 4, 4), dtype=torch.float8_e4m3fn, device=device),
+        torch.empty((1,), dtype=torch.float32, device=device),
+        torch.empty(
+            (total_m if save_mode == _GLU_SAVE_BF16 else 0, out_features), dtype=torch.bfloat16, device=device
+        ),
+        torch.empty(
+            (gu_rows if save_mode == _GLU_SAVE_FP8 else 0, out_features), dtype=torch.float8_e4m3fn, device=device
+        ),
+        torch.empty((gu_rows if save_mode == _GLU_SAVE_FP8 else 0, k_dim // 32), dtype=torch.float16, device=device),
+    )
+
+
+def supports_sm120_moe_gemm_glu_fwd(
+    tokens: torch.Tensor,
+    a_idx: torch.Tensor,
+    offs: torch.Tensor,
+    gate_up_bank,
+    down_bank,
+) -> bool:
+    """Whether the gate/up GEMM folds its SoftcappedSwiGLU -> NVFP4 forward into the SM120 epilogue for these inputs."""
+    if not moe_fused_glu_fwd_epilogue_enabled() or not _HAS_QUACK_SM120_EPI or not _HAS_QUACK_SM120_GLU_EPI:
+        return False
+    if a_idx is None or _rht_mode() != "off" or gate_up_bank.quant_format != "nvfp4":
+        return False
+    if gate_up_bank.global_scale is None or down_bank.global_scale is None:
+        return False
+    out_features, in_features = gate_up_bank.out_features, gate_up_bank.in_features
+    total_m = a_idx.shape[0]
+    if not moe_ragged_tail_tile_enabled(total_m) or _is_boundary_exact_bank(gate_up_bank.data):
+        return False
+    if supports_sm120_nvfp4_to_w8a8_fwd(
+        tokens, offs, "nvfp4", out_features, in_features, has_a_idx=True, total_m=total_m
+    ):
+        return False
+    if not supports_sm120_w4a4_fwd(tokens, offs, "nvfp4", out_features, in_features, has_a_idx=True):
+        return False
+    mid_probe = torch.empty((0, out_features), dtype=tokens.dtype, device=tokens.device)
+    return supports_sm120_sonicmoe_glu_down_fwd(
+        mid_probe, offs, down_bank.quant_format, down_bank.data, down_bank.global_scale
+    )
+
+
+def sm120_sonicmoe_gemm_glu_down_fwd(
+    tokens: torch.Tensor,
+    a_idx: torch.Tensor,
+    offs: torch.Tensor,
+    gate_up_bank,
+    down_bank,
+    gate_cap: float,
+    up_cap: float,
+    *,
+    save_fp8_gu: bool,
+    save_bf16_gu: bool,
+    m_bwd: int = 0,
+    fwd_to_bwd_row: torch.Tensor | None = None,
+    scatter_tok_idx: torch.Tensor | None = None,
+    scatter_row_weights: torch.Tensor | None = None,
+    scatter_n_tokens: int = 0,
+) -> (
+    tuple[torch.Tensor | None, torch.Tensor | None, torch.Tensor | None, torch.Tensor | None, torch.Tensor | None]
+    | None
+):
+    """Gate/up GEMM with its GLU forward epilogue, then ``down_proj``; ``None`` when a cache or kernel is unavailable.
+
+    Collective, returns ``(gate_up, out, expert_out, gu_f8, gu_sc)``: ``gate_up`` only under ``save_bf16_gu``,
+    ``gu_f8``/``gu_sc`` only under ``save_fp8_gu``, ``out`` for a scatter ``down_proj`` and ``expert_out`` otherwise.
+    """
+    assert _HAS_QUACK_SM120_EPI and _HAS_QUACK_SM120_GLU_EPI and _QUACK_NVFP4 is not None
+    if save_fp8_gu and save_bf16_gu:
+        raise ValueError("sm120_sonicmoe_gemm_glu_down_fwd saves gate_up as FP8 or as BF16, not both")
+    NVFP4 = _QUACK_NVFP4
+    total_m = a_idx.shape[0]
+    save_mode = _GLU_SAVE_FP8 if save_fp8_gu else _GLU_SAVE_BF16 if save_bf16_gu else _GLU_SAVE_NONE
+    save_fp8 = save_fp8_gu
+    prepack = save_fp8 and fwd_to_bwd_row is not None
+    cached_gu = get_or_build_w4a4_glu_interleaved_fwd_cache(gate_up_bank)
+    cached_down = get_or_build_w4a4_fwd_cache(down_bank.data, down_bank.scales, down_bank.global_scale)
+    if cached_gu is None or cached_down is None:
+        return None
+    sfb_gu, g_max_gu, g_ratio_gu = cached_gu
+    sfb_down, g_max_down, g_ratio_down = cached_down
+    is_dynamic = env_flag("HALO_SM120_NVFP4_DYNAMIC_PERSISTENT", True)
+    use_46, scale_mode = _four_over_six_enabled(), _fwd_scale_mode()
+    if (
+        _get_or_compile_glu_fwd_ragged_tail_nvfp4_sm120(
+            down_bank.in_features,
+            use_46,
+            scale_mode,
+            save_fp8,
+            prepack,
+            total_m >= _GLU_FWD_HW_TANH_MIN_M,
+            save_mode == _GLU_SAVE_BF16,
+            is_dynamic,
+        )
+        is None
+    ):
+        return None
+    use_scatter = (
+        scatter_tok_idx is not None and _get_or_compile_scatter_bf16_nvfp4_sm120(True, total_m, is_dynamic) is not None
+    )
+    gate_up, qa_u8, sfa_blocked, pts_a, gu_f8, gu_sc = torch.ops.halo.sm120_w4a4_gemm_glu_fwd(
+        tokens,
+        a_idx,
+        gate_up_bank.data,
+        sfb_gu,
+        g_max_gu,
+        g_ratio_gu,
+        g_ratio_down,
+        offs,
+        float(gate_cap),
+        float(up_cap),
+        save_mode,
+        fwd_to_bwd_row,
+        int(m_bwd),
+    )
+    cu_seqlens_m = F.pad(offs.to(torch.int32).contiguous(), (1, 0))
+    alpha_t = (pts_a * g_max_down).reshape(1)
+    if use_scatter:
+        out = _run_quack_sm120_nvfp4_scatter_bf16(
+            qa_u8,
+            down_bank.data,
+            sfa_blocked,
+            sfb_down,
+            alpha_t,
+            cu_seqlens_m,
+            scatter_tok_idx,
+            int(scatter_n_tokens),
+            down_bank.out_features,
+            row_weights=scatter_row_weights,
+        )
+        expert_out = None
+    else:
+        out = None
+        expert_out = _quack_sm120_varlen_blockscaled_gemm(
+            qa_u8.view(NVFP4.qdata_dtype),
+            down_bank.data.view(NVFP4.qdata_dtype),
+            sfa_blocked,
+            sfb_down,
+            cu_seqlens_m,
+            bs_format=NVFP4.name,
+            out_dtype=torch.bfloat16,
+            alpha=alpha_t,
+        )
+    return (
+        gate_up if save_mode == _GLU_SAVE_BF16 else None,
+        out,
+        expert_out,
+        gu_f8 if save_fp8 else None,
+        gu_sc if save_fp8 else None,
     )

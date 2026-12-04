@@ -209,7 +209,7 @@ def test_ragged_mma_preserves_rank_and_uses_only_finite_scales() -> None:
         if isinstance(node, ast.Assign)
         and any(isinstance(target, ast.Name) and target.id == "sfa_blocked" for target in node.targets)
     ]
-    assert len(sfa_allocations) == 9
+    assert len(sfa_allocations) == 10
     assert all(
         isinstance(call, ast.Call) and isinstance(call.func, ast.Attribute)
         and isinstance(call.func.value, ast.Name)

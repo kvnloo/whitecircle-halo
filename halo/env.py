@@ -239,6 +239,11 @@ def moe_ragged_tail_tile_enabled(total_m: int) -> bool:
     return total_m >= 8 * env_positive_int("HALO_MOE_RAGGED_TAIL_MIN_TOKENS", 2048)
 
 
+def moe_fused_glu_fwd_epilogue_enabled() -> bool:
+    """Fold the forward SoftcappedSwiGLU and NVFP4 quantization into the SM120 MoE gate/up GEMM epilogue."""
+    return env_flag("HALO_MOE_FUSED_GLU_FWD_EPILOGUE", default=False)
+
+
 def lm_head_nvfp4_bwd_min_tokens() -> int:
     """Keep short frozen LM-head backward on MXFP8; NVFP4 starts at this active-token count."""
     return env_positive_int("HALO_LM_HEAD_NVFP4_BWD_MIN_TOKENS", 2048)
