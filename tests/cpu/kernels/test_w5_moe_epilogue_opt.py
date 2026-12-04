@@ -15,6 +15,7 @@ import torch
 import triton
 from triton.backends.compiler import GPUTarget
 
+import halo.kernels.sm120_nvfp4_grouped_mm as gmm
 from halo.kernels.moe_permute import _gather_reduce_kernel
 from halo.kernels.sm120_nvfp4_grouped_mm import (
     _SONICMOE_FFN_MIN_M,
@@ -493,6 +494,62 @@ def test_sm120_moe_glu_gather_zero_scalar_sass() -> None:
                 assert op not in out_sass, f"{name} emitted {op}"
         finally:
             os.unlink(cubin)
+
+
+def test_scatter_bf16_hoisted_rtok_zero_barrier_sass() -> None:
+    """Offline sm_120a SASS check: 8-row hoisted rTok (8 LDG.E.64) + barrier-free scatter epilogue (<=4 BAR.SYNC)."""
+    if not gmm._HAS_QUACK_SM120_EPI:
+        pytest.skip("quack SM120 epilogue unavailable")
+    cuobjdump = shutil.which("cuobjdump") or "/usr/local/cuda/bin/cuobjdump"
+    if not os.path.exists(cuobjdump):
+        pytest.skip("cuobjdump unavailable")
+
+    script = r"""
+import glob, os, subprocess, sys
+import halo.kernels.sm120_nvfp4_grouped_mm as gmm
+
+dump_dir = os.environ["CUTE_DSL_DUMP_DIR"]
+cuobjdump = os.environ["CUOBJDUMP_BIN"]
+compiled = gmm._get_or_compile_scatter_bf16_nvfp4_sm120(False, True)
+assert compiled is not None
+cubins = glob.glob(os.path.join(dump_dir, "*.cubin"))
+assert cubins, f"no cubin dumped in {dump_dir}"
+res = subprocess.check_output([cuobjdump, "-res-usage", cubins[0]], text=True)
+sass = subprocess.check_output([cuobjdump, "-sass", cubins[0]], text=True).splitlines()
+assert "LOCAL:0" in res and "STACK:0" in res and "REG:168" in res, res
+ldg64 = sum(1 for line in sass if "LDG.E.64" in line)
+bars = sum(1 for line in sass if "BAR.SYNC" in line)
+redg = sum(1 for line in sass if "REDG.E.ADD.BF16x2" in line)
+stl = sum(1 for line in sass if "STL" in line)
+ldl = sum(1 for line in sass if "LDL" in line)
+assert ldg64 == 8, f"expected 8 hoisted LDG.E.64, got {ldg64}"
+assert bars <= 4, f"expected <=4 BAR.SYNC in barrier-free scatter epilogue, got {bars}"
+assert redg == 64 and stl == 0 and ldl == 0, (redg, stl, ldl)
+print(f"SCATTER_SASS_OK ldg64={ldg64} bars={bars} redg={redg}")
+"""
+    with tempfile.NamedTemporaryFile(mode="w", suffix=".py", delete=False) as tf:
+        tf.write(script)
+        script_path = tf.name
+    try:
+        with tempfile.TemporaryDirectory() as tmpdir:
+            env = os.environ.copy()
+            env["CUDA_VISIBLE_DEVICES"] = ""
+            env["CUTE_DSL_ARCH"] = "sm_120a"
+            env["QUACK_ARCH"] = "sm_120a"
+            env["CUTE_DSL_KEEP_CUBIN"] = "1"
+            env["CUTE_DSL_DUMP_DIR"] = tmpdir
+            env["CUOBJDUMP_BIN"] = cuobjdump
+            res = subprocess.run(
+                [sys.executable, script_path],
+                env=env,
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+        assert res.returncode == 0, f"Scatter SASS failed:\nSTDOUT:\n{res.stdout}\nSTDERR:\n{res.stderr}"
+        assert "SCATTER_SASS_OK" in res.stdout
+    finally:
+        os.unlink(script_path)
 
 
 if __name__ == "__main__":

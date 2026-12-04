@@ -2082,7 +2082,8 @@ if _HAS_QUACK_SM120_EPI:
             gTok = cute.local_tile(mTokIdx, (tile_M,), (coord_m,))
             tDcD = ctx.partition_for_epilogue_fn(cute.make_identity_tensor((tile_M, ctx.tile_N)))
             tDcD_0 = tDcD[None, None, None, 0, 0]
-            if const_expr(cute.size(tDcD, mode=[3]) == 1 and cute.size(tDcD_0) == 16):
+            epi_m_cnt = const_expr(cute.size(tDcD, mode=[3]))
+            if const_expr(epi_m_cnt == 1 and cute.size(tDcD_0) == 16):
                 rTok = cute.make_rmem_tensor(4, Int64)
                 rValidM = cute.make_rmem_tensor(4, Boolean)
                 row_idx_map = (0, 2, 8, 10)
@@ -2091,11 +2092,31 @@ if _HAS_QUACK_SM120_EPI:
                     v = m_loc < limit_m
                     rValidM[r] = v
                     rTok[r] = Int64(gTok[m_loc]) if v else Int64(0)
-                return (gTok, limit_m, rTok, rValidM)
-            return (gTok, limit_m, None, None)
+                return (gTok, limit_m, rTok, rValidM, None, None)
+            if const_expr(epi_m_cnt == 2 and cute.size(tDcD_0) == 16):
+                rTok0 = cute.make_rmem_tensor(4, Int64)
+                rValidM0 = cute.make_rmem_tensor(4, Boolean)
+                rTok1 = cute.make_rmem_tensor(4, Int64)
+                rValidM1 = cute.make_rmem_tensor(4, Boolean)
+                tDcD_1 = tDcD[None, None, None, 1, 0]
+                row_idx_map = (0, 2, 8, 10)
+                for r in cutlass.range_constexpr(4):
+                    m0 = tDcD_0[row_idx_map[r]][0]
+                    v0 = m0 < limit_m
+                    rValidM0[r] = v0
+                    rTok0[r] = Int64(gTok[m0]) if v0 else Int64(0)
+                    m1 = tDcD_1[row_idx_map[r]][0]
+                    v1 = m1 < limit_m
+                    rValidM1[r] = v1
+                    rTok1[r] = Int64(gTok[m1]) if v1 else Int64(0)
+                return (gTok, limit_m, rTok0, rValidM0, rTok1, rValidM1)
+            return (gTok, limit_m, None, None, None, None)
 
         def begin_loop(self, gemm, state, epi_coord):
-            return state
+            gTok, limit_m, rTok0, rValidM0, rTok1, rValidM1 = state
+            if const_expr(rTok1 is not None and epi_coord[0] == 1):
+                return (gTok, limit_m, rTok1, rValidM1)
+            return (gTok, limit_m, rTok0, rValidM0)
 
     class _ScatterAddBf16Out(EpiOp):
         """Direct register-to-global ``REDG.E.ADD.BF16x2`` scatter-add into ``mOut[tok, col]`` with ``mD=None``."""
@@ -2202,8 +2223,70 @@ if _HAS_QUACK_SM120_EPI:
             return ()
 
     class _GemmScatterAddBf16Sm120(_ScatterAddBf16EpiMixin, GemmSm120):
-        pass
-
+        @cute.jit
+        def epilogue(
+            self,
+            params,
+            epi_smem_tensors,
+            epi_pipeline,
+            epi_store_pipeline,
+            epi_read_state,
+            epi_producer_state,
+            epi_tile,
+            load_acc_subtile,
+            tRS_rD,
+            tRS_rC,
+            tiled_copy_t2r,
+            tiled_copy_r2s,
+            tRS_sD,
+            tiled_copy_s2r,
+            tSR_rC,
+            tSR_sC,
+            copy_D,
+            copy_C,
+            tile_coord_mnkl,
+            varlen_manager,
+            epilogue_barrier,
+            tile_scheduler,
+            tidx,
+            is_tma_warp,
+        ):
+            """Barrier-free register-to-REDG epilogue when ``mD=None, mC=None, split_k=1``."""
+            epi_tile_shape = cute.zipped_divide(
+                cute.make_layout(self.cta_tile_shape_mnk[:2]), epi_tile
+            ).shape[1]
+            epi_tile_layout = cute.make_ordered_layout(
+                epi_tile_shape, order=(0, 1) if const_expr(self.epi_m_major) else (1, 0)
+            )
+            epi_tile_num = cute.size(epi_tile_shape)
+            epi_tensors = self.epi_begin(
+                params,
+                epi_smem_tensors,
+                epi_tile,
+                tiled_copy_t2r,
+                tiled_copy_r2s,
+                tile_coord_mnkl,
+                varlen_manager,
+                epilogue_barrier,
+                tidx,
+                tRS_rD.layout,
+            )
+            alpha_val = None
+            if const_expr(hasattr(params, "alpha") and params.alpha is not None):
+                alpha_val = _quack_utils.load_scalar_or_pointer(params.alpha)
+            for epi_idx in cutlass.range_constexpr(epi_tile_num):
+                epi_coord = epi_tile_layout.get_hier_coord(epi_idx)
+                load_acc_subtile(tRS_rD, epi_coord)
+                epi_loop_tensors = self.epi_begin_loop(params, epi_tensors, epi_coord)
+                if const_expr(alpha_val is not None):
+                    tRS_rD.store(tRS_rD.load() * alpha_val)
+                tDrW = epi_loop_tensors.get("mRowWeights")
+                if const_expr(tDrW is not None):
+                    tRS_rD.store(tRS_rD.load() * tDrW.load())
+                _scatter_bf16_out_op.scatter_subtile(
+                    self, params.mOut, epi_loop_tensors["mTokIdx"], epi_loop_tensors["mOut"], tRS_rD
+                )
+            return epi_read_state, epi_producer_state
 
 def _get_or_compile_scatter_bf16_nvfp4_sm120(has_rw: bool, is_dynamic_persistent: bool = True):
     """Compile and cache ``_GemmScatterAddBf16Sm120`` once with symbolic dims (safe against stream capture)."""

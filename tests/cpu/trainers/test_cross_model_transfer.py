@@ -25,9 +25,20 @@ from transformers import (
     Qwen3ForCausalLM,
 )
 
+from halo.callbacks.gradient_checkpointing_plan import (
+    MEASURE_STEP,
+    DynamicCheckpointingControllerCallback,
+    MemoryReader,
+)
 from halo.kernels import sm120_dense_adapter as sda
 from halo.model_loading.liger.dispatch import _TOOLKIT_LIGER_APPLIERS
 from halo.model_loading.liger.family_specs import LIGER_FAMILY_SPECS
+from halo.models.gradient_checkpointing_plan import (
+    StepMemory,
+    predict_peak_for_mask,
+    resolve_decoder_gc_and_compression,
+    resolve_layer_mask,
+)
 from halo.trainers import cuda_graph_decoder as cgd
 from halo.trainers import distributed_trainer as dt
 
@@ -503,6 +514,281 @@ def test_glimmer_swa_flash_attn_and_rmsnorm_gating(monkeypatch):
     pos_packed = torch.cat([torch.arange(8), torch.arange(8)]).unsqueeze(0)
     assert sda._is_trivial_position_ids(pos_ok, 16) is True
     assert sda._is_trivial_position_ids(pos_packed, 16) is False
+
+
+def test_standard_decoder_selective_gc_and_fp8_coat_planning():
+    gib = 2**30
+    per_layer = tuple(int(0.85 * gib) for _ in range(12))
+    step = StepMemory(
+        peak=65 * gib,
+        head_phase_peak=65 * gib,
+        backward_peak=65 * gib,
+        layer_recompute_bytes=int(0.85 * gib),
+        layer_input_bytes=int(0.05 * gib),
+        reserved_peak=66 * gib,
+        non_torch_bytes=1 * gib,
+        per_layer_recompute_bytes=per_layer,
+    )
+    full_layers = frozenset({3, 7, 11})
+
+    # 1. Roomy budget -> 0/12 ckpt in raw BF16, compression stays "off".
+    mask_roomy, pred_roomy, comp_roomy, _, scale_roomy = resolve_decoder_gc_and_compression(
+        step, 12, 85 * gib, full_attn_layers=full_layers, allow_act_compress=True
+    )
+    assert not any(mask_roomy)
+    assert comp_roomy == "off"
+    assert scale_roomy == 1.0
+    assert pred_roomy == predict_peak_for_mask(step, mask_roomy, scale=1.0)
+
+    # 2. Tight budget where raw BF16 fits ~5/12 uncheckpointed, FP8 COAT fits ~10/12 -> picks "fp8" & full_attn first.
+    mask_fp8, pred_fp8, comp_fp8, budget_fp8, scale_fp8 = resolve_decoder_gc_and_compression(
+        step, 12, 78 * gib, full_attn_layers=full_layers, allow_act_compress=True
+    )
+    assert comp_fp8 == "fp8"
+    assert 0.5 < scale_fp8 < 1.0
+    assert pred_fp8 == predict_peak_for_mask(step, mask_fp8, scale=scale_fp8)
+    assert pred_fp8 <= budget_fp8
+    mask_raw_only, _ = resolve_layer_mask(step, 12, budget_fp8, full_attn_layers=full_layers, scale=1.0)
+    assert sum(mask_fp8) < sum(mask_raw_only)
+    for idx in full_layers:
+        assert mask_fp8[idx] is False
+
+    # 3. DynamicCheckpointingControllerCallback drives Step-2 FP8 COAT + Step-3 calibration on standard decoders.
+    cfg = _tiny_glimmer_text_config()
+    glimmer = MuseGlimmerTextModel(cfg)
+    for layer in glimmer.layers:
+        layer.gradient_checkpointing = True
+        layer._gradient_checkpointing_func = lambda fn, *a, **kw: fn(*a, **kw)
+
+    step4 = StepMemory(
+        peak=65 * gib,
+        head_phase_peak=65 * gib,
+        backward_peak=65 * gib,
+        layer_recompute_bytes=int(4.0 * gib),
+        layer_input_bytes=int(0.1 * gib),
+        reserved_peak=66 * gib,
+        non_torch_bytes=1 * gib,
+        per_layer_recompute_bytes=(int(4.0 * gib),) * 4,
+    )
+    alloc_now = [int(69.5 * gib)]
+    res_now = [int(70.5 * gib)]
+    reader = MemoryReader(
+        allocated=lambda: alloc_now[0],
+        peak=lambda: alloc_now[0],
+        reserved_peak=lambda: res_now[0],
+        reset_peak=lambda: None,
+        non_torch=lambda: int(1 * gib),
+    )
+    cb = DynamicCheckpointingControllerCallback(
+        num_layers=4, layer_passes_tuple=(1, 1, 1, 1), total_device_bytes=78 * gib, reader=reader
+    )
+    cb.on_step_begin(SimpleNamespace(), SimpleNamespace(global_step=1), SimpleNamespace(), model=glimmer)
+    assert getattr(glimmer, "_halo_has_dynamic_ckpt_callback", False) is True
+
+    cb._steps_begun = MEASURE_STEP
+    cb._probe = SimpleNamespace(close=lambda: step4)
+    cb.on_step_end(SimpleNamespace(), SimpleNamespace(global_step=2), SimpleNamespace(), model=glimmer)
+    assert getattr(glimmer, "_halo_decoder_act_compress_fp8", False) is True
+    assert getattr(glimmer, "_halo_act_compress_override", None) is None
+    assert glimmer.layers[3].gradient_checkpointing is False  # full_attention layer prioritized first
+    assert sum(cb._mask) > 0
+
+    # Step 3 actual alloc is lower than predicted -> Step 3 calibration relaxes even more layers!
+    cb._steps_begun = MEASURE_STEP + 1
+    alloc_now[0] = int(66.5 * gib)
+    res_now[0] = int(67.5 * gib)
+    old_ckpt = sum(cb._mask)
+    cb.on_step_end(SimpleNamespace(), SimpleNamespace(global_step=3), SimpleNamespace(), model=glimmer)
+    assert sum(cb._mask) < old_ckpt
+
+
+def test_sm120_dense_adapter_mxfp8_mode_fallback_and_no_quack_overlap(monkeypatch):
+    monkeypatch.delenv("HALO_DENSE_MXFP8", raising=False)
+    monkeypatch.delenv("HALO_DENSE_MXFP8_MIN_TOKENS", raising=False)
+    monkeypatch.delenv("HALO_DENSE_NVFP4_PROJ", raising=False)
+    monkeypatch.delenv("HALO_DENSE_NVFP4_MIN_TOKENS", raising=False)
+    monkeypatch.delenv("HALO_DENSE_NVFP4_BWD_MIN_TOKENS", raising=False)
+
+    assert sda._resolve_adapter_pair_mode(4096, 4096, 4096, exact_fwd=True) == "bf16_fwd_nvfp4_bwd"
+    assert sda._resolve_adapter_pair_mode(4096, 4096, 4096, exact_fwd=False) == "mxfp8_fwd_nvfp4_bwd"
+    monkeypatch.setenv("HALO_DENSE_MXFP8_MIN_TOKENS", "2048")
+    assert sda._resolve_adapter_pair_mode(2048, 4096, 4096, exact_fwd=False) == "mxfp8_fwd_nvfp4_bwd"
+
+    # When HALO_DENSE_OFFLOAD_FROZEN_BF16=0 and mxfp8_fwd_nvfp4_bwd exceeds MXFP8 headroom, fall back to bf16_fwd_nvfp4_bwd.
+    calls: list[tuple[str, int]] = []
+    sentinel_pair = SimpleNamespace(
+        mode="bf16_fwd_nvfp4_bwd",
+        fwd_fmt="bf16",
+        bwd_fmt="nvfp4",
+        n_out=4096,
+        k_in=4096,
+        op_w_fwd=None,
+        op_wt_bwd=object(),
+    )
+
+    def _fake_get_pair(w, *, mode, min_free_vram_bytes):
+        calls.append((mode, min_free_vram_bytes))
+        return sentinel_pair if mode == "bf16_fwd_nvfp4_bwd" else None
+
+    monkeypatch.setattr(sda, "get_dense_lowp_weight_pair", _fake_get_pair)
+    fake_w = SimpleNamespace(is_cuda=True, dtype=torch.bfloat16, requires_grad=False, shape=(4096, 4096), dim=lambda: 2)
+    monkeypatch.setenv("HALO_DENSE_OFFLOAD_FROZEN_BF16", "0")
+    pair = sda._get_adapter_pair(fake_w, 4096, exact_fwd=False)
+    assert pair is sentinel_pair
+    expected_fwd_min_free = (
+        sda._DENSE_ADAPTER_MXFP8_FWD_BASE_FREE_BYTES + 4096 * sda._DENSE_ADAPTER_MXFP8_FWD_BYTES_PER_TOKEN
+    )
+    assert calls == [
+        ("mxfp8_fwd_nvfp4_bwd", expected_fwd_min_free),
+        ("bf16_fwd_nvfp4_bwd", sda._DENSE_ADAPTER_MIN_FREE_VRAM_BYTES),
+    ]
+
+    # When HALO_DENSE_OFFLOAD_FROZEN_BF16=1 (default), mxfp8_fwd_nvfp4_bwd uses _DENSE_ADAPTER_MIN_FREE_VRAM_BYTES
+    # and _get_adapter_pair resolves offloaded CPU shadows from _offloaded_pair_cache.
+    calls.clear()
+    monkeypatch.setenv("HALO_DENSE_OFFLOAD_FROZEN_BF16", "1")
+    pair2 = sda._get_adapter_pair(fake_w, 4096, exact_fwd=False)
+    assert pair2 is sentinel_pair
+    assert calls == [
+        ("mxfp8_fwd_nvfp4_bwd", sda._DENSE_ADAPTER_MIN_FREE_VRAM_BYTES),
+        ("bf16_fwd_nvfp4_bwd", sda._DENSE_ADAPTER_MIN_FREE_VRAM_BYTES),
+    ]
+    cpu_shadow = torch.zeros(4096, 4096, dtype=torch.bfloat16)
+    offloaded_pair = SimpleNamespace(
+        mode="mxfp8_fwd_nvfp4_bwd",
+        fwd_fmt="mxfp8",
+        bwd_fmt="nvfp4",
+        n_out=4096,
+        k_in=4096,
+        op_w_fwd=object(),
+        op_wt_bwd=object(),
+    )
+    sda._register_offloaded_pair(cpu_shadow, offloaded_pair)
+    assert sda._get_adapter_pair(cpu_shadow, 4096, exact_fwd=False) is offloaded_pair
+    assert sda._get_adapter_pair(cpu_shadow, 4096, exact_fwd=True) is None
+    del cpu_shadow
+    monkeypatch.delenv("HALO_DENSE_OFFLOAD_FROZEN_BF16", raising=False)
+
+    # Guardrail (#975): never invoke aux stream overlap against persistent quack NVFP4/MXFP8 backward GEMM.
+    aux_calls: list[int] = []
+    sda.set_aux_stream_provider(lambda dev, m: aux_calls.append(m) or object())
+    try:
+        x = torch.randn(4, 256, dtype=torch.float32, requires_grad=True)
+        w = torch.randn(256, 256, dtype=torch.float32)
+        a = torch.randn(4, 256, dtype=torch.float32, requires_grad=True)
+        b = torch.randn(256, 4, dtype=torch.float32, requires_grad=True)
+        # Simulate CPU tensor with fake pair.bwd_fmt='nvfp4' check via inspect/source + direct CPU smoke.
+        y = sda._DenseLoRALinearFn.apply(x, w, a, b, 1.0, True)
+        y.sum().backward()
+        assert aux_calls == []
+    finally:
+        sda.set_aux_stream_provider(None)
+    assert "use_persistent_lowp_bwd" in inspect.getsource(sda._DenseLoRALinearFn.backward)
+    assert "use_persistent_lowp_bwd" in inspect.getsource(sda._PackedDenseLoRALinearFn.backward)
+
+
+def test_sm120_dense_adapter_compacted_softcap_ce_glimmer_and_qwen3(monkeypatch):
+    monkeypatch.delenv("HALO_DENSE_EXACT_FWD", raising=False)
+    monkeypatch.delenv("HALO_COMPACTED_FP32_CE", raising=False)
+
+    mm_cfg = MuseGlimmerConfig(
+        text_config=_tiny_glimmer_text_config().to_dict(),
+        vision_config={
+            "hidden_size": 64,
+            "intermediate_size": 128,
+            "depth": 1,
+            "num_heads": 2,
+            "patch_size": 14,
+            "in_channels": 3,
+        },
+        out_hidden_size=64,
+        projector_hidden_size=64,
+    )
+    mm_cfg.text_config.final_logit_softcapping = 20.0
+    mm_cfg.text_config.output_multiplier = 0.5
+    lora_cfg = LoraConfig(r=4, lora_alpha=8, target_modules=["q_proj", "v_proj"], bias="none")
+    glimmer_mm = get_peft_model(MuseGlimmerForConditionalGeneration(mm_cfg).to(torch.bfloat16), lora_cfg)
+    sda.install_sm120_dense_lora_adapters(glimmer_mm, require_sm120=False)
+
+    base_mm = glimmer_mm.base_model.model
+    assert getattr(base_mm.forward, "_halo_compacted_fp32_ce", False) is True
+
+    torch.manual_seed(3)
+    input_ids = torch.randint(0, 256, (2, 12))
+    labels = input_ids.clone()
+    labels[:, :4] = -100
+
+    # Reference upstream logits path (skip_logits=False) vs compacted chunked softcap CE (skip_logits=True).
+    out_ref = glimmer_mm(input_ids=input_ids, labels=labels, use_cache=False, skip_logits=False)
+    out_cmp = glimmer_mm(
+        input_ids=input_ids, labels=labels, use_cache=False, skip_logits=True, return_token_accuracy=True
+    )
+    assert out_ref.logits is not None
+    assert out_cmp.logits is None
+    assert torch.allclose(out_cmp.loss.float(), out_ref.loss.float(), atol=1e-2, rtol=1e-2)
+    assert getattr(out_cmp, "token_accuracy", None) is not None
+
+    # Verify HALO_DENSE_EXACT_FWD=0 overrides exact_fwd=True cleanly.
+    recorded_exact: list[bool] = []
+    orig_wrap = sda._wrap_dense_lora_linear
+
+    def _spy_wrap(mod, *, exact_fwd):
+        recorded_exact.append(exact_fwd)
+        return orig_wrap(mod, exact_fwd=exact_fwd)
+
+    monkeypatch.setattr(sda, "_wrap_dense_lora_linear", _spy_wrap)
+    monkeypatch.setenv("HALO_DENSE_EXACT_FWD", "0")
+    qwen = get_peft_model(Qwen3ForCausalLM(_tiny_qwen3_config()).to(torch.bfloat16), lora_cfg)
+    sda.install_sm120_dense_lora_adapters(qwen, exact_fwd=True, require_sm120=False)
+    assert recorded_exact and all(flag is False for flag in recorded_exact)
+
+    # Compacted CE falls back cleanly when output_router_logits=True (kwarg or config) or output_multiplier!=1 with bias.
+    calls_upstream: list[tuple[bool, float | None]] = []
+
+    class _FakeMoECausalLM(torch.nn.Module):
+        def __init__(self, *, cfg_router_logits: bool = False, bias: bool = False, output_multiplier: float | None = None):
+            super().__init__()
+            self.config = SimpleNamespace(output_router_logits=cfg_router_logits, output_multiplier=output_multiplier)
+            self.model = torch.nn.Linear(64, 64, bias=False)
+            self.lm_head = torch.nn.Linear(64, 128, bias=bias)
+
+        def forward(self, input_ids=None, labels=None, **kwargs):
+            calls_upstream.append((bool(kwargs.get("output_router_logits", False)), self.config.output_multiplier))
+            return {"loss": torch.tensor(0.0), "logits": torch.zeros(1, 2, 128)}
+
+    m_router_kw = _FakeMoECausalLM()
+    assert sda._wrap_causal_lm_compacted_ce(m_router_kw) is True
+    out_kw = m_router_kw(input_ids=torch.zeros(1, 2, dtype=torch.long), labels=torch.zeros(1, 2, dtype=torch.long), skip_logits=True, output_router_logits=True)
+    assert out_kw["logits"] is not None
+
+    m_router_cfg = _FakeMoECausalLM(cfg_router_logits=True)
+    assert sda._wrap_causal_lm_compacted_ce(m_router_cfg) is True
+    out_cfg = m_router_cfg(input_ids=torch.zeros(1, 2, dtype=torch.long), labels=torch.zeros(1, 2, dtype=torch.long), skip_logits=True)
+    assert out_cfg["logits"] is not None
+
+    m_mult_bias = _FakeMoECausalLM(bias=True, output_multiplier=0.5)
+    assert sda._wrap_causal_lm_compacted_ce(m_mult_bias) is True
+    out_mb = m_mult_bias(input_ids=torch.zeros(1, 2, dtype=torch.long), labels=torch.zeros(1, 2, dtype=torch.long), skip_logits=True)
+    assert out_mb["logits"] is not None
+    assert len(calls_upstream) == 3
+
+    # Verify _ensure_base_on_device evicts _offloaded_pair_cache when restoring offloaded weights.
+    lin = torch.nn.Linear(128, 128, bias=False)
+    sda._register_offloaded_pair(lin.weight, SimpleNamespace(mode="mxfp8_fwd_nvfp4_bwd"))
+    assert id(lin.weight) in sda._offloaded_pair_cache
+    moved_devices: list[torch.device] = []
+    orig_to = torch.Tensor.to
+
+    def _spy_to(self, *args, **kwargs):
+        if args and isinstance(args[0], torch.device):
+            moved_devices.append(args[0])
+            return self.clone()
+        return orig_to(self, *args, **kwargs)
+
+    monkeypatch.setattr(torch.Tensor, "to", _spy_to)
+    sda._ensure_base_on_device(lin, torch.device("cuda", 0))
+    assert moved_devices == [torch.device("cuda", 0)]
+    assert id(lin.weight) not in sda._offloaded_pair_cache
 
 
 if __name__ == "__main__":

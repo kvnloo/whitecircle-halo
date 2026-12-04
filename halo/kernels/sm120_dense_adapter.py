@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import importlib
 import types
+import weakref
 from collections.abc import Callable
 from typing import Any
 
@@ -20,8 +21,9 @@ try:
 except Exception:
     _flash_attn_func = None
 
-from halo.env import env_flag, env_int
+from halo.env import env_flag, env_int, env_str
 from halo.hardware import is_sm120_gpu
+from halo.kernels.jit_cache import cached_free_vram_bytes
 from halo.kernels.lorafusion_attn import (
     fused_lora_bwd_da_dx,
     fused_lora_bwd_dy_dh_db_packed,
@@ -43,8 +45,12 @@ from halo.kernels.sm120_nvfp4_dense import (
 _DENSE_ADAPTER_MIN_DIM = 2048
 _DENSE_ADAPTER_ALIGN = 128
 _DENSE_ADAPTER_MIN_FREE_VRAM_BYTES = 4 * (1024**3)
-_FUSED_MXFP8_LORA_A_MIN_TOKENS = 6144
+_DENSE_ADAPTER_MXFP8_FWD_BASE_FREE_BYTES = 10 * (1024**3)
+_DENSE_ADAPTER_MXFP8_FWD_BYTES_PER_TOKEN = int(2.5 * (1024**2))
+_OFFLOAD_TRIGGER_FREE_VRAM_BYTES = 48 * (1024**3)
+_FUSED_MXFP8_LORA_A_MIN_TOKENS = 4096
 _FLASH_SWA_ATTN_IMPLS = ("sdpa", "flash_attention_2", "flash_attention_3", "flash_attention_4")
+_LOSS_ONLY_KWARGS = ("return_token_accuracy", "use_token_scaling", "num_items_in_batch", "ignore_index")
 _FLASH_SWA_BLOCKING_KWARGS = (
     "pixel_values",
     "pixel_values_videos",
@@ -62,12 +68,51 @@ _FLASH_SWA_BLOCKING_KWARGS = (
 )
 
 _aux_stream_provider: Callable[[torch.device, int], torch.cuda.Stream | None] | None = None
+_static_tensor_hook: Callable[[torch.Tensor | None], None] | None = None
+_act_compress_context_provider: Callable[..., Any] | None = None
+_runtime_decoder_gc_installer: Callable[[nn.Module], bool] | None = None
+_compacted_ce_fn: Callable[..., tuple[torch.Tensor, torch.Tensor | None]] | None = None
+_prepare_targets_fn: Callable[..., tuple | None] | None = None
+_offloaded_pair_cache: dict[int, DenseLowpWeightPair] = {}
 
 
 def set_aux_stream_provider(provider: Callable[[torch.device, int], torch.cuda.Stream | None] | None) -> None:
     """Register an optional auxiliary CUDA stream provider for in-graph backward overlap."""
     global _aux_stream_provider
     _aux_stream_provider = provider
+
+
+def register_static_tensor_hook(hook: Callable[[torch.Tensor | None], None] | None) -> None:
+    """Register frozen weight cache pointer tracker (e.g. ``activation_compression.register_static_tensor``)."""
+    global _static_tensor_hook
+    _static_tensor_hook = hook
+
+
+def register_act_compress_context_provider(provider: Callable[..., Any] | None) -> None:
+    """Register saved-tensor compression context manager provider."""
+    global _act_compress_context_provider
+    _act_compress_context_provider = provider
+
+
+def register_runtime_decoder_gc_installer(installer: Callable[[nn.Module], bool] | None) -> None:
+    """Register runtime VRAM-budgeted selective GC controller installer for standard HF decoders."""
+    global _runtime_decoder_gc_installer
+    _runtime_decoder_gc_installer = installer
+
+
+def register_compacted_ce_provider(
+    ce_fn: Callable[..., tuple[torch.Tensor, torch.Tensor | None]] | None,
+    precompute_fn: Callable[..., tuple | None] | None,
+) -> None:
+    """Register Halo's compacted chunked softcap cross-entropy and target-precompute helpers."""
+    global _compacted_ce_fn, _prepare_targets_fn
+    _compacted_ce_fn = ce_fn
+    _prepare_targets_fn = precompute_fn
+
+
+def _register_static_tensor(tensor: torch.Tensor | None) -> None:
+    if _static_tensor_hook is not None:
+        _static_tensor_hook(tensor)
 
 
 def _get_aux_stream(device: torch.device, m_rows: int) -> torch.cuda.Stream | None:
@@ -117,8 +162,8 @@ def _resolve_adapter_pair_mode(m_rows: int, n_out: int, k_in: int, *, exact_fwd:
 
     if proj_mode in ("all", "o_proj", "qkv", "o_proj_qkv_bwd") and m_rows >= fwd_min:
         return "nvfp4" if proj_mode == "all" else ("mxfp8_fwd_nvfp4_bwd" if mxfp8_on else "bf16_fwd_nvfp4_bwd")
-    if proj_mode == "bwd" and m_rows >= fwd_min:
-        return "mxfp8_fwd_nvfp4_bwd" if mxfp8_on else "bf16_fwd_nvfp4_bwd"
+    if proj_mode == "bwd" and mxfp8_on and m_rows >= min(fwd_min, mxfp8_min):
+        return "mxfp8_fwd_nvfp4_bwd" if m_rows >= bwd_min else "mxfp8"
     if proj_mode != "off" and m_rows >= bwd_min:
         return "bf16_fwd_nvfp4_bwd"
     if mxfp8_on and m_rows >= mxfp8_min:
@@ -126,12 +171,123 @@ def _resolve_adapter_pair_mode(m_rows: int, n_out: int, k_in: int, *, exact_fwd:
     return None
 
 
+def _register_offloaded_pair(key_tensor: torch.Tensor, pair: DenseLowpWeightPair) -> None:
+    tid = id(key_tensor)
+    _offloaded_pair_cache[tid] = pair
+    weakref.finalize(key_tensor, _offloaded_pair_cache.pop, tid, None)
+
+
+def _should_offload_frozen_bf16(device: torch.device, pair: DenseLowpWeightPair | None, *, exact_fwd: bool) -> bool:
+    if exact_fwd or pair is None or pair.op_w_fwd is None or pair.op_wt_bwd is None:
+        return False
+    if device.type != "cuda" or not env_flag("HALO_DENSE_OFFLOAD_FROZEN_BF16", True):
+        return False
+    if torch.cuda.is_current_stream_capturing():
+        return False
+    return cached_free_vram_bytes(device, min_free_bytes=_OFFLOAD_TRIGGER_FREE_VRAM_BYTES) < _OFFLOAD_TRIGGER_FREE_VRAM_BYTES
+
+
+def _maybe_offload_single_base(base: nn.Linear, m_rows: int, *, exact_fwd: bool) -> None:
+    w = base.weight
+    if not w.is_cuda or exact_fwd:
+        return
+    pair = _get_adapter_pair(w, m_rows, exact_fwd=exact_fwd)
+    if _should_offload_frozen_bf16(w.device, pair, exact_fwd=exact_fwd):
+        assert pair is not None
+        w.data = w.data.detach().cpu()
+        _register_offloaded_pair(w, pair)
+
+
+def _maybe_offload_packed_bases(
+    w_cat_ref: list[torch.Tensor],
+    bases: list[nn.Linear],
+    splits: tuple[int, ...],
+    module: nn.Module,
+    attr_name: str,
+    m_rows: int,
+    *,
+    exact_fwd: bool,
+    share_packed_storage: bool,
+) -> None:
+    w_cat = w_cat_ref[0]
+    if not w_cat.is_cuda or exact_fwd:
+        return
+    pair = _get_adapter_pair(w_cat, m_rows, exact_fwd=exact_fwd)
+    if _should_offload_frozen_bf16(w_cat.device, pair, exact_fwd=exact_fwd):
+        assert pair is not None
+        w_cat_cpu = w_cat.detach().cpu()
+        if share_packed_storage:
+            offset = 0
+            for b, s in zip(bases, splits, strict=True):
+                b.weight.data = w_cat_cpu[offset : offset + s]
+                offset += s
+        w_cat_ref[0] = w_cat_cpu
+        setattr(module, attr_name, w_cat_cpu)
+        _register_offloaded_pair(w_cat_cpu, pair)
+
+
+def _ensure_base_on_device(base: nn.Linear, device: torch.device) -> None:
+    w = base.weight
+    if w.device == device:
+        return
+    _offloaded_pair_cache.pop(id(w), None)
+    w.data = w.data.detach().to(device)
+
+
+def _ensure_packed_bases_on_device(
+    w_cat_ref: list[torch.Tensor],
+    bases: list[nn.Linear],
+    splits: tuple[int, ...],
+    module: nn.Module,
+    attr_name: str,
+    device: torch.device,
+    *,
+    share_packed_storage: bool,
+) -> None:
+    w_cat = w_cat_ref[0]
+    if w_cat.device == device and all(b.weight.device == device for b in bases):
+        return
+    _offloaded_pair_cache.pop(id(w_cat), None)
+    w_cat_dev = w_cat if w_cat.device == device else w_cat.detach().to(device)
+    if share_packed_storage:
+        offset = 0
+        for b, s in zip(bases, splits, strict=True):
+            b.weight.data = w_cat_dev[offset : offset + s]
+            offset += s
+    else:
+        for b in bases:
+            if b.weight.device != device:
+                b.weight.data = b.weight.data.detach().to(device)
+    w_cat_ref[0] = w_cat_dev
+    setattr(module, attr_name, w_cat_dev)
+
+
 def _get_adapter_pair(w: torch.Tensor, m_rows: int, *, exact_fwd: bool) -> DenseLowpWeightPair | None:
+    offloaded = _offloaded_pair_cache.get(id(w))
+    if offloaded is not None:
+        mode = _resolve_adapter_pair_mode(m_rows, offloaded.n_out, offloaded.k_in, exact_fwd=exact_fwd)
+        if mode is not None and (offloaded.mode == mode or (not exact_fwd and offloaded.op_w_fwd is not None)):
+            return offloaded
+        return None
     if not w.is_cuda or w.dtype != torch.bfloat16 or w.requires_grad or w.dim() != 2 or hasattr(w, "_local_tensor"):
         return None
     mode = _resolve_adapter_pair_mode(m_rows, w.shape[0], w.shape[1], exact_fwd=exact_fwd)
     if mode is None:
         return None
+    if mode in ("mxfp8_fwd_nvfp4_bwd", "nvfp4"):
+        offload_on = env_flag("HALO_DENSE_OFFLOAD_FROZEN_BF16", True)
+        min_free_fwd = (
+            _DENSE_ADAPTER_MIN_FREE_VRAM_BYTES
+            if offload_on
+            else (_DENSE_ADAPTER_MXFP8_FWD_BASE_FREE_BYTES + m_rows * _DENSE_ADAPTER_MXFP8_FWD_BYTES_PER_TOKEN)
+        )
+        pair = get_dense_lowp_weight_pair(w, mode=mode, min_free_vram_bytes=min_free_fwd)
+        if pair is not None:
+            return pair
+        # Preserve NVFP4 backward even when forward low-precision weight cache exceeds headroom.
+        return get_dense_lowp_weight_pair(
+            w, mode="bf16_fwd_nvfp4_bwd", min_free_vram_bytes=_DENSE_ADAPTER_MIN_FREE_VRAM_BYTES
+        )
     return get_dense_lowp_weight_pair(w, mode=mode, min_free_vram_bytes=_DENSE_ADAPTER_MIN_FREE_VRAM_BYTES)
 
 
@@ -206,13 +362,16 @@ def _pack_frozen_weights(bases: list[nn.Linear], *, share_storage: bool) -> tupl
         for b, s in zip(bases, splits, strict=True):
             b.weight.data = w_cat[offset : offset + s]
             offset += s
+    _register_static_tensor(w_cat)
     return w_cat, splits
 
 
-def _base_bwd_mm(dy: torch.Tensor, w: torch.Tensor, pair: DenseLowpWeightPair | None) -> torch.Tensor:
+def _base_bwd_mm(dy: torch.Tensor, w: torch.Tensor | None, pair: DenseLowpWeightPair | None) -> torch.Tensor:
     if pair is not None and pair.bwd_fmt != "bf16" and pair.op_wt_bwd is not None:
         return dense_lowp_mm_bwd(dy, pair)
-    return torch.mm(dy, w)
+    assert w is not None
+    w_eff = w if w.device == dy.device else w.to(dy.device)
+    return torch.mm(dy, w_eff)
 
 
 class _DenseLoRALinearFn(torch.autograd.Function):
@@ -244,7 +403,8 @@ class _DenseLoRALinearFn(torch.autograd.Function):
                 base_out = dense_lowp_mm_fwd(x_2d, pair)
                 h = torch.mm(x_lora, lora_a_w.t())
         else:
-            base_out = torch.mm(x_2d, base_w.t())
+            w_eff = base_w if base_w.device == x_2d.device else base_w.to(x_2d.device)
+            base_out = torch.mm(x_2d, w_eff.t())
             h = torch.mm(x_lora, lora_a_w.t())
 
         if base_out.numel() > 0:
@@ -254,15 +414,24 @@ class _DenseLoRALinearFn(torch.autograd.Function):
                 out = base_out.add_((torch.mm(h, lora_b_w.t()) * scaling).to(base_out.dtype))
         else:
             out = base_out
-        ctx.save_for_backward(x_2d, h, base_w, lora_a_w, lora_b_w)
+        use_lowp_bwd = pair is not None and pair.bwd_fmt != "bf16" and pair.op_wt_bwd is not None
+        if use_lowp_bwd:
+            ctx.save_for_backward(x_2d, h, lora_a_w, lora_b_w)
+        else:
+            ctx.save_for_backward(x_2d, h, lora_a_w, lora_b_w, base_w)
         ctx.x_shape = x_shape
         ctx.scaling = scaling
         ctx.pair = pair
+        ctx.has_saved_base = not use_lowp_bwd
         return out.reshape(*x_shape[:-1], base_w.shape[0])
 
     @staticmethod
     def backward(ctx, grad_out: torch.Tensor):
-        x_2d, h, base_w, lora_a_w, lora_b_w = ctx.saved_tensors
+        if ctx.has_saved_base:
+            x_2d, h, lora_a_w, lora_b_w, base_w = ctx.saved_tensors
+        else:
+            x_2d, h, lora_a_w, lora_b_w = ctx.saved_tensors
+            base_w = None
         scaling = ctx.scaling
         pair = ctx.pair
         dy = grad_out.reshape(-1, grad_out.shape[-1])
@@ -280,7 +449,12 @@ class _DenseLoRALinearFn(torch.autograd.Function):
         need_da = ctx.needs_input_grad[2]
         need_db = ctx.needs_input_grad[3]
 
-        aux = _get_aux_stream(dy.device, dy.shape[0]) if (need_da and need_dx and x_2d.is_cuda) else None
+        use_persistent_lowp_bwd = pair is not None and pair.bwd_fmt != "bf16" and pair.op_wt_bwd is not None
+        aux = (
+            None
+            if use_persistent_lowp_bwd
+            else (_get_aux_stream(dy.device, dy.shape[0]) if (need_da and need_dx and x_2d.is_cuda) else None)
+        )
         if aux is not None and x_2d.dtype == lora_b_w.dtype == lora_a_w.dtype:
             cur = torch.cuda.current_stream(dy.device)
             ev_fork = torch.cuda.Event()
@@ -378,7 +552,8 @@ class _PackedDenseLoRALinearFn(torch.autograd.Function):
                 base_all = dense_lowp_mm_fwd(x_2d, pair)
                 h_all = torch.mm(x_lora, a_cat.t()) if a_cat is not None else x_2d.new_empty(0)
         else:
-            base_all = torch.mm(x_2d, w_cat.t())
+            w_eff = w_cat if w_cat.device == x_2d.device else w_cat.to(x_2d.device)
+            base_all = torch.mm(x_2d, w_eff.t())
             h_all = torch.mm(x_lora, a_cat.t()) if a_cat is not None else x_2d.new_empty(0)
 
         if n_lora > 0:
@@ -393,8 +568,12 @@ class _PackedDenseLoRALinearFn(torch.autograd.Function):
         else:
             outs = list(base_all.split(splits, dim=-1))
 
-        ctx.save_for_backward(x_2d, w_cat, h_all, *ab_weights)
-        ctx.meta = (x_shape, splits, lora_indices, ranks, scaling, return_packed)
+        use_lowp_bwd = pair is not None and pair.bwd_fmt != "bf16" and pair.op_wt_bwd is not None
+        if use_lowp_bwd:
+            ctx.save_for_backward(x_2d, h_all, *ab_weights)
+        else:
+            ctx.save_for_backward(x_2d, h_all, w_cat, *ab_weights)
+        ctx.meta = (x_shape, splits, lora_indices, ranks, scaling, return_packed, not use_lowp_bwd)
         ctx.pair = pair
         if return_packed:
             packed_out = base_all if (n_lora == 0 or base_all.stride(-1) == 1) else torch.cat(outs, dim=-1)
@@ -403,19 +582,25 @@ class _PackedDenseLoRALinearFn(torch.autograd.Function):
 
     @staticmethod
     def backward(ctx, *grad_outs: torch.Tensor | None):
+        x_shape, splits, lora_indices, ranks, scaling, return_packed, has_saved_base = ctx.meta
         saved = ctx.saved_tensors
-        x_2d, w_cat, h_all = saved[0], saved[1], saved[2]
-        ab_weights = saved[3:]
-        x_shape, splits, lora_indices, ranks, scaling, return_packed = ctx.meta
+        if has_saved_base:
+            x_2d, h_all, w_cat = saved[0], saved[1], saved[2]
+            ab_weights = saved[3:]
+        else:
+            x_2d, h_all = saved[0], saved[1]
+            w_cat = None
+            ab_weights = saved[2:]
         pair = ctx.pair
         n_rows = x_2d.shape[0]
         n_lora = len(lora_indices)
         a_ws = ab_weights[0::2]
         b_ws = ab_weights[1::2]
+        total_out = sum(splits)
 
         if return_packed:
             g0 = grad_outs[0]
-            dy_all = g0.reshape(-1, w_cat.shape[0]) if g0 is not None else x_2d.new_zeros((n_rows, w_cat.shape[0]))
+            dy_all = g0.reshape(-1, total_out) if g0 is not None else x_2d.new_zeros((n_rows, total_out))
         else:
             dys = [
                 g.reshape(-1, s) if g is not None else x_2d.new_zeros((n_rows, s))
@@ -448,7 +633,12 @@ class _PackedDenseLoRALinearFn(torch.autograd.Function):
                 and all(a.dtype == x_2d.dtype for a in a_ws)
                 and all(b.dtype == dy_all.dtype for b in b_ws)
             ):
-                aux = _get_aux_stream(dy_all.device, n_rows) if (need_dx and (need_dh or any_db)) else None
+                use_persistent_lowp_bwd = pair is not None and pair.bwd_fmt != "bf16" and pair.op_wt_bwd is not None
+                aux = (
+                    None
+                    if use_persistent_lowp_bwd
+                    else (_get_aux_stream(dy_all.device, n_rows) if (need_dx and (need_dh or any_db)) else None)
+                )
                 if aux is not None:
                     cur = torch.cuda.current_stream(dy_all.device)
                     ev_fork = torch.cuda.Event()
@@ -562,7 +752,8 @@ class _SigmoidGateDenseLoRALinearFn(torch.autograd.Function):
             if pair is not None and pair.fwd_fmt in ("nvfp4", "mxfp8") and pair.op_w_fwd is not None:
                 base_out = dense_lowp_mm_fwd(gated, pair)
             else:
-                base_out = torch.mm(gated, base_w.t())
+                w_eff = base_w if base_w.device == gated.device else base_w.to(gated.device)
+                base_out = torch.mm(gated, w_eff.t())
             if has_lora:
                 g_in = gated if lora_a_w.dtype == gated.dtype else gated.to(lora_a_w.dtype)
                 h = torch.mm(g_in, lora_a_w.t())
@@ -579,15 +770,23 @@ class _SigmoidGateDenseLoRALinearFn(torch.autograd.Function):
         saved_h = h if h is not None else o_2d.new_empty(0)
         saved_a = lora_a_w if lora_a_w is not None else o_2d.new_empty(0)
         saved_b = lora_b_w if lora_b_w is not None else o_2d.new_empty(0)
-        ctx.save_for_backward(o_2d, g_2d, saved_h, base_w, saved_a, saved_b)
-        ctx.meta = (o_shape, float(scaling), has_lora)
+        use_lowp_bwd = pair is not None and pair.bwd_fmt != "bf16" and pair.op_wt_bwd is not None
+        if use_lowp_bwd:
+            ctx.save_for_backward(o_2d, g_2d, saved_h, saved_a, saved_b)
+        else:
+            ctx.save_for_backward(o_2d, g_2d, saved_h, saved_a, saved_b, base_w)
+        ctx.meta = (o_shape, float(scaling), has_lora, not use_lowp_bwd)
         ctx.pair = pair
         return out_2d.reshape(*o_shape[:-1], base_w.shape[0])
 
     @staticmethod
     def backward(ctx, grad_out: torch.Tensor):
-        o_2d, g_2d, h, base_w, lora_a_w, lora_b_w = ctx.saved_tensors
-        o_shape, scaling, has_lora = ctx.meta
+        o_shape, scaling, has_lora, has_saved_base = ctx.meta
+        if has_saved_base:
+            o_2d, g_2d, h, lora_a_w, lora_b_w, base_w = ctx.saved_tensors
+        else:
+            o_2d, g_2d, h, lora_a_w, lora_b_w = ctx.saved_tensors
+            base_w = None
         pair = ctx.pair
         dy = grad_out.reshape(-1, grad_out.shape[-1])
         if dy.stride(-1) != 1:
@@ -714,8 +913,12 @@ def _wrap_dense_lora_linear(module: nn.Module, *, exact_fwd: bool) -> bool:
         if not args and not kwargs and x.is_cuda and x.numel() > 0 and not torch.compiler.is_compiling():
             ok, spec = _active_lora_tensors(self, x.dtype, allow_none=False)
             if ok and spec is not None:
+                if not exact_fwd and base.weight.is_cuda:
+                    _maybe_offload_single_base(base, x.numel() // x.shape[-1], exact_fwd=exact_fwd)
                 lora_a_w, lora_b_w, scale = spec
                 return _DenseLoRALinearFn.apply(x, base.weight, lora_a_w, lora_b_w, scale, exact_fwd)
+        if x.is_cuda and not base.weight.is_cuda:
+            _ensure_base_on_device(base, x.device)
         return orig_forward(x, *args, **kwargs)
 
     module.forward = types.MethodType(fused_forward, module)
@@ -746,8 +949,12 @@ def _wrap_slot_consumer(module: nn.Module, attn: nn.Module, slot_idx: int, *, ex
         ):
             ok, spec = _active_lora_tensors(self, x.dtype, allow_none=False)
             if ok and spec is not None:
+                if not exact_fwd and base.weight.is_cuda:
+                    _maybe_offload_single_base(base, x.numel() // x.shape[-1], exact_fwd=exact_fwd)
                 lora_a_w, lora_b_w, scale = spec
                 return _DenseLoRALinearFn.apply(x, base.weight, lora_a_w, lora_b_w, scale, exact_fwd)
+        if base is not None and x.is_cuda and not base.weight.is_cuda:
+            _ensure_base_on_device(base, x.device)
         return orig_forward(x, *args, **kwargs)
 
     module.forward = types.MethodType(slot_forward, module)
@@ -830,6 +1037,7 @@ def _wrap_attention_module(
 
     o_base = _extract_frozen_base_linear(module.o_proj)
     w_cat, splits = _pack_frozen_weights(bases_ok, share_storage=share_packed_storage)
+    w_cat_ref = [w_cat]
     module._halo_packed_qkv_w_cat = w_cat
     module._halo_packed_qkv_slot = None
     orig_forward = module.forward
@@ -858,8 +1066,19 @@ def _wrap_attention_module(
                     and hidden_states.numel() > 0
                     and not torch.compiler.is_compiling()
                 ):
+                    if not exact_fwd and w_cat_ref[0].is_cuda:
+                        _maybe_offload_packed_bases(
+                            w_cat_ref,
+                            bases_ok,
+                            splits,
+                            self,
+                            "_halo_packed_qkv_w_cat",
+                            hidden_states.numel() // hidden_states.shape[-1],
+                            exact_fwd=exact_fwd,
+                            share_packed_storage=share_packed_storage,
+                        )
                     packed = _apply_packed_dense_lora(
-                        hidden_states, w_cat, splits, projs, exact_fwd=exact_fwd, return_packed=False
+                        hidden_states, w_cat_ref[0], splits, projs, exact_fwd=exact_fwd, return_packed=False
                     )
                     o_ok, o_spec = _active_lora_tensors(self.o_proj, hidden_states.dtype, allow_none=True)
                     if packed is not None and o_ok:
@@ -898,11 +1117,29 @@ def _wrap_attention_module(
                                 **kwargs,
                             )
                         attn_output = attn_output.reshape(*input_shape, -1).contiguous()
+                        if not exact_fwd and o_base.weight.is_cuda:
+                            _maybe_offload_single_base(
+                                o_base,
+                                attn_output.numel() // attn_output.shape[-1],
+                                exact_fwd=exact_fwd,
+                            )
                         a_w, b_w, o_scale = o_spec if o_spec is not None else (None, None, 0.0)
                         out = _SigmoidGateDenseLoRALinearFn.apply(
                             attn_output, g_raw, o_base.weight, a_w, b_w, o_scale, exact_fwd
                         )
                         return out, attn_weights
+                if hidden_states.is_cuda:
+                    _ensure_packed_bases_on_device(
+                        w_cat_ref,
+                        bases_ok,
+                        splits,
+                        self,
+                        "_halo_packed_qkv_w_cat",
+                        hidden_states.device,
+                        share_packed_storage=share_packed_storage,
+                    )
+                    if not o_base.weight.is_cuda:
+                        _ensure_base_on_device(o_base, hidden_states.device)
                 return orig_forward(
                     hidden_states,
                     position_embeddings=position_embeddings,
@@ -932,8 +1169,19 @@ def _wrap_attention_module(
 
     def packed_attn_forward(self, hidden_states: torch.Tensor, *args, **kwargs):
         if hidden_states.is_cuda and hidden_states.numel() > 0 and not torch.compiler.is_compiling():
+            if not exact_fwd and w_cat_ref[0].is_cuda:
+                _maybe_offload_packed_bases(
+                    w_cat_ref,
+                    bases_ok,
+                    splits,
+                    self,
+                    "_halo_packed_qkv_w_cat",
+                    hidden_states.numel() // hidden_states.shape[-1],
+                    exact_fwd=exact_fwd,
+                    share_packed_storage=share_packed_storage,
+                )
             packed = _apply_packed_dense_lora(
-                hidden_states, w_cat, splits, projs, exact_fwd=exact_fwd, return_packed=False
+                hidden_states, w_cat_ref[0], splits, projs, exact_fwd=exact_fwd, return_packed=False
             )
             if packed is not None:
                 self._halo_packed_qkv_slot = (hidden_states, packed)
@@ -941,6 +1189,16 @@ def _wrap_attention_module(
                     return orig_forward(hidden_states, *args, **kwargs)
                 finally:
                     self._halo_packed_qkv_slot = None
+        if hidden_states.is_cuda:
+            _ensure_packed_bases_on_device(
+                w_cat_ref,
+                bases_ok,
+                splits,
+                self,
+                "_halo_packed_qkv_w_cat",
+                hidden_states.device,
+                share_packed_storage=share_packed_storage,
+            )
         return orig_forward(hidden_states, *args, **kwargs)
 
     module.forward = types.MethodType(packed_attn_forward, module)
@@ -974,6 +1232,7 @@ def _wrap_mlp_module(module: nn.Module, *, exact_fwd: bool, share_packed_storage
         return False
 
     w_cat, splits = _pack_frozen_weights([g_base, u_base], share_storage=share_packed_storage)
+    w_cat_ref = [w_cat]
     module._halo_packed_mlp_w_cat = w_cat
     _wrap_dense_lora_linear(module.down_proj, exact_fwd=exact_fwd)
     orig_forward = module.forward
@@ -982,8 +1241,19 @@ def _wrap_mlp_module(module: nn.Module, *, exact_fwd: bool, share_packed_storage
         if x.is_cuda and x.numel() > 0 and not torch.compiler.is_compiling():
             glu_mul = getattr(self, "_halo_glu_mul", None)
             use_packed_glu = glu_mul is not None and hasattr(glu_mul, "packed")
+            if not exact_fwd and w_cat_ref[0].is_cuda:
+                _maybe_offload_packed_bases(
+                    w_cat_ref,
+                    [g_base, u_base],
+                    splits,
+                    self,
+                    "_halo_packed_mlp_w_cat",
+                    x.numel() // x.shape[-1],
+                    exact_fwd=exact_fwd,
+                    share_packed_storage=share_packed_storage,
+                )
             packed = _apply_packed_dense_lora(
-                x, w_cat, splits, projs, exact_fwd=exact_fwd, return_packed=use_packed_glu
+                x, w_cat_ref[0], splits, projs, exact_fwd=exact_fwd, return_packed=use_packed_glu
             )
             if packed is not None:
                 if use_packed_glu:
@@ -992,6 +1262,16 @@ def _wrap_mlp_module(module: nn.Module, *, exact_fwd: bool, share_packed_storage
                     gate_out, up_out = packed
                     act = glu_mul(gate_out, up_out) if glu_mul is not None else (self.act_fn(gate_out) * up_out)
                 return self.down_proj(act)
+        if x.is_cuda:
+            _ensure_packed_bases_on_device(
+                w_cat_ref,
+                [g_base, u_base],
+                splits,
+                self,
+                "_halo_packed_mlp_w_cat",
+                x.device,
+                share_packed_storage=share_packed_storage,
+            )
         return orig_forward(x)
 
     module.forward = types.MethodType(packed_mlp_forward, module)
@@ -1138,6 +1418,145 @@ def _wrap_glimmer_backbone_swa(module: nn.Module) -> bool:
     return True
 
 
+def _resolve_causal_lm_output_cls(module: nn.Module) -> type | None:
+    """Resolve the HF ``ModelOutput`` class for ``module``'s ``forward``, or ``None`` for dict-returning wrappers."""
+    cls_name = type(module).__name__
+    if cls_name.startswith("_"):
+        return None
+    mod = importlib.import_module(type(module).__module__)
+    for suffix in ("ForConditionalGeneration", "ForCausalLM"):
+        if cls_name.endswith(suffix):
+            cand = getattr(mod, f"{cls_name[:-len(suffix)]}CausalLMOutputWithPast", None)
+            if cand is not None:
+                return cand
+    from transformers.modeling_outputs import CausalLMOutputWithPast  # noqa: PLC0415
+
+    return CausalLMOutputWithPast
+
+
+def _wrap_causal_lm_compacted_ce(module: nn.Module) -> bool:
+    """Install compacted chunked ``softcap(T)`` cross-entropy + MXFP8 ``lm_head`` on standard HF CausalLMs."""
+    if getattr(module, "_halo_compacted_fp32_ce_installed", False) or _has_hooks(module):
+        return False
+    submodules = getattr(module, "_modules", None)
+    if not isinstance(submodules, dict) or "lm_head" not in submodules or "model" not in submodules:
+        return False
+    if type(module).__name__.startswith("Inkling2"):
+        return False
+    lm_head_mod = submodules["lm_head"]
+    if not isinstance(lm_head_mod, nn.Linear) or hasattr(lm_head_mod.weight, "_local_tensor"):
+        return False
+
+    upstream = module.forward
+    output_cls = _resolve_causal_lm_output_cls(module)
+
+    def compacted_causal_lm_forward(self, *args, labels=None, skip_logits=None, **kwargs):
+        shift_labels = kwargs.get("shift_labels")
+        logits_to_keep = kwargs.get("logits_to_keep", 0)
+        use_token_scaling = bool(kwargs.get("use_token_scaling", False))
+        lm_head = getattr(self, "lm_head", None)
+        cfg = getattr(self, "config", None)
+        text_cfg = cfg.get_text_config() if (cfg is not None and hasattr(cfg, "get_text_config")) else cfg
+        output_mult = getattr(text_cfg, "output_multiplier", None)
+        can_use_compacted = (
+            _compacted_ce_fn is not None
+            and _prepare_targets_fn is not None
+            and env_flag("HALO_COMPACTED_FP32_CE", True)
+            and bool(skip_logits)
+            and logits_to_keep == 0
+            and (labels is not None or shift_labels is not None)
+            and not use_token_scaling
+            and not bool(kwargs.get("output_router_logits", False))
+            and not bool(getattr(text_cfg, "output_router_logits", False))
+            and kwargs.get("return_dict", True) is not False
+            and isinstance(lm_head, nn.Linear)
+            and type(lm_head).forward is nn.Linear.forward
+            and not (output_mult is not None and float(output_mult) != 1.0 and lm_head.bias is not None)
+            and not hasattr(lm_head.weight, "_local_tensor")
+            and not torch.compiler.is_compiling()
+            and not (lm_head.weight.is_cuda and torch.cuda.is_current_stream_capturing())
+        )
+        if not can_use_compacted:
+            return upstream(*args, labels=labels, **kwargs)
+
+        assert _compacted_ce_fn is not None and _prepare_targets_fn is not None
+        kwargs.pop("logits_to_keep", None)
+        shift_labels = kwargs.pop("shift_labels", None)
+        loss_only = {k: kwargs.pop(k) for k in _LOSS_ONLY_KWARGS if k in kwargs}
+        ignore_index = loss_only.get("ignore_index", -100)
+        num_items_in_batch = loss_only.get("num_items_in_batch")
+        precomputed = _prepare_targets_fn(
+            labels,
+            shift_labels,
+            device=lm_head.weight.device,
+            ignore_index=ignore_index,
+            num_items_in_batch=num_items_in_batch,
+        )
+        outputs = self.model(*args, **kwargs)
+        hidden_states = outputs.last_hidden_state if hasattr(outputs, "last_hidden_state") else outputs[0]
+
+        softcap = getattr(text_cfg, "final_logit_softcapping", None)
+        if softcap is not None and float(softcap) <= 0.0:
+            softcap = None
+        if output_mult is not None and float(output_mult) != 1.0:
+            hidden_states = hidden_states * float(output_mult)
+
+        loss, token_accuracy = _compacted_ce_fn(
+            hidden_states,
+            lm_head,
+            labels,
+            shift_labels=shift_labels,
+            softcap=float(softcap) if softcap is not None else None,
+            ignore_index=ignore_index,
+            num_items_in_batch=num_items_in_batch,
+            return_token_accuracy=bool(loss_only.get("return_token_accuracy", False)),
+            precomputed_targets=precomputed,
+        )
+        if output_cls is None:
+            return {"loss": loss, "logits": None}
+
+        fields = getattr(output_cls, "__dataclass_fields__", {})
+        candidates = {
+            "loss": loss,
+            "logits": None,
+            "cache": getattr(outputs, "cache", None),
+            "past_key_values": getattr(outputs, "past_key_values", None),
+            "hidden_states": getattr(outputs, "hidden_states", None),
+            "attentions": getattr(outputs, "attentions", None),
+            "router_logits": getattr(outputs, "router_logits", None),
+            "image_outputs": getattr(outputs, "image_outputs", None),
+            "video_outputs": getattr(outputs, "video_outputs", None),
+        }
+        out_kwargs = {k: v for k, v in candidates.items() if k in fields}
+        out = output_cls(**out_kwargs)
+        if token_accuracy is not None:
+            out.token_accuracy = token_accuracy
+            if (
+                precomputed is not None
+                and shift_labels is None
+                and ignore_index == -100
+                and hidden_states.dim() >= 3
+                and tuple(hidden_states.shape[:-1]) == precomputed[4]
+            ):
+                out._num_valid_tokens = precomputed[2]
+        return out
+
+    compacted_causal_lm_forward._halo_compacted_fp32_ce = True  # type: ignore[attr-defined]
+    module.forward = types.MethodType(compacted_causal_lm_forward, module)
+    module._halo_compacted_fp32_ce_installed = True
+    return True
+
+
+def _install_runtime_decoder_gc(module: nn.Module) -> bool:
+    if _runtime_decoder_gc_installer is None or type(module).__name__.startswith("Inkling2"):
+        return False
+    if getattr(module, "_halo_cuda_graph_installed", False) or _has_hooks(module):
+        return False
+    if not hasattr(module, "layers"):
+        return False
+    return _runtime_decoder_gc_installer(module)
+
+
 def install_sm120_dense_lora_adapters(
     model: nn.Module,
     *,
@@ -1155,6 +1574,8 @@ def install_sm120_dense_lora_adapters(
         return counts
     if not env_flag("HALO_FUSED_LORA_ADDMM", True):
         return counts
+    if (env_str("HALO_DENSE_EXACT_FWD") or "").strip():
+        exact_fwd = env_flag("HALO_DENSE_EXACT_FWD", exact_fwd)
 
     for mod in model.modules():
         cls_name = type(mod).__name__
@@ -1181,11 +1602,17 @@ def install_sm120_dense_lora_adapters(
 
     for mod in model.modules():
         _wrap_glimmer_backbone_swa(mod)
+        _install_runtime_decoder_gc(mod)
+        _wrap_causal_lm_compacted_ce(mod)
 
     return counts
 
 
 __all__ = [
     "install_sm120_dense_lora_adapters",
+    "register_act_compress_context_provider",
+    "register_compacted_ce_provider",
+    "register_runtime_decoder_gc_installer",
+    "register_static_tensor_hook",
     "set_aux_stream_provider",
 ]
