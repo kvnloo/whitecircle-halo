@@ -210,13 +210,11 @@ def resolve_inkling_dense_proj_pair_mode(
     if scope == "interior" and not is_interior:
         return base_mode
 
-    # Preserve exact backward format selected by baseline policy (NVFP4 on wide dX when active, else MXFP8/BF16).
+    # Preserve exact backward format selected by baseline policy (matching cuda_graph_decoder fallback).
     if base_mode is not None:
         _, bwd_fmt = _split_mode(base_mode)
     elif mxfp8_enabled and m_rows >= mxfp8_min_tokens:
         bwd_fmt = "mxfp8"
-    elif dense_nvfp4_proj_mode() != "off" and m_rows >= dense_nvfp4_bwd_min_tokens():
-        bwd_fmt = "nvfp4"
     else:
         bwd_fmt = "bf16"
 

@@ -646,6 +646,200 @@ def test_inkling_dense_fwd_nvfp4_policy_resolution(monkeypatch):
     )
 
 
+def test_inkling_dense_fwd_nvfp4_preserves_exact_baseline_bwd_policy(monkeypatch):
+    """Opt-in dense NVFP4 forward must never synthesize NVFP4 backward when baseline backward is BF16/MXFP8."""
+    for var in (
+        "HALO_DENSE_NVFP4_PROJ",
+        "HALO_DENSE_NVFP4_MIN_TOKENS",
+        "HALO_DENSE_NVFP4_BWD_MIN_TOKENS",
+        "HALO_INKLING_DENSE_FWD_NVFP4",
+        "HALO_INKLING_DENSE_FWD_NVFP4_SCOPE",
+        "HALO_INKLING_DENSE_FWD_NVFP4_MIN_TOKENS",
+    ):
+        monkeypatch.delenv(var, raising=False)
+
+    monkeypatch.setenv("HALO_INKLING_DENSE_FWD_NVFP4", "rht16")
+    monkeypatch.setenv("HALO_INKLING_DENSE_FWD_NVFP4_SCOPE", "all")
+
+    # Legacy HALO_DENSE_NVFP4_PROJ=all at M=2048 (< fwd_min=4096, < mxfp8_min=4096): baseline bwd is BF16.
+    monkeypatch.setenv("HALO_DENSE_NVFP4_PROJ", "all")
+    assert (
+        m.resolve_inkling_dense_proj_pair_mode("qkv", 2048, mxfp8_enabled=True, mxfp8_min_tokens=4096, n_out=6552, k_in=2304)
+        == "nvfp4_rht16_fwd_bf16_bwd"
+    )
+    assert (
+        m.resolve_inkling_dense_proj_pair_mode("o_proj", 2048, mxfp8_enabled=True, mxfp8_min_tokens=4096, n_out=2304, k_in=3072)
+        == "nvfp4_rht16_fwd_bf16_bwd"
+    )
+
+    # Legacy o_proj mode does not enable NVFP4 backward on qkv.
+    monkeypatch.setenv("HALO_DENSE_NVFP4_PROJ", "o_proj")
+    assert (
+        m.resolve_inkling_dense_proj_pair_mode("qkv", 2048, mxfp8_enabled=True, mxfp8_min_tokens=4096, n_out=6552, k_in=2304)
+        == "nvfp4_rht16_fwd_bf16_bwd"
+    )
+    assert (
+        m.resolve_inkling_dense_proj_pair_mode("qkv", 4096, mxfp8_enabled=True, mxfp8_min_tokens=4096, n_out=6552, k_in=2304)
+        == "nvfp4_rht16_fwd_mxfp8_bwd"
+    )
+    assert (
+        m.resolve_inkling_dense_proj_pair_mode("qkv", 4096, mxfp8_enabled=False, mxfp8_min_tokens=4096, n_out=6552, k_in=2304)
+        == "nvfp4_rht16_fwd_bf16_bwd"
+    )
+
+    # Default bwd mode with MXFP8 disabled at M=2048 on o_proj: baseline bwd is BF16.
+    monkeypatch.setenv("HALO_DENSE_NVFP4_PROJ", "bwd")
+    assert (
+        m.resolve_inkling_dense_proj_pair_mode("o_proj", 2048, mxfp8_enabled=False, mxfp8_min_tokens=4096, n_out=2304, k_in=3072)
+        == "nvfp4_rht16_fwd_bf16_bwd"
+    )
+
+    # Exhaustive invariant: effective backward precision matches baseline cuda_graph_decoder fallback everywhere.
+    def _effective_bwd(mode: str | None, *, m_rows: int, mxfp8_enabled: bool, mxfp8_min_tokens: int) -> str:
+        if mode is not None:
+            return m._split_mode(mode)[1]
+        return "mxfp8" if (mxfp8_enabled and m_rows >= mxfp8_min_tokens) else "bf16"
+
+    for proj_mode in ("off", "o_proj", "qkv", "all", "bwd", "o_proj_qkv_bwd"):
+        monkeypatch.setenv("HALO_DENSE_NVFP4_PROJ", proj_mode)
+        for fwd_mode in ("plain", "rht16"):
+            monkeypatch.setenv("HALO_INKLING_DENSE_FWD_NVFP4", fwd_mode)
+            for min_tok in (1024, 2048):
+                monkeypatch.setenv("HALO_INKLING_DENSE_FWD_NVFP4_MIN_TOKENS", str(min_tok))
+                for role, n_out, k_in in (("qkv", 6552, 2304), ("o_proj", 2304, 3072)):
+                    for m_rows in (512, 1024, 2048, 4096, 8192):
+                        for mxfp8_enabled in (False, True):
+                            base = m.resolve_dense_proj_pair_mode(
+                                role,
+                                m_rows,
+                                mxfp8_enabled=mxfp8_enabled,
+                                mxfp8_min_tokens=4096,
+                                n_out=n_out,
+                                k_in=k_in,
+                            )
+                            opt = m.resolve_inkling_dense_proj_pair_mode(
+                                role,
+                                m_rows,
+                                mxfp8_enabled=mxfp8_enabled,
+                                mxfp8_min_tokens=4096,
+                                n_out=n_out,
+                                k_in=k_in,
+                            )
+                            assert _effective_bwd(opt, m_rows=m_rows, mxfp8_enabled=mxfp8_enabled, mxfp8_min_tokens=4096) == (
+                                _effective_bwd(base, m_rows=m_rows, mxfp8_enabled=mxfp8_enabled, mxfp8_min_tokens=4096)
+                            ), (proj_mode, fwd_mode, min_tok, role, m_rows, mxfp8_enabled, base, opt)
+
+
+def test_dense_base_fwd_and_lora_a_dispatch_no_fallthrough(monkeypatch):
+    """Verify NVFP4/RHT16, MXFP8, and BF16 branches in ``_dense_base_fwd_and_lora_a`` are mutually exclusive."""
+    from halo.trainers import cuda_graph_decoder as cgd  # noqa: PLC0415
+
+    calls: list[str] = []
+    x_2d = torch.randn(4, 16, dtype=torch.bfloat16)
+    base_w = torch.randn(8, 16, dtype=torch.bfloat16)
+    lora_a = torch.randn(2, 16, dtype=torch.bfloat16)
+    lora_a_pair = (torch.randn(2, 16, dtype=torch.bfloat16), torch.randn(2, 16, dtype=torch.bfloat16))
+
+    nvfp4_out = torch.full((4, 8), 1.25, dtype=torch.bfloat16)
+    mxfp8_out = torch.full((4, 8), 2.5, dtype=torch.bfloat16)
+    nvfp4_h = torch.full((4, 2), 3.0, dtype=torch.bfloat16)
+    nvfp4_h_ptrs = torch.full((4, 4), 3.5, dtype=torch.bfloat16)
+    mxfp8_h = torch.full((4, 2), 4.0, dtype=torch.bfloat16)
+    mxfp8_h_ptrs = torch.full((4, 4), 4.5, dtype=torch.bfloat16)
+
+    def _fake_fused_nvfp4(x, a, **kwargs):
+        calls.append(f"nvfp4_fused:rht={kwargs.get('use_rht')}")
+        return "nvfp4_op_x", nvfp4_h
+
+    def _fake_fused_nvfp4_ptrs(x, a_ws, **kwargs):
+        calls.append(f"nvfp4_fused_ptrs:rht={kwargs.get('use_rht')}")
+        return "nvfp4_op_x_ptrs", nvfp4_h_ptrs
+
+    def _fake_nvfp4_mm_from_op(op_x, pair, *, out_dtype=None):
+        calls.append(f"nvfp4_mm_from_op:{op_x}:{pair.fwd_fmt}")
+        return nvfp4_out
+
+    def _fake_nvfp4_mm(x, pair):
+        calls.append(f"nvfp4_mm:{pair.fwd_fmt}")
+        return nvfp4_out
+
+    def _fake_fused_mxfp8(x, a, *, return_operand=False):
+        calls.append("mxfp8_fused")
+        return "mxfp8_op_x", mxfp8_h
+
+    def _fake_fused_mxfp8_ptrs(x, a_ws, *, return_operand=False):
+        calls.append("mxfp8_fused_ptrs")
+        return "mxfp8_op_x_ptrs", mxfp8_h_ptrs
+
+    def _fake_mxfp8_mm_from_op(op_x, op_w_fwd):
+        calls.append(f"mxfp8_mm_from_op:{op_x}:{op_w_fwd}")
+        return mxfp8_out
+
+    def _fake_mxfp8_mm(x, op_w_fwd):
+        calls.append(f"mxfp8_mm:{op_w_fwd}")
+        return mxfp8_out
+
+    monkeypatch.setattr(cgd, "fused_dense_nvfp4_quant_and_lora_a", _fake_fused_nvfp4)
+    monkeypatch.setattr(cgd, "fused_dense_nvfp4_quant_and_lora_a_ptrs", _fake_fused_nvfp4_ptrs)
+    monkeypatch.setattr(cgd, "dense_lowp_mm_fwd_from_operand", _fake_nvfp4_mm_from_op)
+    monkeypatch.setattr(cgd, "dense_lowp_mm_fwd", _fake_nvfp4_mm)
+    monkeypatch.setattr(cgd, "fused_mxfp8_quant_and_lora_a", _fake_fused_mxfp8)
+    monkeypatch.setattr(cgd, "fused_mxfp8_quant_and_lora_a_ptrs", _fake_fused_mxfp8_ptrs)
+    monkeypatch.setattr(cgd, "_dense_mxfp8_mm_from_operand", _fake_mxfp8_mm_from_op)
+    monkeypatch.setattr(cgd, "_dense_mxfp8_mm", _fake_mxfp8_mm)
+    monkeypatch.setattr(cgd, "_get_dense_mxfp8_weight_ops", lambda _w: None)
+    monkeypatch.setattr(cgd, "inkling_router_lora_opt_enabled", lambda: True)
+    monkeypatch.setattr(cgd, "_FUSED_MXFP8_LORA_A_MIN_TOKENS", 4)
+
+    def _run_case(pair: m.DenseLowpWeightPair, *, a=None, a_ws=None):
+        calls.clear()
+        monkeypatch.setattr(cgd, "resolve_inkling_dense_proj_pair_mode", lambda *_args, **_kwargs: pair.mode)
+        monkeypatch.setattr(cgd, "get_dense_lowp_weight_pair", lambda *_args, **_kwargs: pair)
+        return cgd._dense_base_fwd_and_lora_a(x_2d, base_w, a, proj_role="qkv", lora_a_weights=a_ws)
+
+    # 1. NVFP4/RHT16 single LoRA-A: must NOT fall through into MXFP8.
+    p_rht16 = m.DenseLowpWeightPair("nvfp4_rht16", "nvfp4_rht16", "nvfp4", 8, 16, "w_nvfp4_rht16", "wt_nvfp4")
+    out, h, bwd = _run_case(p_rht16, a=lora_a)
+    assert out is nvfp4_out and h is nvfp4_h and bwd is p_rht16
+    assert calls == ["nvfp4_fused:rht=True", "nvfp4_mm_from_op:nvfp4_op_x:nvfp4_rht16"]
+
+    # 2. NVFP4/RHT16 multi-pointer LoRA-A + BF16 backward: no MXFP8 fallthrough and bwd_spec is None.
+    p_rht16_bf16 = m.DenseLowpWeightPair("nvfp4_rht16_fwd_bf16_bwd", "nvfp4_rht16", "bf16", 8, 16, "w_nvfp4_rht16", None)
+    out, h, bwd = _run_case(p_rht16_bf16, a_ws=lora_a_pair)
+    assert out is nvfp4_out and h is nvfp4_h_ptrs and bwd is None
+    assert calls == ["nvfp4_fused_ptrs:rht=True", "nvfp4_mm_from_op:nvfp4_op_x_ptrs:nvfp4_rht16"]
+
+    # 3. Plain NVFP4 with no LoRA: must NOT fall through into MXFP8.
+    p_nvfp4 = m.DenseLowpWeightPair("nvfp4", "nvfp4", "nvfp4", 8, 16, "w_nvfp4", "wt_nvfp4")
+    out, h, bwd = _run_case(p_nvfp4)
+    assert out is nvfp4_out and h is None and bwd is p_nvfp4
+    assert calls == ["nvfp4_mm:nvfp4"]
+
+    # 4. Default-off v24 MXFP8 forward + NVFP4 backward (fused single & multi-pointer + unfused below threshold).
+    p_mxfp8 = m.DenseLowpWeightPair("mxfp8_fwd_nvfp4_bwd", "mxfp8", "nvfp4", 8, 16, "w_mxfp8", "wt_nvfp4")
+    out, h, bwd = _run_case(p_mxfp8, a=lora_a)
+    assert out is mxfp8_out and h is mxfp8_h and bwd is p_mxfp8
+    assert calls == ["mxfp8_fused", "mxfp8_mm_from_op:mxfp8_op_x:w_mxfp8"]
+
+    out, h, bwd = _run_case(p_mxfp8, a_ws=lora_a_pair)
+    assert out is mxfp8_out and h is mxfp8_h_ptrs and bwd is p_mxfp8
+    assert calls == ["mxfp8_fused_ptrs", "mxfp8_mm_from_op:mxfp8_op_x_ptrs:w_mxfp8"]
+
+    monkeypatch.setattr(cgd, "_FUSED_MXFP8_LORA_A_MIN_TOKENS", 9999)
+    out, h, bwd = _run_case(p_mxfp8, a=lora_a)
+    assert out is mxfp8_out and bwd is p_mxfp8
+    assert torch.equal(h, torch.mm(x_2d, lora_a.t()))
+    assert calls == ["mxfp8_mm:w_mxfp8"]
+
+    # 5. BF16 forward + NVFP4 backward: calls neither NVFP4 nor MXFP8 forward.
+    p_bf16 = m.DenseLowpWeightPair("bf16_fwd_nvfp4_bwd", "bf16", "nvfp4", 8, 16, None, "wt_nvfp4")
+    out, h, bwd = _run_case(p_bf16, a=lora_a)
+    assert bwd is p_bf16
+    assert torch.equal(out, torch.mm(x_2d, base_w.t()))
+    assert torch.equal(h, torch.mm(x_2d, lora_a.t()))
+    assert calls == []
+
+
 def _check_rht16_nvfp4_fwd_and_fused_lora(gated: bool, use_rht: bool, amax_mode: str, n_lora: int) -> None:
     x = _make_realistic_bf16(35, 192, seed=179)
     w = _make_realistic_bf16(128, 192, seed=180)

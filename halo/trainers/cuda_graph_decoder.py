@@ -387,6 +387,7 @@ def _dense_base_fwd_and_lora_a(
                         h = torch.mm(x_2d, a_cat.t())
                     else:
                         h = torch.mm(x_2d, lora_a_w.t()) if lora_a_w is not None else None
+            elif pair.fwd_fmt == "mxfp8" and pair.op_w_fwd is not None:
                 if use_ptrs and m_rows >= _FUSED_MXFP8_LORA_A_MIN_TOKENS:
                     op_x, h = fused_mxfp8_quant_and_lora_a_ptrs(x_2d, lora_a_weights, return_operand=True)
                     base_out = _dense_mxfp8_mm_from_operand(op_x, pair.op_w_fwd)
