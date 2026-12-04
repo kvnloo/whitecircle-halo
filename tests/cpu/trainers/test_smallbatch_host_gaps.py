@@ -189,6 +189,71 @@ def test_cuda_graph_embed_and_dual_stream_guards(monkeypatch):
     assert cgd._can_run_embed_in_graph(backbone) is True
 
 
+def test_inkling2_mm_embed_bypass_guards():
+    from halo.trainers import cuda_graph_decoder as cgd  # noqa: PLC0415
+
+    calls: list[str] = []
+
+    class _FakeBackbone(nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.embed_tokens = nn.Embedding(16, 8)
+            self.embed_tokens.weight.requires_grad_(False)
+            self._halo_cuda_graph_installed = True
+
+        def forward(self, input_ids=None, inputs_embeds=None, **_kw):
+            calls.append(f"backbone:{input_ids is not None}:{inputs_embeds is not None}")
+            return SimpleNamespace(
+                last_hidden_state=torch.zeros(1, 4, 8),
+                cache=None,
+                hidden_states=None,
+                attentions=None,
+                router_logits=None,
+            )
+
+    class Inkling2LoopModel(nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.language_model = _FakeBackbone()
+
+        def get_input_embeddings(self):
+            return self.language_model.embed_tokens
+
+        def forward(self, input_ids=None, pixel_values=None, inputs_embeds=None, **_kw):
+            calls.append(f"orig_mm:{pixel_values is not None}")
+            return "orig"
+
+    class _FakeMuseGlimmerModel(nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.language_model = _FakeBackbone()
+
+        def get_input_embeddings(self):
+            return self.language_model.embed_tokens
+
+        def forward(self, input_ids=None, pixel_values=None, inputs_embeds=None, **_kw):
+            return "glimmer"
+
+    class _FakeTop(nn.Module):
+        def __init__(self, mm):
+            super().__init__()
+            self.model = mm
+
+    non_ink = _FakeTop(_FakeMuseGlimmerModel())
+    cgd._install_inkling2_mm_embed_bypass(non_ink, non_ink.model.language_model)
+    assert getattr(non_ink.model, "_halo_embed_bypass_installed", False) is False
+    assert non_ink.model(input_ids=torch.zeros(1, 4, dtype=torch.long)) == "glimmer"
+
+    top = _FakeTop(Inkling2LoopModel())
+    top.model.language_model.train()
+    cgd._install_inkling2_mm_embed_bypass(top, top.model.language_model)
+    assert getattr(top.model, "_halo_embed_bypass_installed", False) is True
+    # CPU tensor -> does not bypass (input_ids.is_cuda is False); verify multimodal fallback too.
+    assert top.model(input_ids=torch.zeros(1, 4, dtype=torch.long)) == "orig"
+    assert top.model(input_ids=torch.zeros(1, 4, dtype=torch.long), pixel_values=torch.zeros(1)) == "orig"
+    assert calls == ["orig_mm:False", "orig_mm:True"]
+
+
 def test_captured_entry_pins_lora_tile_meta_across_cache_evictions():
     import gc  # noqa: PLC0415
     import threading  # noqa: PLC0415

@@ -39,6 +39,12 @@ def _dummy_bank(quant_format: str, num_experts: int, out_features: int, in_featu
 
 def test_env_var_mode_parsing_and_layer_selection(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.delenv("HALO_MOE_MXFP8_BWD_NVFP4", raising=False)
+    assert gmm.moe_mxfp8_bwd_nvfp4_mode() == "16384_exclude_last"
+    assert not gmm.moe_mxfp8_bwd_nvfp4_enabled(8192)
+    assert gmm.moe_mxfp8_bwd_nvfp4_enabled(16384)
+    assert gmm.moe_mxfp8_bwd_nvfp4_enabled(65536)
+
+    monkeypatch.setenv("HALO_MOE_MXFP8_BWD_NVFP4", "16384")
     assert gmm.moe_mxfp8_bwd_nvfp4_mode() == "16384"
     assert not gmm.moe_mxfp8_bwd_nvfp4_enabled(8192)
     assert gmm.moe_mxfp8_bwd_nvfp4_enabled(16384)
@@ -89,8 +95,8 @@ def test_dispatch_gating_keeps_mxfp8_fwd_exact_and_enables_nvfp4_bwd(monkeypatch
     assert not gmm.supports_sm120_sonicmoe_ffn(tokens, offs, gu_banks[0], dn_banks[0], total_m=65536)
     assert not gmm.can_use_sm120_algebraic_dw(tokens, offs, gu_banks[0], dn_banks[0], 65536)
 
-    # Default (unset -> "16384"): keeps 1024x1 (M=8192) exact MXFP8 backward and enables 2048x1+ (M>=16384)
-    # NVFP4 bwd + Reverse SonicMoE + algebraic_dw while forward stays strictly MXFP8.
+    # Default (unset -> "16384_exclude_last"): keeps 1024x1 (M=8192) and final L23 exact MXFP8 backward while
+    # enabling 2048x1+ (M>=16384) non-final MXFP8 layers for NVFP4 bwd + Reverse SonicMoE + algebraic_dw.
     monkeypatch.delenv("HALO_MOE_MXFP8_BWD_NVFP4", raising=False)
     assert not gmm.supports_sm120_w4a4_fwd(tokens, offs, "mxfp8", 2304, 2304, has_a_idx=True)
     assert not gmm.supports_sm120_sonicmoe_glu_down_fwd(
@@ -102,6 +108,8 @@ def test_dispatch_gating_keeps_mxfp8_fwd_exact_and_enables_nvfp4_bwd(monkeypatch
     assert gmm.supports_sm120_w4a4_bwd(tokens, offs, "mxfp8", 2304, 1152, total_m=16384, w_data=dn_banks[0].data)
     assert gmm.supports_sm120_sonicmoe_ffn(tokens, offs, gu_banks[0], dn_banks[0], total_m=16384)
     assert gmm.can_use_sm120_algebraic_dw(tokens, offs, gu_banks[0], dn_banks[0], 16384)
+    assert not gmm.supports_sm120_sonicmoe_ffn(tokens, offs, gu_banks[3], dn_banks[3], total_m=65536)
+    assert not gmm.can_use_sm120_algebraic_dw(tokens, offs, gu_banks[3], dn_banks[3], 65536)
 
     # Mode "exclude_last": L20..L22 enabled, final L23 excluded.
     monkeypatch.setenv("HALO_MOE_MXFP8_BWD_NVFP4", "exclude_last")

@@ -1024,7 +1024,6 @@ class _FusedBlockAttnResRMSNormFn(torch.autograd.Function):
 
         m_pad = max(4, triton.next_power_of_2(M))
         h_pad = max(64, triton.next_power_of_2(H))
-        num_warps = 8 if h_pad >= 2048 else 4
         scale = H**-0.5
 
         if N > 0:
@@ -1067,7 +1066,7 @@ class _FusedBlockAttnResRMSNormFn(torch.autograd.Function):
                 HAS_ADD=has_add,
                 HAS_RMSNORM=has_rmsnorm,
                 HAS_EXTRA_BLOCK=has_extra_block,
-                num_warps=num_warps,
+                num_warps=8 if h_pad >= 2048 else 4,
             )
 
         ps_saved = res_out if has_add else pa
@@ -1293,7 +1292,7 @@ class _FusedBlockAttnResRMSNormFn(torch.autograd.Function):
         )
 
         if N > 0 and (need_dbs or need_deb or need_dps or need_dq or need_dwrms):
-            split_dims = None
+            split_dims = _bar_split1p_h_dims(H) if N >= 2048 else None
             if split_dims is not None:
                 h_lo, h_hi = split_dims
                 aligned_h8 = (

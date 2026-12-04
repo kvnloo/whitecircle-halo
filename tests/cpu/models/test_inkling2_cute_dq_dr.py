@@ -87,15 +87,25 @@ def test_cute_dq_dr_guards_token_threshold_transposed_k_and_capture(monkeypatch:
         with mock.patch.object(torch.compiler, "is_compiling", return_value=True):
             assert dqdr.can_use_sm120_cute_dq_dr(*t_trans) is False
 
-        # Mid-CUDA-Graph-capture guard
+        # Mid-CUDA-Graph-capture guard (128x64 WS path for S >= 128, 32x32 fallback for S < 128)
+        ws_cache_key = (torch.bfloat16, 128, 16, 3)
+        with (
+            mock.patch.object(torch.cuda, "is_current_stream_capturing", return_value=True),
+            mock.patch.dict(dqdr._ws_dq_dr_compile_cache, {}, clear=True),
+        ):
+            assert dqdr.can_use_sm120_cute_dq_dr(*t_trans) is False
+            dqdr._ws_dq_dr_compile_cache[ws_cache_key] = object()
+            assert dqdr.can_use_sm120_cute_dq_dr(*t_trans) is True
+
         cache_key = (torch.bfloat16, 128, 16, 24, 3)
+        t_small_s = _make_tensors(B=16, S=64, E=64, transposed_k=True)
         with (
             mock.patch.object(torch.cuda, "is_current_stream_capturing", return_value=True),
             mock.patch.dict(dqdr._dq_dr_compile_cache, {}, clear=True),
         ):
-            assert dqdr.can_use_sm120_cute_dq_dr(*t_trans) is False
+            assert dqdr.can_use_sm120_cute_dq_dr(*t_small_s) is False
             dqdr._dq_dr_compile_cache[cache_key] = object()
-            assert dqdr.can_use_sm120_cute_dq_dr(*t_trans) is True
+            assert dqdr.can_use_sm120_cute_dq_dr(*t_small_s) is True
 
 
 @pytest.mark.skipif(shutil.which("cuobjdump") is None, reason="cuobjdump not available")
@@ -127,6 +137,28 @@ def test_cute_dq_dr_offline_sm120_sass_zero_spill() -> None:
             assert len(re.findall(r"\bLDL\b", sass)) == 0, f"{dt} emitted LDL"
             assert len(re.findall(r"LDG\.E\.U16", sass)) == 0, f"{dt} emitted scalar LDG.E.U16"
             assert "LDGSTS" in sass and "LDSM" in sass and "HMMA" in sass
+
+        for dt in (torch.bfloat16, torch.float16):
+            ws_dir = Path(tmpdir) / f"ws_{str(dt).split('.')[-1]}"
+            ws_dir.mkdir(parents=True, exist_ok=True)
+            dqdr.compile_sm120_ws_dq_dr(
+                dtype=dt,
+                head_dim=128,
+                d_rel=16,
+                gqa_groups=3,
+                extra_options=f"--keep-cubin --gpu-arch sm_120a --dump-dir {ws_dir}",
+            )
+            ws_cubins = sorted(glob.glob(f"{ws_dir}/*.cubin"))
+            assert ws_cubins, f"No cubin emitted for ws {dt}"
+            ws_cubin = ws_cubins[-1]
+            res = subprocess.check_output(["cuobjdump", "-res-usage", ws_cubin], text=True)
+            sass = subprocess.check_output(["cuobjdump", "-sass", ws_cubin], text=True)
+            reg_m = re.search(r"REG:(\d+)", res)
+            assert reg_m is not None and int(reg_m.group(1)) <= 168, f"ws {dt} REG too high: {res}"
+            assert "STACK:0" in res and "LOCAL:0" in res, f"ws {dt} spill: {res}"
+            assert len(re.findall(r"\bSTL\b", sass)) == 0, f"ws {dt} emitted STL"
+            assert len(re.findall(r"\bLDL\b", sass)) == 0, f"ws {dt} emitted LDL"
+            assert "UTMALDG" in sass and "HMMA" in sass, f"ws {dt} missing TMA/HMMA"
 
 
 def test_warpspec_factored_dqdr_guards(monkeypatch: pytest.MonkeyPatch) -> None:

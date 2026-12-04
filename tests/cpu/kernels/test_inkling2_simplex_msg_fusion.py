@@ -101,8 +101,10 @@ def test_sm120_sass_zero_spill_zero_approx_vectorized() -> None:
         "y2_ptr": "*bf16",
         "inv_r_ptr": "*fp32",
         "N": "i32",
+        "stride_h_g": "i64",
         "stride_a_n": "i64",
         "stride_a_g": "i64",
+        "stride_ir_g": "i64",
         "rms_eps": "fp32",
     }
     sig_bwd = {
@@ -125,6 +127,24 @@ def test_sm120_sass_zero_spill_zero_approx_vectorized() -> None:
         "stride_a_n": "i64",
         "stride_a_g": "i64",
     }
+
+    sig_bmm = {
+        "a_ptr": "*bf16",
+        "b_ptr": "*bf16",
+        "c_ptr": "*bf16",
+        "M": "i32",
+        "N_A": "i32",
+        "N_C": "i32",
+    }
+    st_bmm = _audit_cubin(
+        sm._simplex_bmm_k64_kernel,
+        sig_bmm,
+        {"N": 4608, "K": 64, "BM": 64, "BN": 128, "BK": 64},
+        ptr_count=3,
+        num_warps=4,
+    )
+    assert st_bmm["stack"] == 0 and st_bmm["local"] == 0 and st_bmm["stl"] == 0 and st_bmm["ldl"] == 0
+    assert st_bmm["ptx_approx"] == 0 and st_bmm["ldg128"] > 0 and st_bmm["stg128"] > 0 and st_bmm["lu16"] == 0
 
     for g, hs, rws in ((3, True, True), (3, False, False), (1, True, True)):
         st_f = _audit_cubin(

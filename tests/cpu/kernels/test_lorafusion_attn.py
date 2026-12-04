@@ -1340,5 +1340,46 @@ def test_sm120_offline_zero_spill_w8_lorafusion_v2():
             assert ldg16 == 0, f"{name} emitted scalar LDG.E.U16={ldg16}"
 
 
+def _body_strided_ogate_zero_copy() -> None:
+    from halo.kernels.lorafusion_attn import (  # noqa: PLC0415
+        fused_lora_da_dx_sigmoid_bwd,
+        fused_sigmoid_mxfp8_quant_and_lora_a,
+    )
+    from halo.models.families.inkling2 import _launch_sigmoid_gate_fwd  # noqa: PLC0415
+
+    m_rows, k_dim, r_dim, w_tot, off3 = 40, 256, 16, 640, 288
+    o = _realistic_bf16((m_rows, k_dim), seed=801)
+    a_cat = _realistic_bf16((r_dim, k_dim), seed=802, std=0.15)
+    packed = torch.full((m_rows, w_tot), 7.5, dtype=torch.bfloat16)
+    g_true = _realistic_bf16((m_rows, k_dim), seed=803)
+    packed[:, off3 : off3 + k_dim].copy_(g_true)
+    g_strided = packed[:, off3 : off3 + k_dim]
+    assert not g_strided.is_contiguous() and g_strided.stride() == (w_tot, 1)
+
+    q_s, sf_s, h_s = fused_sigmoid_mxfp8_quant_and_lora_a(o, g_strided, a_cat)
+    q_c, sf_c, h_c = fused_sigmoid_mxfp8_quant_and_lora_a(o, g_true, a_cat)
+    assert torch.equal(q_s.view(torch.uint8), q_c.view(torch.uint8))
+    assert torch.equal(sf_s, sf_c)
+    assert torch.equal(h_s, h_c)
+
+    gated_s = torch.empty_like(o)
+    gated_c = torch.empty_like(o)
+    _launch_sigmoid_gate_fwd(o, g_strided, gated_s)
+    _launch_sigmoid_gate_fwd(o, g_true, gated_c)
+    assert torch.equal(gated_s, gated_c)
+
+    dx_base = _realistic_bf16((m_rows, k_dim), seed=804)
+    dh = _realistic_bf16((m_rows, r_dim), seed=805)
+    do_s, dg_s, da_s = fused_lora_da_dx_sigmoid_bwd(o, g_strided, dx_base, dh, a_cat, 2.0)
+    do_c, dg_c, da_c = fused_lora_da_dx_sigmoid_bwd(o, g_true, dx_base, dh, a_cat, 2.0)
+    assert torch.equal(do_s, do_c)
+    assert torch.equal(dg_s, dg_c)
+    assert torch.equal(da_s, da_c)
+
+
+def test_strided_ogate_zero_copy_parity():
+    _run_in_interpreter("_body_strided_ogate_zero_copy")
+
+
 if __name__ == "__main__":
     raise SystemExit(pytest.main([__file__, "-v"]))

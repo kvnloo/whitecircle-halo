@@ -13,6 +13,12 @@ from typing import Any
 
 import torch
 import torch.nn as nn
+import torch.nn.functional as F
+
+try:
+    from flash_attn import flash_attn_func as _flash_attn_func
+except Exception:
+    _flash_attn_func = None
 
 from halo.env import env_flag, env_int
 from halo.hardware import is_sm120_gpu
@@ -38,6 +44,22 @@ _DENSE_ADAPTER_MIN_DIM = 2048
 _DENSE_ADAPTER_ALIGN = 128
 _DENSE_ADAPTER_MIN_FREE_VRAM_BYTES = 4 * (1024**3)
 _FUSED_MXFP8_LORA_A_MIN_TOKENS = 6144
+_FLASH_SWA_ATTN_IMPLS = ("sdpa", "flash_attention_2", "flash_attention_3", "flash_attention_4")
+_FLASH_SWA_BLOCKING_KWARGS = (
+    "pixel_values",
+    "pixel_values_videos",
+    "mm_encoder_outputs",
+    "cu_seq_lens_q",
+    "cu_seq_lens_k",
+    "cu_seqlens",
+    "position_bias",
+    "softcap",
+    "s_aux",
+    "block_table",
+    "cache_seqlens",
+    "k_cache",
+    "v_cache",
+)
 
 _aux_stream_provider: Callable[[torch.device, int], torch.cuda.Stream | None] | None = None
 
@@ -739,6 +761,51 @@ def _is_glimmer_gated_attn(module: nn.Module) -> bool:
     return all(hasattr(module, attr) for attr in required) and not hasattr(module, "o_norm")
 
 
+def _is_trivial_position_ids(position_ids: torch.Tensor | None, seq_len: int) -> bool:
+    """True when ``position_ids`` is absent or a single contiguous ``0..seq_len-1`` range (no packing/offset)."""
+    if position_ids is None:
+        return True
+    if position_ids.is_cuda and torch.cuda.is_current_stream_capturing():
+        return False
+    if position_ids.ndim != 2 or position_ids.shape[1] != seq_len:
+        return False
+    expected = torch.arange(seq_len, device=position_ids.device, dtype=position_ids.dtype).unsqueeze(0)
+    return bool((position_ids == expected).all().item())
+
+
+def _can_use_flash_swa(
+    module: nn.Module,
+    query_states: torch.Tensor,
+    key_states: torch.Tensor,
+    value_states: torch.Tensor,
+    attention_mask: torch.Tensor | None,
+    kwargs: dict[str, Any],
+) -> bool:
+    """Whether causal SWA ``flash_attn_func`` is mathematically equivalent to the HF SDPA path for this call."""
+    if not callable(_flash_attn_func) or attention_mask is not None:
+        return False
+    if not getattr(module, "is_causal", True):
+        return False
+    sliding_window = getattr(module, "sliding_window", None)
+    if not isinstance(sliding_window, int) or sliding_window <= 0:
+        return False
+    attn_impl = getattr(getattr(module, "config", None), "_attn_implementation", None)
+    if attn_impl not in _FLASH_SWA_ATTN_IMPLS:
+        return False
+    if not (query_states.is_cuda and key_states.is_cuda and value_states.is_cuda):
+        return False
+    if query_states.dtype not in (torch.bfloat16, torch.float16):
+        return False
+    if key_states.dtype != query_states.dtype or value_states.dtype != query_states.dtype:
+        return False
+    seq_len = query_states.shape[2]
+    if key_states.shape[2] != seq_len or value_states.shape[2] != seq_len:
+        return False
+    if kwargs.get("output_attentions", False):
+        return False
+    return all(kwargs.get(name) is None for name in _FLASH_SWA_BLOCKING_KWARGS)
+
+
 def _wrap_attention_module(
     module: nn.Module, *, exact_fwd: bool, share_packed_storage: bool
 ) -> tuple[bool, bool]:
@@ -805,18 +872,31 @@ def _wrap_attention_module(
                         if position_embeddings is not None:
                             cos, sin = position_embeddings
                             query_states, key_states = apply_rope(query_states, key_states, cos, sin)
-                        attn_iface = attn_funcs.get_interface(self.config._attn_implementation, eager_attn)
-                        attn_output, attn_weights = attn_iface(
-                            self,
-                            query_states,
-                            key_states,
-                            value_states,
-                            attention_mask,
-                            dropout=self.attention_dropout if self.training else 0.0,
-                            scaling=self.scaling,
-                            sliding_window=self.sliding_window,
-                            **kwargs,
-                        )
+                        if _can_use_flash_swa(self, query_states, key_states, value_states, attention_mask, kwargs):
+                            assert _flash_attn_func is not None
+                            attn_output = _flash_attn_func(
+                                query_states.transpose(1, 2),
+                                key_states.transpose(1, 2),
+                                value_states.transpose(1, 2),
+                                dropout_p=self.attention_dropout if self.training else 0.0,
+                                softmax_scale=self.scaling,
+                                causal=True,
+                                window_size=(int(self.sliding_window) - 1, 0),
+                            )
+                            attn_weights = None
+                        else:
+                            attn_iface = attn_funcs.get_interface(self.config._attn_implementation, eager_attn)
+                            attn_output, attn_weights = attn_iface(
+                                self,
+                                query_states,
+                                key_states,
+                                value_states,
+                                attention_mask,
+                                dropout=self.attention_dropout if self.training else 0.0,
+                                scaling=self.scaling,
+                                sliding_window=self.sliding_window,
+                                **kwargs,
+                            )
                         attn_output = attn_output.reshape(*input_shape, -1).contiguous()
                         a_w, b_w, o_scale = o_spec if o_spec is not None else (None, None, 0.0)
                         out = _SigmoidGateDenseLoRALinearFn.apply(
@@ -833,6 +913,13 @@ def _wrap_attention_module(
 
             module.forward = types.MethodType(gated_attn_forward, module)
             module._halo_sm120_dense_installed = True
+            if (
+                callable(_flash_attn_func)
+                and isinstance(getattr(module, "sliding_window", None), int)
+                and module.sliding_window > 0
+                and getattr(getattr(module, "config", None), "_attn_implementation", None) in _FLASH_SWA_ATTN_IMPLS
+            ):
+                module._halo_sm120_swa_flash_installed = True
             for idx, proj in enumerate(projs):
                 _wrap_slot_consumer(proj, module, idx, exact_fwd=exact_fwd)
             _wrap_dense_lora_linear(module.o_proj, exact_fwd=exact_fwd)
@@ -914,6 +1001,143 @@ def _wrap_mlp_module(module: nn.Module, *, exact_fwd: bool, share_packed_storage
     return True
 
 
+def _wrap_glimmer_rmsnorm(module: nn.Module) -> bool:
+    """Replace ``MuseGlimmerRMSNorm`` eager FP32-cast/pow chain with fused ``F.rms_norm`` (0-ULP exact)."""
+    if (
+        type(module).__name__ != "MuseGlimmerRMSNorm"
+        or getattr(module, "_halo_sm120_rmsnorm_installed", False)
+        or _has_hooks(module)
+        or not callable(getattr(F, "rms_norm", None))
+    ):
+        return False
+    orig_forward = module.forward
+
+    def fast_rmsnorm_forward(self, hidden_states: torch.Tensor) -> torch.Tensor:
+        if hidden_states.is_cuda and hidden_states.numel() > 0 and not torch.compiler.is_compiling():
+            eps = float(getattr(self, "eps", 1e-6))
+            norm_shape = (hidden_states.shape[-1],)
+            if getattr(self, "with_scale", False):
+                w = getattr(self, "weight", None)
+                if w is None or not w.is_cuda:
+                    return orig_forward(hidden_states)
+                if w.dtype == hidden_states.dtype:
+                    return F.rms_norm(hidden_states, norm_shape, weight=w, eps=eps)
+                return F.rms_norm(hidden_states.float(), norm_shape, weight=w.float(), eps=eps).type_as(hidden_states)
+            return F.rms_norm(hidden_states, norm_shape, weight=None, eps=eps)
+        return orig_forward(hidden_states)
+
+    module.forward = types.MethodType(fast_rmsnorm_forward, module)
+    module._halo_sm120_rmsnorm_installed = True
+    return True
+
+
+def _can_elide_glimmer_swa_mask(
+    backbone: nn.Module,
+    input_ids: torch.Tensor | None,
+    attention_mask: torch.Tensor | dict | None,
+    position_ids: torch.Tensor | None,
+    cache: Any,
+    inputs_embeds: torch.Tensor | None,
+    use_cache: bool | None,
+    kwargs: dict[str, Any],
+) -> bool:
+    """True when SWA layers can drop their 4D causal mask in favor of native ``flash_attn`` ``window_size``."""
+    cfg = getattr(backbone, "config", None)
+    eff_use_cache = bool(use_cache if use_cache is not None else getattr(cfg, "use_cache", False))
+    if (
+        not callable(_flash_attn_func)
+        or getattr(backbone, "_halo_mm_eager_fallback", False)
+        or cache is not None
+        or kwargs.get("past_key_values") is not None
+        or eff_use_cache
+        or bool(kwargs.get("output_attentions", False))
+        or any(kwargs.get(name) is not None for name in _FLASH_SWA_BLOCKING_KWARGS)
+        or torch.compiler.is_compiling()
+    ):
+        return False
+    if isinstance(attention_mask, dict):
+        return "full_attention" in attention_mask and attention_mask.get("full_attention") is None
+    seq_tensor = inputs_embeds if inputs_embeds is not None else input_ids
+    if seq_tensor is None or seq_tensor.ndim < 2 or not seq_tensor.is_cuda or seq_tensor.numel() == 0:
+        return False
+    if torch.cuda.is_current_stream_capturing():
+        return False
+    seq_len = int(seq_tensor.shape[1])
+    if attention_mask is not None:
+        if not isinstance(attention_mask, torch.Tensor) or attention_mask.ndim != 2:
+            return False
+        if attention_mask.shape[0] != seq_tensor.shape[0] or attention_mask.shape[1] != seq_len:
+            return False
+        if not bool((attention_mask != 0).all().item()):
+            return False
+    return _is_trivial_position_ids(position_ids, seq_len)
+
+
+def _wrap_glimmer_backbone_swa(module: nn.Module) -> bool:
+    """Bypass 4D SWA mask construction/dispatch when all SWA layers run native ``flash_attn`` SWA."""
+    if (
+        not callable(_flash_attn_func)
+        or getattr(module, "_halo_sm120_swa_backbone_installed", False)
+        or getattr(module, "_halo_cuda_graph_installed", False)
+        or _has_hooks(module)
+    ):
+        return False
+    cfg = getattr(module, "config", None)
+    layers = getattr(module, "layers", None)
+    layer_types = getattr(cfg, "layer_types", None)
+    if cfg is None or layers is None or not layer_types:
+        return False
+    if getattr(cfg, "_attn_implementation", None) not in _FLASH_SWA_ATTN_IMPLS:
+        return False
+    num_layers = min(int(getattr(cfg, "num_hidden_layers", len(layers))), len(layers), len(layer_types))
+    swa_layers = [layers[i].self_attn for i in range(num_layers) if layer_types[i] == "sliding_attention" and hasattr(layers[i], "self_attn")]
+    if not swa_layers or not all(getattr(attn, "_halo_sm120_swa_flash_installed", False) for attn in swa_layers):
+        return False
+
+    orig_forward = module.forward
+
+    def glimmer_swa_backbone_forward(
+        self,
+        input_ids: torch.LongTensor | None = None,
+        attention_mask: torch.Tensor | dict | None = None,
+        position_ids: torch.LongTensor | None = None,
+        cache: Any = None,
+        inputs_embeds: torch.Tensor | None = None,
+        use_cache: bool | None = None,
+        **kwargs,
+    ):
+        if _can_elide_glimmer_swa_mask(
+            self, input_ids, attention_mask, position_ids, cache, inputs_embeds, use_cache, kwargs
+        ):
+            eff_mask: dict[str, torch.Tensor | None] = (
+                {**attention_mask, "sliding_attention": None}
+                if isinstance(attention_mask, dict)
+                else {"full_attention": None, "sliding_attention": None}
+            )
+            return orig_forward(
+                input_ids=input_ids,
+                attention_mask=eff_mask,
+                position_ids=position_ids,
+                cache=cache,
+                inputs_embeds=inputs_embeds,
+                use_cache=use_cache,
+                **kwargs,
+            )
+        return orig_forward(
+            input_ids=input_ids,
+            attention_mask=attention_mask,
+            position_ids=position_ids,
+            cache=cache,
+            inputs_embeds=inputs_embeds,
+            use_cache=use_cache,
+            **kwargs,
+        )
+
+    module.forward = types.MethodType(glimmer_swa_backbone_forward, module)
+    module._halo_sm120_swa_backbone_installed = True
+    return True
+
+
 def install_sm120_dense_lora_adapters(
     model: nn.Module,
     *,
@@ -953,6 +1177,10 @@ def install_sm120_dense_lora_adapters(
             continue
         if _has_lora_module(mod) and _wrap_dense_lora_linear(mod, exact_fwd=exact_fwd):
             counts["dense_lora"] += 1
+        _wrap_glimmer_rmsnorm(mod)
+
+    for mod in model.modules():
+        _wrap_glimmer_backbone_swa(mod)
 
     return counts
 

@@ -7,6 +7,7 @@ Uses exact-FP32 ``F.linear`` logits with fused post-router/sort/sparse-backward 
 from __future__ import annotations
 
 import os
+import weakref
 
 import torch
 import torch.nn.functional as F
@@ -20,6 +21,28 @@ _SM120_NUM_SMS = 188
 _SM120_FUSED_ROUTER_DEFAULT_MIN_TOKENS = 2048
 _SM120_FUSED_ROUTER_MAX_EXPERTS = 128
 _SM120_FUSED_ROUTER_TOP_K = 8
+
+_router_fp32_weight_cache: dict[int, tuple[int, int, tuple[int, ...], torch.device, torch.Tensor]] = {}
+
+
+def _get_cached_fp32_weight(w_c: torch.Tensor) -> torch.Tensor:
+    """Return FP32 contiguous view/cast of frozen ``w_c``, caching static GPU weights across CUDA graph replays."""
+    if w_c.requires_grad:
+        return w_c.float()
+    tid = id(w_c)
+    ptr = w_c.data_ptr()
+    ver = w_c._version
+    shape = tuple(w_c.shape)
+    dev = w_c.device
+    entry = _router_fp32_weight_cache.get(tid)
+    if entry is not None and entry[0] == ptr and entry[1] == ver and entry[2] == shape and entry[3] == dev:
+        return entry[4]
+    if dev.type == "cuda" and torch.cuda.is_current_stream_capturing():
+        return w_c.float()
+    w_f = w_c.float().contiguous()
+    _router_fp32_weight_cache[tid] = (ptr, ver, shape, dev, w_f)
+    weakref.finalize(w_c, _router_fp32_weight_cache.pop, tid, None)
+    return w_f
 
 
 def sm120_fused_router_min_tokens() -> int:
@@ -508,8 +531,9 @@ class _FusedSm120RouterSortFn(torch.autograd.Function):
 
         bias_arg = bias.contiguous() if bias is not None else x_c
         if use_exact_logits:
+            w_f = _get_cached_fp32_weight(w_c) if not weight.requires_grad else w_c.float()
             with torch.amp.autocast(device.type, enabled=False):
-                logits = F.linear(x_c.float(), w_c.float())
+                logits = F.linear(x_c.float(), w_f)
             _fused_router_logits_topk_hist_fwd_kernel[(n_tiles,)](
                 logits,
                 bias_arg,
@@ -615,7 +639,7 @@ class _FusedSm120RouterSortFn(torch.autograd.Function):
         elif ctx.needs_input_grad[0]:
             dx = torch.empty((n_rows, k_dim), dtype=x_dtype, device=d_sw.device)
             bwd_bk = min(512, max(64, triton.next_power_of_2(k_dim)))
-            bwd_nw = 2 if bwd_bk >= 512 else 1
+            bwd_nw = 4 if bwd_bk >= 512 else 1
             _fused_router_sparse_bwd_dx_kernel[(n_rows,)](
                 d_sw,
                 dest,

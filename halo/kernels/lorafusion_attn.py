@@ -1974,7 +1974,10 @@ def fused_sigmoid_mxfp8_quant_and_lora_a(
     h_fast = torch.empty((m_rows, r_fast), device=o_c.device, dtype=o_c.dtype)
     h_buf = h_fast if direct_h else torch.empty((actual_sk, m_rows, r_fast), device=o_c.device, dtype=torch.float32)
     aligned_8 = (
-        (o_c.stride(0) % 8 == 0)
+        (o_c.data_ptr() % 16 == 0)
+        and (g_c.data_ptr() % 16 == 0)
+        and (a_c.data_ptr() % 16 == 0)
+        and (o_c.stride(0) % 8 == 0)
         and (g_c.stride(0) % 8 == 0)
         and (a_c.stride(0) % 8 == 0)
         and ((h_buf.stride(1) if not direct_h else h_buf.stride(0)) % 8 == 0)

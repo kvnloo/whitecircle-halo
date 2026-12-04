@@ -478,6 +478,7 @@ def test_bwd_dq_dispatch_routes_full_layers_and_skips_bias_prod(
         gr.fill_(4.5)
         calls.append("dq")
 
+    monkeypatch.setenv("HALO_INKLING2_WARPSPEC_DQDR", "off")
     monkeypatch.setattr(ink_triton, "_inkling2_attn_bwd_preprocess_kernel", _NoopKernel())
     monkeypatch.setattr(ink_triton, "can_use_sm120_warpspec_factored_bwd_dq", lambda *a, **kw: True)
     monkeypatch.setattr(ink_triton, "can_use_sm120_warpspec_factored_dkdv", lambda *a, **kw: True)
@@ -546,6 +547,7 @@ def test_bwd_dq_forced_on_raises_when_companion_dkdv_unavailable(
         gr.fill_(3.0)
         dq_calls.append("dq")
 
+    monkeypatch.setenv("HALO_INKLING2_WARPSPEC_DQDR", "off")
     monkeypatch.setattr(ink_triton, "_inkling2_attn_bwd_preprocess_kernel", _NoopKernel())
     monkeypatch.setattr(ink_triton, "can_use_sm120_warpspec_factored_bwd_dq", lambda *a, **kw: True)
     monkeypatch.setattr(ink_triton, "can_use_sm120_warpspec_factored_dkdv", lambda *a, **kw: False)

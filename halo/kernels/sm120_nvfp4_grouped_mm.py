@@ -97,7 +97,7 @@ _W4A4_IN_ALIGN = 64
 _W8A8_ALIGN = 128
 _SONICMOE_FFN_MIN_M = 8192
 _SONICMOE_SERIALIZE_ONCE_MIN_M = 32768
-_ALGEBRAIC_DW_AUTO_MIN_M = 16384
+_ALGEBRAIC_DW_AUTO_MIN_M = 8192
 _SCATTER_EPILOGUE_AUTO_BWD_MIN_M = 16384
 _SCATTER_EPILOGUE_AUTO_FWD_MIN_M = 131072
 _MXFP8_W8A8_DOWN_AUTO_MIN_M = 16384
@@ -389,19 +389,23 @@ def _mxfp8_w8a8_enabled() -> bool:
 
 
 def moe_mxfp8_bwd_nvfp4_mode() -> str:
-    """Return normalized ``HALO_MOE_MXFP8_BWD_NVFP4`` mode (default ``"16384"``; ``"on"``, ``"off"``, ``"exclude_last"``, or ``"<min_m>"``)."""
-    raw = (env_str("HALO_MOE_MXFP8_BWD_NVFP4") or "16384").strip().lower()
+    """Return normalized ``HALO_MOE_MXFP8_BWD_NVFP4`` mode (``"16384_exclude_last"`` default, ``"on"``, ``"off"``, ``"exclude_last"``, ``"<min_m>"``, or ``"<min_m>_exclude_last"``)."""
+    raw = (env_str("HALO_MOE_MXFP8_BWD_NVFP4") or "16384_exclude_last").strip().lower()
     if raw in ("0", "false", "no", "none", "off"):
         return "off"
     if raw in ("1", "true", "yes", "on", "all"):
         return "on"
     if raw == "exclude_last":
         return "exclude_last"
+    exclude_last = raw.endswith("_exclude_last")
+    num_part = raw[: -len("_exclude_last")] if exclude_last else raw
     try:
-        min_m = int(raw)
+        min_m = int(num_part)
     except ValueError:
         return "off"
-    return str(min_m) if min_m > 0 else "off"
+    if min_m <= 0:
+        return "off"
+    return f"{min_m}_exclude_last" if exclude_last else str(min_m)
 
 
 def _is_last_registered_bank(w_data: torch.Tensor | None) -> bool:
@@ -422,12 +426,15 @@ def moe_mxfp8_bwd_nvfp4_enabled(
     mode = moe_mxfp8_bwd_nvfp4_mode()
     if mode == "off":
         return False
-    if mode == "exclude_last":
-        if any(_is_last_registered_bank(w) for w in w_datas):
-            return False
-        return total_m is None or total_m > 0
     if mode == "on":
         return total_m is None or total_m > 0
+    if mode.endswith("_exclude_last") or mode == "exclude_last":
+        if any(_is_last_registered_bank(w) for w in w_datas):
+            return False
+        if mode == "exclude_last":
+            return total_m is None or total_m > 0
+        min_m = int(mode[: -len("_exclude_last")])
+        return total_m is None or total_m >= min_m
     min_m = int(mode)
     return total_m is None or total_m >= min_m
 

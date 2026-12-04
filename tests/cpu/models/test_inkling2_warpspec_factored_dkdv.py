@@ -160,7 +160,7 @@ def test_warpspec_dkdv_guards_threshold_layouts_and_capture(monkeypatch: pytest.
             )
 
         # Mid-CUDA-Graph-capture guard prevents cold CuTe-DSL JIT compile during graph capture
-        cache_key = (torch.bfloat16, 128, 16, 3, True, True, True)
+        cache_key = (torch.bfloat16, 128, 16, 3, 64, True, True, True)
         with (
             mock.patch.object(torch.cuda, "is_current_stream_capturing", return_value=True),
             mock.patch.dict(wsdkdv._dkdv_compile_cache, {}, clear=True),
@@ -179,13 +179,33 @@ def test_warpspec_dkdv_guards_threshold_layouts_and_capture(monkeypatch: pytest.
                 is True
             )
 
+        cache_key_1k1 = (torch.bfloat16, 128, 16, 3, 32, True, True, False)
+        t_1k1 = _make_tensors(B=1, S=1024, E=64, transposed_qkv=True, with_valid=False, with_ds=True)
+        with (
+            mock.patch.object(torch.cuda, "is_current_stream_capturing", return_value=True),
+            mock.patch.dict(wsdkdv._dkdv_compile_cache, {}, clear=True),
+        ):
+            assert (
+                wsdkdv.can_use_sm120_warpspec_factored_dkdv(
+                    *t_1k1, use_ring=True, window_fits_extent=True, write_ds=True
+                )
+                is False
+            )
+            wsdkdv._dkdv_compile_cache[cache_key_1k1] = object()
+            assert (
+                wsdkdv.can_use_sm120_warpspec_factored_dkdv(
+                    *t_1k1, use_ring=True, window_fits_extent=True, write_ds=True
+                )
+                is True
+            )
+
 
 def test_warpspec_dkdv_warmup_covers_masked_and_sliding_no_ds_variants(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.delenv("HALO_INKLING2_WARPSPEC_DKDV", raising=False)
-    compiled: list[tuple[bool, bool, bool]] = []
+    compiled: list[tuple[int, bool, bool, bool]] = []
 
     def _fake_compile(**kwargs):
-        compiled.append((kwargs["window_fits_extent"], kwargs["write_ds"], kwargs["has_valid_mask"]))
+        compiled.append((kwargs["tile_n"], kwargs["window_fits_extent"], kwargs["write_ds"], kwargs["has_valid_mask"]))
         return object()
 
     with (
@@ -197,12 +217,18 @@ def test_warpspec_dkdv_warmup_covers_masked_and_sliding_no_ds_variants(monkeypat
             dtype=torch.bfloat16, head_dim=128, d_rel=16, gqa_groups=3, device=torch.device("cpu")
         )
         assert compiled == [
-            (True, True, False),
-            (True, True, True),
-            (True, False, False),
-            (True, False, True),
-            (False, False, False),
-            (False, False, True),
+            (wsdkdv.WARPSPEC_DKDV_TILE_N, True, True, False),
+            (wsdkdv.WARPSPEC_DKDV_TILE_N, True, True, True),
+            (wsdkdv.WARPSPEC_DKDV_TILE_N, True, False, False),
+            (wsdkdv.WARPSPEC_DKDV_TILE_N, True, False, True),
+            (wsdkdv.WARPSPEC_DKDV_TILE_N, False, False, False),
+            (wsdkdv.WARPSPEC_DKDV_TILE_N, False, False, True),
+            (32, True, True, False),
+            (32, True, True, True),
+            (32, True, False, False),
+            (32, True, False, True),
+            (32, False, False, False),
+            (32, False, False, True),
         ]
 
 
@@ -212,12 +238,13 @@ def test_warpspec_dkdv_offline_sm120a_sass_zero_spill() -> None:
         pytest.skip("CuTe-DSL / quack / flash_attn.cute dependencies not installed")
 
     with tempfile.TemporaryDirectory() as tmpdir:
-        for dt, wfe, wds in (
-            (torch.bfloat16, True, True),
-            (torch.bfloat16, False, False),
-            (torch.float16, True, True),
+        for dt, tile_n, wfe, wds in (
+            (torch.bfloat16, 64, True, True),
+            (torch.bfloat16, 64, False, False),
+            (torch.bfloat16, 32, True, True),
+            (torch.float16, 64, True, True),
         ):
-            tag = f"{str(dt).split('.')[-1]}_{int(wfe)}_{int(wds)}"
+            tag = f"{str(dt).split('.')[-1]}_{tile_n}_{int(wfe)}_{int(wds)}"
             dump_dir = Path(tmpdir) / tag
             dump_dir.mkdir(parents=True, exist_ok=True)
             wsdkdv.compile_sm120_warpspec_factored_dkdv(
@@ -225,6 +252,7 @@ def test_warpspec_dkdv_offline_sm120a_sass_zero_spill() -> None:
                 head_dim=128,
                 d_rel=16,
                 gqa_groups=3,
+                tile_n=tile_n,
                 window_fits_extent=wfe,
                 write_ds=wds,
                 has_valid_mask=False,
@@ -236,7 +264,8 @@ def test_warpspec_dkdv_offline_sm120a_sass_zero_spill() -> None:
             res = subprocess.check_output(["cuobjdump", "-res-usage", cubin], text=True)
             sass = subprocess.check_output(["cuobjdump", "-sass", cubin], text=True)
             reg_m = re.search(r"REG:(\d+)", res)
-            assert reg_m is not None and int(reg_m.group(1)) <= 168, f"{tag} REG too high: {res}"
+            max_reg = 224 if tile_n == 32 else 168
+            assert reg_m is not None and int(reg_m.group(1)) <= max_reg, f"{tag} REG too high: {res}"
             assert "STACK:0" in res and "LOCAL:0" in res, f"{tag} spill: {res}"
             assert len(re.findall(r"\bSTL\b", sass)) == 0, f"{tag} emitted STL"
             assert len(re.findall(r"\bLDL\b", sass)) == 0, f"{tag} emitted LDL"

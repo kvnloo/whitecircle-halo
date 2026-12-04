@@ -28,6 +28,9 @@ from halo.kernels.sm120_nvfp4_grouped_mm import (
     can_use_sm120_algebraic_dw,
     moe_algebraic_dw_enabled,
     moe_fused_wabs_enabled,
+    moe_mxfp8_bwd_nvfp4_enabled,
+    moe_mxfp8_bwd_nvfp4_mode,
+    register_frozen_banks_order,
     supports_sm120_sonicmoe_ffn,
 )
 
@@ -35,7 +38,7 @@ from halo.kernels.sm120_nvfp4_grouped_mm import (
 def test_env_gating_algebraic_dw_and_fused_wabs(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.delenv("HALO_MOE_ALGEBRAIC_DW", raising=False)
     assert not moe_algebraic_dw_enabled(4096)
-    assert not moe_algebraic_dw_enabled(8192)
+    assert moe_algebraic_dw_enabled(8192)
     assert moe_algebraic_dw_enabled(16384)
     assert moe_algebraic_dw_enabled(65536)
 
@@ -68,6 +71,40 @@ def test_env_gating_algebraic_dw_and_fused_wabs(monkeypatch: pytest.MonkeyPatch)
     assert not can_use_sm120_algebraic_dw(toks, offs, gu_nv, dn_fp8, 65536)
     assert not can_use_sm120_algebraic_dw(toks, None, gu_nv, dn_nv, 65536)
     assert not supports_sm120_sonicmoe_ffn(toks, offs, gu_nv, dn_nv, total_m=4096)
+
+
+def test_mxfp8_bwd_nvfp4_16384_exclude_last(monkeypatch: pytest.MonkeyPatch) -> None:
+    banks = [
+        SimpleNamespace(
+            quant_format="mxfp8",
+            out_features=2304,
+            in_features=1152,
+            data=torch.empty((2, 2304, 1152), dtype=torch.float8_e4m3fn),
+        )
+        for _ in range(4)
+    ]
+    register_frozen_banks_order(banks)
+
+    monkeypatch.delenv("HALO_MOE_MXFP8_BWD_NVFP4", raising=False)
+    assert moe_mxfp8_bwd_nvfp4_mode() == "16384_exclude_last"
+    assert [moe_mxfp8_bwd_nvfp4_enabled(8192, b.data) for b in banks] == [False, False, False, False]
+    assert [moe_mxfp8_bwd_nvfp4_enabled(65536, b.data) for b in banks] == [True, True, True, False]
+
+    monkeypatch.setenv("HALO_MOE_MXFP8_BWD_NVFP4", "16384")
+    assert moe_mxfp8_bwd_nvfp4_mode() == "16384"
+    assert [moe_mxfp8_bwd_nvfp4_enabled(65536, b.data) for b in banks] == [True, True, True, True]
+
+    monkeypatch.setenv("HALO_MOE_MXFP8_BWD_NVFP4", "16384_exclude_last")
+    assert moe_mxfp8_bwd_nvfp4_mode() == "16384_exclude_last"
+    assert [moe_mxfp8_bwd_nvfp4_enabled(8192, b.data) for b in banks] == [False, False, False, False]
+    assert [moe_mxfp8_bwd_nvfp4_enabled(16384, b.data) for b in banks] == [True, True, True, False]
+    assert [moe_mxfp8_bwd_nvfp4_enabled(65536, b.data) for b in banks] == [True, True, True, False]
+    assert moe_mxfp8_bwd_nvfp4_enabled(None, banks[0].data) is True
+    assert moe_mxfp8_bwd_nvfp4_enabled(None, banks[3].data) is False
+
+    monkeypatch.setenv("HALO_MOE_MXFP8_BWD_NVFP4", "0_exclude_last")
+    assert moe_mxfp8_bwd_nvfp4_mode() == "off"
+    assert not moe_mxfp8_bwd_nvfp4_enabled(65536, banks[0].data)
 
 
 def test_glu_bwd_dw_rkloop_schedule_selection() -> None:

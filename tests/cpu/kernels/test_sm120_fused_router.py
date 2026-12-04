@@ -242,7 +242,7 @@ def test_fused_sm120_router_kernels_sm120_sass_zero_spill():
                 },
                 constexprs={"K": 2304, "BLOCK_K": 512, "PERSISTENT": False},
             ),
-            {"num_warps": 2, "num_stages": 2},
+            {"num_warps": 4, "num_stages": 2},
         ),
     ]
     for name, src, opts in specs:
@@ -350,6 +350,23 @@ def test_sm120_fused_router_min_tokens_default(monkeypatch):
     assert fr.sm120_fused_router_min_tokens() == 2048
     monkeypatch.setenv("HALO_SM120_FUSED_ROUTER_MIN_TOKENS", "1024")
     assert fr.sm120_fused_router_min_tokens() == 1024
+
+
+def test_sm120_fused_router_fp32_weight_cache_invalidation():
+    """Verify frozen FP32 router weight cache reuses static tensor, invalidates on mutation, and skips grad weights."""
+    w = torch.randn((16, 64), dtype=torch.bfloat16)
+    wf1 = fr._get_cached_fp32_weight(w)
+    wf2 = fr._get_cached_fp32_weight(w)
+    assert wf1 is wf2 and wf1.dtype == torch.float32 and torch.equal(wf1, w.float())
+
+    w.add_(0.25)
+    wf3 = fr._get_cached_fp32_weight(w)
+    assert wf3 is not wf1 and torch.equal(wf3, w.float())
+
+    w_grad = w.clone().requires_grad_(True)
+    wg1 = fr._get_cached_fp32_weight(w_grad)
+    wg2 = fr._get_cached_fp32_weight(w_grad)
+    assert wg1 is not wg2
 
 
 if __name__ == "__main__":

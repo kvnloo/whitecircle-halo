@@ -932,12 +932,7 @@ def _sigmoid_gate_lora_mxfp8_fwd_raw(
                 return out, h, bwd_spec
             if pair.fwd_fmt in ("nvfp4", "mxfp8") and pair.op_w_fwd is not None:
                 gated = torch.empty_like(o_2d)
-                n_el = o_2d.numel()
-                if n_el > 0:
-                    block = 1024
-                    ink2._sigmoid_gate_fwd_kernel[(triton.cdiv(n_el, block),)](
-                        o_2d, g_2d, gated, n_el, BLOCK=block, num_warps=4
-                    )
+                ink2._launch_sigmoid_gate_fwd(o_2d, g_2d, gated)
                 base_out = (
                     dense_lowp_mm_fwd(gated, pair)
                     if pair.fwd_fmt == "nvfp4"
@@ -1570,8 +1565,20 @@ def install_inkling2_regional_optimizations(backbone: nn.Module) -> dict[str, in
             def _rms_fwd(self_m, hidden_states, _orig=orig_fwd):
                 if hidden_states.is_cuda and not hasattr(self_m.weight, "_local_tensor"):
                     x_f = hidden_states.float()
+                    w = self_m.weight
+                    w_f = w if w.dtype == torch.float32 else None
+                    if w_f is None and not w.requires_grad:
+                        cached_w = getattr(self_m, "_halo_w_f32", None)
+                        w_key = (w.data_ptr(), w._version, w.device)
+                        if cached_w is not None and cached_w[0] == w_key:
+                            w_f = cached_w[1]
+                        elif not torch.cuda.is_current_stream_capturing():
+                            w_f = w.detach().float()
+                            self_m._halo_w_f32 = (w_key, w_f)
+                    if w_f is None:
+                        w_f = w.float()
                     return F.rms_norm(
-                        x_f, (x_f.shape[-1],), self_m.weight.float(), float(self_m.variance_epsilon)
+                        x_f, (x_f.shape[-1],), w_f, float(self_m.variance_epsilon)
                     ).to(hidden_states.dtype)
                 return _orig(hidden_states)
 
@@ -2073,6 +2080,13 @@ def _graph_safe_checkpoint_context(backbone: nn.Module):
             layer._gradient_checkpointing_func = orig_fn
 
 
+def _is_hf_input_require_grad_hook(hook: Any) -> bool:
+    return (
+        getattr(hook, "__name__", "") == "make_inputs_require_grads"
+        and str(getattr(hook, "__module__", "")).startswith("transformers.")
+    )
+
+
 def _can_run_embed_in_graph(backbone: nn.Module) -> bool:
     """True when ``backbone.embed_tokens`` is a frozen, hook-free module safe to run inside ``fwd_graph``."""
     embed_mod = getattr(backbone, "embed_tokens", None)
@@ -2082,11 +2096,10 @@ def _can_run_embed_in_graph(backbone: nn.Module) -> bool:
         if param.requires_grad or hasattr(param, "_local_tensor"):
             return False
     for mod in embed_mod.modules():
-        if (
-            getattr(mod, "_forward_hooks", None)
-            or getattr(mod, "_forward_pre_hooks", None)
-            or hasattr(mod, "_hf_hook")
-        ):
+        fwd_hooks = getattr(mod, "_forward_hooks", None)
+        if fwd_hooks and not all(_is_hf_input_require_grad_hook(h) for h in fwd_hooks.values()):
+            return False
+        if getattr(mod, "_forward_pre_hooks", None) or hasattr(mod, "_hf_hook"):
             return False
     return True
 
@@ -2118,7 +2131,7 @@ def _build_causal_mask_mapping(
             cached_all_ones = (
                 lookup_cpu_mask_all_ones(attention_mask) if attention_mask.shape[1] == seq_len else None
             )
-            all_ones = cached_all_ones if cached_all_ones is not None else bool(torch.all(mask_2d == 1))
+            all_ones = cached_all_ones if cached_all_ones is not None else bool(mask_2d.all())
             if all_ones:
                 return {"full_attention": None, "sliding_attention": None, "linear_attention": None}
         if not mask_2d.is_contiguous():
@@ -2193,6 +2206,99 @@ def _resolve_cached_trainable_params(
     if cached_t is not None:
         cached_slot[0] = None
     return trainable_params, frozen_params, param_sig
+
+
+def _install_inkling2_mm_embed_bypass(model: nn.Module, backbone: nn.Module) -> None:
+    """Bypass eager ``embed_tokens`` in ``Inkling2LoopModel.forward`` on text-only small-batch calls so ``embed_in_graph`` runs inside ``fwd_graph``."""
+    module: nn.Module | None = None
+    for mod in model.modules():
+        if (
+            getattr(mod, "language_model", None) is backbone
+            and hasattr(mod, "get_input_embeddings")
+            and type(mod).__name__.startswith(("Inkling2", "Inkling"))
+        ):
+            module = mod
+            break
+    if module is None or getattr(module, "_halo_embed_bypass_installed", False):
+        return
+    orig_mm_fwd = module.forward
+
+    def fast_mm_forward(
+        *args,
+        input_ids=None,
+        pixel_values=None,
+        image_grid_thw=None,
+        attention_mask=None,
+        position_ids=None,
+        cache=None,
+        inputs_embeds=None,
+        use_cache=None,
+        mm_encoder_outputs=None,
+        **kwargs,
+    ):
+        if (
+            not args
+            and input_ids is not None
+            and inputs_embeds is None
+            and pixel_values is None
+            and image_grid_thw is None
+            and mm_encoder_outputs is None
+            and cache is None
+            and not use_cache
+            and kwargs.get("past_key_values") is None
+            and _inkling2_loop_modeling is not None
+            and getattr(backbone, "_halo_cuda_graph_installed", False)
+            and backbone.training
+            and torch.is_grad_enabled()
+            and not torch.compiler.is_compiling()
+            and not getattr(module, "_forward_hooks", None)
+            and not getattr(module, "_forward_pre_hooks", None)
+            and not hasattr(module, "_hf_hook")
+            and env_flag("HALO_DECODER_CUDA_GRAPHS_EMBED", True)
+            and input_ids.is_cuda
+            and (input_ids.shape[0] * input_ids.shape[1])
+            <= env_int("HALO_DECODER_CUDA_GRAPHS_EMBED_MAX_TOKENS", 2048)
+            and module.get_input_embeddings() is getattr(backbone, "embed_tokens", None)
+            and _can_run_embed_in_graph(backbone)
+            and not _has_unsupported_standard_kwargs(
+                {k: v for k, v in kwargs.items() if k in _MULTIMODAL_ACTIVE_KWARGS}
+            )
+            and kwargs.get("return_dict", True) is not False
+        ):
+            outputs = backbone(
+                input_ids=input_ids,
+                attention_mask=attention_mask,
+                position_ids=position_ids,
+                cache=None,
+                inputs_embeds=None,
+                use_cache=False,
+                **kwargs,
+            )
+            return _inkling2_loop_modeling.Inkling2LoopModelOutputWithPast(
+                last_hidden_state=outputs.last_hidden_state,
+                cache=outputs.cache,
+                hidden_states=outputs.hidden_states,
+                attentions=outputs.attentions,
+                image_outputs=None,
+                video_outputs=None,
+                router_logits=outputs.router_logits,
+            )
+        return orig_mm_fwd(
+            *args,
+            input_ids=input_ids,
+            pixel_values=pixel_values,
+            image_grid_thw=image_grid_thw,
+            attention_mask=attention_mask,
+            position_ids=position_ids,
+            cache=cache,
+            inputs_embeds=inputs_embeds,
+            use_cache=use_cache,
+            mm_encoder_outputs=mm_encoder_outputs,
+            **kwargs,
+        )
+
+    module.forward = fast_mm_forward
+    module._halo_embed_bypass_installed = True
 
 
 def install_inkling2_decoder_cuda_graphs(
@@ -2306,7 +2412,7 @@ def install_inkling2_decoder_cuda_graphs(
                     reset_pass_checkpoint_counters(backbone)
                 if embed_in_graph:
                     with torch.no_grad():
-                        w_emb_run = backbone.embed_tokens(w_input_ids)
+                        w_emb_run = backbone.embed_tokens(w_input_ids).detach()
                 else:
                     w_emb_run = w_embeds
                 w_out = orig_forward(
@@ -2395,7 +2501,7 @@ def install_inkling2_decoder_cuda_graphs(
         def _run_fwd() -> torch.Tensor:
             if embed_in_graph:
                 with torch.no_grad():
-                    embeds = backbone.embed_tokens(s_input_ids)
+                    embeds = backbone.embed_tokens(s_input_ids).detach()
             else:
                 embeds = s_embeds
             out = orig_forward(
@@ -2746,6 +2852,7 @@ def install_inkling2_decoder_cuda_graphs(
 
     backbone.forward = types.MethodType(graphed_forward, backbone)
     backbone._halo_cuda_graph_installed = True
+    _install_inkling2_mm_embed_bypass(model, backbone)
     return True
 
 
@@ -3084,7 +3191,7 @@ def _install_standard_decoder_cuda_graphs(
         def _run_fwd() -> torch.Tensor:
             if embed_in_graph:
                 with torch.no_grad():
-                    embeds = backbone.embed_tokens(s_input_ids)
+                    embeds = backbone.embed_tokens(s_input_ids).detach()
             else:
                 embeds = s_embeds
             return adapter.run_backbone(orig_forward, embeds, s_pos, static_mask_map)

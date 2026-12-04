@@ -67,6 +67,7 @@ _LM_HEAD_LARGE_CHUNK_MIN_FREE_VRAM_BYTES = 6 * (1024**3)
 _LM_HEAD_PAD_OUT_MULTIPLE = 64
 
 _dense_lowp_weight_cache: dict[tuple[int, str, int], tuple[tuple, DenseLowpWeightPair]] = {}
+_lm_head_bf16_pad_cache: dict[tuple[int, int], tuple[tuple, torch.Tensor]] = {}
 _dense_sr_seed_counters: dict[tuple[str, int], torch.Tensor] = {}
 
 
@@ -159,7 +160,7 @@ def resolve_dense_proj_pair_mode(
 
 
 def lm_head_lowp_mode() -> str:
-    mode = env_str("HALO_LM_HEAD_LOWP_MODE", "mxfp8").strip().lower()
+    mode = env_str("HALO_LM_HEAD_LOWP_MODE", "mxfp8_fwd_nvfp4_bwd").strip().lower()
     return mode if mode in _VALID_MODES else "off"
 
 
@@ -881,6 +882,29 @@ def dense_lowp_mm_bwd_mxfp8_prequant(
     return _run_blockscaled_dense_gemm(op_dy, pair.op_wt_bwd, out_dtype=out_dtype, colfax_cfg=colfax_cfg)
 
 
+def dense_lowp_mm_bwd_nvfp4_prequant(
+    q_u8: torch.Tensor,
+    sf_fp8: torch.Tensor,
+    pts: torch.Tensor,
+    pair: DenseLowpWeightPair,
+    *,
+    out_dtype: torch.dtype = torch.bfloat16,
+    colfax_cfg: ColfaxDenseConfig | None = None,
+) -> torch.Tensor:
+    """Compute ``dy_2d @ w`` from pre-quantized SM120 NVFP4 ``(q_u8, sf_fp8, pts)`` without BF16 ``dy_2d``."""
+    if not _HAS_QUACK_BLOCKSCALED:
+        raise RuntimeError("quack blockscaled is required for dense_lowp_mm_bwd_nvfp4_prequant")
+    op_dy = _QuackBlockScaledOperand(
+        qdata=q_u8.view(_QUACK_NVFP4.qdata_dtype),
+        scale=sf_fp8,
+        format=_QUACK_NVFP4,
+        per_tensor_scale=pts,
+        orig_dtype=out_dtype,
+        quant_dim=-1,
+    )
+    return _run_blockscaled_dense_gemm(op_dy, pair.op_wt_bwd, out_dtype=out_dtype, colfax_cfg=colfax_cfg)
+
+
 class _DenseLowpLinearFn(torch.autograd.Function):
     @staticmethod
     def forward(
@@ -928,6 +952,43 @@ def _resolve_lm_head_chunk_rows(n_active: int, base_chunk_rows: int, free_bytes:
     return base_chunk_rows
 
 
+def clear_lm_head_bf16_pad_cache() -> None:
+    """Release cached padded BF16 ``lm_head`` weights so large-sequence runs reclaim full VRAM."""
+    _lm_head_bf16_pad_cache.clear()
+
+
+def get_lm_head_bf16_padded_weight(
+    w: torch.Tensor,
+    *,
+    pad_out_multiple: int = 8,
+    min_free_vram_bytes: int = _DENSE_LOWP_MIN_FREE_VRAM_BYTES,
+) -> torch.Tensor | None:
+    """Return cached ``align8`` zero-padded BF16 ``lm_head`` weight (e.g. ``200058 -> 200064``) for SM120 ``nvjet``."""
+    if not w.is_cuda or w.dtype != torch.bfloat16 or w.requires_grad or w.dim() != 2 or hasattr(w, "_local_tensor"):
+        return None
+    n_out, k_in = w.shape
+    if (n_out % 8) == 0:
+        return w
+    n_pad = _padded_out_features(n_out, pad_out_multiple)
+    if n_pad is None:
+        return None
+    cache_key = (id(w), n_pad)
+    version_key = (w.data_ptr(), w._version, n_out, k_in, w.device)
+    cached = _lm_head_bf16_pad_cache.get(cache_key)
+    if cached is not None and cached[0] == version_key:
+        return cached[1]
+    if torch.cuda.is_current_stream_capturing():
+        return None
+    free_bytes = cached_free_vram_bytes(w.device, min_free_bytes=min_free_vram_bytes)
+    if free_bytes < min_free_vram_bytes:
+        return None
+    with torch.no_grad():
+        w_pad = torch.nn.functional.pad(w.detach().contiguous(), (0, 0, 0, n_pad - n_out))
+    _lm_head_bf16_pad_cache[cache_key] = (version_key, w_pad)
+    weakref.finalize(w, _lm_head_bf16_pad_cache.pop, cache_key, None)
+    return w_pad
+
+
 def get_lm_head_lowp_weight_pair(
     w: torch.Tensor,
     n_active: int,
@@ -941,6 +1002,9 @@ def get_lm_head_lowp_weight_pair(
     min_tokens = lm_head_lowp_min_tokens()
     if n_active >= min_tokens:
         eff_mode = mode
+        fwd_fmt, _ = _split_mode(eff_mode)
+        if fwd_fmt != "bf16":
+            clear_lm_head_bf16_pad_cache()
     else:
         bwd_only_min = max(_LM_HEAD_BWD_ONLY_MIN_TOKENS, min_tokens // 2)
         if n_active < bwd_only_min:
@@ -988,15 +1052,19 @@ def dense_lowp_linear(
 __all__ = [
     "ColfaxDenseConfig",
     "DenseLowpWeightPair",
+    "clear_lm_head_bf16_pad_cache",
     "dense_lowp_linear",
     "dense_lowp_min_tokens",
     "dense_lowp_mm_bwd",
+    "dense_lowp_mm_bwd_mxfp8_prequant",
+    "dense_lowp_mm_bwd_nvfp4_prequant",
     "dense_lowp_mm_fwd",
     "dense_lowp_mode",
     "dense_nvfp4_bwd_min_tokens",
     "dense_nvfp4_min_tokens",
     "dense_nvfp4_proj_mode",
     "get_dense_lowp_weight_pair",
+    "get_lm_head_bf16_padded_weight",
     "get_lm_head_lowp_weight_pair",
     "lm_head_lowp_min_tokens",
     "lm_head_lowp_mode",

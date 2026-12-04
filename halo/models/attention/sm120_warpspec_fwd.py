@@ -988,12 +988,13 @@ def warm_sm120_warpspec_fwd(
                 )
 
 
-_FACTORED_FWD_TILE_M = 64
+_FACTORED_FWD_TILE_M = 128
 _FACTORED_FWD_TILE_N = 64
+_FACTORED_FWD_AUTO_MIN_TOKENS = 4096
 
 
 def _get_factored_kernel_class() -> type:
-    """Lazily define `Sm120WarpSpecFactoredAttnFwd` (64x64 12-warp TMA + 2-WG ping-pong factored fwd)."""
+    """Lazily define `Sm120WarpSpecFactoredAttnFwd` (128x64 12-warp TMA + 2-WG (4,1,1) ping-pong factored fwd)."""
     global _FACTORED_KERNEL_CLASS
     if _FACTORED_KERNEL_CLASS is not None:
         return _FACTORED_KERNEL_CLASS
@@ -1012,11 +1013,8 @@ def _get_factored_kernel_class() -> type:
     from flash_attn.cute.cute_dsl_utils import assume_tensor_aligned  # noqa: PLC0415
     from quack import copy_utils, layout_utils, sm90_utils  # noqa: PLC0415
 
-    _BARRIER_WG0_LOCAL = 4
-    _BARRIER_WG1_LOCAL = 5
-
     class Sm120WarpSpecFactoredAttnFwd:
-        """SM120 12-warp TMA + 2-WG Split-M ping-pong factored Attention Forward (64x64, on-the-fly ``R @ P``)."""
+        """SM120 12-warp TMA + 2-WG Split-M (4,1,1) ping-pong factored Attention Forward (128x64, on-the-fly ``R @ P``)."""
 
         arch = 120
 
@@ -1029,6 +1027,7 @@ def _get_factored_kernel_class() -> type:
             tile_m: int = _FACTORED_FWD_TILE_M,
             tile_n: int = _FACTORED_FWD_TILE_N,
             num_stages: int = 2,
+            num_stages_p: int = 1,
             has_valid_mask: bool = False,
             window_fits_extent: bool = True,
         ):
@@ -1040,6 +1039,7 @@ def _get_factored_kernel_class() -> type:
             self.tile_m = tile_m
             self.tile_n = tile_n
             self.num_stages = num_stages
+            self.num_stages_p = num_stages_p
             self.has_valid_mask = has_valid_mask
             self.window_fits_extent = window_fits_extent
 
@@ -1069,10 +1069,10 @@ def _get_factored_kernel_class() -> type:
                 self.dtype, LayoutEnum.ROW_MAJOR, (self.d_rel, 32), stage=None
             )
             self.sP_chunks_layout = sm90_utils.make_smem_layout(
-                self.dtype, LayoutEnum.ROW_MAJOR, (self.d_rel, 32), stage=4 * self.num_stages
+                self.dtype, LayoutEnum.ROW_MAJOR, (self.d_rel, 32), stage=6 * self.num_stages_p
             )
             self.sScratch_layout = sm90_utils.make_smem_layout(
-                self.dtype, LayoutEnum.ROW_MAJOR, (32, 128), stage=2
+                self.dtype, LayoutEnum.ROW_MAJOR, (16, 32), stage=3 * self.num_mma_warps
             )
             self.sO_layout = sm90_utils.make_smem_layout(
                 self.dtype, LayoutEnum.ROW_MAJOR, (self.tile_m, self.tile_hdim), stage=None
@@ -1080,10 +1080,22 @@ def _get_factored_kernel_class() -> type:
 
         def _get_tiled_mma(self):
             mma_op = warp.MmaF16BF16Op(self.dtype, Float32, (16, 8, 16))
-            perm_n = cute.make_layout((8, 2, 2), stride=(1, 16, 8))
-            tiled_mma_qk = cute.make_tiled_mma(mma_op, (2, 2, 1), permutation_mnk=(32, perm_n, 16))
-            tiled_mma_pv = cute.make_tiled_mma(mma_op, (2, 2, 1), permutation_mnk=(32, perm_n, 16))
-            return tiled_mma_qk, tiled_mma_pv
+            tiled_mma_qk = cute.make_tiled_mma(
+                mma_op,
+                (self.num_mma_warps, 1, 1),
+                permutation_mnk=(self.num_mma_warps * 16, 16, 16),
+            )
+            tiled_mma_pv = cute.make_tiled_mma(
+                mma_op,
+                (self.num_mma_warps, 1, 1),
+                permutation_mnk=(self.num_mma_warps * 16, 16, 16),
+            )
+            tiled_mma_rp = cute.make_tiled_mma(
+                mma_op,
+                (1, 1, 1),
+                permutation_mnk=(16, 16, 16),
+            )
+            return tiled_mma_qk, tiled_mma_pv, tiled_mma_rp
 
         def _get_shared_storage_cls(self):
             cosize_sQV = max(cute.cosize(self.sQ_layout), cute.cosize(self.sV_layout))
@@ -1096,11 +1108,10 @@ def _get_factored_kernel_class() -> type:
                 cute.struct.MemRange[self.dtype, cute.cosize(self.sP_chunks_layout)], self.buffer_align_bytes
             ]
             sScrR_struct = cute.struct.Align[cute.struct.MemRange[self.dtype, cosize_sScrR], self.buffer_align_bytes]
-            reduce_struct = cute.struct.Align[cute.struct.MemRange[Float32, 2 * 2 * 32], 16]
             mbar_q_struct = cute.struct.MemRange[cutlass.Int64, 2]
             mbar_k_struct = cute.struct.MemRange[cutlass.Int64, self.num_stages * 2]
             mbar_v_struct = cute.struct.MemRange[cutlass.Int64, self.num_stages * 2]
-            mbar_p_struct = cute.struct.MemRange[cutlass.Int64, self.num_stages * 2]
+            mbar_p_struct = cute.struct.MemRange[cutlass.Int64, self.num_stages_p * 2]
 
             @cute.struct
             class SharedStorage:
@@ -1108,8 +1119,6 @@ def _get_factored_kernel_class() -> type:
                 mbar_ptr_K: mbar_k_struct
                 mbar_ptr_V: mbar_v_struct
                 mbar_ptr_P: mbar_p_struct
-                sRowMax: reduce_struct
-                sRowSum: reduce_struct
                 sQ: sQV_struct
                 sK: sK_struct
                 sP_chunks: sP_chunks_struct
@@ -1135,7 +1144,7 @@ def _get_factored_kernel_class() -> type:
         ):
             self._setup_attributes()
             SharedStorage = self._get_shared_storage_cls()
-            tiled_mma_qk, tiled_mma_pv = self._get_tiled_mma()
+            tiled_mma_qk, tiled_mma_pv, tiled_mma_rp = self._get_tiled_mma()
 
             mQ, mK, mV, mR, mP, mO = [assume_tensor_aligned(t) for t in (mQ, mK, mV, mR, mP, mO)]
 
@@ -1181,7 +1190,7 @@ def _get_factored_kernel_class() -> type:
             )
             self.tma_bytes_K = cute.size_in_bytes(self.dtype, cute.select(self.sK_layout, mode=[0, 1]))
             self.tma_bytes_V = cute.size_in_bytes(self.dtype, cute.select(self.sV_layout, mode=[0, 1]))
-            self.tma_bytes_P = 4 * cute.size_in_bytes(self.dtype, self.sP_chunk_layout)
+            self.tma_bytes_P = 6 * cute.size_in_bytes(self.dtype, self.sP_chunk_layout)
 
             seq_len = cute.size(mQ_t.shape[0])
             num_heads = cute.size(mQ_t.shape[2])
@@ -1219,6 +1228,7 @@ def _get_factored_kernel_class() -> type:
                 self.sO_layout,
                 tiled_mma_qk,
                 tiled_mma_pv,
+                tiled_mma_rp,
                 SharedStorage,
             ).launch(
                 grid=grid_dim,
@@ -1258,6 +1268,7 @@ def _get_factored_kernel_class() -> type:
             sO_layout: cute.ComposedLayout,
             tiled_mma_qk: cute.TiledMma,
             tiled_mma_pv: cute.TiledMma,
+            tiled_mma_rp: cute.TiledMma,
             SharedStorage: cutlass.Constexpr,
         ):
             warp_idx = cute.arch.make_warp_uniform(cute.arch.warp_idx())
@@ -1305,7 +1316,7 @@ def _get_factored_kernel_class() -> type:
             )
             pipeline_p = pipeline_custom.PipelineTmaAsync.create(
                 barrier_storage=storage.mbar_ptr_P.data_ptr(),
-                num_stages=self.num_stages,
+                num_stages=self.num_stages_p,
                 producer_group=tma_group,
                 consumer_group=mma_group,
                 tx_count=self.tma_bytes_P,
@@ -1380,7 +1391,7 @@ def _get_factored_kernel_class() -> type:
                         cutlass.pipeline.PipelineUserType.Producer, self.num_stages
                     )
                     p_prod_state = pipeline_custom.make_pipeline_state(
-                        cutlass.pipeline.PipelineUserType.Producer, self.num_stages
+                        cutlass.pipeline.PipelineUserType.Producer, self.num_stages_p
                     )
 
                     n0 = n_block_min
@@ -1397,9 +1408,9 @@ def _get_factored_kernel_class() -> type:
                     ):
                         pipeline_p.producer_acquire(p_prod_state)
                         p_bar_0 = pipeline_p.sync_object_full.get_barrier(p_prod_state.index)
-                        p_chk_base_0 = (m_block - n0 - 1) * 2
-                        dst_base_0 = p_prod_state.index * 4
-                        for ci in cutlass.range_constexpr(4):
+                        p_chk_base_0 = (m_block * 2 - n0 - 1) * 2
+                        dst_base_0 = p_prod_state.index * 6
+                        for ci in cutlass.range_constexpr(6):
                             safe_pc_0 = cutlass.max(
                                 Int32(0), cutlass.min(p_chk_base_0 + ci, max_p_chk)
                             )
@@ -1431,9 +1442,9 @@ def _get_factored_kernel_class() -> type:
                         ):
                             pipeline_p.producer_acquire(p_prod_state)
                             p_bar_i = pipeline_p.sync_object_full.get_barrier(p_prod_state.index)
-                            p_chk_base_i = (m_block - nb - 1) * 2
-                            dst_base_i = p_prod_state.index * 4
-                            for ci in cutlass.range_constexpr(4):
+                            p_chk_base_i = (m_block * 2 - nb - 1) * 2
+                            dst_base_i = p_prod_state.index * 6
+                            for ci in cutlass.range_constexpr(6):
                                 safe_pc_i = cutlass.max(
                                     Int32(0), cutlass.min(p_chk_base_i + ci, max_p_chk)
                                 )
@@ -1448,45 +1459,34 @@ def _get_factored_kernel_class() -> type:
                         )
                         v_prod_state.advance()
 
-            # Consumers: WG0 (warps 0..3, Q[0:32]) & WG1 (warps 4..7, Q[32:64]) Split-M Ping-Pong.
+            # Consumers: WG0 (warps 0..3, Q[0:64]) & WG1 (warps 4..7, Q[64:128]) (4,1,1) Ping-Pong.
             else:
                 cute.arch.setmaxregister_increase(self.num_regs_mma)
                 tidx, _, _ = cute.arch.thread_idx()
                 wg_idx = cute.arch.make_warp_uniform(tidx // self.num_threads_per_wg)
-                tidx_wg = tidx % self.num_threads_per_wg
-                warp_in_wg = tidx_wg // 32
-                n_warp_idx = warp_in_wg // 2
-                lane_id = tidx_wg % 32
+                lane_id = tidx % 32
 
-                thr_mma_qk = tiled_mma_qk.get_slice(tidx_wg)
-                thr_mma_pv = tiled_mma_pv.get_slice(tidx_wg)
+                thr_mma_qk = tiled_mma_qk.get_slice(tidx)
+                thr_mma_pv = tiled_mma_pv.get_slice(tidx)
+                thr_mma_rp = tiled_mma_rp.get_slice(lane_id)
 
-                sQ_wg = cute.local_tile(sQ, (32, self.tile_hdim), (wg_idx, 0))
-                sR_wg = cute.local_tile(sR, (32, self.d_rel), (wg_idx, 0))
-                sScr_wg = sScratch[None, None, wg_idx]
-                sP_wg = cute.local_tile(sScr_wg, (32, self.tile_n), (0, 0))
-
-                red_layout = cute.make_layout((2, 2, 32), stride=(64, 32, 1))
-                sRowMax_wg = storage.sRowMax.get_tensor(red_layout)[wg_idx, None, None]
-                sRowSum_wg = storage.sRowSum.get_tensor(red_layout)[wg_idx, None, None]
-
-                rQ = thr_mma_qk.make_fragment_A(thr_mma_qk.partition_A(sQ_wg))
+                rQ = thr_mma_qk.make_fragment_A(thr_mma_qk.partition_A(sQ))
                 rK_qk = thr_mma_qk.make_fragment_B(thr_mma_qk.partition_B(sK[None, None, 0]))
-                rR = thr_mma_qk.make_fragment_A(thr_mma_qk.partition_A(sR_wg))
-                rP_rp = thr_mma_qk.make_fragment_B(
-                    thr_mma_qk.partition_B(sP_chunks_t[None, None, 0])
-                )
-                tOrP_pv = thr_mma_pv.make_fragment_A(thr_mma_pv.partition_A(sP_wg))
                 tOrVt_pv = thr_mma_pv.make_fragment_B(thr_mma_pv.partition_B(sVt[None, None, 0]))
 
+                sR_warp = cute.local_tile(sR, (16, self.d_rel), (warp_idx, 0))
+                rR = thr_mma_rp.make_fragment_A(thr_mma_rp.partition_A(sR_warp))
+                rP_rp = thr_mma_rp.make_fragment_B(
+                    thr_mma_rp.partition_B(sP_chunks_t[None, None, 0])
+                )
+
                 acc_O = cute.make_rmem_tensor(
-                    thr_mma_pv.partition_shape_C((32, self.tile_hdim)), Float32
+                    thr_mma_pv.partition_shape_C((self.tile_m, self.tile_hdim)), Float32
                 )
                 acc_O.fill(0.0)
                 acc_S = cute.make_rmem_tensor(
-                    thr_mma_qk.partition_shape_C((32, self.tile_n)), Float32
+                    thr_mma_qk.partition_shape_C((self.tile_m, self.tile_n)), Float32
                 )
-                rP_bf16 = cute.make_rmem_tensor_like(acc_S, self.dtype)
 
                 smem_atom_Kmajor = cute.make_copy_atom(
                     warp.LdMatrix8x8x16bOp(transpose=False, num_matrices=4), self.dtype
@@ -1501,19 +1501,18 @@ def _get_factored_kernel_class() -> type:
                     warp.StMatrix8x8x16bOp(transpose=False, num_matrices=4), self.dtype
                 )
 
-                smem_thr_Q = utils.make_tiled_copy_A(smem_atom_Kmajor, tiled_mma_qk).get_slice(tidx_wg)
-                smem_thr_K = utils.make_tiled_copy_B(smem_atom_Kmajor, tiled_mma_qk).get_slice(tidx_wg)
-                smem_thr_R = utils.make_tiled_copy_A(smem_atom_R, tiled_mma_qk).get_slice(tidx_wg)
-                smem_thr_P_rp = utils.make_tiled_copy_B(smem_atom_Mmajor, tiled_mma_qk).get_slice(tidx_wg)
-                smem_thr_st_C = cute.make_tiled_copy_C(smem_store_C, tiled_mma_qk).get_slice(tidx_wg)
-                smem_thr_P_pv = utils.make_tiled_copy_A(smem_atom_Kmajor, tiled_mma_pv).get_slice(tidx_wg)
-                smem_thr_Vt_pv = utils.make_tiled_copy_B(smem_atom_Mmajor, tiled_mma_pv).get_slice(tidx_wg)
+                smem_thr_Q = utils.make_tiled_copy_A(smem_atom_Kmajor, tiled_mma_qk).get_slice(tidx)
+                smem_thr_K = utils.make_tiled_copy_B(smem_atom_Kmajor, tiled_mma_qk).get_slice(tidx)
+                smem_thr_Vt_pv = utils.make_tiled_copy_B(smem_atom_Mmajor, tiled_mma_pv).get_slice(tidx)
+
+                smem_thr_R = utils.make_tiled_copy_A(smem_atom_R, tiled_mma_rp).get_slice(lane_id)
+                smem_thr_P_rp = utils.make_tiled_copy_B(smem_atom_Mmajor, tiled_mma_rp).get_slice(lane_id)
+                smem_thr_st_B = cute.make_tiled_copy_C(smem_store_C, tiled_mma_rp).get_slice(lane_id)
 
                 tSsK = smem_thr_K.partition_S(sK)
-                tSsP_pv = smem_thr_P_pv.partition_S(sP_wg)
                 tOsVt_pv = smem_thr_Vt_pv.partition_S(sVt)
 
-                cS = cute.make_identity_tensor((32, self.tile_n))
+                cS = cute.make_identity_tensor((self.tile_m, self.tile_n))
                 tScS_mn = layout_utils.reshape_acc_to_mn(thr_mma_qk.partition_C(cS))
                 num_rows = cute.size(tScS_mn.shape[0])
                 ncol = cute.size(tScS_mn.shape[1])
@@ -1521,12 +1520,12 @@ def _get_factored_kernel_class() -> type:
                 row_sum = cute.make_rmem_tensor(num_rows, Float32)
                 row_first_k = cute.make_rmem_tensor(num_rows, Int32)
                 row_q_idx = cute.make_rmem_tensor(num_rows, Int32)
-                row_q_loc = cute.make_rmem_tensor(num_rows, Int32)
+                row_q_in_warp = cute.make_rmem_tensor(num_rows, Int32)
 
                 for r in cutlass.range_constexpr(num_rows):
                     q_loc = Int32(tScS_mn[r, 0][0])
-                    qr = q_start + wg_idx * 32 + q_loc
-                    row_q_loc[r] = q_loc
+                    qr = q_start + q_loc
+                    row_q_in_warp[r] = q_loc & 15
                     row_q_idx[r] = qr
                     if qr < seq_len:
                         sink_val = Float32(mSinks[batch_idx, head_idx, qr])
@@ -1542,8 +1541,8 @@ def _get_factored_kernel_class() -> type:
                         cutlass.pipeline.PipelineUserType.Consumer, 1
                     )
                     pipeline_q.consumer_wait(q_cons_state)
-                    cute.copy(smem_atom_Kmajor, smem_thr_Q.partition_S(sQ_wg), smem_thr_Q.retile(rQ))
-                    cute.copy(smem_atom_R, smem_thr_R.partition_S(sR_wg), smem_thr_R.retile(rR))
+                    cute.copy(smem_thr_Q, smem_thr_Q.partition_S(sQ), smem_thr_Q.retile(rQ))
+                    cute.copy(smem_atom_R, smem_thr_R.partition_S(sR_warp), smem_thr_R.retile(rR))
                     cute.arch.fence_view_async_shared()
                     cute.arch.sync_warp()
                     pipeline_q.consumer_release(q_cons_state)
@@ -1560,8 +1559,12 @@ def _get_factored_kernel_class() -> type:
                     cutlass.pipeline.PipelineUserType.Consumer, self.num_stages
                 )
                 p_cons_state = pipeline_custom.make_pipeline_state(
-                    cutlass.pipeline.PipelineUserType.Consumer, self.num_stages
+                    cutlass.pipeline.PipelineUserType.Consumer, self.num_stages_p
                 )
+
+                warp_d_bias = (warp_idx % 2) * 16 + 64
+                scr_base = warp_idx * 3
+                p_warp_off = warp_idx // 2
 
                 for n_it in cutlass.range(n_tiles, unroll=1):
                     nb = n_block_min + n_it
@@ -1592,7 +1595,7 @@ def _get_factored_kernel_class() -> type:
                         number_of_threads=self.num_mma_threads,
                     )
 
-                    # 2) Scale acc_S, compute 1-pass R @ P -> BF16 bias into sScr_wg, inject into acc_S.
+                    # 2) Scale acc_S, compute warp-local 1-pass R @ P -> sScratch[warp], inject into acc_S.
                     acc_S.store(acc_S.load() * softmax_scale_log2)
                     acc_S_mn = layout_utils.reshape_acc_to_mn(acc_S)
 
@@ -1601,53 +1604,50 @@ def _get_factored_kernel_class() -> type:
                     )
                     if need_bias:
                         acc_B32 = cute.make_rmem_tensor(
-                            thr_mma_qk.partition_shape_C((32, 32)), Float32
+                            thr_mma_rp.partition_shape_C((16, 32)), Float32
                         )
                         rB32_bf16 = cute.make_rmem_tensor_like(acc_B32, self.dtype)
                         pipeline_p.consumer_wait(p_cons_state)
-                        p_st_base = p_cons_state.index * 4
-                        c0 = p_st_base + wg_idx
+                        p_st_base = p_cons_state.index * 6
+                        c0 = p_st_base + p_warp_off
                         for ci in cutlass.range_constexpr(3):
-                            sScr_c = cute.local_tile(sScr_wg, (32, 32), (0, ci))
+                            sScr_c = sScratch[None, None, scr_base + ci]
                             cute.copy(
                                 smem_atom_Mmajor,
                                 smem_thr_P_rp.partition_S(sP_chunks_t[None, None, c0 + ci]),
                                 smem_thr_P_rp.retile(rP_rp),
                             )
                             acc_B32.fill(0.0)
-                            cute.gemm(tiled_mma_qk, acc_B32, rR, rP_rp, acc_B32)
+                            cute.gemm(tiled_mma_rp, acc_B32, rR, rP_rp, acc_B32)
                             utils.cvt_f16(acc_B32, rB32_bf16)
                             cute.copy(
                                 smem_store_C,
-                                smem_thr_st_C.retile(rB32_bf16),
-                                smem_thr_st_C.partition_D(sScr_c),
+                                smem_thr_st_B.retile(rB32_bf16),
+                                smem_thr_st_B.partition_D(sScr_c),
                             )
                         cute.arch.fence_view_async_shared()
                         cute.arch.sync_warp()
                         pipeline_p.consumer_release(p_cons_state)
                         p_cons_state.advance()
-                        cute.arch.barrier(
-                            barrier_id=_BARRIER_WG0_LOCAL + wg_idx,
-                            number_of_threads=self.num_threads_per_wg,
-                        )
+
                         for r in cutlass.range_constexpr(num_rows):
-                            q_loc = row_q_loc[r]
+                            q_in_w = row_q_in_warp[r]
                             qr = row_q_idx[r]
                             for c in cutlass.range_constexpr(ncol):
                                 k_loc = Int32(tScS_mn[0, c][1])
-                                d_off = q_loc + 64 - k_loc
+                                d_off = q_in_w + warp_d_bias - k_loc
+                                chk_c = d_off >> 5
+                                col_c = d_off & 31
                                 if const_expr(self.window_fits_extent):  # noqa: SIM114
                                     acc_S_mn[r, c] = (
-                                        acc_S_mn[r, c] + Float32(sScr_wg[q_loc, d_off]) * Float32(_LOG2E)
+                                        acc_S_mn[r, c]
+                                        + Float32(sScratch[q_in_w, col_c, scr_base + chk_c]) * Float32(_LOG2E)
                                     )
                                 elif qr - (k_start + k_loc) < extent:
                                     acc_S_mn[r, c] = (
-                                        acc_S_mn[r, c] + Float32(sScr_wg[q_loc, d_off]) * Float32(_LOG2E)
+                                        acc_S_mn[r, c]
+                                        + Float32(sScratch[q_in_w, col_c, scr_base + chk_c]) * Float32(_LOG2E)
                                     )
-                        cute.arch.barrier(
-                            barrier_id=_BARRIER_WG0_LOCAL + wg_idx,
-                            number_of_threads=self.num_threads_per_wg,
-                        )
 
                     # Mask
                     if const_expr(self.has_valid_mask):
@@ -1668,73 +1668,39 @@ def _get_factored_kernel_class() -> type:
                                 if not ((kc <= qr) and (kc >= fk) and (kc < seq_len)):
                                     acc_S_mn[r, c] = -Float32.inf
 
-                    # 3) Online softmax across the 2 N-warps via sRowMax_wg / sRowSum_wg.
-                    row_m_local = cute.make_rmem_tensor(num_rows, Float32)
+                    # 3) Exact 1-warp online softmax (zero barriers, zero sRowMax/sRowSum).
+                    acc_O_mn = layout_utils.reshape_acc_to_mn(acc_O)
                     for r in cutlass.range_constexpr(num_rows):
                         row_vals = acc_S_mn[r, None].load()
                         m_cur = utils.fmax_reduce(row_vals, init_val=row_max[r], arch=120)
-                        m_w = cute.arch.warp_reduction_max(m_cur, threads_in_group=4)
-                        row_m_local[r] = m_w
-                        if (lane_id % 4) == 0:
-                            sRowMax_wg[n_warp_idx, row_q_loc[r]] = m_w
-                    cute.arch.barrier(
-                        barrier_id=_BARRIER_WG0_LOCAL + wg_idx,
-                        number_of_threads=self.num_threads_per_wg,
-                    )
-                    acc_O_mn = layout_utils.reshape_acc_to_mn(acc_O)
-                    for r in cutlass.range_constexpr(num_rows):
-                        q_loc = row_q_loc[r]
-                        m_ij = cute.arch.fmax(sRowMax_wg[0, q_loc], sRowMax_wg[1, q_loc])
+                        m_ij = cute.arch.warp_reduction_max(m_cur, threads_in_group=4)
                         alpha = cute.math.exp2(row_max[r] - m_ij, fastmath=True)
-                        p_vals = cute.math.exp2(acc_S_mn[r, None].load() - m_ij, fastmath=True)
+                        p_vals = cute.math.exp2(row_vals - m_ij, fastmath=True)
                         p_sum_local = utils.fadd_reduce(p_vals, arch=120)
-                        p_sum_w = cute.arch.warp_reduction_sum(p_sum_local, threads_in_group=4)
+                        p_sum = cute.arch.warp_reduction_sum(p_sum_local, threads_in_group=4)
                         acc_S_mn[r, None].store(p_vals)
+                        row_sum[r] = row_sum[r] * alpha + p_sum
                         row_max[r] = m_ij
                         acc_O_mn[r, None].store(acc_O_mn[r, None].load() * alpha)
-                        row_sum[r] = row_sum[r] * alpha
-                        if (lane_id % 4) == 0:
-                            sRowSum_wg[n_warp_idx, q_loc] = p_sum_w
-                    cute.arch.barrier(
-                        barrier_id=_BARRIER_WG0_LOCAL + wg_idx,
-                        number_of_threads=self.num_threads_per_wg,
-                    )
-                    for r in cutlass.range_constexpr(num_rows):
-                        q_loc = row_q_loc[r]
-                        row_sum[r] = row_sum[r] + sRowSum_wg[0, q_loc] + sRowSum_wg[1, q_loc]
 
-                    # 4) StMatrix P -> sP_wg, then acc_O += P @ V.
-                    utils.cvt_f16(acc_S, rP_bf16)
-                    cute.copy(
-                        smem_store_C,
-                        smem_thr_st_C.retile(rP_bf16),
-                        smem_thr_st_C.partition_D(sP_wg),
-                    )
-                    cute.arch.fence_view_async_shared()
-                    cute.arch.barrier(
-                        barrier_id=_BARRIER_WG0_LOCAL + wg_idx,
-                        number_of_threads=self.num_threads_per_wg,
-                    )
+                    # 4) Register-only P -> V gemm_rs (zero StMatrix/sP_wg/LdMatrix round-trip).
+                    tOrP_f32 = layout_utils.reshape_acc_to_frgA(acc_S)
+                    tOrP = cute.make_rmem_tensor_like(tOrP_f32, self.dtype)
+                    utils.cvt_f16(tOrP_f32, tOrP)
 
                     pipeline_v.consumer_wait(v_cons_state)
-                    sm80_utils.gemm(
-                        tiled_mma_pv,
+                    sm80_utils.gemm_rs(
+                        thr_mma_pv,
                         acc_O,
-                        tOrP_pv,
+                        tOrP,
                         tOrVt_pv,
-                        tSsP_pv,
                         tOsVt_pv[None, None, None, v_cons_state.index],
-                        smem_thr_P_pv,
                         smem_thr_Vt_pv,
                     )
                     cute.arch.fence_view_async_shared()
                     cute.arch.sync_warp()
                     pipeline_v.consumer_release(v_cons_state)
                     v_cons_state.advance()
-                    cute.arch.barrier(
-                        barrier_id=_BARRIER_WG0_LOCAL + wg_idx,
-                        number_of_threads=self.num_threads_per_wg,
-                    )
 
                 # Finalize O = acc_O / row_sum and base-2 LSE = row_max + log2(row_sum).
                 acc_O_mn = layout_utils.reshape_acc_to_mn(acc_O)
@@ -1742,7 +1708,7 @@ def _get_factored_kernel_class() -> type:
                     inv_l = Float32(1.0) / row_sum[r]
                     acc_O_mn[r, None].store(acc_O_mn[r, None].load() * inv_l)
 
-                cO = cute.make_identity_tensor((32, self.tile_hdim))
+                cO = cute.make_identity_tensor((self.tile_m, self.tile_hdim))
                 tOcO_mn = layout_utils.reshape_acc_to_mn(thr_mma_pv.partition_C(cO))
                 if tOcO_mn[0, 0][1] == 0:
                     for r in cutlass.range_constexpr(num_rows):
@@ -1755,9 +1721,8 @@ def _get_factored_kernel_class() -> type:
                 rO = cute.make_fragment_like(acc_O, self.dtype)
                 utils.cvt_f16(acc_O, rO)
                 cute.arch.barrier(barrier_id=_BARRIER_EPI, number_of_threads=self.num_mma_threads)
-                smem_thr_st_O = cute.make_tiled_copy_C(smem_store_C, tiled_mma_pv).get_slice(tidx_wg)
-                sO_wg = cute.local_tile(sO, (32, self.tile_hdim), (wg_idx, 0))
-                cute.copy(smem_store_C, smem_thr_st_O.retile(rO), smem_thr_st_O.partition_D(sO_wg))
+                smem_thr_st_O = cute.make_tiled_copy_C(smem_store_C, tiled_mma_pv).get_slice(tidx)
+                cute.copy(smem_store_C, smem_thr_st_O.retile(rO), smem_thr_st_O.partition_D(sO))
 
                 cute.arch.fence_view_async_shared()
                 cute.arch.barrier(barrier_id=_BARRIER_EPI, number_of_threads=self.num_mma_threads)
@@ -1920,6 +1885,8 @@ def can_use_sm120_warpspec_factored_fwd(
     B, H, S, D = query.shape
     H_KV = key.shape[1]
     D_REL, E = proj.shape
+    if mode == "auto" and (not use_ring or (B * S) < _FACTORED_FWD_AUTO_MIN_TOKENS):
+        return False
     if D not in _SUPPORTED_HEAD_DIMS or D_REL != 16 or B <= 0 or H <= 0 or H_KV <= 0 or S <= 0:
         return False
     if H % H_KV != 0:

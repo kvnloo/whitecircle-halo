@@ -34,10 +34,18 @@ from halo.kernels.lorafusion_attn import (
     fused_lora_fwd_b_add_inplace_packed,
 )
 from halo.kernels.sm120_nvfp4_dense import (
+    _ensure_sr_seed_counter,
     dense_lowp_mm_bwd,
     dense_lowp_mm_bwd_mxfp8_prequant,
+    dense_lowp_mm_bwd_nvfp4_prequant,
     dense_lowp_mm_fwd,
+    get_lm_head_bf16_padded_weight,
     get_lm_head_lowp_weight_pair,
+)
+from halo.kernels.sm120_nvfp4_grouped_mm import (
+    _e4m3_ceil_positive,
+    _pack_e2m1x2,
+    _sr_e2m1_f32,
 )
 from halo.models.activation_compression import (
     activation_compression_context,
@@ -939,6 +947,73 @@ def _sigmoid_gate_fwd_kernel(x_ptr, g_ptr, out_ptr, n_elements, BLOCK: tl.conste
     tl.store(out_ptr + offs, x * tl.sigmoid(g), mask=mask)
 
 
+@triton.jit(do_not_specialize=["M", "K", "stride_xm", "stride_gm", "stride_om"])
+def _sigmoid_gate_2d_fwd_kernel(
+    x_ptr,
+    g_ptr,
+    out_ptr,
+    M,
+    K,
+    stride_xm,
+    stride_gm,
+    stride_om,
+    BLOCK_K: tl.constexpr,
+    ALIGNED_8: tl.constexpr,
+):
+    row = tl.program_id(0).to(tl.int64)
+    k_off = tl.program_id(1).to(tl.int64) * BLOCK_K
+    offs_k = tl.arange(0, BLOCK_K)
+    k_lim = tl.multiple_of(K.to(tl.int64), 8) if ALIGNED_8 else K.to(tl.int64)
+    k_mask = (k_off + offs_k.to(tl.int64)) < k_lim
+    sxm = tl.multiple_of(stride_xm.to(tl.int64), 8) if ALIGNED_8 else stride_xm.to(tl.int64)
+    sgm = tl.multiple_of(stride_gm.to(tl.int64), 8) if ALIGNED_8 else stride_gm.to(tl.int64)
+    som = tl.multiple_of(stride_om.to(tl.int64), 8) if ALIGNED_8 else stride_om.to(tl.int64)
+    x = tl.load((x_ptr + row * sxm + k_off) + offs_k, mask=k_mask, other=0.0).to(tl.float32)
+    g = tl.load((g_ptr + row * sgm + k_off) + offs_k, mask=k_mask, other=0.0).to(tl.float32)
+    tl.store((out_ptr + row * som + k_off) + offs_k, x * tl.sigmoid(g), mask=k_mask)
+
+
+def _launch_sigmoid_gate_fwd(x: torch.Tensor, g: torch.Tensor, out: torch.Tensor) -> None:
+    n_el = x.numel()
+    if n_el == 0:
+        return
+    if x.is_contiguous() and g.is_contiguous() and out.is_contiguous():
+        block = 1024
+        _sigmoid_gate_fwd_kernel[(triton.cdiv(n_el, block),)](x, g, out, n_el, BLOCK=block, num_warps=4)
+        return
+    x_2d = x.reshape(-1, x.shape[-1])
+    g_2d = g.reshape(-1, g.shape[-1])
+    out_2d = out.reshape(-1, out.shape[-1])
+    if x_2d.stride(-1) != 1:
+        x_2d = x_2d.contiguous()
+    if g_2d.stride(-1) != 1:
+        g_2d = g_2d.contiguous()
+    m_rows, k_dim = x_2d.shape
+    block_k = 1024
+    aligned_8 = (
+        (x_2d.data_ptr() % 16 == 0)
+        and (g_2d.data_ptr() % 16 == 0)
+        and (out_2d.data_ptr() % 16 == 0)
+        and (x_2d.stride(0) % 8 == 0)
+        and (g_2d.stride(0) % 8 == 0)
+        and (out_2d.stride(0) % 8 == 0)
+        and (k_dim % 8 == 0)
+    )
+    _sigmoid_gate_2d_fwd_kernel[(m_rows, triton.cdiv(k_dim, block_k))](
+        x_2d,
+        g_2d,
+        out_2d,
+        m_rows,
+        k_dim,
+        x_2d.stride(0),
+        g_2d.stride(0),
+        out_2d.stride(0),
+        BLOCK_K=block_k,
+        ALIGNED_8=aligned_8,
+        num_warps=4,
+    )
+
+
 @triton.jit(do_not_specialize=["n_elements"])
 def _sigmoid_gate_bwd_kernel(x_ptr, g_ptr, dout_ptr, dx_ptr, dg_ptr, n_elements, BLOCK: tl.constexpr):
     pid = tl.program_id(0).to(tl.int64)
@@ -986,9 +1061,7 @@ def _sigmoid_gate_lora_fwd_raw_bf16(
 ) -> tuple[torch.Tensor, torch.Tensor, object | None]:
     """Default BF16 SigmoidGate + ``o_proj`` base & LoRA forward (never saves ``gated`` for backward)."""
     gated = torch.empty_like(o_2d)
-    n_el = o_2d.numel()
-    block = 1024
-    _sigmoid_gate_fwd_kernel[(triton.cdiv(n_el, block),)](o_2d, g_2d, gated, n_el, BLOCK=block, num_warps=4)
+    _launch_sigmoid_gate_fwd(o_2d, g_2d, gated)
     base_out = torch.mm(gated, base_w.t())
     h = torch.mm(gated, lora_a_w.t())
     out = base_out.addmm_(h, lora_b_w.t(), beta=1.0, alpha=scaling) if base_out.numel() > 0 else base_out
@@ -1041,7 +1114,7 @@ class _FusedSigmoidGateLoraLinearFn(torch.autograd.Function):
         if not o_2d.is_contiguous():
             o_2d = o_2d.contiguous()
         g_2d = ogate.reshape(-1, k_dim)
-        if not g_2d.is_contiguous():
+        if g_2d.stride(-1) != 1:
             g_2d = g_2d.contiguous()
         out_2d, h, op_wt_bwd = _sigmoid_gate_lora_fwd_raw(o_2d, g_2d, base_w, lora_a_w, lora_b_w, float(scaling))
         ctx.save_for_backward(o_2d, g_2d, h, base_w, lora_a_w, lora_b_w)
@@ -3091,6 +3164,198 @@ def _softcap_ce_to_mxfp8_kernel(
         tl.store(sf_ptrs, tl.reshape(code_u8, [N_RK_128, 4]), mask=rk_mask[:, None])
 
 
+@triton.jit(do_not_specialize=["n_rows", "n_cols", "n_cols_load"])
+def _softcap_ce_lse_amax_kernel(
+    x_ptr,
+    y_ptr,
+    loss_ptr,
+    hit_ptr,
+    lse_ptr,
+    amax_i32_ptr,
+    sr_seed_ptr,
+    stride_x_row,
+    n_rows,
+    n_cols,
+    n_cols_load,
+    inv_denom,
+    softcap,
+    HAS_SOFTCAP: tl.constexpr,
+    RETURN_HITS: tl.constexpr,
+    BLOCK_SIZE: tl.constexpr,
+):
+    """Pass 1 of fused Softcap CE -> NVFP4: compute ``lse``, ``loss``, ``hit``, exact chunk ``amax(|dx|)``, and bump seed."""
+    row = tl.program_id(0).to(tl.int64)
+    if row == 0:
+        tl.atomic_add(sr_seed_ptr, 1)
+
+    v_load = tl.multiple_of(n_cols_load.to(tl.int64), 16)
+    offs_blk = tl.arange(0, BLOCK_SIZE)
+    s_row = tl.multiple_of(stride_x_row.to(tl.int64), 16)
+    row_ptr = x_ptr + row * s_row
+    y = tl.load(y_ptr + row).to(tl.int64)
+
+    target_val = tl.load(row_ptr + y).to(tl.float32)
+    if HAS_SOFTCAP:
+        target_t = _pure_tanh(target_val / softcap)
+        target_logit = softcap * target_t
+    else:
+        target_t = 0.0
+        target_logit = target_val
+
+    m = float("-inf")
+    d = 0.0
+    best_non_target = 0.0
+    argmax_idx = tl.zeros((), dtype=tl.int64)
+    for col0 in range(0, v_load, BLOCK_SIZE):
+        col0_a = tl.multiple_of(col0 + tl.zeros((), dtype=tl.int64), 16)
+        offs = col0_a + offs_blk.to(tl.int64)
+        load_col = offs < v_load
+        valid_col = offs < n_cols
+        x = tl.load((row_ptr + col0_a) + offs_blk, mask=load_col, other=0.0).to(tl.float32)
+        if HAS_SOFTCAP:
+            t = _pure_tanh(x / softcap)
+            x = softcap * t
+            deriv_cap = 1.0 - t * t
+        else:
+            deriv_cap = 1.0
+        x = tl.where(valid_col, x, float("-inf"))
+        block_max = tl.max(x, axis=0)
+        if RETURN_HITS:
+            is_max = x == block_max
+            first_idx = tl.min(tl.where(is_max, offs, n_cols), axis=0).to(tl.int64)
+            argmax_idx = tl.where(block_max > m, first_idx, argmax_idx)
+        m_new = tl.maximum(m, block_max)
+        scale_old = tl.where(m == float("-inf"), 0.0, tl.exp(m - m_new))
+        exp_x = tl.exp(x - m_new)
+        d = d * scale_old + tl.sum(exp_x, axis=0)
+        non_target = valid_col & (offs.to(tl.int64) != y)
+        cand = tl.where(non_target, exp_x * deriv_cap, 0.0)
+        best_non_target = tl.maximum(best_non_target * scale_old, tl.max(cand, axis=0))
+        m = m_new
+
+    lse = m + tl.log(d)
+    tl.store(lse_ptr + row, lse)
+    tl.store(loss_ptr + row, lse - target_logit)
+    if RETURN_HITS:
+        tl.store(hit_ptr + row, (argmax_idx == y).to(tl.float32))
+
+    p_y = tl.exp(target_logit - lse)
+    target_factor = (1.0 - target_t * target_t) if HAS_SOFTCAP else 1.0
+    dy_abs = tl.abs((p_y - 1.0) * inv_denom * target_factor)
+    non_target_abs = (best_non_target / d) * tl.abs(inv_denom)
+    row_amax = tl.maximum(dy_abs, non_target_abs)
+    tl.atomic_max(amax_i32_ptr, row_amax.to(tl.int32, bitcast=True))
+
+
+@triton.jit(do_not_specialize=["n_rows", "n_cols", "n_cols_load", "n_cols_pad", "rk_total"])
+def _softcap_ce_to_nvfp4_sr_kernel(
+    x_ptr,
+    y_ptr,
+    lse_ptr,
+    amax_i32_ptr,
+    pts_out_ptr,
+    sr_seed_ptr,
+    q_ptr,
+    sf_ptr,
+    stride_x_row,
+    n_rows,
+    n_cols,
+    n_cols_load,
+    n_cols_pad,
+    rk_total,
+    inv_denom,
+    softcap,
+    HAS_SOFTCAP: tl.constexpr,
+    USE_PTX: tl.constexpr = True,
+    BLOCK_SIZE: tl.constexpr = 2048,
+):
+    """Pass 2 of fused Softcap CE -> unbiased Philox-SR NVFP4 ``(q_u8, sf_fp8[RM, RK, 32, 4, 4], pts)`` writer."""
+    row = tl.program_id(0).to(tl.int64)
+    rm_idx = row // 128
+    r_in_128 = row % 128
+    r4 = r_in_128 // 32
+    r32 = r_in_128 % 32
+    rk_tot = rk_total.to(tl.int64)
+    v_load = tl.multiple_of(n_cols_load.to(tl.int64), 16)
+    v_pad = tl.multiple_of(n_cols_pad.to(tl.int64), 16)
+    v_half_pad64 = tl.multiple_of(rk_tot * 32, 16)
+
+    N_BLKS_16: tl.constexpr = BLOCK_SIZE // 16
+    N_RK_64: tl.constexpr = BLOCK_SIZE // 64
+    N_QUADS: tl.constexpr = BLOCK_SIZE // 4
+    HALF_BLK: tl.constexpr = BLOCK_SIZE // 2
+    offs_blk = tl.arange(0, BLOCK_SIZE)
+    offs_half = tl.arange(0, HALF_BLK)
+    offs_quad = tl.arange(0, N_QUADS).to(tl.int64)
+    offs_rk = tl.arange(0, N_RK_64).to(tl.int64)
+    offs_k4 = tl.arange(0, 4).to(tl.int64)
+    sf_row_off = tl.multiple_of(r4 * 4 + r32 * 16, 4)
+
+    amax_global = tl.load(amax_i32_ptr).to(tl.float32, bitcast=True)
+    pts = tl.maximum(amax_global * (1.0001 / (448.0 * 6.0)), 1e-12)
+    if row == 0:
+        tl.store(pts_out_ptr, pts)
+
+    if row >= n_rows:
+        zero_sf = tl.zeros((N_RK_64, 4), dtype=tl.float32).to(tl.float8e4nv)
+        for col0 in range(0, v_pad, BLOCK_SIZE):
+            rk_base = (col0 // 64) + offs_rk
+            rk_mask = rk_base < rk_tot
+            sf_ptrs = sf_ptr + (rm_idx * rk_tot + rk_base[:, None]) * 512 + sf_row_off + offs_k4[None, :]
+            tl.store(sf_ptrs, zero_sf, mask=rk_mask[:, None])
+        return
+
+    inv_pts = 1.0 / pts
+    sr_seed = tl.load(sr_seed_ptr)
+    s_row = tl.multiple_of(stride_x_row.to(tl.int64), 16)
+    row_ptr = x_ptr + row * s_row
+    y = tl.load(y_ptr + row).to(tl.int64)
+    lse = tl.load(lse_ptr + row)
+
+    q_row_ptr = q_ptr + row * v_half_pad64
+    for col0 in range(0, v_pad, BLOCK_SIZE):
+        col0_a = tl.multiple_of(col0 + tl.zeros((), dtype=tl.int64), 16)
+        offs = col0_a + offs_blk.to(tl.int64)
+        load_col = offs < v_load
+        valid_col = offs < n_cols
+        x_raw = tl.load((row_ptr + col0_a) + offs_blk, mask=load_col, other=0.0).to(tl.float32)
+        if HAS_SOFTCAP:
+            t = _pure_tanh(x_raw / softcap)
+            logit = softcap * t
+        else:
+            t = 0.0
+            logit = x_raw
+        prob = tl.exp(logit - lse)
+        dx = tl.where(offs.to(tl.int64) == y, prob - 1.0, prob) * inv_denom
+        if HAS_SOFTCAP:
+            dx = dx * (1.0 - t * t)
+        dx = tl.where(valid_col, dx, 0.0)
+
+        y_blk = tl.reshape(dx, [N_BLKS_16, 16]) * inv_pts
+        amax_y = tl.max(tl.abs(y_blk), axis=1)
+        sc_fp8 = _e4m3_ceil_positive(amax_y * (1.0 / 6.0))
+        inv_sc = 1.0 / sc_fp8.to(tl.float32)
+
+        x_scaled = tl.reshape(y_blk * inv_sc[:, None], [HALF_BLK, 2])
+        x_lo, x_hi = tl.split(x_scaled)
+        x0, x2 = tl.split(tl.reshape(x_lo, [N_QUADS, 2]))
+        x1, x3 = tl.split(tl.reshape(x_hi, [N_QUADS, 2]))
+        quad_id = (row * (rk_tot * 16) + (col0 // 4) + offs_quad).to(tl.int32)
+        u0, u1, u2, u3 = tl.rand4x(sr_seed, quad_id, n_rounds=7)
+        lo = tl.reshape(tl.join(_sr_e2m1_f32(x0, u0), _sr_e2m1_f32(x2, u2)), [HALF_BLK])
+        hi = tl.reshape(tl.join(_sr_e2m1_f32(x1, u1), _sr_e2m1_f32(x3, u3)), [HALF_BLK])
+        q_u8 = _pack_e2m1x2(lo, hi, USE_PTX)
+
+        q_col0 = tl.multiple_of((col0 // 2) + tl.zeros((), dtype=tl.int64), 16)
+        q_offs = q_col0 + offs_half.to(tl.int64)
+        tl.store((q_row_ptr + q_col0) + offs_half, q_u8, mask=q_offs < v_half_pad64)
+
+        rk_base = (col0 // 64) + offs_rk
+        rk_mask = rk_base < rk_tot
+        sf_ptrs = sf_ptr + (rm_idx * rk_tot + rk_base[:, None]) * 512 + sf_row_off + offs_k4[None, :]
+        tl.store(sf_ptrs, tl.reshape(sc_fp8, [N_RK_64, 4]), mask=rk_mask[:, None])
+
+
 class _CompactedChunkedSoftcapCE(torch.autograd.Function):
     """Exact-FP32 chunked lm_head + softcap + CE over active (non-ignored) tokens. Peak logits VRAM is bounded by
     ``chunk_rows * vocab_size * 2`` bytes (~206 MiB at V=201k, chunk_rows=512) regardless of sequence length."""
@@ -3134,8 +3399,6 @@ class _CompactedChunkedSoftcapCE(torch.autograd.Function):
             if (not need_dw and bias is None)
             else (None, chunk_rows)
         )
-        vocab_pad = ((vocab_size + 127) // 128) * 128
-        rk_total = vocab_pad // 128
         can_fuse_ce_mxfp8 = (
             lm_pair is not None
             and lm_pair.bwd_fmt == "mxfp8"
@@ -3144,6 +3407,31 @@ class _CompactedChunkedSoftcapCE(torch.autograd.Function):
             and not need_db
             and block_size >= 128
         )
+        can_fuse_ce_nvfp4 = (
+            lm_pair is not None
+            and lm_pair.bwd_fmt == "nvfp4"
+            and need_dh
+            and not need_dw
+            and not need_db
+            and block_size >= 128
+        )
+        can_fuse_ce = can_fuse_ce_mxfp8 or can_fuse_ce_nvfp4
+        align_k = 64 if can_fuse_ce_nvfp4 else 128
+        vocab_pad = ((vocab_size + align_k - 1) // align_k) * align_k
+        rk_total = vocab_pad // align_k
+        w_bf16 = (
+            get_lm_head_bf16_padded_weight(weight)
+            if (
+                (lm_pair is None or getattr(lm_pair, "fwd_fmt", None) == "bf16")
+                and not need_dw
+                and bias is None
+                and weight.is_cuda
+            )
+            else None
+        )
+        sr_seed_counter = _ensure_sr_seed_counter(device) if can_fuse_ce_nvfp4 else None
+        block_size_fp4 = min(2048, max(128, triton.next_power_of_2(vocab_size)))
+        num_warps_fp4 = 8 if block_size_fp4 >= 1024 else 4
 
         for start in range(0, n_active, eff_chunk_rows):
             end = min(start + eff_chunk_rows, n_active)
@@ -3153,13 +3441,23 @@ class _CompactedChunkedSoftcapCE(torch.autograd.Function):
 
             if lm_pair is not None and getattr(lm_pair, "fwd_fmt", None) != "bf16":
                 raw = dense_lowp_mm_fwd(h_c, lm_pair)
-            elif can_fuse_ce_mxfp8 and vocab_pad > vocab_size and bias is None:
-                # 128-col-aligned ldC unlocks SM120 align8 BF16 GEMM (0.000% fwd drift) AND fused CE->MXFP8 bwd.
+            elif can_fuse_ce and w_bf16 is not None and w_bf16.shape[0] <= vocab_pad:
+                # 64/128-col-aligned ldC + align8 padded weight unlocks SM120 nvjet BF16 GEMM (0.000% fwd drift).
+                w_n = w_bf16.shape[0]
+                raw_buf = torch.empty((m_rows, vocab_pad), device=device, dtype=h_c.dtype)
+                torch.mm(h_c, w_bf16.t(), out=raw_buf[:, :w_n])
+                if w_n < vocab_pad:
+                    raw_buf[:, w_n:].zero_()
+                raw = raw_buf[:, :vocab_size]
+                del raw_buf
+            elif can_fuse_ce and vocab_pad > vocab_size and bias is None:
                 raw_buf = torch.empty((m_rows, vocab_pad), device=device, dtype=h_c.dtype)
                 torch.mm(h_c, weight.t(), out=raw_buf[:, :vocab_size])
                 raw_buf[:, vocab_size:].zero_()
                 raw = raw_buf[:, :vocab_size]
                 del raw_buf
+            elif w_bf16 is not None and w_bf16.shape[0] > vocab_size:
+                raw = torch.mm(h_c, w_bf16.t())[:, :vocab_size]
             else:
                 raw = F.linear(h_c, weight, bias)
             if raw.stride(-1) != 1:
@@ -3170,6 +3468,64 @@ class _CompactedChunkedSoftcapCE(torch.autograd.Function):
 
             raw_stride0 = raw.stride(0)
             n_cols_load = min(raw_stride0, vocab_pad)
+            if can_fuse_ce_nvfp4 and raw_stride0 % 16 == 0 and n_cols_load >= vocab_size and n_cols_load % 16 == 0:
+                rm = (m_rows + 127) // 128
+                lse_1d = torch.empty((m_rows,), device=device, dtype=torch.float32)
+                amax_i32 = torch.zeros((1,), device=device, dtype=torch.int32)
+                _softcap_ce_lse_amax_kernel[(m_rows,)](
+                    raw,
+                    y_c,
+                    loss_1d,
+                    hit_1d,
+                    lse_1d,
+                    amax_i32,
+                    sr_seed_counter,
+                    raw_stride0,
+                    m_rows,
+                    vocab_size,
+                    n_cols_load,
+                    inv_denom,
+                    softcap_f,
+                    HAS_SOFTCAP=has_softcap,
+                    RETURN_HITS=return_token_accuracy,
+                    BLOCK_SIZE=block_size,
+                    num_warps=num_warps,
+                    num_stages=1,
+                )
+                total_loss = total_loss + loss_1d.sum()
+                if return_token_accuracy:
+                    total_hits = total_hits + hit_1d.sum()
+                pts = torch.empty((1,), device=device, dtype=torch.float32)
+                q_u8 = torch.empty((m_rows, rk_total * 32), device=device, dtype=torch.uint8)
+                sf_fp8 = torch.empty((rm, rk_total, 32, 4, 4), device=device, dtype=torch.float8_e4m3fn)
+                _softcap_ce_to_nvfp4_sr_kernel[(rm * 128,)](
+                    raw,
+                    y_c,
+                    lse_1d,
+                    amax_i32,
+                    pts,
+                    sr_seed_counter,
+                    q_u8,
+                    sf_fp8,
+                    raw_stride0,
+                    m_rows,
+                    vocab_size,
+                    n_cols_load,
+                    vocab_pad,
+                    rk_total,
+                    inv_denom,
+                    softcap_f,
+                    HAS_SOFTCAP=has_softcap,
+                    USE_PTX=raw.is_cuda,
+                    BLOCK_SIZE=block_size_fp4,
+                    num_warps=num_warps_fp4,
+                    num_stages=1,
+                )
+                del raw, lse_1d, amax_i32
+                dh_c = dense_lowp_mm_bwd_nvfp4_prequant(q_u8, sf_fp8, pts, lm_pair, out_dtype=grad_hidden.dtype)
+                del q_u8, sf_fp8, pts
+                grad_hidden[start:end] = dh_c
+                continue
             if can_fuse_ce_mxfp8 and raw_stride0 % 16 == 0 and n_cols_load >= vocab_size and n_cols_load % 16 == 0:
                 rm = (m_rows + 127) // 128
                 q_f8 = torch.empty((m_rows, vocab_pad), device=device, dtype=torch.float8_e4m3fn)
@@ -3795,7 +4151,7 @@ class _FusedPackedQKVPostFn(torch.autograd.Function):
         q_raw = outs[0].view(b_size, s_len, splits[0])
         r_raw = outs[1].view(b_size, s_len, splits[1])
         sink_raw = outs[2].view(b_size, s_len, splits[2])
-        ogate_c = outs[3].view(b_size, s_len, splits[3]).contiguous()
+        ogate_raw = outs[3].view(b_size, s_len, splits[3])
 
         q_thr, r_thr, log_alpha, log_n_floor = qrs_meta
         q_out, r_out, sinks, q_norms, r_norms = fused_qrs_post_fwd(
@@ -3887,7 +4243,7 @@ class _FusedPackedQKVPostFn(torch.autograd.Function):
             len(conv_saved),
         )
         ctx.op_wt_bwd = op_wt_bwd
-        return q_out, r_out, sinks, ogate_c, k_out, v_out
+        return q_out, r_out, sinks, ogate_raw, k_out, v_out
 
     @staticmethod
     def backward(

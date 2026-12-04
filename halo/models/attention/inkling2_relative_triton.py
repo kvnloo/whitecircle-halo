@@ -2451,8 +2451,34 @@ class _Inkling2RelativeTritonFactoredFn(torch.autograd.Function):
         )
         if use_recompute:
             rel_c = rel_states if rel_states.is_contiguous() else rel_states.contiguous()
+            can_bwd_linear_ds_reuse = (
+                (not use_ring)
+                and ring_bias_mode() == "auto"
+                and _reuse_ds_enabled()
+                and _factored_dkdv_ds_enabled()
+                and window_fits_extent
+                and (B * S >= 1024)
+                and (S <= E)
+                and ((S & 31) == 0)
+                and D == 128
+                and D_REL == 16
+                and (H % H_KV == 0)
+                and E >= 64
+                and ((E & (E - 1)) == 0)
+                and can_use_ring_bias_layout(E, dkdv_ring_bn)
+                and warpspec_dkdv_mode() != "off"
+                and cute_dq_dr_mode() != "off"
+                and is_sm120_gpu(query.device)
+                and (not torch.compiler.is_compiling())
+                and query.dtype in (torch.bfloat16, torch.float16)
+                and key.dtype == query.dtype
+                and value.dtype == query.dtype
+                and rel_c.dtype == query.dtype
+                and proj_c.dtype == query.dtype
+            )
             if (
-                bias_bytes > _FACTORED_SAVE_BIAS_MAX_BYTES or warpspec_factored_fwd_mode() == "on"
+                bias_bytes > _FACTORED_SAVE_BIAS_MAX_BYTES
+                or warpspec_factored_fwd_mode() == "on"
             ) and can_use_sm120_warpspec_factored_fwd(
                 query,
                 key,
@@ -2541,31 +2567,6 @@ class _Inkling2RelativeTritonFactoredFn(torch.autograd.Function):
                         **fwd_extra,
                     )
                     del bias
-                can_bwd_linear_ds_reuse = (
-                    (not use_ring)
-                    and ring_bias_mode() == "auto"
-                    and _reuse_ds_enabled()
-                    and _factored_dkdv_ds_enabled()
-                    and window_fits_extent
-                    and (B * S >= 1024)
-                    and (S <= E)
-                    and ((S & 31) == 0)
-                    and D == 128
-                    and D_REL == 16
-                    and (H % H_KV == 0)
-                    and E >= 64
-                    and ((E & (E - 1)) == 0)
-                    and can_use_ring_bias_layout(E, dkdv_ring_bn)
-                    and warpspec_dkdv_mode() != "off"
-                    and cute_dq_dr_mode() != "off"
-                    and is_sm120_gpu(query.device)
-                    and (not torch.compiler.is_compiling())
-                    and query.dtype in (torch.bfloat16, torch.float16)
-                    and key.dtype == query.dtype
-                    and value.dtype == query.dtype
-                    and rel_c.dtype == query.dtype
-                    and proj_c.dtype == query.dtype
-                )
                 if bias_bytes <= _FACTORED_SAVE_BIAS_MAX_BYTES and not can_bwd_linear_ds_reuse:
                     saved_bias = bias_bsh
                 del bias_bsh
@@ -2662,11 +2663,11 @@ class _Inkling2RelativeTritonFactoredFn(torch.autograd.Function):
         # pairs Sm120WarpSpecFactoredBwdDkDv with zero-atomic Sm120WarpSpecFactoredBwdDq
         # (on-the-fly R @ P + register-resident dQ & dR), eliminating the 384 MB..1.5 GB bias_bsh buffer,
         # bias_prod, Triton bwd_dq, and dr_contract.
-        # Yields to HALO_INKLING2_WARPSPEC_DQDR=on when HALO_INKLING_CUTE_FULL_DQ is left at auto.
+        # Yields to HALO_INKLING2_WARPSPEC_DQDR (auto/on) when HALO_INKLING_CUTE_FULL_DQ is left at auto.
         use_warpspec_full_dq = False
         rel_c_full: torch.Tensor | None = None
         prefer_full_dq = cute_full_dq_mode() == "on" or (
-            cute_full_dq_mode() == "auto" and warpspec_dqdr_mode() != "on"
+            cute_full_dq_mode() == "auto" and warpspec_dqdr_mode() == "off"
         )
         if prefer_full_dq and (not ctx.window_fits_extent) and (needs_dq or needs_dr):
             rel_c_full = (

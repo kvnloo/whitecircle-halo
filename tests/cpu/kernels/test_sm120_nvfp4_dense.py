@@ -187,7 +187,7 @@ def test_padded_out_features_and_lmhead_defaults(monkeypatch):
     monkeypatch.delenv("HALO_LM_HEAD_LOWP_MODE", raising=False)
     monkeypatch.delenv("HALO_LM_HEAD_LOWP_MIN_TOKENS", raising=False)
     assert m.dense_lowp_mode() == "off"
-    assert m.lm_head_lowp_mode() == "mxfp8"
+    assert m.lm_head_lowp_mode() == "mxfp8_fwd_nvfp4_bwd"
     assert m.lm_head_lowp_min_tokens() == 1024
 
     assert m._padded_out_features(200058, 64) == 200064
@@ -210,9 +210,9 @@ def test_padded_out_features_and_lmhead_defaults(monkeypatch):
     m.get_lm_head_lowp_weight_pair(w_cpu, n_active=511, base_chunk_rows=512)
     assert seen_modes == []
     m.get_lm_head_lowp_weight_pair(w_cpu, n_active=858, base_chunk_rows=512)
-    assert seen_modes == ["bf16_fwd_mxfp8_bwd"]
+    assert seen_modes == ["bf16_fwd_nvfp4_bwd"]
     m.get_lm_head_lowp_weight_pair(w_cpu, n_active=1024, base_chunk_rows=512)
-    assert seen_modes == ["bf16_fwd_mxfp8_bwd", "mxfp8"]
+    assert seen_modes == ["bf16_fwd_nvfp4_bwd", "mxfp8_fwd_nvfp4_bwd"]
     monkeypatch.setenv("HALO_LM_HEAD_LOWP_MIN_TOKENS", "2048")
     seen_modes.clear()
     m.get_lm_head_lowp_weight_pair(w_cpu, n_active=858, base_chunk_rows=512)
@@ -509,6 +509,173 @@ def test_dense_nvfp4_proj_env_and_role_resolution(monkeypatch):
     assert cgd._classify_dense_proj_role("model.layers.0.self_attn.q_proj.linear") == "qkv"
     assert cgd._classify_dense_proj_role("model.layers.0.self_attn.relative_position_bias.linear") == "qkv"
     assert cgd._classify_dense_proj_role("model.layers.0.mlp.gate_proj") == "other"
+
+
+def _check_softcap_ce_to_nvfp4_sr_parity() -> None:
+    """Verify 2-pass fused Softcap CE -> Philox-SR NVFP4 matches exact FP32 CE loss, hits, and unbiased grad."""
+    import triton  # noqa: PLC0415
+
+    from halo.models.families.inkling2 import (  # noqa: PLC0415
+        _softcap_ce_inplace_kernel,
+        _softcap_ce_lse_amax_kernel,
+        _softcap_ce_to_nvfp4_sr_kernel,
+    )
+
+    m_rows, vocab_size, k_in = 40, 134, 128
+    vocab_pad = ((vocab_size + 63) // 64) * 64
+    rk = vocab_pad // 64
+    rm = (m_rows + 127) // 128
+    block_size = min(4096, max(128, triton.next_power_of_2(vocab_size)))
+    block_size_fp4 = min(2048, max(128, triton.next_power_of_2(vocab_size)))
+
+    h = _make_realistic_bf16(m_rows, k_in, seed=131)
+    w = _make_realistic_bf16(vocab_size, k_in, seed=137) * 0.25
+    w_pad8 = F.pad(w, (0, 0, 0, ((vocab_size + 7) // 8) * 8 - vocab_size))
+    gen = torch.Generator().manual_seed(139)
+    y = torch.randint(0, vocab_size, (m_rows,), generator=gen, dtype=torch.int64)
+    inv_denom = 1.0 / float(m_rows)
+
+    for has_softcap, softcap in ((True, 30.0), (False, 0.0)):
+        raw_buf = torch.empty((m_rows, vocab_pad), dtype=torch.bfloat16)
+        torch.mm(h, w_pad8.t(), out=raw_buf[:, : w_pad8.shape[0]])
+        if w_pad8.shape[0] < vocab_pad:
+            raw_buf[:, w_pad8.shape[0] :].zero_()
+        raw = raw_buf[:, :vocab_size]
+        assert raw.stride(0) == vocab_pad and vocab_pad % 16 == 0
+
+        raw_ref = raw.clone().contiguous()
+        loss_ref = torch.empty((m_rows,), dtype=torch.float32)
+        hit_ref = torch.empty((m_rows,), dtype=torch.float32)
+        _softcap_ce_inplace_kernel[(m_rows,)](
+            raw_ref,
+            y,
+            loss_ref,
+            hit_ref,
+            raw_ref.stride(0),
+            m_rows,
+            vocab_size,
+            inv_denom,
+            softcap,
+            HAS_SOFTCAP=has_softcap,
+            COMPUTE_GRAD=True,
+            RETURN_HITS=True,
+            BLOCK_SIZE=block_size,
+            num_warps=4,
+        )
+
+        seed_t = torch.tensor([7], dtype=torch.int32)
+        dq_acc = torch.zeros((m_rows, vocab_size), dtype=torch.float64)
+        n_draws = 32
+        for _ in range(n_draws):
+            loss_nv = torch.empty((m_rows,), dtype=torch.float32)
+            hit_nv = torch.empty((m_rows,), dtype=torch.float32)
+            lse_nv = torch.empty((m_rows,), dtype=torch.float32)
+            amax_i32 = torch.zeros((1,), dtype=torch.int32)
+            _softcap_ce_lse_amax_kernel[(m_rows,)](
+                raw,
+                y,
+                loss_nv,
+                hit_nv,
+                lse_nv,
+                amax_i32,
+                seed_t,
+                raw.stride(0),
+                m_rows,
+                vocab_size,
+                w_pad8.shape[0],
+                inv_denom,
+                softcap,
+                HAS_SOFTCAP=has_softcap,
+                RETURN_HITS=True,
+                BLOCK_SIZE=block_size,
+                num_warps=4,
+            )
+            assert torch.allclose(loss_nv, loss_ref, atol=1e-5, rtol=1e-5)
+            assert torch.equal(hit_nv, hit_ref)
+
+            pts = torch.empty((1,), dtype=torch.float32)
+            q_u8 = torch.empty((m_rows, rk * 32), dtype=torch.uint8)
+            sf_fp8 = torch.empty((rm, rk, 32, 4, 4), dtype=torch.float8_e4m3fn)
+            _softcap_ce_to_nvfp4_sr_kernel[(rm * 128,)](
+                raw,
+                y,
+                lse_nv,
+                amax_i32,
+                pts,
+                seed_t,
+                q_u8,
+                sf_fp8,
+                raw.stride(0),
+                m_rows,
+                vocab_size,
+                w_pad8.shape[0],
+                vocab_pad,
+                rk,
+                inv_denom,
+                softcap,
+                HAS_SOFTCAP=has_softcap,
+                USE_PTX=False,
+                BLOCK_SIZE=block_size_fp4,
+                num_warps=4,
+            )
+            sf_full = sf_fp8.permute(0, 3, 2, 1, 4).reshape(-1, rk * 4)
+            assert torch.all(sf_full[m_rows:].float() == 0.0)
+            op = type("Op", (), {"qdata": q_u8, "scale": sf_fp8, "per_tensor_scale": pts})()
+            dq_acc += _dequant_nvfp4_op(op, vocab_size).to(torch.float64)
+
+        dq_mean = (dq_acc / n_draws).to(torch.float32)
+        cos = float(F.cosine_similarity(dq_mean.flatten(), raw_ref.float().flatten(), dim=0).item())
+        assert cos > 0.996, f"Softcap CE->NVFP4 SR unbiased cos too low (softcap={has_softcap}): {cos}"
+
+
+def test_softcap_ce_to_nvfp4_sr_parity():
+    _run_in_triton_interpret("_check_softcap_ce_to_nvfp4_sr_parity")
+
+
+def test_softcap_ce_nvfp4_sm120_cuobjdump_zero_spill():
+    """Compile _softcap_ce_lse_amax_kernel and _softcap_ce_to_nvfp4_sr_kernel offline to sm_120 and assert STACK:0."""
+    import re  # noqa: PLC0415
+    import shutil  # noqa: PLC0415
+    import tempfile  # noqa: PLC0415
+
+    import triton  # noqa: PLC0415
+    from triton.backends.compiler import GPUTarget  # noqa: PLC0415
+    from triton.compiler import ASTSource  # noqa: PLC0415
+
+    from halo.models.families.inkling2 import (  # noqa: PLC0415
+        _softcap_ce_lse_amax_kernel,
+        _softcap_ce_to_nvfp4_sr_kernel,
+    )
+
+    if shutil.which("cuobjdump") is None or os.environ.get("TRITON_INTERPRET") == "1":
+        pytest.skip("cuobjdump unavailable or TRITON_INTERPRET active")
+
+    target = GPUTarget("cuda", 120, 32)
+    sig1 = {
+        "x_ptr": "*bf16", "y_ptr": "*i64", "loss_ptr": "*fp32", "hit_ptr": "*fp32",
+        "lse_ptr": "*fp32", "amax_i32_ptr": "*i32", "sr_seed_ptr": "*i32",
+        "stride_x_row": "i32", "n_rows": "i32", "n_cols": "i32", "n_cols_load": "i32",
+        "inv_denom": "fp32", "softcap": "fp32",
+    }
+    sig2 = {
+        "x_ptr": "*bf16", "y_ptr": "*i64", "lse_ptr": "*fp32", "amax_i32_ptr": "*i32",
+        "pts_out_ptr": "*fp32", "sr_seed_ptr": "*i32", "q_ptr": "*u8", "sf_ptr": "*fp8e4nv",
+        "stride_x_row": "i32", "n_rows": "i32", "n_cols": "i32", "n_cols_load": "i32",
+        "n_cols_pad": "i32", "rk_total": "i32", "inv_denom": "fp32", "softcap": "fp32",
+    }
+    for name, fn, sig, consts in (
+        ("ce_lse_amax", _softcap_ce_lse_amax_kernel, sig1, {"HAS_SOFTCAP": True, "RETURN_HITS": True, "BLOCK_SIZE": 4096}),
+        ("ce_to_nvfp4_sr", _softcap_ce_to_nvfp4_sr_kernel, sig2, {"HAS_SOFTCAP": True, "USE_PTX": True, "BLOCK_SIZE": 2048}),
+    ):
+        attrs = {(i,): [["tt.divisibility", 16]] for i, (_, v) in enumerate(sig.items()) if v.startswith("*")}
+        comp = triton.compile(ASTSource(fn, sig, consts, attrs), target=target, options={"num_warps": 8, "num_stages": 1})
+        with tempfile.NamedTemporaryFile(suffix=".cubin") as f:
+            f.write(comp.asm["cubin"])
+            f.flush()
+            res = subprocess.check_output(["cuobjdump", "--dump-resource-usage", f.name], text=True)
+            sass = subprocess.check_output(["cuobjdump", "--dump-sass", f.name], text=True)
+        assert "STACK:0" in res and "LOCAL:0" in res, f"{name} spilled:\n{res}"
+        assert len(re.findall(r"LDG\.E(?:\.[A-Z0-9]+)*\.128", sass)) >= 1, f"{name} missing LDG.E.128"
 
 
 if __name__ == "__main__":

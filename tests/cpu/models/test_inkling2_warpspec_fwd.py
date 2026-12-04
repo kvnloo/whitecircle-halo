@@ -140,7 +140,7 @@ def test_warpspec_fwd_offline_sm120a_sass_zero_spill():
 def test_warpspec_factored_fwd_guard(monkeypatch):
     monkeypatch.delenv("HALO_INKLING2_WARPSPEC_FWD", raising=False)
     monkeypatch.delenv("HALO_INKLING2_WARPSPEC_FACTORED_FWD", raising=False)
-    B, H, H_KV, S, D, D_REL, E = 2, 24, 8, 1024, 128, 16, 1024
+    B, H, H_KV, S, D, D_REL, E = 4, 24, 8, 1024, 128, 16, 1024
     dtype = torch.bfloat16
     q = torch.empty((B, H, S, D), dtype=dtype)
     k = torch.empty((B, H_KV, S, D), dtype=dtype)
@@ -168,6 +168,10 @@ def test_warpspec_factored_fwd_guard(monkeypatch):
         ) is True
         assert ws.can_use_sm120_warpspec_factored_fwd(
             q, k, v, rel, proj, sinks_3d, fk, valid, out, lse, use_ring=False, window_fits_extent=True
+        ) is False
+        assert ws.can_use_sm120_warpspec_factored_fwd(
+            q[:2], k[:2], v[:2], rel[:2], proj, sinks_3d[:2], fk[:2], valid[:2], out[:2], lse[:2],
+            use_ring=True, window_fits_extent=True,
         ) is False
         monkeypatch.setenv("HALO_INKLING2_WARPSPEC_FACTORED_FWD", "on")
         assert ws.can_use_sm120_warpspec_factored_fwd(
