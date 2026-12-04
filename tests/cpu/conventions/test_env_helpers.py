@@ -93,9 +93,9 @@ def test_inkling_dense_fwd_nvfp4_env_helpers(monkeypatch):
         "HALO_INKLING_DENSE_FWD_NVFP4_AMAX",
     ):
         monkeypatch.delenv(var, raising=False)
-    assert env_mod.inkling_dense_fwd_nvfp4_mode() == "off"
-    assert env_mod.inkling_dense_fwd_nvfp4_scope() == "all"
-    assert env_mod.inkling_dense_fwd_nvfp4_min_tokens() == 2048
+    assert env_mod.inkling_dense_fwd_nvfp4_mode() == "plain"
+    assert env_mod.inkling_dense_fwd_nvfp4_scope() == "qkv_interior"
+    assert env_mod.inkling_dense_fwd_nvfp4_min_tokens() == 4096
     assert env_mod.inkling_dense_fwd_nvfp4_amax_mode() == "exact"
 
     for raw, expected in (("plain", "plain"), ("rht16", "rht16"), ("rht", "rht16"), ("off", "off"), ("0", "off")):
@@ -122,8 +122,8 @@ def test_inkling_dense_fwd_nvfp4_env_helpers(monkeypatch):
     with pytest.raises(ValueError, match="qkv_skip4"):
         env_mod.inkling_dense_fwd_nvfp4_scope()
 
-    monkeypatch.setenv("HALO_INKLING_DENSE_FWD_NVFP4_MIN_TOKENS", "4096")
-    assert env_mod.inkling_dense_fwd_nvfp4_min_tokens() == 4096
+    monkeypatch.setenv("HALO_INKLING_DENSE_FWD_NVFP4_MIN_TOKENS", "8192")
+    assert env_mod.inkling_dense_fwd_nvfp4_min_tokens() == 8192
     monkeypatch.setenv("HALO_INKLING_DENSE_FWD_NVFP4_AMAX", "delayed")
     assert env_mod.inkling_dense_fwd_nvfp4_amax_mode() == "delayed"
 

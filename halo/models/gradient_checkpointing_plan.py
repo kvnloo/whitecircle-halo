@@ -15,13 +15,13 @@ import torch.utils.checkpoint
 from transformers.modeling_layers import GradientCheckpointingLayer
 
 from halo.env import env_flag
+from halo.kernels.moe_expert_replay import set_moe_memory_probe_active
 from halo.kernels.sm120_dense_adapter import (
     register_act_compress_context_provider,
     register_compacted_ce_provider,
     register_runtime_decoder_gc_installer,
     register_static_tensor_hook,
 )
-from halo.kernels.sm120_ht_vjp_moe import set_moe_memory_probe_active
 from halo.models.activation_compression import (
     activation_compression_context,
     estimate_compressed_bytes,

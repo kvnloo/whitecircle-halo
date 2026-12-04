@@ -284,8 +284,8 @@ def inkling_nvfp4_attn_layer_policy() -> str:
 
 
 def inkling_dense_fwd_nvfp4_mode() -> str:
-    """Opt-in Inkling dense attention forward NVFP4 mode: off, plain, or rht16."""
-    raw = (env_str("HALO_INKLING_DENSE_FWD_NVFP4", "off") or "off").strip().lower()
+    """Inkling dense attention forward NVFP4 mode: plain (default), rht16, or off."""
+    raw = (env_str("HALO_INKLING_DENSE_FWD_NVFP4", "plain") or "plain").strip().lower()
     if raw in ("0", "false", "no", "none", "off"):
         return "off"
     if raw in ("plain", "direct"):
@@ -298,9 +298,9 @@ def inkling_dense_fwd_nvfp4_mode() -> str:
 
 
 def inkling_dense_fwd_nvfp4_scope() -> str:
-    """Select which Inkling dense projections use opt-in forward NVFP4: all, qkv, o, interior, qkv_interior, core_all,
-    core_qkv, or qkv_skip4."""
-    raw = (env_str("HALO_INKLING_DENSE_FWD_NVFP4_SCOPE", "all") or "all").strip().lower()
+    """Select which Inkling dense projections take forward NVFP4: qkv_interior (default), all, qkv, o, interior,
+    core_all, core_qkv, or qkv_skip4."""
+    raw = (env_str("HALO_INKLING_DENSE_FWD_NVFP4_SCOPE", "qkv_interior") or "qkv_interior").strip().lower()
     if raw in ("all", "both"):
         return "all"
     if raw in ("qkv", "o", "interior", "qkv_interior", "core_all", "core_qkv", "qkv_skip4"):
@@ -314,12 +314,12 @@ def inkling_dense_fwd_nvfp4_scope() -> str:
 
 
 def inkling_dense_fwd_nvfp4_min_tokens() -> int:
-    """Minimum token count ``M`` at which opt-in Inkling dense forward NVFP4 activates (default ``2048``)."""
-    return env_positive_int("HALO_INKLING_DENSE_FWD_NVFP4_MIN_TOKENS", 2048)
+    """Minimum token count ``M`` at which Inkling dense forward NVFP4 activates (default ``4096``)."""
+    return env_positive_int("HALO_INKLING_DENSE_FWD_NVFP4_MIN_TOKENS", 4096)
 
 
 def inkling_dense_fwd_nvfp4_amax_mode() -> str:
-    """Global amax mode for opt-in Inkling dense forward NVFP4: exact (2-read) or delayed (1-read)."""
+    """Global amax mode for Inkling dense forward NVFP4: exact (2-read, default) or delayed (1-read)."""
     raw = (env_str("HALO_INKLING_DENSE_FWD_NVFP4_AMAX", "exact") or "exact").strip().lower()
     if raw not in ("exact", "delayed"):
         raise ValueError(f"HALO_INKLING_DENSE_FWD_NVFP4_AMAX must be exact or delayed, got {raw!r}")

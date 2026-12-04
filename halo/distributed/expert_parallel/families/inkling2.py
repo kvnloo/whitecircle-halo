@@ -15,7 +15,6 @@ from halo.distributed.expert_parallel.moe_layer.shared_experts_layer import EPGr
 from halo.kernels.fused_glu import GluCombine
 from halo.kernels.lowp.frozen_bank import FrozenExpertBank, build_frozen_banks, frozen_bank_grouped_mm
 from halo.kernels.sm120_fused_router import can_use_sm120_fused_router_sort, fused_sm120_router_sort
-from halo.kernels.sm120_ht_vjp_moe import resolve_ht_vjp_config
 from halo.kernels.sm120_router_linear import can_use_sm120_exact_router_linear, sm120_exact_router_linear
 from halo.models.moe.balancing import BALANCING_BIASES_ATTR
 from halo.models.moe.family_specs import INKLING2, INKLING2_LOOP
@@ -69,9 +68,6 @@ class EPInkling2MoELayer(EPGroupLimitedMoELayerBase):
         input_dtype = hidden_states.dtype
         if flat.shape[0] <= 0 or not self._can_fuse_frozen_bank_gather(flat, input_dtype):
             return None
-        if resolve_ht_vjp_config(flat.shape[0], self.top_k) is not None:
-            return None
-
         native_target = self._native_balancing_target()
         if native_target is None and self._native_balancing_attr and not self._native_slot_absence_is_legal():
             return None

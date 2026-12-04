@@ -167,9 +167,9 @@ def _mini_visit(visit: int) -> tuple[int, int, bool]:
 
 
 def test_the_forward_nvfp4_call_sites_count_minis_layer_calls(monkeypatch):
-    """One forward of the patched tiny model at Mini's loop geometry: the pass read off each call's ``cache_offset``
-    is the pass the driver is on, the attention forwards record ordinals 0 to 47 in call order, and each forward NVFP4
-    scope takes the wide projections it names."""
+    """One forward of the patched tiny model at Mini's loop geometry under the default mode: the pass read off each
+    call's ``cache_offset`` is the pass the driver is on, the attention forwards record ordinals 0 to 47 in call order,
+    and each forward NVFP4 scope takes the wide projections it names."""
     for var in (
         "HALO_DENSE_NVFP4_PROJ",
         "HALO_DENSE_NVFP4_MIN_TOKENS",
@@ -179,7 +179,6 @@ def test_the_forward_nvfp4_call_sites_count_minis_layer_calls(monkeypatch):
         "HALO_INKLING_DENSE_FWD_NVFP4_MIN_TOKENS",
     ):
         monkeypatch.delenv(var, raising=False)
-    monkeypatch.setenv("HALO_INKLING_DENSE_FWD_NVFP4", "rht16")
     torch.manual_seed(0)
     model = tiny_family_model(TINY_MOE_FAMILIES["inkling2_loop_text"], overrides=MINI_LOOP)
     excite_messages(model)

@@ -41,8 +41,8 @@ from halo.kernels.lorafusion_attn import (
     fused_sigmoid_mxfp8_quant_and_lora_a,
     record_lora_tile_meta_refs,
 )
+from halo.kernels.moe_expert_replay import get_runtime_moe_expert_replay_override
 from halo.kernels.sm120_dense_adapter import install_sm120_dense_lora_adapters, set_aux_stream_provider
-from halo.kernels.sm120_ht_vjp_moe import get_runtime_moe_expert_replay_override
 from halo.kernels.sm120_nvfp4_dense import (
     DenseLowpWeightPair,
     dense_lowp_mm_bwd,

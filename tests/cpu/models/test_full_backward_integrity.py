@@ -13,12 +13,8 @@ from transformers.models.inkling2_loop.configuration_inkling2_loop import Inklin
 from transformers.models.inkling2_loop.modeling_inkling2_loop import Inkling2LoopForCausalLM
 
 from halo.kernels.lowp.frozen_bank import FrozenExpertBank, frozen_bank_sonicmoe_ffn
+from halo.kernels.moe_expert_replay import should_use_moe_expert_replay
 from halo.kernels.moe_route_sort import sort_routing_by_expert
-from halo.kernels.sm120_ht_vjp_moe import (
-    ht_vjp_k_bwd,
-    resolve_ht_vjp_config,
-    should_use_moe_expert_replay,
-)
 from halo.models.families.inkling2 import apply_inkling2_patches
 
 _NVFP4_DENOMINATOR = 448.0 * 6.0
@@ -122,25 +118,10 @@ def _make_inkling2_lora_model(*, seed: int = 1234) -> Inkling2LoopForCausalLM:
     return model
 
 
-def test_default_env_has_zero_backward_skipping(monkeypatch):
-    """Default environment must keep exact full top_k backward (0 dropped experts) across all sequence lengths."""
-    for key in (
-        "HALO_MOE_HT_VJP_K_BWD",
-        "HALO_MOE_HT_VJP_K_HEAD",
-        "HALO_MOE_HT_VJP_MIN_TOKENS",
-        "HALO_MOE_HT_VJP_SAMPLER",
-        "HALO_MOE_EXPERT_REPLAY",
-    ):
-        monkeypatch.delenv(key, raising=False)
-
-    for n_tokens in (64, 512, 1024, 2048, 4096, 8192, 10240, 16384, 32768):
-        assert ht_vjp_k_bwd(n_tokens) == 0, f"Default ht_vjp_k_bwd({n_tokens}) must be 0 (exact full backward)"
-        for top_k in (2, 4, 8, 16):
-            assert resolve_ht_vjp_config(n_tokens, top_k) is None, (
-                f"Default resolve_ht_vjp_config({n_tokens}, {top_k}) must be None"
-            )
-
-    # Phase 1B sub-layer MoE expert-only replay stays active at N >= 16384 (replays all 8/8 experts, 0 skipping).
+def test_default_env_keeps_full_backward_and_replays_all_experts(monkeypatch):
+    """Default environment keeps the exact full ``top_k`` backward (the tree has no sampled MoE backward), and
+    sub-layer MoE expert-only replay stays active at N >= 16384 (replays all 8/8 experts, 0 skipping)."""
+    monkeypatch.delenv("HALO_MOE_EXPERT_REPLAY", raising=False)
     assert should_use_moe_expert_replay(8192) is False
     assert should_use_moe_expert_replay(16384) is True
     assert should_use_moe_expert_replay(32768) is True
@@ -149,9 +130,6 @@ def test_default_env_has_zero_backward_skipping(monkeypatch):
 def test_frozen_moe_all_8_routed_experts_contribute_exact_gradients_under_default_env(monkeypatch):
     """Under default env, all 8-of-8 routed experts in ``frozen_bank_sonicmoe_ffn`` match exact autograd
     and every individual routed slot ``0..7`` exhibits exact finite-difference reverse-cone sensitivity."""
-    monkeypatch.delenv("HALO_MOE_HT_VJP_K_BWD", raising=False)
-    monkeypatch.delenv("HALO_MOE_HT_VJP_MIN_TOKENS", raising=False)
-
     n_tokens, hidden, mid, num_experts, top_k = 12, 64, 32, 16, 8
     gate_up_bank = _make_nvfp4_bank(num_experts, 2 * mid, hidden, seed=101)
     down_bank = _make_nvfp4_bank(num_experts, hidden, mid, seed=202)
@@ -178,18 +156,6 @@ def test_frozen_moe_all_8_routed_experts_contribute_exact_gradients_under_defaul
             x_act, w_act, sorted_tok, inv_map, offs, gate_up_bank, down_bank, gate_cap=4.0, up_cap=25.0
         )
         y_act.backward(grad_out)
-
-        # Bit-exact parity with explicit HALO_MOE_HT_VJP_K_BWD="0", plus tight full-8/8 parity vs FP32 ref.
-        monkeypatch.setenv("HALO_MOE_HT_VJP_K_BWD", "0")
-        x_k0 = tokens_base.clone().requires_grad_(True)
-        w_k0 = sorted_w_base.clone().requires_grad_(True)
-        y_k0 = frozen_bank_sonicmoe_ffn(
-            x_k0, w_k0, sorted_tok, inv_map, offs, gate_up_bank, down_bank, gate_cap=4.0, up_cap=25.0
-        )
-        y_k0.backward(grad_out)
-        monkeypatch.delenv("HALO_MOE_HT_VJP_K_BWD", raising=False)
-        assert torch.equal(x_act.grad, x_k0.grad), f"Step {step}: default env != explicit K_BWD=0!"
-        assert torch.equal(w_act.grad, w_k0.grad), f"Step {step}: default d_weights != explicit K_BWD=0!"
 
         cos_dx = F.cosine_similarity(x_act.grad.reshape(1, -1), x_ref.grad.reshape(1, -1)).item()
         cos_dw = F.cosine_similarity(w_act.grad.reshape(1, -1), w_ref.grad.reshape(1, -1)).item()
@@ -237,7 +203,6 @@ def test_inkling2_loop_lora_reverse_cone_every_pass_every_expert_and_every_layer
     1. Every physical layer (pre, loop, post) has strictly non-zero ``lora_A`` and ``lora_B`` gradients.
     2. Every individual loop pass ``p in {0, 1, 2}`` matches exact central finite-difference sensitivity.
     3. Every individual routed expert ``e in {0..E-1}`` and both hot & cold ``lm_head`` vocab rows contribute."""
-    monkeypatch.delenv("HALO_MOE_HT_VJP_K_BWD", raising=False)
     model = _make_inkling2_lora_model(seed=42)
     text_model = model.base_model.model.model
     lm_head = model.base_model.model.lm_head

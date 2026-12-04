@@ -578,18 +578,31 @@ def test_inkling_dense_fwd_nvfp4_policy_resolution(monkeypatch):
     ):
         monkeypatch.delenv(var, raising=False)
 
-    # Default off: matches baseline resolve_dense_proj_pair_mode identically.
-    assert (
-        m.resolve_inkling_dense_proj_pair_mode("qkv", 8192, mxfp8_enabled=True, mxfp8_min_tokens=4096, n_out=6552, k_in=2304)
-        == "mxfp8_fwd_nvfp4_bwd"
-    )
-    assert (
-        m.resolve_inkling_dense_proj_pair_mode("o_proj", 8192, mxfp8_enabled=True, mxfp8_min_tokens=4096, n_out=2304, k_in=3072)
-        == "mxfp8_fwd_nvfp4_bwd"
-    )
+    base = "mxfp8_fwd_nvfp4_bwd"
+    qkv_wide = {"mxfp8_enabled": True, "mxfp8_min_tokens": 4096, "n_out": 6552, "k_in": 2304}
+    o_wide = {"mxfp8_enabled": True, "mxfp8_min_tokens": 4096, "n_out": 2304, "k_in": 3072}
+    outer = m.DenseFwdCallSite(is_interior=False)
 
-    # Opt-in rht16 with scope=all, min_tokens=2048: 1k stays safe, >=2k uses rht16 fwd, narrow kv_1024 excluded.
+    # Default on: a looped layer's wide qkv takes the plain NVFP4 forward from 4096 rows. o_proj, a layer outside
+    # the loop, a narrow projection and rows below the threshold keep the baseline pair, and off restores it.
+    assert [m.resolve_inkling_dense_proj_pair_mode("qkv", rows, **qkv_wide) for rows in (1024, 2048, 4095)] == [
+        "bf16_fwd_nvfp4_bwd",
+        "bf16_fwd_nvfp4_bwd",
+        "bf16_fwd_nvfp4_bwd",
+    ]
+    assert m.resolve_inkling_dense_proj_pair_mode("qkv", 4096, **qkv_wide) == "nvfp4"
+    assert m.resolve_inkling_dense_proj_pair_mode("qkv", 8192, **qkv_wide) == "nvfp4"
+    assert m.resolve_inkling_dense_proj_pair_mode("qkv", 8192, **qkv_wide, site=outer) == base
+    assert m.resolve_inkling_dense_proj_pair_mode("qkv", 8192, **{**qkv_wide, "n_out": 1024}) is None
+    assert m.resolve_inkling_dense_proj_pair_mode("o_proj", 8192, **o_wide) == base
+    monkeypatch.setenv("HALO_INKLING_DENSE_FWD_NVFP4", "off")
+    assert m.resolve_inkling_dense_proj_pair_mode("qkv", 8192, **qkv_wide) == base
+
+    # rht16 with scope=all and min_tokens=2048: 1k stays on the baseline, >=2k uses the rht16 forward, and the narrow
+    # kv_1024 projection stays out.
     monkeypatch.setenv("HALO_INKLING_DENSE_FWD_NVFP4", "rht16")
+    monkeypatch.setenv("HALO_INKLING_DENSE_FWD_NVFP4_SCOPE", "all")
+    monkeypatch.setenv("HALO_INKLING_DENSE_FWD_NVFP4_MIN_TOKENS", "2048")
     assert (
         m.resolve_inkling_dense_proj_pair_mode("qkv", 1024, mxfp8_enabled=True, mxfp8_min_tokens=4096, n_out=6552, k_in=2304)
         == "bf16_fwd_nvfp4_bwd"
@@ -633,7 +646,7 @@ def test_inkling_dense_fwd_nvfp4_policy_resolution(monkeypatch):
     )
 
     monkeypatch.setenv("HALO_INKLING_DENSE_FWD_NVFP4_SCOPE", "interior")
-    looped, outer = m.DenseFwdCallSite(), m.DenseFwdCallSite(is_interior=False)
+    looped = m.DenseFwdCallSite()
     assert (
         m.resolve_inkling_dense_proj_pair_mode(
             "qkv", 8192, mxfp8_enabled=True, mxfp8_min_tokens=4096, n_out=6552, k_in=2304, site=looped
@@ -656,7 +669,7 @@ def test_inkling_dense_fwd_nvfp4_policy_resolution(monkeypatch):
 
 
 def test_inkling_dense_fwd_nvfp4_preserves_exact_baseline_bwd_policy(monkeypatch):
-    """Opt-in dense NVFP4 forward must never synthesize NVFP4 backward when baseline backward is BF16/MXFP8."""
+    """The dense NVFP4 forward never synthesizes an NVFP4 backward where the baseline backward is BF16 or MXFP8."""
     for var in (
         "HALO_DENSE_NVFP4_PROJ",
         "HALO_DENSE_NVFP4_MIN_TOKENS",
@@ -669,6 +682,7 @@ def test_inkling_dense_fwd_nvfp4_preserves_exact_baseline_bwd_policy(monkeypatch
 
     monkeypatch.setenv("HALO_INKLING_DENSE_FWD_NVFP4", "rht16")
     monkeypatch.setenv("HALO_INKLING_DENSE_FWD_NVFP4_SCOPE", "all")
+    monkeypatch.setenv("HALO_INKLING_DENSE_FWD_NVFP4_MIN_TOKENS", "2048")
 
     # Legacy HALO_DENSE_NVFP4_PROJ=all at M=2048 (< fwd_min=4096, < mxfp8_min=4096): baseline bwd is BF16.
     monkeypatch.setenv("HALO_DENSE_NVFP4_PROJ", "all")
@@ -713,7 +727,7 @@ def test_inkling_dense_fwd_nvfp4_preserves_exact_baseline_bwd_policy(monkeypatch
         monkeypatch.setenv("HALO_DENSE_NVFP4_PROJ", proj_mode)
         for fwd_mode in ("plain", "rht16"):
             monkeypatch.setenv("HALO_INKLING_DENSE_FWD_NVFP4", fwd_mode)
-            for min_tok in (1024, 2048):
+            for min_tok in (1024, 2048, 4096):
                 monkeypatch.setenv("HALO_INKLING_DENSE_FWD_NVFP4_MIN_TOKENS", str(min_tok))
                 for role, n_out, k_in in (("qkv", 6552, 2304), ("o_proj", 2304, 3072)):
                     for m_rows in (512, 1024, 2048, 4096, 8192):
@@ -828,7 +842,8 @@ def test_dense_base_fwd_and_lora_a_dispatch_no_fallthrough(monkeypatch):
     assert out is nvfp4_out and h is None and bwd is p_nvfp4
     assert calls == ["nvfp4_mm:nvfp4"]
 
-    # 4. Default-off v24 MXFP8 forward + NVFP4 backward (fused single & multi-pointer + unfused below threshold).
+    # 4. Baseline MXFP8 forward + NVFP4 backward: every projection the forward scope leaves out (fused single &
+    # multi-pointer + unfused below threshold).
     p_mxfp8 = m.DenseLowpWeightPair("mxfp8_fwd_nvfp4_bwd", "mxfp8", "nvfp4", 8, 16, "w_mxfp8", "wt_nvfp4")
     out, h, bwd = _run_case(p_mxfp8, a=lora_a)
     assert out is mxfp8_out and h is mxfp8_h and bwd is p_mxfp8
@@ -851,6 +866,67 @@ def test_dense_base_fwd_and_lora_a_dispatch_no_fallthrough(monkeypatch):
     assert torch.equal(out, torch.mm(x_2d, base_w.t()))
     assert torch.equal(h, torch.mm(x_2d, lora_a.t()))
     assert calls == []
+
+
+def test_dense_base_fwd_and_lora_a_dispatch_under_the_default_forward_mode(monkeypatch):
+    """With no ``HALO_INKLING_DENSE_FWD_NVFP4`` variable set, a looped layer's wide qkv projection at 4096 rows takes
+    the plain NVFP4 forward with the exact absmax. o_proj, a layer outside the loop and one row fewer take MXFP8, and
+    so does qkv with ``HALO_INKLING_DENSE_FWD_NVFP4=off``."""
+    from halo.trainers import cuda_graph_decoder as cgd  # noqa: PLC0415
+
+    for var in (
+        "HALO_DENSE_NVFP4_PROJ",
+        "HALO_DENSE_NVFP4_MIN_TOKENS",
+        "HALO_DENSE_NVFP4_BWD_MIN_TOKENS",
+        "HALO_DENSE_MXFP8",
+        "HALO_DENSE_MXFP8_MIN_TOKENS",
+        "HALO_INKLING_DENSE_FWD_NVFP4",
+        "HALO_INKLING_DENSE_FWD_NVFP4_SCOPE",
+        "HALO_INKLING_DENSE_FWD_NVFP4_MIN_TOKENS",
+        "HALO_INKLING_DENSE_FWD_NVFP4_AMAX",
+    ):
+        monkeypatch.delenv(var, raising=False)
+
+    calls: list[str] = []
+
+    def _fake_fused_nvfp4(x, a, **kwargs):
+        calls.append(f"nvfp4_fused:rht={kwargs.get('use_rht')}:amax={kwargs.get('amax_mode')}")
+        return "nvfp4_op_x", torch.zeros((x.shape[0], a.shape[0]), dtype=x.dtype)
+
+    def _fake_nvfp4_mm_from_op(op_x, pair, *, out_dtype=None):
+        return torch.zeros((4096, 2048), dtype=out_dtype)
+
+    def _fake_mxfp8_mm(x, op_w_fwd):
+        calls.append("mxfp8_mm")
+        return torch.zeros((x.shape[0], 2048), dtype=torch.bfloat16)
+
+    def _fake_get_pair(w, *, mode, min_free_vram_bytes):
+        calls.append(f"get_pair:{mode}")
+        fwd_fmt, bwd_fmt = m._split_mode(mode)
+        return m.DenseLowpWeightPair(mode, fwd_fmt, bwd_fmt, w.shape[0], w.shape[1], object(), object())
+
+    monkeypatch.setattr(cgd, "get_dense_lowp_weight_pair", _fake_get_pair)
+    monkeypatch.setattr(cgd, "fused_dense_nvfp4_quant_and_lora_a", _fake_fused_nvfp4)
+    monkeypatch.setattr(cgd, "dense_lowp_mm_fwd_from_operand", _fake_nvfp4_mm_from_op)
+    monkeypatch.setattr(cgd, "_dense_mxfp8_mm", _fake_mxfp8_mm)
+
+    base_w = torch.zeros((2048, 2048), dtype=torch.bfloat16)
+    lora_a = torch.zeros((16, 2048), dtype=torch.bfloat16)
+    rows = {n_rows: torch.zeros((n_rows, 2048), dtype=torch.bfloat16) for n_rows in (4095, 4096)}
+
+    def _dispatch(x: torch.Tensor, role: str, is_interior: bool = True) -> list[str]:
+        calls.clear()
+        cgd._dense_base_fwd_and_lora_a(x, base_w, lora_a, proj_role=role, is_interior=is_interior)
+        return list(calls)
+
+    mxfp8 = ["get_pair:mxfp8_fwd_nvfp4_bwd", "mxfp8_mm"]
+    assert _dispatch(rows[4096], "qkv") == ["get_pair:nvfp4", "nvfp4_fused:rht=False:amax=exact"]
+    assert _dispatch(rows[4096], "o_proj") == mxfp8
+    assert _dispatch(rows[4096], "qkv", is_interior=False) == mxfp8
+    assert _dispatch(rows[4095], "qkv") == ["get_pair:bf16_fwd_nvfp4_bwd"]
+
+    monkeypatch.setenv("HALO_INKLING_DENSE_FWD_NVFP4", "off")
+    assert _dispatch(rows[4096], "qkv") == mxfp8
 
 
 def _wide_pair_mode(role: str, site: m.DenseFwdCallSite | None = None, m_rows: int = 8192) -> str | None:
@@ -978,6 +1054,7 @@ def test_scope_all_leaves_no_wide_weight_on_an_mxfp8_forward_pair(monkeypatch):
         monkeypatch.delenv(var, raising=False)
     monkeypatch.setenv("HALO_INKLING_DENSE_FWD_NVFP4", "rht16")
     monkeypatch.setenv("HALO_INKLING_DENSE_FWD_NVFP4_SCOPE", "all")
+    monkeypatch.setenv("HALO_INKLING_DENSE_FWD_NVFP4_MIN_TOKENS", "2048")
     for proj_mode in ("off", "o_proj", "qkv", "all", "bwd", "o_proj_qkv_bwd"):
         monkeypatch.setenv("HALO_DENSE_NVFP4_PROJ", proj_mode)
         for m_rows in (2048, 4095, 4096, 16384):

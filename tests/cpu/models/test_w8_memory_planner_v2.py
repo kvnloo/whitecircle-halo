@@ -17,7 +17,7 @@ from halo.callbacks.gradient_checkpointing_plan import (
     DynamicCheckpointingControllerCallback,
     MemoryReader,
 )
-from halo.kernels.sm120_ht_vjp_moe import (
+from halo.kernels.moe_expert_replay import (
     get_runtime_moe_expert_replay_override,
     set_runtime_moe_expert_replay_override,
     should_use_moe_expert_replay,

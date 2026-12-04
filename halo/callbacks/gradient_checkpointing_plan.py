@@ -19,7 +19,7 @@ from halo.checkpoint.format import RUN_PLAN_FILE
 from halo.distributed.parallelism_config import ParallelismConfig
 from halo.env import env_flag
 from halo.hardware import detect_gpu_model
-from halo.kernels.sm120_ht_vjp_moe import (
+from halo.kernels.moe_expert_replay import (
     get_runtime_moe_expert_replay_override,
     moe_expert_replay_is_auto,
     set_runtime_moe_expert_replay_override,

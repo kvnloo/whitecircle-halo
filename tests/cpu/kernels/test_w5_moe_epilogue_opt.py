@@ -432,7 +432,6 @@ def test_sm120_moe_glu_gather_zero_scalar_sass() -> None:
                 "gu_f8_ptr": "*fp8e4nv",
                 "gu_sc_ptr": "*fp16",
                 "offs_ptr": "*i32",
-                "fwd_to_bwd_row_ptr": "*i32",
                 "gate_cap": "fp32",
                 "up_cap": "fp32",
             },
@@ -445,7 +444,6 @@ def test_sm120_moe_glu_gather_zero_scalar_sass() -> None:
                 "USE_RHT": False,
                 "SCALE_MODE": 2,
                 "SAVE_FP8_GU": True,
-                "PREPACK_BWD_MAP": True,
                 "USE_PTX": True,
                 "USE_HW_TANH": True,
             },
@@ -622,9 +620,9 @@ cuobjdump = os.environ["CUOBJDUMP_BIN"]
 cases = [
     ("gather_sr0", lambda: gmm._get_or_compile_gather_nvfp4_sm120(2304, 128, True, False, True), 48, 0, True),
     ("gather_sr1", lambda: gmm._get_or_compile_gather_nvfp4_sm120(2304, 128, True, True, True), 48, 0, True),
-    ("glu_fwd_bf16", lambda: gmm._get_or_compile_glu_fwd_nvfp4_sm120(1152, 128, True, True, 1, False, False, True), 48, 0, True),
-    ("glu_fwd_bf16_hwt0", lambda: gmm._get_or_compile_glu_fwd_nvfp4_sm120(1152, 128, True, True, 1, False, False, False), 56, 0, True),
-    ("glu_fwd_fp8", lambda: gmm._get_or_compile_glu_fwd_nvfp4_sm120(1152, 128, True, True, 1, True, False, True), 64, 0, True),
+    ("glu_fwd_bf16", lambda: gmm._get_or_compile_glu_fwd_nvfp4_sm120(1152, 128, True, True, 1, False, True), 48, 0, True),
+    ("glu_fwd_bf16_hwt0", lambda: gmm._get_or_compile_glu_fwd_nvfp4_sm120(1152, 128, True, True, 1, False, False), 56, 0, True),
+    ("glu_fwd_fp8", lambda: gmm._get_or_compile_glu_fwd_nvfp4_sm120(1152, 128, True, True, 1, True, True), 64, 0, True),
     ("glu_bwd_fp8_dw1", lambda: gmm._get_or_compile_glu_bwd_nvfp4_sm120(1152, 128, True, True, True, True, False), 72, 1, True),
     ("glu_bwd_fp8_dw0", lambda: gmm._get_or_compile_glu_bwd_nvfp4_sm120(1152, 128, True, True, True, False, False), 64, 0, True),
 ]

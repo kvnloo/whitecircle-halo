@@ -3274,7 +3274,6 @@ if _HAS_QUACK_SM120_EPI:
             use_46: bool,
             scale_mode: int,
             save_fp8_gu: bool,
-            prepack_bwd_map: bool,
             use_hw_tanh: bool,
         ):
             self.k_dim = k_dim
@@ -3283,7 +3282,6 @@ if _HAS_QUACK_SM120_EPI:
             self.use_46 = use_46
             self.scale_mode = scale_mode
             self.save_fp8_gu = save_fp8_gu
-            self.prepack_bwd_map = prepack_bwd_map
             self.use_hw_tanh = use_hw_tanh
             self.n_blk = k_dim // 16
             self.rk = k_dim // 64
@@ -3302,7 +3300,6 @@ if _HAS_QUACK_SM120_EPI:
             up_cap: Float32,
             mGuF8U32: cute.Tensor | None = None,
             mGuScU32: cute.Tensor | None = None,
-            mFwdToBwd: cute.Tensor | None = None,
             stream: _cuda_driver.CUstream = None,
         ):
             total_m = cute.size(mGUU32.shape[0])
@@ -3319,7 +3316,6 @@ if _HAS_QUACK_SM120_EPI:
                 up_cap,
                 mGuF8U32,
                 mGuScU32,
-                mFwdToBwd,
                 total_m,
             ).launch(grid=(grid_x, 1, 1), block=(self.num_threads, 1, 1), stream=stream)
 
@@ -3336,7 +3332,6 @@ if _HAS_QUACK_SM120_EPI:
             up_cap: Float32,
             mGuF8U32: cute.Tensor | None,
             mGuScU32: cute.Tensor | None,
-            mFwdToBwd: cute.Tensor | None,
             total_m: Int32,
         ):
             bid, _, _ = cute.arch.block_idx()
@@ -3360,11 +3355,6 @@ if _HAS_QUACK_SM120_EPI:
 
                 pack_valid = Boolean(True)
                 dst_row = out_row
-                if const_expr(self.save_fp8_gu and self.prepack_bwd_map):
-                    dst_i32 = mFwdToBwd[out_row]
-                    pack_valid = dst_i32 >= Int32(0)
-                    dst_row = dst_i32 if pack_valid else Int32(0)
-
                 # Load gate[0..15] via 2x 128-bit L1::evict_first loads (mGUU32 is [M, K] uint32 = [M, 2*K] bf16)
                 gu_row_u32 = Int64(out_row) * Int64(self.k_dim)
                 g_blk_u32 = Int64(blk * Int32(8))
@@ -4010,7 +4000,6 @@ def _get_or_compile_glu_fwd_nvfp4_sm120(
     use_46: bool,
     scale_mode: int,
     save_fp8_gu: bool,
-    prepack_bwd_map: bool,
     use_hw_tanh: bool,
 ):
     """Compile and cache ``_FusedSoftcappedGluFwdSm120`` once (safe against CUDA graph capture)."""
@@ -4022,7 +4011,7 @@ def _get_or_compile_glu_fwd_nvfp4_sm120(
         or num_experts < 1
     ):
         return None
-    key = (k_dim, num_experts, use_g_ratio, use_46, scale_mode, save_fp8_gu, prepack_bwd_map, use_hw_tanh)
+    key = (k_dim, num_experts, use_g_ratio, use_46, scale_mode, save_fp8_gu, use_hw_tanh)
     cached = _w4a4_glu_fwd_cute_cache.get(key)
     if cached is not None:
         return cached if cached is not False else None
@@ -4031,9 +4020,7 @@ def _get_or_compile_glu_fwd_nvfp4_sm120(
 
     def _compile():
         m_sym, sf_sym = cute.sym_int(), cute.sym_int()
-        op = _FusedSoftcappedGluFwdSm120(
-            k_dim, num_experts, use_g_ratio, use_46, scale_mode, save_fp8_gu, prepack_bwd_map, use_hw_tanh
-        )
+        op = _FusedSoftcappedGluFwdSm120(k_dim, num_experts, use_g_ratio, use_46, scale_mode, save_fp8_gu, use_hw_tanh)
         if save_fp8_gu:
             md_sym = cute.sym_int()
             f8_t = cute.runtime.make_fake_tensor(
@@ -4045,9 +4032,6 @@ def _get_or_compile_glu_fwd_nvfp4_sm120(
         else:
             f8_t = None
             sc_t = None
-        f2b_t = cute.runtime.make_fake_tensor(Int32, (m_sym,), stride=(1,), assumed_align=4) if (
-            save_fp8_gu and prepack_bwd_map
-        ) else None
         return cute.compile(
             op,
             cute.runtime.make_fake_tensor(Uint32, (m_sym, k_dim), stride=(k_dim, 1), assumed_align=16),
@@ -4060,7 +4044,6 @@ def _get_or_compile_glu_fwd_nvfp4_sm120(
             Float32(25.0),
             f8_t,
             sc_t,
-            f2b_t,
             _quack_make_fake_stream(),
             options="--enable-tvm-ffi --gpu-arch sm_120a",
         )
@@ -4214,7 +4197,6 @@ def _launch_fused_softcapped_glu_varlen_nvfp4(
     gu_f8_arg: torch.Tensor,
     gu_sc_arg: torch.Tensor,
     offs_c: torch.Tensor,
-    fwd_to_bwd_arg: torch.Tensor,
     *,
     gate_cap: float,
     up_cap: float,
@@ -4227,7 +4209,6 @@ def _launch_fused_softcapped_glu_varlen_nvfp4(
     use_rht: bool,
     scale_mode: int,
     save_fp8_gu: bool,
-    prepack_bwd: bool,
     use_hw_tanh: bool,
 ) -> None:
     if (
@@ -4242,7 +4223,7 @@ def _launch_fused_softcapped_glu_varlen_nvfp4(
         and (not save_fp8_gu or (gu_f8_arg.data_ptr() % 16 == 0 and gu_sc_arg.data_ptr() % 4 == 0))
     ):
         compiled = _get_or_compile_glu_fwd_nvfp4_sm120(
-            k_dim, num_experts, use_g_ratio, use_46, scale_mode, save_fp8_gu, prepack_bwd, use_hw_tanh
+            k_dim, num_experts, use_g_ratio, use_46, scale_mode, save_fp8_gu, use_hw_tanh
         )
         if compiled is not None:
             compiled(
@@ -4256,7 +4237,6 @@ def _launch_fused_softcapped_glu_varlen_nvfp4(
                 float(up_cap),
                 gu_f8_arg.view(torch.uint8).view(torch.uint32) if save_fp8_gu else None,
                 gu_sc_arg.view(torch.uint32) if save_fp8_gu else None,
-                fwd_to_bwd_arg if (save_fp8_gu and prepack_bwd) else None,
             )
             return
     _fused_softcapped_glu_varlen_nvfp4_kernel[(num_progs,)](
@@ -4268,7 +4248,6 @@ def _launch_fused_softcapped_glu_varlen_nvfp4(
         gu_f8_arg,
         gu_sc_arg,
         offs_c,
-        fwd_to_bwd_arg,
         float(gate_cap),
         float(up_cap),
         K=k_dim,
@@ -4279,7 +4258,6 @@ def _launch_fused_softcapped_glu_varlen_nvfp4(
         USE_RHT=use_rht,
         SCALE_MODE=scale_mode,
         SAVE_FP8_GU=save_fp8_gu,
-        PREPACK_BWD_MAP=prepack_bwd,
         USE_HW_TANH=use_hw_tanh,
         SF_PAD=0,
         num_warps=4 if total_m >= 32768 else 8,
@@ -4515,7 +4493,6 @@ def _fused_softcapped_glu_varlen_nvfp4_kernel(
     gu_f8_ptr,
     gu_sc_ptr,
     offs_ptr,
-    fwd_to_bwd_row_ptr,
     gate_cap,
     up_cap,
     K: tl.constexpr,
@@ -4526,7 +4503,6 @@ def _fused_softcapped_glu_varlen_nvfp4_kernel(
     USE_RHT: tl.constexpr,
     SCALE_MODE: tl.constexpr,
     SAVE_FP8_GU: tl.constexpr,
-    PREPACK_BWD_MAP: tl.constexpr = False,
     USE_PTX: tl.constexpr = True,
     USE_HW_TANH: tl.constexpr = False,
     SF_PAD: tl.constexpr = 0,
@@ -4579,13 +4555,8 @@ def _fused_softcapped_glu_varlen_nvfp4_kernel(
                     row_kh = tl.multiple_of(out_row[:, None] * K_HALF, [1, 32])
 
                     if SAVE_FP8_GU:
-                        if PREPACK_BWD_MAP:
-                            dst_row_i32 = tl.load(fwd_to_bwd_row_ptr + out_row, mask=m_mask, other=-1)
-                            pack_mask = m_mask & (dst_row_i32 >= 0)
-                            dst_row_safe = tl.where(pack_mask, dst_row_i32, 0).to(tl.int64)
-                        else:
-                            pack_mask = m_mask
-                            dst_row_safe = out_row
+                        pack_mask = m_mask
+                        dst_row_safe = out_row
                         dst_base = tl.multiple_of(dst_row_safe[:, None] * TWO_K, [1, 64])
 
                     gate = tl.load(
@@ -6061,8 +6032,6 @@ def _run_sonicmoe_glu_down_fwd(
     use_rht: bool,
     save_fp8_gu: bool,
     *,
-    fwd_to_bwd_row: torch.Tensor | None = None,
-    m_bwd: int | None = None,
     scatter_tok_idx: torch.Tensor | None = None,
     scatter_row_weights: torch.Tensor | None = None,
     scatter_n_tokens: int = 0,
@@ -6073,7 +6042,6 @@ def _run_sonicmoe_glu_down_fwd(
     num_experts, out_features, half_k = w_data.shape
     in_features = half_k * 2
     total_m = gate_up.shape[0]
-    prepack_bwd = save_fp8_gu and fwd_to_bwd_row is not None and m_bwd is not None
     if total_m == 0:
         if scatter_tok_idx is not None:
             out = torch.zeros((scatter_n_tokens, out_features), dtype=torch.bfloat16, device=gate_up.device)
@@ -6081,9 +6049,8 @@ def _run_sonicmoe_glu_down_fwd(
             out = torch.empty((0, out_features), dtype=gate_up.dtype, device=gate_up.device)
         if not save_fp8_gu:
             return out, None, None
-        gu_rows = int(m_bwd) if prepack_bwd else 0
-        gu_f8 = torch.empty((gu_rows, 2 * in_features), dtype=torch.float8_e4m3fn, device=gate_up.device)
-        gu_sc = torch.empty((gu_rows, 2 * (in_features // 64)), dtype=torch.float16, device=gate_up.device)
+        gu_f8 = torch.empty((0, 2 * in_features), dtype=torch.float8_e4m3fn, device=gate_up.device)
+        gu_sc = torch.empty((0, 2 * (in_features // 64)), dtype=torch.float16, device=gate_up.device)
         return out, gu_f8, gu_sc
 
     gu_c = gate_up.contiguous()
@@ -6106,18 +6073,15 @@ def _run_sonicmoe_glu_down_fwd(
         device=gate_up.device,
     )
     if save_fp8_gu:
-        gu_rows = int(m_bwd) if prepack_bwd else total_m
-        gu_f8 = torch.empty((gu_rows, 2 * in_features), dtype=torch.float8_e4m3fn, device=gate_up.device)
-        gu_sc = torch.empty((gu_rows, 2 * (in_features // 64)), dtype=torch.float16, device=gate_up.device)
+        gu_f8 = torch.empty((total_m, 2 * in_features), dtype=torch.float8_e4m3fn, device=gate_up.device)
+        gu_sc = torch.empty((total_m, 2 * (in_features // 64)), dtype=torch.float16, device=gate_up.device)
         gu_f8_arg = gu_f8
         gu_sc_arg = gu_sc
-        fwd_to_bwd_arg = fwd_to_bwd_row.to(torch.int32).contiguous() if prepack_bwd else offs_c
     else:
         gu_f8 = None
         gu_sc = None
         gu_f8_arg = sfa_blocked
         gu_sc_arg = pts_a
-        fwd_to_bwd_arg = offs_c
 
     _launch_fused_softcapped_glu_varlen_nvfp4(
         gu_c,
@@ -6128,7 +6092,6 @@ def _run_sonicmoe_glu_down_fwd(
         gu_f8_arg,
         gu_sc_arg,
         offs_c,
-        fwd_to_bwd_arg,
         gate_cap=float(gate_cap),
         up_cap=float(up_cap),
         total_m=total_m,
@@ -6140,7 +6103,6 @@ def _run_sonicmoe_glu_down_fwd(
         use_rht=use_rht,
         scale_mode=scale_mode,
         save_fp8_gu=save_fp8_gu,
-        prepack_bwd=prepack_bwd,
         use_hw_tanh=(total_m >= 16384),
     )
 
@@ -6245,62 +6207,6 @@ def _sm120_w4a4_softcapped_glu_down_fp8_fwd_fake(
     )
 
 
-@torch.library.custom_op("halo::sm120_w4a4_softcapped_glu_down_fp8_prepack_fwd", mutates_args=())
-def _sm120_w4a4_softcapped_glu_down_fp8_prepack_fwd_op(
-    gate_up: torch.Tensor,
-    w_data: torch.Tensor,
-    sfb_blocked: torch.Tensor,
-    g_max: torch.Tensor,
-    g_ratio: torch.Tensor,
-    offs: torch.Tensor,
-    fwd_to_bwd_row: torch.Tensor,
-    m_bwd: int,
-    gate_cap: float,
-    up_cap: float,
-    use_rht: bool = False,
-) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
-    out, gu_f8, gu_sc = _run_sonicmoe_glu_down_fwd(
-        gate_up,
-        w_data,
-        sfb_blocked,
-        g_max,
-        g_ratio,
-        offs,
-        gate_cap,
-        up_cap,
-        use_rht,
-        True,
-        fwd_to_bwd_row=fwd_to_bwd_row,
-        m_bwd=m_bwd,
-    )
-    assert gu_f8 is not None and gu_sc is not None
-    return out, gu_f8, gu_sc
-
-
-@_sm120_w4a4_softcapped_glu_down_fp8_prepack_fwd_op.register_fake
-def _sm120_w4a4_softcapped_glu_down_fp8_prepack_fwd_fake(
-    gate_up: torch.Tensor,
-    w_data: torch.Tensor,
-    sfb_blocked: torch.Tensor,
-    g_max: torch.Tensor,
-    g_ratio: torch.Tensor,
-    offs: torch.Tensor,
-    fwd_to_bwd_row: torch.Tensor,
-    m_bwd: int,
-    gate_cap: float,
-    up_cap: float,
-    use_rht: bool = False,
-) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
-    total_m = gate_up.shape[0]
-    in_features = w_data.shape[2] * 2
-    gu_rows = int(m_bwd)
-    return (
-        torch.empty((total_m, w_data.shape[1]), dtype=gate_up.dtype, device=gate_up.device),
-        torch.empty((gu_rows, 2 * in_features), dtype=torch.float8_e4m3fn, device=gate_up.device),
-        torch.empty((gu_rows, 2 * (in_features // 64)), dtype=torch.float16, device=gate_up.device),
-    )
-
-
 def sm120_sonicmoe_glu_down_fwd(
     gate_up: torch.Tensor,
     w_data: torch.Tensor,
@@ -6312,8 +6218,6 @@ def sm120_sonicmoe_glu_down_fwd(
     *,
     bank=None,
     save_fp8_gu: bool = False,
-    fwd_to_bwd_row: torch.Tensor | None = None,
-    m_bwd: int | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor | None, torch.Tensor | None] | None:
     """Fused SonicMoE SoftcappedSwiGLU -> 4/6 NVFP4 ``down_proj`` forward; returns None if cache unavailable."""
     use_rht = bank is not None and _use_rht_for_proj(w_data.shape[1], w_data.shape[2] * 2, False)
@@ -6331,24 +6235,9 @@ def sm120_sonicmoe_glu_down_fwd(
         w_use = w_data
 
     if save_fp8_gu:
-        if fwd_to_bwd_row is not None and m_bwd is not None:
-            out, gu_f8, gu_sc = torch.ops.halo.sm120_w4a4_softcapped_glu_down_fp8_prepack_fwd(
-                gate_up,
-                w_use,
-                sfb_use,
-                g_max,
-                g_ratio,
-                offs,
-                fwd_to_bwd_row,
-                int(m_bwd),
-                float(gate_cap),
-                float(up_cap),
-                use_rht,
-            )
-        else:
-            out, gu_f8, gu_sc = torch.ops.halo.sm120_w4a4_softcapped_glu_down_fp8_fwd(
-                gate_up, w_use, sfb_use, g_max, g_ratio, offs, float(gate_cap), float(up_cap), use_rht
-            )
+        out, gu_f8, gu_sc = torch.ops.halo.sm120_w4a4_softcapped_glu_down_fp8_fwd(
+            gate_up, w_use, sfb_use, g_max, g_ratio, offs, float(gate_cap), float(up_cap), use_rht
+        )
         return out, gu_f8, gu_sc
     out = torch.ops.halo.sm120_w4a4_softcapped_glu_down_fwd(
         gate_up, w_use, sfb_use, g_max, g_ratio, offs, float(gate_cap), float(up_cap), use_rht
