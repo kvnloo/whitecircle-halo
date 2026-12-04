@@ -1430,14 +1430,12 @@ def warm_inkling2_relative_triton_kernels(calls, *, dtype: torch.dtype, device: 
                 )
                 full_dq_m = cute_full_dq_mode()
                 ws_dqdr_m = warpspec_dqdr_mode()
-                need_sliding_no_ds = (ws_dqdr_m == "on" and _reuse_ds_mode() != "on") or (not _reuse_ds_enabled())
                 warm_sm120_warpspec_factored_dkdv(
                     dtype=dtype,
                     head_dim=call.head_dim,
                     d_rel=16,
                     gqa_groups=call.heads // call.kv_heads,
                     device=device,
-                    include_sliding_no_ds=need_sliding_no_ds,
                 )
                 warm_sm120_cute_dq_dr(
                     dtype=dtype,

@@ -199,25 +199,10 @@ def test_warpspec_dkdv_warmup_covers_masked_and_sliding_no_ds_variants(monkeypat
         assert compiled == [
             (True, True, False),
             (True, True, True),
-            (False, False, False),
-            (False, False, True),
-        ]
-        compiled.clear()
-        wsdkdv.warm_sm120_warpspec_factored_dkdv(
-            dtype=torch.bfloat16,
-            head_dim=128,
-            d_rel=16,
-            gqa_groups=3,
-            device=torch.device("cpu"),
-            include_sliding_no_ds=True,
-        )
-        assert compiled == [
-            (True, True, False),
-            (True, True, True),
-            (False, False, False),
-            (False, False, True),
             (True, False, False),
             (True, False, True),
+            (False, False, False),
+            (False, False, True),
         ]
 
 

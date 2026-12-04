@@ -241,6 +241,25 @@ def test_warpspec_factored_fwd_rejects_mismatched_devices_and_switches_cuda_devi
     assert entered == [cuda1, cuda1, cuda1]
 
 
+def test_warpspec_fwd_warmup_covers_sliding_full_and_valid_mask(monkeypatch):
+    monkeypatch.delenv("HALO_INKLING2_WARPSPEC_FWD", raising=False)
+    compiled: list[tuple[bool, bool]] = []
+
+    def _fake_compile(**kwargs):
+        compiled.append((kwargs["window_fits_extent"], kwargs["has_valid_mask"]))
+        return object()
+
+    with (
+        mock.patch.object(ws, "is_sm120_gpu", return_value=True),
+        mock.patch.object(ws, "_check_cute_deps", return_value=True),
+        mock.patch.object(ws, "compile_sm120_warpspec_fwd", side_effect=_fake_compile),
+    ):
+        ws.warm_sm120_warpspec_fwd(
+            dtype=torch.bfloat16, head_dim=128, gqa_groups=3, device=torch.device("cpu")
+        )
+    assert compiled == [(True, False), (True, True), (False, False), (False, True)]
+
+
 def test_warpspec_factored_fwd_warmup_covers_sliding_full_and_valid_mask(monkeypatch):
     monkeypatch.delenv("HALO_INKLING2_WARPSPEC_FWD", raising=False)
     monkeypatch.delenv("HALO_INKLING2_WARPSPEC_FACTORED_FWD", raising=False)

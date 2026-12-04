@@ -970,19 +970,22 @@ def warm_sm120_warpspec_fwd(
     gqa_groups: int,
     device: torch.device,
 ) -> None:
-    """Pre-compile symbolic SM120 warp-specialized forward kernels (sliding + full, unmasked)."""
+    """Pre-compile symbolic SM120 warp-specialized forward kernels (sliding + full, unmasked + masked)."""
     if not warpspec_fwd_enabled() or dtype not in _SUPPORTED_DTYPES or head_dim not in _SUPPORTED_HEAD_DIMS:
         return
     if not is_sm120_gpu(device) or not _check_cute_deps():
         return
-    for window_fits_extent in (True, False):
-        compile_sm120_warpspec_fwd(
-            dtype=dtype,
-            head_dim=head_dim,
-            gqa_groups=gqa_groups,
-            window_fits_extent=window_fits_extent,
-            has_valid_mask=False,
-        )
+    dev_ctx = torch.cuda.device(device) if device.type == "cuda" else contextlib.nullcontext()
+    with dev_ctx:
+        for window_fits_extent in (True, False):
+            for has_valid_mask in (False, True):
+                compile_sm120_warpspec_fwd(
+                    dtype=dtype,
+                    head_dim=head_dim,
+                    gqa_groups=gqa_groups,
+                    window_fits_extent=window_fits_extent,
+                    has_valid_mask=has_valid_mask,
+                )
 
 
 _FACTORED_FWD_TILE_M = 64
