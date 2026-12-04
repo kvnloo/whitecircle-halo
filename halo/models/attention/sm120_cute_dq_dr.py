@@ -11,7 +11,11 @@ from typing import Any
 
 import torch
 
-from halo.env import env_str, inkling_attn_dq_interior_fast_enabled
+from halo.env import (
+    INKLING_DQ_INTERIOR_FAST_AUTO_MIN_SEQ,
+    env_str,
+    inkling_attn_dq_interior_fast_enabled,
+)
 from halo.hardware import is_sm120_gpu
 from halo.kernels.jit_cache import ensure_fa4_kernel_cache_env, load_or_compile_cute_dsl
 
@@ -26,7 +30,7 @@ _WS_DQ_DR_AUTO_MIN_TOKENS = 2048
 _CUTE_DQ_DR_AUTO_MIN_TOKENS = 1024
 _WARPSPEC_DQDR_TILE_M = 64
 _WARPSPEC_DQDR_TILE_N = 64
-_WARPSPEC_DQDR_AUTO_MIN_TOKENS = 1024
+WARPSPEC_DQDR_AUTO_MIN_SEQ = 8192
 _SUPPORTED_HEAD_DIMS = (128,)
 _SUPPORTED_D_RELS = (16,)
 _SUPPORTED_DTYPES = (torch.bfloat16, torch.float16)
@@ -2396,11 +2400,10 @@ def compile_sm120_warpspec_factored_dq_dr(
     gqa_groups: int,
     window_fits_extent: bool,
     has_valid_mask: bool,
-    interior_fast: bool | None = None,
+    interior_fast: bool,
     extra_options: str = "",
 ) -> Any:
     """Compile (or fetch cached) symbolic-shape TVM-FFI `Sm120WarpSpecFactoredBwdDqDr` kernel."""
-    interior_fast = inkling_attn_dq_interior_fast_enabled() if interior_fast is None else interior_fast
     key = (dtype, head_dim, d_rel, gqa_groups, window_fits_extent, has_valid_mask, interior_fast)
     if not extra_options and key in _warpspec_dqdr_compile_cache:
         return _warpspec_dqdr_compile_cache[key]
@@ -2546,7 +2549,7 @@ def can_use_sm120_warpspec_factored_dq_dr(
     D_REL, E = proj.shape
     if B <= 0 or H <= 0 or H_KV <= 0 or S <= 0 or H % H_KV != 0:
         return False
-    if mode == "auto" and (B * S) < _WARPSPEC_DQDR_AUTO_MIN_TOKENS:
+    if mode == "auto" and S < WARPSPEC_DQDR_AUTO_MIN_SEQ:
         return False
     if D not in _SUPPORTED_HEAD_DIMS or D_REL not in _SUPPORTED_D_RELS:
         return False
@@ -2578,7 +2581,15 @@ def can_use_sm120_warpspec_factored_dq_dr(
     dev_ctx = torch.cuda.device(query.device) if query.device.type == "cuda" else contextlib.nullcontext()
     with dev_ctx:
         if torch.cuda.is_current_stream_capturing():
-            cache_key = (query.dtype, D, D_REL, H // H_KV, window_fits_extent, valid is not None, inkling_attn_dq_interior_fast_enabled())
+            cache_key = (
+                query.dtype,
+                D,
+                D_REL,
+                H // H_KV,
+                window_fits_extent,
+                valid is not None,
+                inkling_attn_dq_interior_fast_enabled(S),
+            )
             if cache_key not in _warpspec_dqdr_compile_cache:
                 return False
     return True
@@ -2614,6 +2625,7 @@ def launch_sm120_warpspec_factored_dq_dr(
             gqa_groups=H // H_KV,
             window_fits_extent=window_fits_extent,
             has_valid_mask=valid is not None,
+            interior_fast=inkling_attn_dq_interior_fast_enabled(query.shape[-2]),
         )
         compiled(
             query,
@@ -2647,15 +2659,23 @@ def warm_sm120_warpspec_factored_dq_dr(
         return
     if not is_sm120_gpu(device) or not _check_warpspec_dqdr_deps():
         return
+    interior_fast_values = sorted(
+        {
+            inkling_attn_dq_interior_fast_enabled(INKLING_DQ_INTERIOR_FAST_AUTO_MIN_SEQ - 1),
+            inkling_attn_dq_interior_fast_enabled(INKLING_DQ_INTERIOR_FAST_AUTO_MIN_SEQ),
+        }
+    )
     dev_ctx = torch.cuda.device(device) if device.type == "cuda" else contextlib.nullcontext()
     with dev_ctx:
-        for window_fits_extent in (True, False):
-            for has_valid_mask in (False, True):
-                compile_sm120_warpspec_factored_dq_dr(
-                    dtype=dtype,
-                    head_dim=head_dim,
-                    d_rel=d_rel,
-                    gqa_groups=gqa_groups,
-                    window_fits_extent=window_fits_extent,
-                    has_valid_mask=has_valid_mask,
-                )
+        for interior_fast in interior_fast_values:
+            for window_fits_extent in (True, False):
+                for has_valid_mask in (False, True):
+                    compile_sm120_warpspec_factored_dq_dr(
+                        dtype=dtype,
+                        head_dim=head_dim,
+                        d_rel=d_rel,
+                        gqa_groups=gqa_groups,
+                        window_fits_extent=window_fits_extent,
+                        has_valid_mask=has_valid_mask,
+                        interior_fast=interior_fast,
+                    )

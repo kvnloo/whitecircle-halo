@@ -11,7 +11,11 @@ from typing import Any, Optional
 
 import torch
 
-from halo.env import inkling_attn_dq_interior_fast_enabled, inkling_cute_full_dq_mode
+from halo.env import (
+    INKLING_DQ_INTERIOR_FAST_AUTO_MIN_SEQ,
+    inkling_attn_dq_interior_fast_enabled,
+    inkling_cute_full_dq_mode,
+)
 from halo.hardware import is_sm120_gpu
 from halo.kernels.jit_cache import ensure_fa4_kernel_cache_env, load_or_compile_cute_dsl
 
@@ -1143,11 +1147,10 @@ def compile_sm120_warpspec_factored_bwd_dq(
     compute_dq: bool,
     compute_dr: bool,
     has_valid_mask: bool,
-    interior_fast: bool | None = None,
+    interior_fast: bool,
     extra_options: str = "",
 ) -> Any:
     """Compile (or fetch cached) symbolic-shape TVM-FFI ``Sm120WarpSpecFactoredBwdDq`` kernel."""
-    interior_fast = inkling_attn_dq_interior_fast_enabled() if interior_fast is None else interior_fast
     key = (dtype, head_dim, d_rel, gqa_groups, compute_dq, compute_dr, has_valid_mask, interior_fast)
     if not extra_options and key in _bwd_dq_compile_cache:
         return _bwd_dq_compile_cache[key]
@@ -1382,7 +1385,7 @@ def can_use_sm120_warpspec_factored_bwd_dq(
                 compute_dq,
                 compute_dr,
                 valid is not None,
-                inkling_attn_dq_interior_fast_enabled(),
+                inkling_attn_dq_interior_fast_enabled(S),
             )
             if cache_key not in _bwd_dq_compile_cache:
                 return _reject_runtime(
@@ -1424,6 +1427,7 @@ def launch_sm120_warpspec_factored_bwd_dq(
             compute_dq=compute_dq,
             compute_dr=compute_dr,
             has_valid_mask=valid is not None,
+            interior_fast=inkling_attn_dq_interior_fast_enabled(query.shape[-2]),
         )
         compiled(
             query,
@@ -1457,15 +1461,23 @@ def warm_sm120_warpspec_factored_bwd_dq(
         return
     if not is_sm120_gpu(device) or not _check_cute_deps():
         return
+    interior_fast_values = sorted(
+        {
+            inkling_attn_dq_interior_fast_enabled(INKLING_DQ_INTERIOR_FAST_AUTO_MIN_SEQ - 1),
+            inkling_attn_dq_interior_fast_enabled(INKLING_DQ_INTERIOR_FAST_AUTO_MIN_SEQ),
+        }
+    )
     with torch.cuda.device(device):
-        for compute_dq, compute_dr in _REACHABLE_GRAD_MASKS:
-            for has_valid_mask in (False, True):
-                compile_sm120_warpspec_factored_bwd_dq(
-                    dtype=dtype,
-                    head_dim=head_dim,
-                    d_rel=d_rel,
-                    gqa_groups=gqa_groups,
-                    compute_dq=compute_dq,
-                    compute_dr=compute_dr,
-                    has_valid_mask=has_valid_mask,
-                )
+        for interior_fast in interior_fast_values:
+            for compute_dq, compute_dr in _REACHABLE_GRAD_MASKS:
+                for has_valid_mask in (False, True):
+                    compile_sm120_warpspec_factored_bwd_dq(
+                        dtype=dtype,
+                        head_dim=head_dim,
+                        d_rel=d_rel,
+                        gqa_groups=gqa_groups,
+                        compute_dq=compute_dq,
+                        compute_dr=compute_dr,
+                        has_valid_mask=has_valid_mask,
+                        interior_fast=interior_fast,
+                    )

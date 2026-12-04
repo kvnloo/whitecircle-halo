@@ -228,7 +228,7 @@ def test_bwd_dq_guards_threshold_layouts_and_capture(monkeypatch: pytest.MonkeyP
             )
 
         # Mid-CUDA-Graph-capture guard prevents cold CuTe-DSL JIT compile during graph capture
-        cache_key = (torch.bfloat16, 128, 16, 3, True, True, False)
+        cache_key = (torch.bfloat16, 128, 16, 3, True, True, False, False)
         with (
             mock.patch.object(torch.cuda, "is_current_stream_capturing", return_value=True),
             mock.patch.dict(bwd_dq._bwd_dq_compile_cache, {}, clear=True),
@@ -313,6 +313,7 @@ def test_bwd_dq_forced_on_raises_on_unsupported_device_or_geometry(
 
 def test_bwd_dq_device_guard_switches_to_cuda1(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.delenv("HALO_INKLING_CUTE_FULL_DQ", raising=False)
+    monkeypatch.delenv("HALO_INKLING_ATTN_DQ_INTERIOR_FAST", raising=False)
     cuda1 = torch.device("cuda:1")
     active_dev: list[torch.device] = [torch.device("cuda:0")]
     events: list[tuple[str, torch.device]] = []
@@ -388,13 +389,14 @@ def test_bwd_dq_device_guard_switches_to_cuda1(monkeypatch: pytest.MonkeyPatch) 
         )
         assert events[0] == ("enter", cuda1)
         assert events[-1] == ("exit", cuda1)
-        assert events.count(("compile", cuda1)) == 6
+        assert events.count(("compile", cuda1)) == 12
 
 
 def test_bwd_dq_warmup_compiles_all_reachable_grad_and_mask_variants(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     monkeypatch.delenv("HALO_INKLING_CUTE_FULL_DQ", raising=False)
+    monkeypatch.delenv("HALO_INKLING_ATTN_DQ_INTERIOR_FAST", raising=False)
     compiled_calls: list[dict[str, object]] = []
 
     with (
@@ -411,19 +413,26 @@ def test_bwd_dq_warmup_compiles_all_reachable_grad_and_mask_variants(
             dtype=torch.bfloat16, head_dim=128, d_rel=16, gqa_groups=3, device=torch.device("cuda:0")
         )
         got = {
-            (c["compute_dq"], c["compute_dr"], c["has_valid_mask"])
+            (c["compute_dq"], c["compute_dr"], c["has_valid_mask"], c["interior_fast"])
             for c in compiled_calls
         }
         expected = {
-            (True, True, False),
-            (True, True, True),
-            (True, False, False),
-            (True, False, True),
-            (False, True, False),
-            (False, True, True),
+            (compute_dq, compute_dr, has_valid_mask, interior_fast)
+            for compute_dq, compute_dr in ((True, True), (True, False), (False, True))
+            for has_valid_mask in (False, True)
+            for interior_fast in (False, True)
         }
-        assert len(compiled_calls) == 6
+        assert len(compiled_calls) == 12
         assert got == expected
+
+        for raw, interior_fast in (("on", True), ("off", False)):
+            compiled_calls.clear()
+            monkeypatch.setenv("HALO_INKLING_ATTN_DQ_INTERIOR_FAST", raw)
+            bwd_dq.warm_sm120_warpspec_factored_bwd_dq(
+                dtype=torch.bfloat16, head_dim=128, d_rel=16, gqa_groups=3, device=torch.device("cuda:0")
+            )
+            assert len(compiled_calls) == 6
+            assert {c["interior_fast"] for c in compiled_calls} == {interior_fast}
 
         compiled_calls.clear()
         monkeypatch.setenv("HALO_INKLING_CUTE_FULL_DQ", "off")
@@ -453,6 +462,7 @@ def test_bwd_dq_dispatch_routes_full_layers_and_skips_bias_prod(
         saved_tensors = (q, k, v, rel, proj, sinks_3d, out, lse, fk, lq, empty_valid, empty_bias)
         has_valid = False
         has_saved_bias = False
+        used_nvfp4_warpspec = False
         ring_mode = "off"
         scaling = 1.0 / (D**0.5)
         window_fits_extent = False
@@ -498,7 +508,7 @@ def test_bwd_dq_dispatch_routes_full_layers_and_skips_bias_prod(
     grads = ink_triton._Inkling2RelativeTritonFactoredFn.backward(_FakeCtx(), do)
     grad_q, grad_k, grad_v, grad_r = grads[0], grads[1], grads[2], grads[3]
     assert calls == ["dkdv", "dq"]
-    assert len(grads) == 14
+    assert len(grads) == 16
     assert grad_q is not None and torch.all(grad_q == 3.5)
     assert grad_k is not None and torch.all(grad_k == 1.5)
     assert grad_v is not None and torch.all(grad_v == 2.5)
@@ -530,6 +540,7 @@ def test_bwd_dq_forced_on_raises_when_companion_dkdv_unavailable(
             saved_tensors = (q, k, v, rel, proj, sinks_3d, out, lse, fk, lq, empty_valid, empty_bias)
             has_valid = False
             has_saved_bias = False
+            used_nvfp4_warpspec = False
             ring_mode = "off"
             scaling = 1.0 / (D**0.5)
             window_fits_extent = False
@@ -585,11 +596,12 @@ def test_compile_warpspec_bwd_dq_uses_aot_disk_cache(monkeypatch: pytest.MonkeyP
         compute_dq=True,
         compute_dr=True,
         has_valid_mask=False,
+        interior_fast=False,
     )
     assert got is sentinel
     assert len(calls) == 1
     assert calls[0][0] == "sm120_warpspec_factored_bwd_dq"
-    assert calls[0][1] == (str(torch.bfloat16), 128, 16, 3, True, True, False)
+    assert calls[0][1] == (str(torch.bfloat16), 128, 16, 3, True, True, False, False)
     assert calls[0][2] == [bwd_dq.__file__]
     assert calls[0][3] is True
 
@@ -602,6 +614,7 @@ def test_compile_warpspec_bwd_dq_uses_aot_disk_cache(monkeypatch: pytest.MonkeyP
         compute_dq=True,
         compute_dr=True,
         has_valid_mask=False,
+        interior_fast=False,
     )
     assert got2 is sentinel
     assert len(calls) == 1
@@ -631,6 +644,7 @@ def test_warpspec_bwd_dq_offline_sm120a_sass_zero_spill_zero_atomic() -> None:
                 compute_dq=compute_dq,
                 compute_dr=compute_dr,
                 has_valid_mask=has_valid,
+                interior_fast=False,
                 extra_options=f"--keep-cubin --gpu-arch sm_120a --dump-dir {dump_dir}",
             )
             cubins = sorted(glob.glob(f"{dump_dir}/*.cubin"))

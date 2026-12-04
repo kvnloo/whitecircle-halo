@@ -163,49 +163,66 @@ def test_cute_dq_dr_offline_sm120_sass_zero_spill() -> None:
 
 def test_warpspec_factored_dqdr_guards(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.delenv("HALO_INKLING2_WARPSPEC_DQDR", raising=False)
-    B, H, H_KV, S, D, D_REL, E = 2, 24, 8, 1024, 128, 16, 1024
-    dtype = torch.bfloat16
-    q = torch.empty((B, H, S, D), dtype=dtype)
-    k = torch.empty((B, H_KV, S, D), dtype=dtype)
-    v = torch.empty((B, H_KV, S, D), dtype=dtype)
-    rel = torch.empty((B, S, H, D_REL), dtype=dtype)
-    proj = torch.empty((D_REL, E), dtype=dtype)
-    do = torch.empty((B, S, H, D), dtype=dtype)
-    lse = torch.empty((B, H, S), dtype=torch.float32)
-    delta = torch.empty((B, H, S), dtype=torch.float32)
-    dq = torch.empty((B, H, S, D), dtype=dtype)
-    dr = torch.empty((B, S, H, D_REL), dtype=dtype)
-    fk = torch.zeros((B, S), dtype=torch.int32)
-    valid = torch.ones((B, S), dtype=torch.int8)
 
-    assert dqdr.can_use_sm120_warpspec_factored_dq_dr(
-        q, k, v, rel, proj, do, lse, delta, dq, dr, fk, valid, window_fits_extent=False
-    ) is False
+    def _can_use(*, B=1, S):
+        H, H_KV, D, D_REL, E = 1, 1, 128, 16, 64
+        dtype = torch.bfloat16
+        q = torch.empty((B, H, S, D), dtype=dtype)
+        k = torch.empty((B, H_KV, S, D), dtype=dtype)
+        v = torch.empty((B, H_KV, S, D), dtype=dtype)
+        rel = torch.empty((B, S, H, D_REL), dtype=dtype)
+        proj = torch.empty((D_REL, E), dtype=dtype)
+        do = torch.empty((B, S, H, D), dtype=dtype)
+        lse = torch.empty((B, H, S), dtype=torch.float32)
+        delta = torch.empty((B, H, S), dtype=torch.float32)
+        dq = torch.empty((B, H, S, D), dtype=dtype)
+        dr = torch.empty((B, S, H, D_REL), dtype=dtype)
+        fk = torch.zeros((B, S), dtype=torch.int32)
+        valid = torch.ones((B, S), dtype=torch.int8)
+        return dqdr.can_use_sm120_warpspec_factored_dq_dr(
+            q, k, v, rel, proj, do, lse, delta, dq, dr, fk, valid, window_fits_extent=False
+        )
 
+    assert _can_use(S=8192) is False
     with (
         mock.patch.object(torch.Tensor, "is_cuda", new_callable=mock.PropertyMock, return_value=True),
         mock.patch.object(dqdr, "is_sm120_gpu", return_value=True),
         mock.patch.object(dqdr, "_check_warpspec_dqdr_deps", return_value=True),
         mock.patch.object(torch.cuda, "is_current_stream_capturing", return_value=False),
     ):
-        assert dqdr.can_use_sm120_warpspec_factored_dq_dr(
-            q, k, v, rel, proj, do, lse, delta, dq, dr, fk, valid, window_fits_extent=False
-        ) is True
+        for raw in (None, "auto"):
+            if raw is None:
+                monkeypatch.delenv("HALO_INKLING2_WARPSPEC_DQDR", raising=False)
+            else:
+                monkeypatch.setenv("HALO_INKLING2_WARPSPEC_DQDR", raw)
+            assert _can_use(S=4096) is False
+            assert _can_use(S=8191) is False
+            assert _can_use(B=8, S=1024) is False
+            assert _can_use(S=8192) is True
+            assert _can_use(S=16384) is True
+        monkeypatch.setenv("HALO_INKLING2_WARPSPEC_DQDR", "on")
+        assert _can_use(S=1024) is True
         monkeypatch.setenv("HALO_INKLING2_WARPSPEC_DQDR", "off")
-        assert dqdr.can_use_sm120_warpspec_factored_dq_dr(
-            q, k, v, rel, proj, do, lse, delta, dq, dr, fk, valid, window_fits_extent=False
-        ) is False
+        assert _can_use(S=8192) is False
 
 
 def test_warpspec_factored_dqdr_warmup_covers_sliding_full_and_valid_mask_variants(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     monkeypatch.delenv("HALO_INKLING2_WARPSPEC_DQDR", raising=False)
-    compiled: list[tuple[bool, bool]] = []
+    monkeypatch.delenv("HALO_INKLING_ATTN_DQ_INTERIOR_FAST", raising=False)
+    compiled: list[tuple[bool, bool, bool]] = []
 
     def _fake_compile(**kwargs):
-        compiled.append((kwargs["window_fits_extent"], kwargs["has_valid_mask"]))
+        compiled.append((kwargs["window_fits_extent"], kwargs["has_valid_mask"], kwargs["interior_fast"]))
         return object()
+
+    def _expected(interior_fast):
+        return [
+            (window_fits_extent, has_valid_mask, interior_fast)
+            for window_fits_extent in (True, False)
+            for has_valid_mask in (False, True)
+        ]
 
     with (
         mock.patch.object(dqdr, "is_sm120_gpu", return_value=True),
@@ -215,21 +232,32 @@ def test_warpspec_factored_dqdr_warmup_covers_sliding_full_and_valid_mask_varian
         dqdr.warm_sm120_warpspec_factored_dq_dr(
             dtype=torch.bfloat16, head_dim=128, d_rel=16, gqa_groups=3, device=torch.device("cpu")
         )
-    assert compiled == [(True, False), (True, True), (False, False), (False, True)]
+        assert compiled == _expected(False) + _expected(True)
+        for raw, interior_fast in (("on", True), ("off", False)):
+            compiled.clear()
+            monkeypatch.setenv("HALO_INKLING_ATTN_DQ_INTERIOR_FAST", raw)
+            dqdr.warm_sm120_warpspec_factored_dq_dr(
+                dtype=torch.bfloat16, head_dim=128, d_rel=16, gqa_groups=3, device=torch.device("cpu")
+            )
+            assert compiled == _expected(interior_fast)
 
 
-def test_forced_warpspec_dqdr_bypasses_auto_ds_reuse_at_1024x1(monkeypatch: pytest.MonkeyPatch) -> None:
+@pytest.mark.parametrize(
+    ("mode", "seq_len", "use_ds_reuse"),
+    [("on", 1024, False), ("auto", 4096, True), ("auto", 8191, True), ("auto", 8192, False)],
+)
+def test_warpspec_dqdr_dispatch_respects_mode_and_sequence_threshold(monkeypatch, mode, seq_len, use_ds_reuse):
     pytest.importorskip("triton")
     from types import SimpleNamespace  # noqa: PLC0415
 
     from halo.models.attention import inkling2_relative_triton as irt  # noqa: PLC0415
 
-    monkeypatch.setenv("HALO_INKLING2_WARPSPEC_DQDR", "on")
+    monkeypatch.setenv("HALO_INKLING2_WARPSPEC_DQDR", mode)
     monkeypatch.delenv("HALO_INKLING2_REUSE_DS", raising=False)
     monkeypatch.delenv("HALO_INKLING_CUTE_FULL_DQ", raising=False)
     monkeypatch.delenv("HALO_INKLING2_RING_BIAS", raising=False)
 
-    B, H, H_KV, S, D, D_REL, E = 1, 24, 8, 1024, 128, 16, 1024
+    B, H, H_KV, S, D, D_REL, E = 1, 2, 1, seq_len, 128, 16, 1024
     dtype = torch.bfloat16
     query = torch.empty((B, H, S, D), dtype=dtype)
     key = torch.empty((B, H_KV, S, D), dtype=dtype)
@@ -260,7 +288,8 @@ def test_forced_warpspec_dqdr_bypasses_auto_ds_reuse_at_1024x1(monkeypatch: pyte
         ),
         has_valid=False,
         has_saved_bias=False,
-        ring_mode="off",
+        used_nvfp4_warpspec=False,
+        ring_mode="slot",
         scaling=D**-0.5,
         window_fits_extent=True,
         needs_input_grad=(True, True, True, True, False, False, False, False, False, False, False, False, False, False),
@@ -276,6 +305,7 @@ def test_forced_warpspec_dqdr_bypasses_auto_ds_reuse_at_1024x1(monkeypatch: pyte
         mock.patch.object(irt, "_inkling2_attn_bwd_preprocess_kernel", _NoOpKernel()),
         mock.patch.object(irt, "can_use_sm120_warpspec_factored_dq_dr", return_value=True),
         mock.patch.object(irt, "can_use_sm120_warpspec_factored_dkdv", return_value=True),
+        mock.patch.object(irt, "can_use_sm120_cute_dq_dr", return_value=True),
         mock.patch.object(
             irt,
             "launch_sm120_warpspec_factored_dkdv",
@@ -289,7 +319,7 @@ def test_forced_warpspec_dqdr_bypasses_auto_ds_reuse_at_1024x1(monkeypatch: pyte
         mock.patch.object(
             irt,
             "launch_sm120_cute_dq_dr",
-            side_effect=AssertionError("automatic dS reuse should be bypassed when HALO_INKLING2_WARPSPEC_DQDR=on"),
+            side_effect=lambda *args, **kwargs: events.append(("cute_dq_dr", kwargs)),
         ),
         mock.patch.object(
             irt,
@@ -299,10 +329,16 @@ def test_forced_warpspec_dqdr_bypasses_auto_ds_reuse_at_1024x1(monkeypatch: pyte
     ):
         grads = irt._Inkling2RelativeTritonFactoredFn.backward(ctx, grad_out)
 
-    assert events == [
-        ("dkdv", {"window_fits_extent": True, "write_ds": False}),
-        ("dqdr", {"window_fits_extent": True}),
-    ]
+    if use_ds_reuse:
+        assert events == [
+            ("dkdv", {"window_fits_extent": True, "write_ds": True}),
+            ("cute_dq_dr", {}),
+        ]
+    else:
+        assert events == [
+            ("dkdv", {"window_fits_extent": True, "write_ds": False}),
+            ("dqdr", {"window_fits_extent": True}),
+        ]
     assert grads[0] is not None and grads[1] is not None and grads[2] is not None and grads[3] is not None
 
 
@@ -323,6 +359,7 @@ def test_warpspec_factored_dqdr_offline_sm120a_sass_zero_spill() -> None:
                 gqa_groups=3,
                 window_fits_extent=wfe,
                 has_valid_mask=True,
+                interior_fast=False,
                 extra_options=f"--keep-cubin --gpu-arch sm_120a --dump-dir {dump_dir}",
             )
             cubins = sorted(glob.glob(f"{dump_dir}/*.cubin"))

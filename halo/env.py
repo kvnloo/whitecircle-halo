@@ -21,6 +21,7 @@ WATCHDOG_WARN_FRACTION = 0.8
 DEFAULT_STORE_TIMEOUT_HOURS = 4
 # NFS's default ``acdirmax``: a cached negative lookup can hide a peer's new file this long.
 DEFAULT_FS_PROBE_TIMEOUT_SECONDS = 60
+INKLING_DQ_INTERIOR_FAST_AUTO_MIN_SEQ = 8192
 
 # Per name, as some flags are read on every call.
 _warned_flags: set[str] = set()
@@ -208,9 +209,15 @@ def inkling_attn_fwd_interior_fast_enabled() -> bool:
     return env_flag("HALO_INKLING_ATTN_FWD_INTERIOR_FAST", default=True)
 
 
-def inkling_attn_dq_interior_fast_enabled() -> bool:
-    """Skip attention dQ elementwise masks only on fully in-band tiles."""
-    return env_flag("HALO_INKLING_ATTN_DQ_INTERIOR_FAST")
+def inkling_attn_dq_interior_fast_enabled(seq_len: int) -> bool:
+    """Skip dQ masks on in-band tiles from 8192 tokens by default; explicit on/off overrides at every length."""
+    raw = (env_str("HALO_INKLING_ATTN_DQ_INTERIOR_FAST", "auto") or "auto").strip().lower()
+    if raw == "auto":
+        return seq_len >= INKLING_DQ_INTERIOR_FAST_AUTO_MIN_SEQ
+    return env_flag(
+        "HALO_INKLING_ATTN_DQ_INTERIOR_FAST",
+        default=seq_len >= INKLING_DQ_INTERIOR_FAST_AUTO_MIN_SEQ,
+    )
 
 
 def deferred_metric_logging_enabled() -> bool:

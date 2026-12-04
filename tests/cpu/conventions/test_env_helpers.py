@@ -61,7 +61,6 @@ def test_env_flag_default_when_absent():
         ("HALO_INKLING_DKDV_LPT", env_mod.inkling_dkdv_lpt_enabled, True),
         ("HALO_INKLING_DKDV_INTERIOR_FAST", env_mod.inkling_dkdv_interior_fast_enabled, True),
         ("HALO_INKLING_ATTN_FWD_INTERIOR_FAST", env_mod.inkling_attn_fwd_interior_fast_enabled, True),
-        ("HALO_INKLING_ATTN_DQ_INTERIOR_FAST", env_mod.inkling_attn_dq_interior_fast_enabled, False),
     ],
 )
 def test_inkling_exact_math_fast_path_defaults_and_overrides(monkeypatch, variable, reader, default):
@@ -70,6 +69,19 @@ def test_inkling_exact_math_fast_path_defaults_and_overrides(monkeypatch, variab
     for raw, expected in (("1", True), ("0", False), ("off", False)):
         monkeypatch.setenv(variable, raw)
         assert reader() is expected
+
+
+@pytest.mark.parametrize(("seq_len", "auto_expected"), [(4096, False), (8191, False), (8192, True), (16384, True)])
+def test_inkling_dq_interior_fast_auto_threshold_and_overrides(monkeypatch, seq_len, auto_expected):
+    for raw in (None, "auto"):
+        if raw is None:
+            monkeypatch.delenv("HALO_INKLING_ATTN_DQ_INTERIOR_FAST", raising=False)
+        else:
+            monkeypatch.setenv("HALO_INKLING_ATTN_DQ_INTERIOR_FAST", raw)
+        assert env_mod.inkling_attn_dq_interior_fast_enabled(seq_len) is auto_expected
+    for raw, expected in (("1", True), ("on", True), ("0", False), ("off", False)):
+        monkeypatch.setenv("HALO_INKLING_ATTN_DQ_INTERIOR_FAST", raw)
+        assert env_mod.inkling_attn_dq_interior_fast_enabled(seq_len) is expected
 
 
 def test_env_flag_empty_value_falls_back_to_default():

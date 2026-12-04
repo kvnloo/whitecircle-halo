@@ -23,6 +23,7 @@ from halo.env import (
 )
 from halo.hardware import is_sm120_gpu
 from halo.models.attention.sm120_cute_dq_dr import (
+    WARPSPEC_DQDR_AUTO_MIN_SEQ,
     can_use_sm120_cute_dq_dr,
     can_use_sm120_warpspec_factored_dq_dr,
     cute_dq_dr_mode,
@@ -1339,7 +1340,7 @@ class _Inkling2RelativeTritonFn(torch.autograd.Function):
                 BIAS_CONTIG_E=position_bias.stride(3) == 1,
                 BLOCK_M=bm,
                 BLOCK_N=bn,
-                INTERIOR_FAST=inkling_attn_dq_interior_fast_enabled(),
+                INTERIOR_FAST=inkling_attn_dq_interior_fast_enabled(S),
                 num_warps=nw,
                 num_stages=ns,
             )
@@ -1508,9 +1509,7 @@ def warm_inkling2_relative_triton_kernels(calls, *, dtype: torch.dtype, device: 
                         gqa_groups=call.heads // call.kv_heads,
                         device=device,
                     )
-                if ws_dqdr_m != "off" and (
-                    ws_dqdr_m == "on" or full_dq_m == "off" or not _reuse_ds_enabled()
-                ):
+                if ws_dqdr_m != "off":
                     warm_sm120_warpspec_factored_dq_dr(
                         dtype=dtype,
                         head_dim=call.head_dim,
@@ -2903,15 +2902,19 @@ class _Inkling2RelativeTritonFactoredFn(torch.autograd.Function):
             # Opt-in ring dS-reuse path (RING_BIAS + WINDOW_FITS_EXTENT only):
             # bwd_dkdv writes ring BF16 dS via coalesced STG.E.128 (+ explicit 0.0 on invalid/padded keys),
             # and pure dQ = scale * dS @ K consumes it via 100% LDGSTS.E.BYPASS.128!
-            # Forced HALO_INKLING2_WARPSPEC_DQDR=on bypasses automatic dS reuse so 1-flag testing works at every shape.
-            force_warpspec_dqdr = (
-                warpspec_dqdr_mode() == "on"
+            # Explicit on bypasses dS reuse at every shape; auto bypasses it from the same sequence threshold as DQDR.
+            warpspec_dqdr_m = warpspec_dqdr_mode()
+            bypass_ds_reuse_for_warpspec = (
+                (
+                    warpspec_dqdr_m == "on"
+                    or (warpspec_dqdr_m == "auto" and S >= WARPSPEC_DQDR_AUTO_MIN_SEQ)
+                )
                 and (not use_warpspec_full_dq)
                 and (_reuse_ds_mode() != "on")
             )
             use_ds_reuse = (
                 _reuse_ds_enabled()
-                and (not force_warpspec_dqdr)
+                and (not bypass_ds_reuse_for_warpspec)
                 and effective_ring
                 and ctx.window_fits_extent
                 and (needs_dk or needs_dv)
@@ -2945,7 +2948,7 @@ class _Inkling2RelativeTritonFactoredFn(torch.autograd.Function):
                 if (rel_states.stride(-1) == 1 and (rel_states.stride(1) % D_REL) == 0)
                 else rel_states.contiguous()
             )
-            if (not use_warpspec_full_dq) and (not use_ds_reuse) and (needs_dq or needs_dr) and warpspec_dqdr_mode() != "off":
+            if (not use_warpspec_full_dq) and (not use_ds_reuse) and (needs_dq or needs_dr) and warpspec_dqdr_m != "off":
                 grad_q = torch.empty((B, H, S, D), device=query.device, dtype=query.dtype)
                 grad_r = torch.empty((B, S, H, D_REL), device=query.device, dtype=rel_states.dtype)
                 use_factored_dqdr = can_use_sm120_warpspec_factored_dq_dr(
@@ -3240,7 +3243,7 @@ class _Inkling2RelativeTritonFactoredFn(torch.autograd.Function):
                         BLOCK_N=bn,
                         INPLACE_ZERO_MASKED=needs_dr,
                         RING_BIAS=use_ring,
-                        INTERIOR_FAST=inkling_attn_dq_interior_fast_enabled(),
+                        INTERIOR_FAST=inkling_attn_dq_interior_fast_enabled(S),
                         num_warps=nw,
                         num_stages=ns,
                     )
