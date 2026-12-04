@@ -27,7 +27,7 @@ from halo.kernels.inkling2_qkv_post_fuse import (
     fused_short_conv_norm_bwd,
     fused_short_conv_norm_fwd,
 )
-from halo.kernels.inkling2_vertical_fuse import fused_block_attn_res_rmsnorm
+from halo.kernels.inkling2_vertical_fuse import clear_bar_defer_pending, fused_block_attn_res_rmsnorm
 from halo.kernels.logprobs import lookup_cpu_precompacted_labels, lookup_cpu_scalar_shadow
 from halo.kernels.lorafusion_attn import (
     fused_lora_da_dx_sigmoid_bwd,
@@ -5284,6 +5284,7 @@ def _activation_compressed_text_model_forward(upstream):
                         return upstream(self, *args, **kwargs)
             return upstream(self, *args, **kwargs)
         finally:
+            clear_bar_defer_pending()
             if isinstance(_model_local.bs_chain, dict):
                 _model_local.bs_chain.clear()
             if isinstance(_model_local.u_chain, dict):

@@ -4,9 +4,23 @@ single-pass backward with zero HBM spill of intermediate ``y_bar``/``d_y_bar`` a
 
 from __future__ import annotations
 
+import threading
+import weakref
+
 import torch
 import triton
 import triton.language as tl
+
+_BAR_DEFER_MIN_K = 2
+_BAR_DEFER_MAX_K = 8
+_BAR_DEFER_MAX_CALLS = 12
+_BAR_DEFER_MAX_Q = 16
+_BAR_DEFER_MIN_N = 2048
+_BAR_DEFER_MAX_N = 8192
+
+_bar_defer_allow_small = False
+_bar_defer_local = threading.local()
+_bar_defer_pending: dict[tuple[int, int], tuple[weakref.ref[torch.Tensor], object]] = {}
 
 
 @triton.jit(do_not_specialize=["N", "K"])
@@ -234,8 +248,15 @@ def _fused_bar_rmsnorm_bwd_kernel(
     dpb_ptr,
     dw_rms_part_ptr,
     gbs_ptr,
+    cw_buf_ptr,
+    cq_buf_ptr,
+    beta_acc_ptr,
+    dy_out0_ptr,
+    dy_out1_ptr,
+    dy_out2_ptr,
     N,
     K,
+    Q_OFF,
     stride_bs_n,
     stride_bs_k,
     stride_ps_n,
@@ -260,6 +281,10 @@ def _fused_bar_rmsnorm_bwd_kernel(
     stride_dwp_q,
     stride_gbs_n,
     stride_gbs_k,
+    stride_cw_n,
+    stride_cw_k,
+    stride_ba_n,
+    stride_dyo_n,
     scale,
     H: tl.constexpr,
     H_PAD: tl.constexpr,
@@ -277,6 +302,8 @@ def _fused_bar_rmsnorm_bwd_kernel(
     HAS_SPLIT_DOUT: tl.constexpr = False,
     DUAL_DPS: tl.constexpr = False,
     ACCUM_DBS: tl.constexpr = False,
+    DEFER_DBS: tl.constexpr = False,
+    STORE_DY: tl.constexpr = False,
 ):
     """Exact-IEEE fused backward of ``[a+b ->] BlockAttnRes [-> weighted RMSNorm]`` (Theorem 3 single-pass).
 
@@ -391,6 +418,11 @@ def _fused_bar_rmsnorm_bwd_kernel(
             g2 = do2 * wr2
             beta_o2 = tl.div_rn(tl.sum(g2 * y2, axis=0), float(H)) * ir_o2 * ir_o2 * ir_o2
             do2 = ir_o2 * g2 - beta_o2 * y2
+        if DEFER_DBS and STORE_DY:
+            tl.store(dy_out0_ptr + row * stride_dyo_n + offs_h, do0, mask=h_mask, eviction_policy="evict_first")
+            if Q_VAL == 3:
+                tl.store(dy_out1_ptr + row * stride_dyo_n + offs_h, do1, mask=h_mask, eviction_policy="evict_first")
+                tl.store(dy_out2_ptr + row * stride_dyo_n + offs_h, do2, mask=h_mask, eviction_policy="evict_first")
 
     # Pass 1: dw[m, q] = inv_rms[m] * <d_y[q], x[m]> (x[m] is L1-hot from reconstruction above!).
     dw0_vec = tl.zeros((M_PAD,), dtype=tl.float32)
@@ -441,6 +473,20 @@ def _fused_bar_rmsnorm_bwd_kernel(
             tl.store(da_row + m_offs * stride_w_m + 1, da1_vec, mask=m_mask)
             tl.store(da_row + m_offs * stride_w_m + 2, da2_vec, mask=m_mask)
     beta_vec = tl.div_rn(c_vec, float(H)) * inv_r_vec * inv_r_vec
+    if DEFER_DBS:
+        k_mask = (m_offs < K) & (m_offs >= (1 if SKIP_SLOT0 else 0))
+        cw_row = cw_buf_ptr + row * stride_cw_n
+        cq_row = cq_buf_ptr + row * stride_cw_n
+        tl.store(cw_row + m_offs * stride_cw_k + (Q_OFF + 0), inv_r_vec * w0_vec, mask=k_mask)
+        tl.store(cq_row + m_offs * stride_cw_k + (Q_OFF + 0), inv_r_vec * da0_vec * scale, mask=k_mask)
+        if Q_VAL == 3:
+            tl.store(cw_row + m_offs * stride_cw_k + (Q_OFF + 1), inv_r_vec * w1_vec, mask=k_mask)
+            tl.store(cq_row + m_offs * stride_cw_k + (Q_OFF + 1), inv_r_vec * da1_vec * scale, mask=k_mask)
+            tl.store(cw_row + m_offs * stride_cw_k + (Q_OFF + 2), inv_r_vec * w2_vec, mask=k_mask)
+            tl.store(cq_row + m_offs * stride_cw_k + (Q_OFF + 2), inv_r_vec * da2_vec * scale, mask=k_mask)
+        ba_ptrs = beta_acc_ptr + row * stride_ba_n + m_offs
+        prev_beta = tl.load(ba_ptrs, mask=k_mask, other=0.0)
+        tl.store(ba_ptrs, prev_beta + beta_vec, mask=k_mask)
 
     # Load queries ONCE for Pass 2a + 2a' + 2b.
     q0 = tl.load(q_ptr + offs_h, mask=h_mask, other=0.0).to(tl.float32)
@@ -563,8 +609,15 @@ def _fused_bar_rmsnorm_bwd_split1p_kernel(
     dpb_ptr,
     dw_rms_part_ptr,
     gbs_ptr,
+    cw_buf_ptr,
+    cq_buf_ptr,
+    beta_acc_ptr,
+    dy_out0_ptr,
+    dy_out1_ptr,
+    dy_out2_ptr,
     N,
     K,
+    Q_OFF,
     stride_bs_n,
     stride_bs_k,
     stride_ps_n,
@@ -589,6 +642,10 @@ def _fused_bar_rmsnorm_bwd_split1p_kernel(
     stride_dwp_q,
     stride_gbs_n,
     stride_gbs_k,
+    stride_cw_n,
+    stride_cw_k,
+    stride_ba_n,
+    stride_dyo_n,
     scale,
     H: tl.constexpr,
     H_LO: tl.constexpr,
@@ -608,6 +665,8 @@ def _fused_bar_rmsnorm_bwd_split1p_kernel(
     DUAL_DPS: tl.constexpr = False,
     ACCUM_DBS: tl.constexpr = False,
     ALIGNED_H8: tl.constexpr = True,
+    DEFER_DBS: tl.constexpr = False,
+    STORE_DY: tl.constexpr = False,
 ):
     """Zero-dead-lane ``split1p`` exact-IEEE BAR[+RMSNorm] backward (e.g. ``2048+256=2304``), 0% masked lanes."""
     row = tl.program_id(0).to(tl.int64)
@@ -630,6 +689,7 @@ def _fused_bar_rmsnorm_bwd_split1p_kernel(
     s_dpb_n = tl.multiple_of(stride_dpb_n.to(tl.int64), 8) if ALIGNED_H8 else stride_dpb_n.to(tl.int64)
     s_gbs_n = tl.multiple_of(stride_gbs_n.to(tl.int64), 8) if ALIGNED_H8 else stride_gbs_n.to(tl.int64)
     s_gbs_k = tl.multiple_of(stride_gbs_k.to(tl.int64), 8) if ALIGNED_H8 else stride_gbs_k.to(tl.int64)
+    s_dyo_n = tl.multiple_of(stride_dyo_n.to(tl.int64), 8) if ALIGNED_H8 else stride_dyo_n.to(tl.int64)
 
     bs_row = bs_ptr + row * s_bs_n
     ps_row = ps_ptr + row * s_ps_n
@@ -781,6 +841,14 @@ def _fused_bar_rmsnorm_bwd_split1p_kernel(
             beta_o2 = tl.div_rn(dot_o2, float(H)) * ir_o2 * ir_o2 * ir_o2
             do2_lo = ir_o2 * g2_lo - beta_o2 * y2_lo
             do2_hi = ir_o2 * g2_hi - beta_o2 * y2_hi
+        if DEFER_DBS and STORE_DY:
+            tl.store(dy_out0_ptr + row * s_dyo_n + o_lo, do0_lo, eviction_policy="evict_first")
+            tl.store(dy_out0_ptr + row * s_dyo_n + o_hi, do0_hi, eviction_policy="evict_first")
+            if Q_VAL == 3:
+                tl.store(dy_out1_ptr + row * s_dyo_n + o_lo, do1_lo, eviction_policy="evict_first")
+                tl.store(dy_out1_ptr + row * s_dyo_n + o_hi, do1_hi, eviction_policy="evict_first")
+                tl.store(dy_out2_ptr + row * s_dyo_n + o_lo, do2_lo, eviction_policy="evict_first")
+                tl.store(dy_out2_ptr + row * s_dyo_n + o_hi, do2_hi, eviction_policy="evict_first")
 
     dw0_vec = tl.zeros((M_PAD,), dtype=tl.float32)
     if Q_VAL == 3:
@@ -837,6 +905,20 @@ def _fused_bar_rmsnorm_bwd_split1p_kernel(
             tl.store(da_row + m_offs * stride_w_m + 1, da1_vec, mask=m_mask)
             tl.store(da_row + m_offs * stride_w_m + 2, da2_vec, mask=m_mask)
     beta_vec = tl.div_rn(c_vec, float(H)) * inv_r_vec * inv_r_vec
+    if DEFER_DBS:
+        k_mask = (m_offs < K) & (m_offs >= (1 if SKIP_SLOT0 else 0))
+        cw_row = cw_buf_ptr + row * stride_cw_n
+        cq_row = cq_buf_ptr + row * stride_cw_n
+        tl.store(cw_row + m_offs * stride_cw_k + (Q_OFF + 0), inv_r_vec * w0_vec, mask=k_mask)
+        tl.store(cq_row + m_offs * stride_cw_k + (Q_OFF + 0), inv_r_vec * da0_vec * scale, mask=k_mask)
+        if Q_VAL == 3:
+            tl.store(cw_row + m_offs * stride_cw_k + (Q_OFF + 1), inv_r_vec * w1_vec, mask=k_mask)
+            tl.store(cq_row + m_offs * stride_cw_k + (Q_OFF + 1), inv_r_vec * da1_vec * scale, mask=k_mask)
+            tl.store(cw_row + m_offs * stride_cw_k + (Q_OFF + 2), inv_r_vec * w2_vec, mask=k_mask)
+            tl.store(cq_row + m_offs * stride_cw_k + (Q_OFF + 2), inv_r_vec * da2_vec * scale, mask=k_mask)
+        ba_ptrs = beta_acc_ptr + row * stride_ba_n + m_offs
+        prev_beta = tl.load(ba_ptrs, mask=k_mask, other=0.0)
+        tl.store(ba_ptrs, prev_beta + beta_vec, mask=k_mask)
 
     q0_lo = tl.load(q_ptr + o_lo).to(tl.float32)
     q0_hi = tl.load(q_ptr + o_hi).to(tl.float32)
@@ -947,6 +1029,1088 @@ def _fused_bar_rmsnorm_bwd_split1p_kernel(
             tl.store(dpb_ptr + row * s_dpb_n + o_hi, dx_ps_hi.to(dpb_ptr.dtype.element_ty), eviction_policy="evict_first")
 
 
+@triton.jit
+def _load_dy_slot(
+    slot: tl.constexpr,
+    base_off,
+    o_h,
+    h_mask,
+    EVEN_H: tl.constexpr,
+    dy0_ptr,
+    dy1_ptr,
+    dy2_ptr,
+    dy3_ptr,
+    dy4_ptr,
+    dy5_ptr,
+    dy6_ptr,
+    dy7_ptr,
+    dy8_ptr,
+    dy9_ptr,
+    dy10_ptr,
+    dy11_ptr,
+    dy12_ptr,
+    dy13_ptr,
+    dy14_ptr,
+    dy15_ptr,
+):
+    if slot == 0:
+        ptr = dy0_ptr + base_off
+    elif slot == 1:
+        ptr = dy1_ptr + base_off
+    elif slot == 2:
+        ptr = dy2_ptr + base_off
+    elif slot == 3:
+        ptr = dy3_ptr + base_off
+    elif slot == 4:
+        ptr = dy4_ptr + base_off
+    elif slot == 5:
+        ptr = dy5_ptr + base_off
+    elif slot == 6:
+        ptr = dy6_ptr + base_off
+    elif slot == 7:
+        ptr = dy7_ptr + base_off
+    elif slot == 8:
+        ptr = dy8_ptr + base_off
+    elif slot == 9:
+        ptr = dy9_ptr + base_off
+    elif slot == 10:
+        ptr = dy10_ptr + base_off
+    elif slot == 11:
+        ptr = dy11_ptr + base_off
+    elif slot == 12:
+        ptr = dy12_ptr + base_off
+    elif slot == 13:
+        ptr = dy13_ptr + base_off
+    elif slot == 14:
+        ptr = dy14_ptr + base_off
+    else:
+        ptr = dy15_ptr + base_off
+    if EVEN_H:
+        return tl.load(ptr + o_h).to(tl.float32)
+    return tl.load(ptr + o_h, mask=h_mask, other=0.0).to(tl.float32)
+
+
+@triton.jit
+def _flush_db_slot(
+    acc_j,
+    j,
+    row,
+    offs_h,
+    h_mask,
+    EVEN_H: tl.constexpr,
+    bs_ptr,
+    gbs_ptr,
+    dbs_ptr,
+    beta_acc_ptr,
+    s_bs_n,
+    s_bs_k,
+    s_gbs_n,
+    s_gbs_k,
+    s_dbs_n,
+    s_dbs_k,
+    stride_ba_n,
+    HAS_GBS: tl.constexpr,
+    ZERO_SLOT: tl.constexpr = False,
+):
+    if ZERO_SLOT:
+        if HAS_GBS:
+            if EVEN_H:
+                dx = tl.load(gbs_ptr + row * s_gbs_n + j * s_gbs_k + offs_h).to(dbs_ptr.dtype.element_ty)
+            else:
+                dx = tl.load(gbs_ptr + row * s_gbs_n + j * s_gbs_k + offs_h, mask=h_mask, other=0.0).to(
+                    dbs_ptr.dtype.element_ty
+                )
+            if EVEN_H:
+                tl.store(dbs_ptr + row * s_dbs_n + j * s_dbs_k + offs_h, dx, eviction_policy="evict_first")
+            else:
+                tl.store(
+                    dbs_ptr + row * s_dbs_n + j * s_dbs_k + offs_h, dx, mask=h_mask, eviction_policy="evict_first"
+                )
+        else:
+            z = tl.zeros(offs_h.shape, dtype=tl.float32).to(dbs_ptr.dtype.element_ty)
+            if EVEN_H:
+                tl.store(dbs_ptr + row * s_dbs_n + j * s_dbs_k + offs_h, z, eviction_policy="evict_first")
+            else:
+                tl.store(
+                    dbs_ptr + row * s_dbs_n + j * s_dbs_k + offs_h, z, mask=h_mask, eviction_policy="evict_first"
+                )
+        return
+
+    if EVEN_H:
+        b_j = tl.load(bs_ptr + row * s_bs_n + j * s_bs_k + offs_h).to(tl.float32)
+    else:
+        b_j = tl.load(bs_ptr + row * s_bs_n + j * s_bs_k + offs_h, mask=h_mask, other=0.0).to(tl.float32)
+    beta_j = tl.load(beta_acc_ptr + row * stride_ba_n + j)
+    dx = acc_j - beta_j * b_j
+    if HAS_GBS:
+        if EVEN_H:
+            prev = tl.load(gbs_ptr + row * s_gbs_n + j * s_gbs_k + offs_h).to(dbs_ptr.dtype.element_ty).to(tl.float32)
+        else:
+            prev = (
+                tl.load(gbs_ptr + row * s_gbs_n + j * s_gbs_k + offs_h, mask=h_mask, other=0.0)
+                .to(dbs_ptr.dtype.element_ty)
+                .to(tl.float32)
+            )
+        dx = prev + dx
+    if EVEN_H:
+        tl.store(
+            dbs_ptr + row * s_dbs_n + j * s_dbs_k + offs_h,
+            dx.to(dbs_ptr.dtype.element_ty),
+            eviction_policy="evict_first",
+        )
+    else:
+        tl.store(
+            dbs_ptr + row * s_dbs_n + j * s_dbs_k + offs_h,
+            dx.to(dbs_ptr.dtype.element_ty),
+            mask=h_mask,
+            eviction_policy="evict_first",
+        )
+
+
+@triton.jit(do_not_specialize=["N", "K"])
+def _bar_deferred_db_flush_kernel(
+    dy0_ptr,
+    dy1_ptr,
+    dy2_ptr,
+    dy3_ptr,
+    dy4_ptr,
+    dy5_ptr,
+    dy6_ptr,
+    dy7_ptr,
+    dy8_ptr,
+    dy9_ptr,
+    dy10_ptr,
+    dy11_ptr,
+    dy12_ptr,
+    dy13_ptr,
+    dy14_ptr,
+    dy15_ptr,
+    q_all_ptr,
+    bs_ptr,
+    gbs_ptr,
+    dbs_ptr,
+    cw_buf_ptr,
+    cq_buf_ptr,
+    beta_acc_ptr,
+    N,
+    K,
+    stride_dy_n,
+    stride_q_row,
+    stride_bs_n,
+    stride_bs_k,
+    stride_gbs_n,
+    stride_gbs_k,
+    stride_dbs_n,
+    stride_dbs_k,
+    stride_cw_n,
+    stride_cw_k,
+    stride_ba_n,
+    HAS_GBS: tl.constexpr,
+    SKIP_SLOT0: tl.constexpr,
+    EVEN_H: tl.constexpr,
+    ALIGNED_H8: tl.constexpr,
+    H: tl.constexpr,
+    BLOCK_H: tl.constexpr,
+    K_STATIC: tl.constexpr,
+    Q_TOT: tl.constexpr,
+):
+    """Once-per-block fused dB accumulation reading shared dy_0..dy_{Q_TOT-1} ONCE across all K_STATIC slots."""
+    row = tl.program_id(0).to(tl.int64)
+    h_tile = tl.program_id(1).to(tl.int64)
+    col_base = h_tile * BLOCK_H
+    if EVEN_H and ALIGNED_H8:
+        o_h = tl.max_contiguous(tl.multiple_of(tl.arange(0, BLOCK_H), 16), 16)
+        s_dy_n = tl.multiple_of(stride_dy_n.to(tl.int64), 8)
+        s_q_row = tl.multiple_of(stride_q_row.to(tl.int64), 8)
+        s_bs_n = tl.multiple_of(stride_bs_n.to(tl.int64), 8)
+        s_bs_k = tl.multiple_of(stride_bs_k.to(tl.int64), 8)
+        s_gbs_n = tl.multiple_of(stride_gbs_n.to(tl.int64), 8)
+        s_gbs_k = tl.multiple_of(stride_gbs_k.to(tl.int64), 8)
+        s_dbs_n = tl.multiple_of(stride_dbs_n.to(tl.int64), 8)
+        s_dbs_k = tl.multiple_of(stride_dbs_k.to(tl.int64), 8)
+    else:
+        o_h = tl.arange(0, BLOCK_H)
+        s_dy_n = stride_dy_n.to(tl.int64)
+        s_q_row = stride_q_row.to(tl.int64)
+        s_bs_n = stride_bs_n.to(tl.int64)
+        s_bs_k = stride_bs_k.to(tl.int64)
+        s_gbs_n = stride_gbs_n.to(tl.int64)
+        s_gbs_k = stride_gbs_k.to(tl.int64)
+        s_dbs_n = stride_dbs_n.to(tl.int64)
+        s_dbs_k = stride_dbs_k.to(tl.int64)
+    h_mask = (col_base + o_h) < H
+
+    if K_STATIC >= 1 and not SKIP_SLOT0:
+        acc0 = tl.zeros((BLOCK_H,), dtype=tl.float32)
+    else:
+        acc0 = tl.zeros((BLOCK_H,), dtype=tl.float32)
+    if K_STATIC >= 2:
+        acc1 = tl.zeros((BLOCK_H,), dtype=tl.float32)
+    if K_STATIC >= 3:
+        acc2 = tl.zeros((BLOCK_H,), dtype=tl.float32)
+    if K_STATIC >= 4:
+        acc3 = tl.zeros((BLOCK_H,), dtype=tl.float32)
+    if K_STATIC >= 5:
+        acc4 = tl.zeros((BLOCK_H,), dtype=tl.float32)
+    if K_STATIC >= 6:
+        acc5 = tl.zeros((BLOCK_H,), dtype=tl.float32)
+    if K_STATIC >= 7:
+        acc6 = tl.zeros((BLOCK_H,), dtype=tl.float32)
+    if K_STATIC >= 8:
+        acc7 = tl.zeros((BLOCK_H,), dtype=tl.float32)
+
+    cw_row = cw_buf_ptr + row * stride_cw_n
+    cq_row = cq_buf_ptr + row * stride_cw_n
+    dy_base = row * s_dy_n + col_base
+
+    for q_idx in tl.static_range(Q_TOT):
+        dy_l = _load_dy_slot(
+            q_idx, dy_base, o_h, h_mask, EVEN_H and ALIGNED_H8,
+            dy0_ptr, dy1_ptr, dy2_ptr, dy3_ptr, dy4_ptr, dy5_ptr, dy6_ptr, dy7_ptr,
+            dy8_ptr, dy9_ptr, dy10_ptr, dy11_ptr, dy12_ptr, dy13_ptr, dy14_ptr, dy15_ptr,
+        )
+        q_row_ptr = q_all_ptr + q_idx * s_q_row + col_base
+        if EVEN_H and ALIGNED_H8:
+            q_l = tl.load(q_row_ptr + o_h).to(tl.float32)
+        else:
+            q_l = tl.load(q_row_ptr + o_h, mask=h_mask, other=0.0).to(tl.float32)
+        if K_STATIC >= 1 and not SKIP_SLOT0:
+            acc0 += tl.load(cw_row + 0 * stride_cw_k + q_idx) * dy_l + tl.load(cq_row + 0 * stride_cw_k + q_idx) * q_l
+        if K_STATIC >= 2:
+            acc1 += tl.load(cw_row + 1 * stride_cw_k + q_idx) * dy_l + tl.load(cq_row + 1 * stride_cw_k + q_idx) * q_l
+        if K_STATIC >= 3:
+            acc2 += tl.load(cw_row + 2 * stride_cw_k + q_idx) * dy_l + tl.load(cq_row + 2 * stride_cw_k + q_idx) * q_l
+        if K_STATIC >= 4:
+            acc3 += tl.load(cw_row + 3 * stride_cw_k + q_idx) * dy_l + tl.load(cq_row + 3 * stride_cw_k + q_idx) * q_l
+        if K_STATIC >= 5:
+            acc4 += tl.load(cw_row + 4 * stride_cw_k + q_idx) * dy_l + tl.load(cq_row + 4 * stride_cw_k + q_idx) * q_l
+        if K_STATIC >= 6:
+            acc5 += tl.load(cw_row + 5 * stride_cw_k + q_idx) * dy_l + tl.load(cq_row + 5 * stride_cw_k + q_idx) * q_l
+        if K_STATIC >= 7:
+            acc6 += tl.load(cw_row + 6 * stride_cw_k + q_idx) * dy_l + tl.load(cq_row + 6 * stride_cw_k + q_idx) * q_l
+        if K_STATIC >= 8:
+            acc7 += tl.load(cw_row + 7 * stride_cw_k + q_idx) * dy_l + tl.load(cq_row + 7 * stride_cw_k + q_idx) * q_l
+
+    eh = EVEN_H and ALIGNED_H8
+    if K_STATIC >= 1:
+        _flush_db_slot(acc0, 0, row, o_h, h_mask, eh, bs_ptr + col_base, gbs_ptr + col_base, dbs_ptr + col_base, beta_acc_ptr, s_bs_n, s_bs_k, s_gbs_n, s_gbs_k, s_dbs_n, s_dbs_k, stride_ba_n, HAS_GBS, SKIP_SLOT0)
+    if K_STATIC >= 2:
+        _flush_db_slot(acc1, 1, row, o_h, h_mask, eh, bs_ptr + col_base, gbs_ptr + col_base, dbs_ptr + col_base, beta_acc_ptr, s_bs_n, s_bs_k, s_gbs_n, s_gbs_k, s_dbs_n, s_dbs_k, stride_ba_n, HAS_GBS, False)
+    if K_STATIC >= 3:
+        _flush_db_slot(acc2, 2, row, o_h, h_mask, eh, bs_ptr + col_base, gbs_ptr + col_base, dbs_ptr + col_base, beta_acc_ptr, s_bs_n, s_bs_k, s_gbs_n, s_gbs_k, s_dbs_n, s_dbs_k, stride_ba_n, HAS_GBS, False)
+    if K_STATIC >= 4:
+        _flush_db_slot(acc3, 3, row, o_h, h_mask, eh, bs_ptr + col_base, gbs_ptr + col_base, dbs_ptr + col_base, beta_acc_ptr, s_bs_n, s_bs_k, s_gbs_n, s_gbs_k, s_dbs_n, s_dbs_k, stride_ba_n, HAS_GBS, False)
+    if K_STATIC >= 5:
+        _flush_db_slot(acc4, 4, row, o_h, h_mask, eh, bs_ptr + col_base, gbs_ptr + col_base, dbs_ptr + col_base, beta_acc_ptr, s_bs_n, s_bs_k, s_gbs_n, s_gbs_k, s_dbs_n, s_dbs_k, stride_ba_n, HAS_GBS, False)
+    if K_STATIC >= 6:
+        _flush_db_slot(acc5, 5, row, o_h, h_mask, eh, bs_ptr + col_base, gbs_ptr + col_base, dbs_ptr + col_base, beta_acc_ptr, s_bs_n, s_bs_k, s_gbs_n, s_gbs_k, s_dbs_n, s_dbs_k, stride_ba_n, HAS_GBS, False)
+    if K_STATIC >= 7:
+        _flush_db_slot(acc6, 6, row, o_h, h_mask, eh, bs_ptr + col_base, gbs_ptr + col_base, dbs_ptr + col_base, beta_acc_ptr, s_bs_n, s_bs_k, s_gbs_n, s_gbs_k, s_dbs_n, s_dbs_k, stride_ba_n, HAS_GBS, False)
+    if K_STATIC >= 8:
+        _flush_db_slot(acc7, 7, row, o_h, h_mask, eh, bs_ptr + col_base, gbs_ptr + col_base, dbs_ptr + col_base, beta_acc_ptr, s_bs_n, s_bs_k, s_gbs_n, s_gbs_k, s_dbs_n, s_dbs_k, stride_ba_n, HAS_GBS, False)
+
+
+class _BarDeferScratch:
+    __slots__ = ("cw_buf", "cq_buf", "beta_acc", "recorded_q", "dy_list", "q_list", "ext_gbs")
+
+    def __init__(self, n: int, k: int, q_cap: int, device: torch.device):
+        self.cw_buf = torch.empty((n, k, q_cap), device=device, dtype=torch.float32)
+        self.cq_buf = torch.empty((n, k, q_cap), device=device, dtype=torch.float32)
+        self.beta_acc = torch.zeros((n, k), device=device, dtype=torch.float32)
+        self.recorded_q = 0
+        self.dy_list: list[torch.Tensor] = []
+        self.q_list: list[torch.Tensor] = []
+        self.ext_gbs: torch.Tensor | None = None
+
+
+class _BarDeferGroup:
+    __slots__ = (
+        "k",
+        "n",
+        "h",
+        "bs_dtype",
+        "orig_lead",
+        "device",
+        "skip_slot0",
+        "num_calls",
+        "total_q",
+        "dummy_bs",
+        "scratch",
+    )
+
+    def __init__(
+        self,
+        k: int,
+        n: int,
+        h: int,
+        bs_dtype: torch.dtype,
+        orig_lead: tuple[int, ...],
+        device: torch.device,
+        skip_slot0: bool,
+    ):
+        self.k = k
+        self.n = n
+        self.h = h
+        self.bs_dtype = bs_dtype
+        self.orig_lead = orig_lead
+        self.device = device
+        self.skip_slot0 = skip_slot0
+        self.num_calls = 0
+        self.total_q = 0
+        self.dummy_bs = torch.empty((1,), device=device, dtype=bs_dtype).view((1,) * (len(orig_lead) + 2)).expand(
+            *orig_lead, k, h
+        )
+        self.scratch: _BarDeferScratch | None = None
+
+    def ensure_scratch(self) -> _BarDeferScratch:
+        if self.scratch is None:
+            self.scratch = _BarDeferScratch(self.n, self.k, self.total_q, self.device)
+        return self.scratch
+
+    def flush(self, bs: torch.Tensor) -> torch.Tensor:
+        sc = self.scratch
+        assert sc is not None
+        bs_full_shape = (*self.orig_lead, self.k, self.h)
+        dbs_full = torch.empty(bs_full_shape, device=self.device, dtype=self.bs_dtype)
+        dbs = dbs_full.view(self.n, self.k, self.h)
+        q_tot = sc.recorded_q
+        ext_gbs = sc.ext_gbs
+        has_gbs = ext_gbs is not None
+        if q_tot == 0:
+            self.scratch = None
+            if has_gbs:
+                assert ext_gbs is not None
+                out = ext_gbs if ext_gbs.dtype == self.bs_dtype else ext_gbs.to(self.bs_dtype)
+                return out.reshape(bs_full_shape)
+            dbs_full.zero_()
+            return dbs_full
+
+        gbs = (
+            (ext_gbs.reshape(self.n, self.k, self.h) if ext_gbs.stride(-1) == 1 else ext_gbs.contiguous().reshape(self.n, self.k, self.h))
+            if has_gbs
+            else dbs
+        )
+        q_all = torch.cat(sc.q_list, dim=0)
+        if q_all.dtype != torch.float32 or not q_all.is_contiguous():
+            q_all = q_all.to(torch.float32).contiguous()
+
+        dy_ptrs = sc.dy_list
+        pad_dy = dy_ptrs[0]
+        dy16 = [dy_ptrs[i] if i < q_tot else pad_dy for i in range(16)]
+
+        block_h = 256 if self.h >= 256 else max(16, triton.next_power_of_2(self.h))
+        n_htiles = triton.cdiv(self.h, block_h)
+        even_h = (self.h % block_h) == 0
+        aligned_h8 = (
+            even_h
+            and (self.h % 8 == 0)
+            and (bs.data_ptr() % 16 == 0)
+            and (bs.stride(0) % 8 == 0)
+            and (bs.stride(1) % 8 == 0)
+            and (dbs.data_ptr() % 16 == 0)
+            and (dbs.stride(0) % 8 == 0)
+            and (dbs.stride(1) % 8 == 0)
+            and (q_all.data_ptr() % 16 == 0)
+            and (q_all.stride(0) % 8 == 0)
+            and (not has_gbs or (gbs.data_ptr() % 16 == 0 and gbs.stride(0) % 8 == 0 and gbs.stride(1) % 8 == 0))
+            and all(t.data_ptr() % 16 == 0 for t in dy_ptrs)
+        )
+        _bar_deferred_db_flush_kernel[(self.n, n_htiles)](
+            *dy16,
+            q_all,
+            bs,
+            gbs,
+            dbs,
+            sc.cw_buf,
+            sc.cq_buf,
+            sc.beta_acc,
+            self.n,
+            self.k,
+            self.h,
+            q_all.stride(0),
+            bs.stride(0),
+            bs.stride(1),
+            gbs.stride(0) if has_gbs else 0,
+            gbs.stride(1) if has_gbs else 0,
+            dbs.stride(0),
+            dbs.stride(1),
+            sc.cw_buf.stride(0),
+            sc.cw_buf.stride(1),
+            sc.beta_acc.stride(0),
+            HAS_GBS=has_gbs,
+            SKIP_SLOT0=self.skip_slot0,
+            EVEN_H=even_h,
+            ALIGNED_H8=aligned_h8,
+            H=self.h,
+            BLOCK_H=block_h,
+            K_STATIC=self.k,
+            Q_TOT=q_tot,
+            num_warps=2 if block_h == 256 else 4,
+        )
+        self.scratch = None
+        return dbs_full
+
+
+def _get_defer_pending() -> dict[tuple[int, int], tuple[weakref.ref[torch.Tensor], object]]:
+    pending = getattr(_bar_defer_local, "pending", None)
+    if pending is None:
+        pending = {}
+        _bar_defer_local.pending = pending
+    return pending
+
+
+def _pop_bar_defer_group(block_states: torch.Tensor, k: int, q: int) -> _BarDeferGroup | None:
+    pending = _get_defer_pending()
+    key = (id(block_states), block_states.data_ptr())
+    entry = pending.pop(key, None)
+    if entry is None:
+        return None
+    ref, grp = entry
+    if ref() is not block_states or not isinstance(grp, _BarDeferGroup):
+        return None
+    if grp.k != k or grp.num_calls >= _BAR_DEFER_MAX_CALLS or grp.total_q + q > _BAR_DEFER_MAX_Q:
+        return None
+    return grp
+
+
+def _register_bar_defer_group(bs_ret: torch.Tensor, grp: _BarDeferGroup) -> None:
+    if grp.num_calls >= _BAR_DEFER_MAX_CALLS or grp.total_q >= _BAR_DEFER_MAX_Q:
+        return
+    pending = _get_defer_pending()
+    key = (id(bs_ret), bs_ret.data_ptr())
+    pending[key] = (weakref.ref(bs_ret), grp)
+    weakref.finalize(bs_ret, pending.pop, key, None)
+
+
+def clear_bar_defer_pending() -> None:
+    """Clear pending deferred-BAR group map at model-forward exit."""
+    pending = getattr(_bar_defer_local, "pending", None)
+    if isinstance(pending, dict):
+        pending.clear()
+
+
+def launch_bar_rmsnorm_fwd_raw(
+    bs: torch.Tensor,
+    pa: torch.Tensor,
+    pb: torch.Tensor,
+    eb: torch.Tensor,
+    res_out: torch.Tensor,
+    q: torch.Tensor,
+    w_rms: torch.Tensor,
+    out: torch.Tensor,
+    inv_rms_m: torch.Tensor,
+    weights: torch.Tensor,
+    logits: torch.Tensor,
+    inv_rms_out: torch.Tensor,
+    stride_out_n: int,
+    stride_out_q: int,
+    *,
+    K: int,
+    H: int,
+    Q: int,
+    m_pad: int,
+    h_pad: int,
+    scale: float,
+    bar_eps: float,
+    rms_eps: float,
+    has_add: bool,
+    has_extra_block: bool,
+    has_rmsnorm: bool,
+) -> None:
+    """Launch ``_fused_bar_rmsnorm_fwd_kernel`` on an arbitrary ``[N, ...]`` strip or full tensor."""
+    N = pa.shape[0]
+    if N <= 0:
+        return
+    num_warps = 8 if h_pad >= 2048 else 4
+    _fused_bar_rmsnorm_fwd_kernel[(N,)](
+        bs,
+        pa,
+        pb,
+        eb,
+        res_out,
+        q,
+        w_rms,
+        out,
+        inv_rms_m,
+        weights,
+        logits,
+        inv_rms_out,
+        N,
+        K,
+        bs.stride(0),
+        bs.stride(1) if K > 0 else 0,
+        pa.stride(0),
+        pb.stride(0) if has_add else 0,
+        eb.stride(0) if has_extra_block else 0,
+        res_out.stride(0) if has_add else 0,
+        q.stride(0),
+        w_rms.stride(0) if has_rmsnorm else 0,
+        stride_out_n,
+        stride_out_q,
+        inv_rms_m.stride(0),
+        weights.stride(0),
+        weights.stride(1),
+        inv_rms_out.stride(0) if has_rmsnorm else 0,
+        float(bar_eps),
+        float(rms_eps),
+        scale,
+        H=H,
+        H_PAD=h_pad,
+        Q_VAL=Q,
+        M_PAD=m_pad,
+        HAS_ADD=has_add,
+        HAS_RMSNORM=has_rmsnorm,
+        HAS_EXTRA_BLOCK=has_extra_block,
+        num_warps=num_warps,
+    )
+
+
+def register_bar_defer_if_eligible(
+    block_states: torch.Tensor,
+    bs_ret: torch.Tensor,
+    *,
+    K: int,
+    N: int,
+    H: int,
+    Q: int,
+    orig_lead: tuple[int, ...],
+    skip_slot0: bool,
+    needs_bs_grad: bool,
+) -> tuple[_BarDeferGroup | None, int]:
+    """Enroll ``bs_ret`` in a 6-layer block's ``_BarDeferGroup`` when eligible, returning ``(group, call_idx)``."""
+    if not (
+        torch.is_grad_enabled()
+        and needs_bs_grad
+        and _BAR_DEFER_MIN_K <= K <= _BAR_DEFER_MAX_K
+        and (N >= _BAR_DEFER_MIN_N if not _bar_defer_allow_small else N > 0)
+        and N <= _BAR_DEFER_MAX_N
+        and (block_states.is_cuda or _bar_defer_allow_small)
+        and not torch.compiler.is_compiling()
+    ):
+        return None, -1
+    defer_group = _pop_bar_defer_group(block_states, K, Q)
+    if defer_group is None:
+        defer_group = _BarDeferGroup(K, N, H, block_states.dtype, orig_lead, block_states.device, skip_slot0 and K > 0)
+    defer_call_idx = defer_group.num_calls
+    defer_group.num_calls += 1
+    defer_group.total_q += Q
+    _register_bar_defer_group(bs_ret, defer_group)
+    return defer_group, defer_call_idx
+
+
+def launch_bar_rmsnorm_bwd_raw(
+    saved: tuple[torch.Tensor, ...],
+    meta: tuple,
+    defer_group: _BarDeferGroup | None,
+    defer_call_idx: int,
+    grad_outs: tuple[torch.Tensor | None, ...],
+    needs_input_grad: tuple[bool, ...],
+):
+    """Execute exact BAR[+RMSNorm] backward with optional Stage 1 deferred ``dB`` accumulation."""
+    bs, ps_saved, eb, q, w_rms, inv_rms_m, weights, logits, inv_rms_out = saved
+    (
+        orig_lead,
+        K,
+        H,
+        Q,
+        m_pad,
+        h_pad,
+        scale,
+        has_add,
+        has_extra_block,
+        has_rmsnorm,
+        skip_slot0,
+        q_first,
+        use_tuple,
+        ret_chain_blocks,
+        ret_chain_partial,
+        squeeze_q1,
+        bs_dtype,
+        pa_dtype,
+        pb_dtype,
+        eb_dtype,
+        q_dtype,
+        wrms_dtype,
+        wrms_shape,
+    ) = meta
+    N = ps_saved.shape[0]
+    M = K + (2 if has_extra_block else 1)
+
+    idx = 3 if use_tuple else (2 if has_add else 1)
+    grad_bs_next = grad_outs[idx] if ret_chain_blocks else None
+    if ret_chain_blocks:
+        idx += 1
+    grad_pa_next = grad_outs[idx] if ret_chain_partial else None
+
+    use_defer = defer_group is not None and defer_group.num_calls >= 2 and needs_input_grad[0] and K > 0
+    if use_defer:
+        assert defer_group is not None
+        if grad_bs_next is not None and grad_bs_next is not defer_group.dummy_bs:
+            sc_pre = defer_group.ensure_scratch()
+            sc_pre.ext_gbs = grad_bs_next if sc_pre.ext_gbs is None else (sc_pre.ext_gbs + grad_bs_next)
+
+    if use_tuple:
+        g0, g1, g2 = grad_outs[0], grad_outs[1], grad_outs[2]
+        grad_res = grad_pa_next
+        if g0 is None and g1 is None and g2 is None:
+            if use_defer:
+                assert defer_group is not None
+                if defer_call_idx > 0:
+                    dbs_pass = defer_group.dummy_bs
+                elif defer_group.scratch is not None:
+                    dbs_pass = defer_group.flush(bs)
+                else:
+                    dbs_pass = (
+                        (grad_bs_next if grad_bs_next.dtype == bs_dtype else grad_bs_next.to(bs_dtype))
+                        if (grad_bs_next is not None and needs_input_grad[0])
+                        else None
+                    )
+            else:
+                dbs_pass = (
+                    (grad_bs_next if grad_bs_next.dtype == bs_dtype else grad_bs_next.to(bs_dtype))
+                    if (grad_bs_next is not None and needs_input_grad[0])
+                    else None
+                )
+            dpa_pass = (
+                (grad_res if grad_res.dtype == pa_dtype else grad_res.to(pa_dtype))
+                if (grad_res is not None and needs_input_grad[1])
+                else None
+            )
+            return (dbs_pass, dpa_pass) + (None,) * 13
+        ref_g = g0 if g0 is not None else (g1 if g1 is not None else g2)
+        assert ref_g is not None
+        d0 = g0.reshape(N, H) if g0 is not None else torch.zeros((N, H), device=ref_g.device, dtype=ref_g.dtype)
+        d1 = g1.reshape(N, H) if g1 is not None else torch.zeros((N, H), device=ref_g.device, dtype=ref_g.dtype)
+        d2 = g2.reshape(N, H) if g2 is not None else torch.zeros((N, H), device=ref_g.device, dtype=ref_g.dtype)
+        if d0.dtype != ref_g.dtype:
+            d0 = d0.to(ref_g.dtype)
+        if d1.dtype != ref_g.dtype:
+            d1 = d1.to(ref_g.dtype)
+        if d2.dtype != ref_g.dtype:
+            d2 = d2.to(ref_g.dtype)
+        if d0.stride(-1) != 1:
+            d0 = d0.contiguous()
+        if d1.stride(-1) != 1:
+            d1 = d1.contiguous()
+        if d2.stride(-1) != 1:
+            d2 = d2.contiguous()
+        dout, dout1, dout2 = d0, d1, d2
+        stride_dout_n, stride_dout1_n, stride_dout2_n, stride_dout_q = d0.stride(0), d1.stride(0), d2.stride(0), 0
+        has_split_dout = True
+    else:
+        grad_out = grad_outs[0]
+        grad_res = grad_outs[1] if has_add else grad_pa_next
+        if grad_out is None:
+            if grad_res is None and grad_bs_next is None and not (
+                use_defer and defer_call_idx == 0 and defer_group is not None and defer_group.scratch is not None
+            ):
+                return (None,) * 15
+            if use_defer:
+                assert defer_group is not None
+                if defer_call_idx > 0:
+                    dbs_only = defer_group.dummy_bs if needs_input_grad[0] else None
+                elif defer_group.scratch is not None:
+                    dbs_only = defer_group.flush(bs)
+                else:
+                    dbs_only = (
+                        (grad_bs_next if grad_bs_next.dtype == bs_dtype else grad_bs_next.to(bs_dtype))
+                        if (grad_bs_next is not None and needs_input_grad[0])
+                        else None
+                    )
+            else:
+                dbs_only = (
+                    (grad_bs_next if grad_bs_next.dtype == bs_dtype else grad_bs_next.to(bs_dtype))
+                    if (grad_bs_next is not None and needs_input_grad[0])
+                    else None
+                )
+            dpa_only = (
+                (grad_res if grad_res.dtype == pa_dtype else grad_res.to(pa_dtype))
+                if (grad_res is not None and needs_input_grad[1])
+                else None
+            )
+            dpb_only = (
+                (grad_res if grad_res.dtype == pb_dtype else grad_res.to(pb_dtype))
+                if (grad_res is not None and has_add and needs_input_grad[2])
+                else None
+            )
+            return (dbs_only, dpa_only, dpb_only) + (None,) * 12
+        if squeeze_q1:
+            dout = grad_out.reshape(N, H)
+            if dout.stride(-1) != 1:
+                dout = dout.contiguous()
+            stride_dout_n, stride_dout_q = dout.stride(0), 0
+        elif q_first:
+            dout = grad_out.reshape(Q, N, H)
+            if dout.stride(-1) != 1:
+                dout = dout.contiguous()
+            stride_dout_n, stride_dout_q = dout.stride(1), dout.stride(0)
+        else:
+            dout = grad_out.reshape(N, Q, H)
+            if dout.stride(-1) != 1:
+                dout = dout.contiguous()
+            stride_dout_n, stride_dout_q = dout.stride(0), dout.stride(1)
+        dout1 = dout
+        dout2 = dout
+        stride_dout1_n = stride_dout_n
+        stride_dout2_n = stride_dout_n
+        has_split_dout = False
+
+    has_dres = grad_res is not None
+    dres = (
+        (grad_res.reshape(N, H) if grad_res.stride(-1) == 1 else grad_res.contiguous().reshape(N, H))
+        if has_dres
+        else dout
+    )
+
+    need_dbs = needs_input_grad[0] and K > 0 and not use_defer
+    need_dpa = needs_input_grad[1]
+    need_dpb = has_add and needs_input_grad[2]
+    need_deb = has_extra_block and needs_input_grad[3]
+    need_dps = need_dpa or need_dpb
+    need_dq = needs_input_grad[4]
+    need_dwrms = has_rmsnorm and needs_input_grad[5]
+
+    da = torch.empty((N, M, Q), device=ps_saved.device, dtype=torch.float32) if need_dq else inv_rms_m
+    accum_dbs = bool(need_dbs and grad_bs_next is not None)
+    bs_full_shape = (*orig_lead, K, H)
+    if need_dbs:
+        dbs_full = torch.empty(bs_full_shape, device=ps_saved.device, dtype=bs_dtype)
+        dbs = dbs_full.view(N, K, H)
+        if accum_dbs:
+            assert grad_bs_next is not None
+            gbs = grad_bs_next.reshape(N, K, H)
+            if gbs.stride(-1) != 1:
+                gbs = gbs.contiguous()
+        else:
+            gbs = dbs
+    else:
+        dbs_full = None
+        dbs = bs
+        gbs = bs
+
+    if use_defer and N > 0:
+        assert defer_group is not None
+        sc = defer_group.ensure_scratch()
+        q_off = sc.recorded_q
+        sc.recorded_q += Q
+        sc.q_list.append(q)
+        cw_buf = sc.cw_buf
+        cq_buf = sc.cq_buf
+        beta_acc = sc.beta_acc
+        store_dy = bool(has_rmsnorm)
+        if store_dy:
+            dy_out0 = torch.empty((N, H), device=ps_saved.device, dtype=torch.float32)
+            sc.dy_list.append(dy_out0)
+            if Q == 3:
+                dy_out1 = torch.empty((N, H), device=ps_saved.device, dtype=torch.float32)
+                dy_out2 = torch.empty((N, H), device=ps_saved.device, dtype=torch.float32)
+                sc.dy_list.append(dy_out1)
+                sc.dy_list.append(dy_out2)
+            else:
+                dy_out1 = dy_out0
+                dy_out2 = dy_out0
+        else:
+            dy_out0 = ps_saved
+            dy_out1 = ps_saved
+            dy_out2 = ps_saved
+            if Q == 1:
+                d0_f = (
+                    dout
+                    if (dout.dtype == torch.float32 and dout.stride(0) == H and dout.stride(1) == 1)
+                    else dout.to(torch.float32).contiguous()
+                )
+                sc.dy_list.append(d0_f)
+            elif has_split_dout:
+                for dt in (dout, dout1, dout2):
+                    dt_f = (
+                        dt
+                        if (dt.dtype == torch.float32 and dt.stride(0) == H and dt.stride(1) == 1)
+                        else dt.to(torch.float32).contiguous()
+                    )
+                    sc.dy_list.append(dt_f)
+            elif q_first:
+                for qi in range(3):
+                    dt = dout[qi]
+                    dt_f = (
+                        dt
+                        if (dt.dtype == torch.float32 and dt.stride(0) == H and dt.stride(1) == 1)
+                        else dt.to(torch.float32).contiguous()
+                    )
+                    sc.dy_list.append(dt_f)
+            else:
+                for qi in range(3):
+                    dt_f = dout[:, qi, :].to(torch.float32).contiguous()
+                    sc.dy_list.append(dt_f)
+    else:
+        q_off = 0
+        cw_buf = inv_rms_m
+        cq_buf = inv_rms_m
+        beta_acc = inv_rms_m
+        store_dy = False
+        dy_out0 = ps_saved
+        dy_out1 = ps_saved
+        dy_out2 = ps_saved
+
+    deb = torch.empty((N, H), device=ps_saved.device, dtype=eb_dtype) if need_deb else eb
+    dual_dps = bool(need_dpa and need_dpb and pa_dtype != pb_dtype)
+    if dual_dps:
+        dps = torch.empty((N, H), device=ps_saved.device, dtype=pa_dtype)
+        dpb_buf = torch.empty((N, H), device=ps_saved.device, dtype=pb_dtype)
+    elif need_dps:
+        dps_dtype = pa_dtype if need_dpa else pb_dtype
+        dps = torch.empty((N, H), device=ps_saved.device, dtype=dps_dtype)
+        dpb_buf = dps
+    else:
+        dps = ps_saved
+        dpb_buf = ps_saved
+    dw_part = torch.empty((N, Q, H), device=ps_saved.device, dtype=torch.float32) if need_dwrms else inv_rms_m
+
+    if N > 0 and (need_dbs or use_defer or need_deb or need_dps or need_dq or need_dwrms):
+        split_dims = _bar_split1p_h_dims(H) if N >= 2048 else None
+        if split_dims is not None:
+            h_lo, h_hi = split_dims
+            aligned_h8 = (
+                (ps_saved.data_ptr() % 16 == 0)
+                and (ps_saved.stride(0) % 8 == 0)
+                and (q.data_ptr() % 16 == 0)
+                and (Q == 1 or q.stride(0) % 8 == 0)
+                and (dout.data_ptr() % 16 == 0)
+                and (stride_dout_n % 8 == 0)
+                and (
+                    not has_split_dout
+                    or (
+                        dout1.data_ptr() % 16 == 0
+                        and stride_dout1_n % 8 == 0
+                        and dout2.data_ptr() % 16 == 0
+                        and stride_dout2_n % 8 == 0
+                    )
+                )
+                and (Q == 1 or has_split_dout or stride_dout_q % 8 == 0)
+                and (K == 0 or (bs.data_ptr() % 16 == 0 and bs.stride(0) % 8 == 0 and bs.stride(1) % 8 == 0))
+                and (not has_extra_block or (eb.data_ptr() % 16 == 0 and eb.stride(0) % 8 == 0))
+                and (not has_rmsnorm or (w_rms.data_ptr() % 16 == 0 and (Q == 1 or w_rms.stride(0) % 8 == 0)))
+                and (not has_dres or (dres.data_ptr() % 16 == 0 and dres.stride(0) % 8 == 0))
+                and (not need_dbs or (dbs.data_ptr() % 16 == 0 and dbs.stride(0) % 8 == 0 and dbs.stride(1) % 8 == 0))
+                and (not accum_dbs or (gbs.data_ptr() % 16 == 0 and gbs.stride(0) % 8 == 0 and gbs.stride(1) % 8 == 0))
+                and (not need_deb or (deb.data_ptr() % 16 == 0 and deb.stride(0) % 8 == 0))
+                and (not need_dps or (dps.data_ptr() % 16 == 0 and dps.stride(0) % 8 == 0))
+                and (not dual_dps or (dpb_buf.data_ptr() % 16 == 0 and dpb_buf.stride(0) % 8 == 0))
+                and (
+                    not (use_defer and store_dy)
+                    or (
+                        dy_out0.data_ptr() % 16 == 0
+                        and dy_out0.stride(0) % 8 == 0
+                        and (Q == 1 or (dy_out1.data_ptr() % 16 == 0 and dy_out2.data_ptr() % 16 == 0))
+                    )
+                )
+            )
+            _fused_bar_rmsnorm_bwd_split1p_kernel[(N,)](
+                bs,
+                ps_saved,
+                eb,
+                q,
+                w_rms,
+                dout,
+                dout1,
+                dout2,
+                dres,
+                inv_rms_m,
+                weights,
+                logits,
+                inv_rms_out,
+                da,
+                dbs,
+                deb,
+                dps,
+                dpb_buf,
+                dw_part,
+                gbs,
+                cw_buf,
+                cq_buf,
+                beta_acc,
+                dy_out0,
+                dy_out1,
+                dy_out2,
+                N,
+                K,
+                q_off,
+                bs.stride(0),
+                bs.stride(1) if K > 0 else 0,
+                ps_saved.stride(0),
+                eb.stride(0) if has_extra_block else 0,
+                q.stride(0),
+                w_rms.stride(0) if has_rmsnorm else 0,
+                stride_dout_n,
+                stride_dout1_n,
+                stride_dout2_n,
+                stride_dout_q,
+                dres.stride(0) if has_dres else 0,
+                inv_rms_m.stride(0),
+                weights.stride(0),
+                weights.stride(1),
+                inv_rms_out.stride(0) if has_rmsnorm else 0,
+                dbs.stride(0) if need_dbs else 0,
+                dbs.stride(1) if need_dbs else 0,
+                deb.stride(0) if need_deb else 0,
+                dps.stride(0) if need_dps else 0,
+                dpb_buf.stride(0) if dual_dps else 0,
+                dw_part.stride(0) if need_dwrms else 0,
+                dw_part.stride(1) if need_dwrms else 0,
+                gbs.stride(0) if accum_dbs else 0,
+                gbs.stride(1) if accum_dbs else 0,
+                cw_buf.stride(0) if use_defer else 0,
+                cw_buf.stride(1) if use_defer else 0,
+                beta_acc.stride(0) if use_defer else 0,
+                dy_out0.stride(0) if (use_defer and store_dy) else 0,
+                scale,
+                H=H,
+                H_LO=h_lo,
+                H_HI=h_hi,
+                Q_VAL=Q,
+                M_PAD=m_pad,
+                HAS_RMSNORM=has_rmsnorm,
+                HAS_DRES=has_dres,
+                STORE_DA=need_dq,
+                COMPUTE_DBS=need_dbs,
+                COMPUTE_DPS=need_dps,
+                COMPUTE_DW_RMS=need_dwrms,
+                SKIP_SLOT0=skip_slot0,
+                HAS_EXTRA_BLOCK=has_extra_block,
+                COMPUTE_DEB=need_deb,
+                HAS_SPLIT_DOUT=has_split_dout,
+                DUAL_DPS=dual_dps,
+                ACCUM_DBS=accum_dbs,
+                ALIGNED_H8=aligned_h8,
+                DEFER_DBS=use_defer,
+                STORE_DY=store_dy,
+                num_warps=4,
+            )
+        else:
+            num_warps = 8 if h_pad >= 2048 else 4
+            _fused_bar_rmsnorm_bwd_kernel[(N,)](
+                bs,
+                ps_saved,
+                eb,
+                q,
+                w_rms,
+                dout,
+                dout1,
+                dout2,
+                dres,
+                inv_rms_m,
+                weights,
+                logits,
+                inv_rms_out,
+                da,
+                dbs,
+                deb,
+                dps,
+                dpb_buf,
+                dw_part,
+                gbs,
+                cw_buf,
+                cq_buf,
+                beta_acc,
+                dy_out0,
+                dy_out1,
+                dy_out2,
+                N,
+                K,
+                q_off,
+                bs.stride(0),
+                bs.stride(1) if K > 0 else 0,
+                ps_saved.stride(0),
+                eb.stride(0) if has_extra_block else 0,
+                q.stride(0),
+                w_rms.stride(0) if has_rmsnorm else 0,
+                stride_dout_n,
+                stride_dout1_n,
+                stride_dout2_n,
+                stride_dout_q,
+                dres.stride(0) if has_dres else 0,
+                inv_rms_m.stride(0),
+                weights.stride(0),
+                weights.stride(1),
+                inv_rms_out.stride(0) if has_rmsnorm else 0,
+                dbs.stride(0) if need_dbs else 0,
+                dbs.stride(1) if need_dbs else 0,
+                deb.stride(0) if need_deb else 0,
+                dps.stride(0) if need_dps else 0,
+                dpb_buf.stride(0) if dual_dps else 0,
+                dw_part.stride(0) if need_dwrms else 0,
+                dw_part.stride(1) if need_dwrms else 0,
+                gbs.stride(0) if accum_dbs else 0,
+                gbs.stride(1) if accum_dbs else 0,
+                cw_buf.stride(0) if use_defer else 0,
+                cw_buf.stride(1) if use_defer else 0,
+                beta_acc.stride(0) if use_defer else 0,
+                dy_out0.stride(0) if (use_defer and store_dy) else 0,
+                scale,
+                H=H,
+                H_PAD=h_pad,
+                Q_VAL=Q,
+                M_PAD=m_pad,
+                HAS_RMSNORM=has_rmsnorm,
+                HAS_DRES=has_dres,
+                STORE_DA=need_dq,
+                COMPUTE_DBS=need_dbs,
+                COMPUTE_DPS=need_dps,
+                COMPUTE_DW_RMS=need_dwrms,
+                SKIP_SLOT0=skip_slot0,
+                HAS_EXTRA_BLOCK=has_extra_block,
+                COMPUTE_DEB=need_deb,
+                HAS_SPLIT_DOUT=has_split_dout,
+                DUAL_DPS=dual_dps,
+                ACCUM_DBS=accum_dbs,
+                DEFER_DBS=use_defer,
+                STORE_DY=store_dy,
+                num_warps=num_warps,
+            )
+
+    dq = None
+    if need_dq:
+        coeff = da * (inv_rms_m.unsqueeze(-1) * scale)
+        ps_idx = K + 1 if has_extra_block else K
+        dq_f = torch.einsum("nq,nh->qh", coeff[:, ps_idx, :], ps_saved.float())
+        if has_extra_block:
+            dq_f = dq_f + torch.einsum("nq,nh->qh", coeff[:, K, :], eb.float())
+        if K > 0:
+            dq_f = dq_f + torch.einsum("nmq,nmh->qh", coeff[:, :K, :], bs.float())
+        dq = dq_f.to(q_dtype)
+
+    dw_rms = None
+    if need_dwrms:
+        dw_rms = dw_part.sum(dim=0).view(wrms_shape).to(wrms_dtype)
+
+    if use_defer:
+        assert defer_group is not None
+        if N == 0:
+            dbs_out = torch.zeros_like(bs).view(*orig_lead, K, H)
+        elif defer_call_idx == 0:
+            dbs_out = defer_group.flush(bs)
+        else:
+            dbs_out = defer_group.dummy_bs
+    else:
+        dbs_out = (
+            dbs_full
+            if need_dbs
+            else (torch.zeros_like(bs).view(*orig_lead, K, H) if needs_input_grad[0] else None)
+        )
+    deb_out = deb.view(*orig_lead, H) if need_deb else None
+    if dual_dps:
+        dpa_out = dps.view(*orig_lead, H)
+        dpb_out = dpb_buf.view(*orig_lead, H)
+    elif need_dps:
+        dps_view = dps.view(*orig_lead, H)
+        dpa_out = dps_view if need_dpa else None
+        dpb_out = dps_view if need_dpb else None
+    else:
+        dpa_out = None
+        dpb_out = None
+
+    return dbs_out, dpa_out, dpb_out, deb_out, dq, dw_rms, None, None, None, None, None, None, None, None, None
+
+
 class _FusedBlockAttnResRMSNormFn(torch.autograd.Function):
     """Exact-IEEE fused ``[a+b ->] BlockAttnRes [-> weighted RMSNorm -> out_dtype]`` autograd function."""
 
@@ -1026,48 +2190,33 @@ class _FusedBlockAttnResRMSNormFn(torch.autograd.Function):
         h_pad = max(64, triton.next_power_of_2(H))
         scale = H**-0.5
 
-        if N > 0:
-            _fused_bar_rmsnorm_fwd_kernel[(N,)](
-                bs,
-                pa,
-                pb,
-                eb,
-                res_out,
-                q,
-                w_rms,
-                out,
-                inv_rms_m,
-                weights,
-                logits,
-                inv_rms_out,
-                N,
-                K,
-                bs.stride(0),
-                bs.stride(1) if K > 0 else 0,
-                pa.stride(0),
-                pb.stride(0) if has_add else 0,
-                eb.stride(0) if has_extra_block else 0,
-                res_out.stride(0) if has_add else 0,
-                q.stride(0),
-                w_rms.stride(0) if has_rmsnorm else 0,
-                stride_out_n,
-                stride_out_q,
-                inv_rms_m.stride(0),
-                weights.stride(0),
-                weights.stride(1),
-                inv_rms_out.stride(0) if has_rmsnorm else 0,
-                float(bar_eps),
-                float(rms_eps),
-                scale,
-                H=H,
-                H_PAD=h_pad,
-                Q_VAL=Q,
-                M_PAD=m_pad,
-                HAS_ADD=has_add,
-                HAS_RMSNORM=has_rmsnorm,
-                HAS_EXTRA_BLOCK=has_extra_block,
-                num_warps=8 if h_pad >= 2048 else 4,
-            )
+        launch_bar_rmsnorm_fwd_raw(
+            bs,
+            pa,
+            pb,
+            eb,
+            res_out,
+            q,
+            w_rms,
+            out,
+            inv_rms_m,
+            weights,
+            logits,
+            inv_rms_out,
+            stride_out_n,
+            stride_out_q,
+            K=K,
+            H=H,
+            Q=Q,
+            m_pad=m_pad,
+            h_pad=h_pad,
+            scale=scale,
+            bar_eps=float(bar_eps),
+            rms_eps=float(rms_eps),
+            has_add=has_add,
+            has_extra_block=has_extra_block,
+            has_rmsnorm=has_rmsnorm,
+        )
 
         ps_saved = res_out if has_add else pa
         ctx.set_materialize_grads(False)
@@ -1097,6 +2246,8 @@ class _FusedBlockAttnResRMSNormFn(torch.autograd.Function):
             rms_weights.dtype if has_rmsnorm else None,
             rms_weights.shape if has_rmsnorm else None,
         )
+        ctx.defer_group = None
+        ctx.defer_call_idx = -1
         out_view = (
             out.view(*orig_lead, H)
             if eff_squeeze_q1
@@ -1119,6 +2270,17 @@ class _FusedBlockAttnResRMSNormFn(torch.autograd.Function):
             if not (block_states.requires_grad and K > 0):
                 ctx.mark_non_differentiable(bs_ret)
             outs.append(bs_ret)
+            ctx.defer_group, ctx.defer_call_idx = register_bar_defer_if_eligible(
+                block_states,
+                bs_ret,
+                K=K,
+                N=N,
+                H=H,
+                Q=Q,
+                orig_lead=orig_lead,
+                skip_slot0=skip_slot0,
+                needs_bs_grad=ctx.needs_input_grad[0],
+            )
         if ret_chain_partial:
             pa_ret = partial_a.view_as(partial_a)
             if not partial_a.requires_grad:
@@ -1128,362 +2290,14 @@ class _FusedBlockAttnResRMSNormFn(torch.autograd.Function):
 
     @staticmethod
     def backward(ctx, *grad_outs: torch.Tensor | None):
-        bs, ps_saved, eb, q, w_rms, inv_rms_m, weights, logits, inv_rms_out = ctx.saved_tensors
-        (
-            orig_lead,
-            K,
-            H,
-            Q,
-            m_pad,
-            h_pad,
-            scale,
-            has_add,
-            has_extra_block,
-            has_rmsnorm,
-            skip_slot0,
-            q_first,
-            use_tuple,
-            ret_chain_blocks,
-            ret_chain_partial,
-            squeeze_q1,
-            bs_dtype,
-            pa_dtype,
-            pb_dtype,
-            eb_dtype,
-            q_dtype,
-            wrms_dtype,
-            wrms_shape,
-        ) = ctx.meta
-        N = ps_saved.shape[0]
-        M = K + (2 if has_extra_block else 1)
-
-        idx = 3 if use_tuple else (2 if has_add else 1)
-        grad_bs_next = grad_outs[idx] if ret_chain_blocks else None
-        if ret_chain_blocks:
-            idx += 1
-        grad_pa_next = grad_outs[idx] if ret_chain_partial else None
-
-        if use_tuple:
-            g0, g1, g2 = grad_outs[0], grad_outs[1], grad_outs[2]
-            grad_res = grad_pa_next
-            if g0 is None and g1 is None and g2 is None:
-                dbs_pass = (
-                    (grad_bs_next if grad_bs_next.dtype == bs_dtype else grad_bs_next.to(bs_dtype))
-                    if (grad_bs_next is not None and ctx.needs_input_grad[0])
-                    else None
-                )
-                dpa_pass = (
-                    (grad_res if grad_res.dtype == pa_dtype else grad_res.to(pa_dtype))
-                    if (grad_res is not None and ctx.needs_input_grad[1])
-                    else None
-                )
-                return (dbs_pass, dpa_pass) + (None,) * 13
-            ref_g = g0 if g0 is not None else (g1 if g1 is not None else g2)
-            assert ref_g is not None
-            d0 = g0.reshape(N, H) if g0 is not None else torch.zeros((N, H), device=ref_g.device, dtype=ref_g.dtype)
-            d1 = g1.reshape(N, H) if g1 is not None else torch.zeros((N, H), device=ref_g.device, dtype=ref_g.dtype)
-            d2 = g2.reshape(N, H) if g2 is not None else torch.zeros((N, H), device=ref_g.device, dtype=ref_g.dtype)
-            if d0.dtype != ref_g.dtype:
-                d0 = d0.to(ref_g.dtype)
-            if d1.dtype != ref_g.dtype:
-                d1 = d1.to(ref_g.dtype)
-            if d2.dtype != ref_g.dtype:
-                d2 = d2.to(ref_g.dtype)
-            if d0.stride(-1) != 1:
-                d0 = d0.contiguous()
-            if d1.stride(-1) != 1:
-                d1 = d1.contiguous()
-            if d2.stride(-1) != 1:
-                d2 = d2.contiguous()
-            dout = d0
-            dout1 = d1
-            dout2 = d2
-            stride_dout_n, stride_dout1_n, stride_dout2_n, stride_dout_q = d0.stride(0), d1.stride(0), d2.stride(0), 0
-            has_split_dout = True
-        else:
-            grad_out = grad_outs[0]
-            grad_res = grad_outs[1] if has_add else grad_pa_next
-            if grad_out is None:
-                if grad_res is None and grad_bs_next is None:
-                    return (None,) * 15
-                dbs_only = (
-                    (grad_bs_next if grad_bs_next.dtype == bs_dtype else grad_bs_next.to(bs_dtype))
-                    if (grad_bs_next is not None and ctx.needs_input_grad[0])
-                    else None
-                )
-                dpa_only = (
-                    (grad_res if grad_res.dtype == pa_dtype else grad_res.to(pa_dtype))
-                    if (grad_res is not None and ctx.needs_input_grad[1])
-                    else None
-                )
-                dpb_only = (
-                    (grad_res if grad_res.dtype == pb_dtype else grad_res.to(pb_dtype))
-                    if (grad_res is not None and has_add and ctx.needs_input_grad[2])
-                    else None
-                )
-                return (dbs_only, dpa_only, dpb_only) + (None,) * 12
-            if squeeze_q1:
-                dout = grad_out.reshape(N, H)
-                if dout.stride(-1) != 1:
-                    dout = dout.contiguous()
-                stride_dout_n, stride_dout_q = dout.stride(0), 0
-            elif q_first:
-                dout = grad_out.reshape(Q, N, H)
-                if dout.stride(-1) != 1:
-                    dout = dout.contiguous()
-                stride_dout_n, stride_dout_q = dout.stride(1), dout.stride(0)
-            else:
-                dout = grad_out.reshape(N, Q, H)
-                if dout.stride(-1) != 1:
-                    dout = dout.contiguous()
-                stride_dout_n, stride_dout_q = dout.stride(0), dout.stride(1)
-            dout1 = dout
-            dout2 = dout
-            stride_dout1_n = stride_dout_n
-            stride_dout2_n = stride_dout_n
-            has_split_dout = False
-
-        has_dres = grad_res is not None
-        dres = (
-            (grad_res.reshape(N, H) if grad_res.stride(-1) == 1 else grad_res.contiguous().reshape(N, H))
-            if has_dres
-            else dout
+        return launch_bar_rmsnorm_bwd_raw(
+            ctx.saved_tensors,
+            ctx.meta,
+            ctx.defer_group,
+            ctx.defer_call_idx,
+            grad_outs,
+            ctx.needs_input_grad,
         )
-
-        need_dbs = ctx.needs_input_grad[0] and K > 0
-        need_dpa = ctx.needs_input_grad[1]
-        need_dpb = has_add and ctx.needs_input_grad[2]
-        need_deb = has_extra_block and ctx.needs_input_grad[3]
-        need_dps = need_dpa or need_dpb
-        need_dq = ctx.needs_input_grad[4]
-        need_dwrms = has_rmsnorm and ctx.needs_input_grad[5]
-
-        da = torch.empty((N, M, Q), device=ps_saved.device, dtype=torch.float32) if need_dq else inv_rms_m
-        accum_dbs = bool(need_dbs and grad_bs_next is not None)
-        bs_full_shape = (*orig_lead, K, H)
-        if need_dbs:
-            dbs_full = torch.empty(bs_full_shape, device=ps_saved.device, dtype=bs_dtype)
-            dbs = dbs_full.view(N, K, H)
-            if accum_dbs:
-                assert grad_bs_next is not None
-                gbs = grad_bs_next.reshape(N, K, H)
-                if gbs.stride(-1) != 1:
-                    gbs = gbs.contiguous()
-            else:
-                gbs = dbs
-        else:
-            dbs_full = None
-            dbs = bs
-            gbs = bs
-        deb = torch.empty((N, H), device=ps_saved.device, dtype=eb_dtype) if need_deb else eb
-        dual_dps = bool(need_dpa and need_dpb and pa_dtype != pb_dtype)
-        if dual_dps:
-            dps = torch.empty((N, H), device=ps_saved.device, dtype=pa_dtype)
-            dpb_buf = torch.empty((N, H), device=ps_saved.device, dtype=pb_dtype)
-        elif need_dps:
-            dps_dtype = pa_dtype if need_dpa else pb_dtype
-            dps = torch.empty((N, H), device=ps_saved.device, dtype=dps_dtype)
-            dpb_buf = dps
-        else:
-            dps = ps_saved
-            dpb_buf = ps_saved
-        dw_part = (
-            torch.empty((N, Q, H), device=ps_saved.device, dtype=torch.float32) if need_dwrms else inv_rms_m
-        )
-
-        if N > 0 and (need_dbs or need_deb or need_dps or need_dq or need_dwrms):
-            split_dims = _bar_split1p_h_dims(H) if N >= 2048 else None
-            if split_dims is not None:
-                h_lo, h_hi = split_dims
-                aligned_h8 = (
-                    (ps_saved.data_ptr() % 16 == 0)
-                    and (ps_saved.stride(0) % 8 == 0)
-                    and (q.data_ptr() % 16 == 0)
-                    and (Q == 1 or q.stride(0) % 8 == 0)
-                    and (dout.data_ptr() % 16 == 0)
-                    and (stride_dout_n % 8 == 0)
-                    and (not has_split_dout or (dout1.data_ptr() % 16 == 0 and stride_dout1_n % 8 == 0 and dout2.data_ptr() % 16 == 0 and stride_dout2_n % 8 == 0))
-                    and (Q == 1 or has_split_dout or stride_dout_q % 8 == 0)
-                    and (K == 0 or (bs.data_ptr() % 16 == 0 and bs.stride(0) % 8 == 0 and bs.stride(1) % 8 == 0))
-                    and (not has_extra_block or (eb.data_ptr() % 16 == 0 and eb.stride(0) % 8 == 0))
-                    and (not has_rmsnorm or (w_rms.data_ptr() % 16 == 0 and (Q == 1 or w_rms.stride(0) % 8 == 0)))
-                    and (not has_dres or (dres.data_ptr() % 16 == 0 and dres.stride(0) % 8 == 0))
-                    and (not need_dbs or (dbs.data_ptr() % 16 == 0 and dbs.stride(0) % 8 == 0 and dbs.stride(1) % 8 == 0))
-                    and (not accum_dbs or (gbs.data_ptr() % 16 == 0 and gbs.stride(0) % 8 == 0 and gbs.stride(1) % 8 == 0))
-                    and (not need_deb or (deb.data_ptr() % 16 == 0 and deb.stride(0) % 8 == 0))
-                    and (not need_dps or (dps.data_ptr() % 16 == 0 and dps.stride(0) % 8 == 0))
-                    and (not dual_dps or (dpb_buf.data_ptr() % 16 == 0 and dpb_buf.stride(0) % 8 == 0))
-                )
-                _fused_bar_rmsnorm_bwd_split1p_kernel[(N,)](
-                    bs,
-                    ps_saved,
-                    eb,
-                    q,
-                    w_rms,
-                    dout,
-                    dout1,
-                    dout2,
-                    dres,
-                    inv_rms_m,
-                    weights,
-                    logits,
-                    inv_rms_out,
-                    da,
-                    dbs,
-                    deb,
-                    dps,
-                    dpb_buf,
-                    dw_part,
-                    gbs,
-                    N,
-                    K,
-                    bs.stride(0),
-                    bs.stride(1) if K > 0 else 0,
-                    ps_saved.stride(0),
-                    eb.stride(0) if has_extra_block else 0,
-                    q.stride(0),
-                    w_rms.stride(0) if has_rmsnorm else 0,
-                    stride_dout_n,
-                    stride_dout1_n,
-                    stride_dout2_n,
-                    stride_dout_q,
-                    dres.stride(0) if has_dres else 0,
-                    inv_rms_m.stride(0),
-                    weights.stride(0),
-                    weights.stride(1),
-                    inv_rms_out.stride(0) if has_rmsnorm else 0,
-                    dbs.stride(0) if need_dbs else 0,
-                    dbs.stride(1) if need_dbs else 0,
-                    deb.stride(0) if need_deb else 0,
-                    dps.stride(0) if need_dps else 0,
-                    dpb_buf.stride(0) if dual_dps else 0,
-                    dw_part.stride(0) if need_dwrms else 0,
-                    dw_part.stride(1) if need_dwrms else 0,
-                    gbs.stride(0) if accum_dbs else 0,
-                    gbs.stride(1) if accum_dbs else 0,
-                    scale,
-                    H=H,
-                    H_LO=h_lo,
-                    H_HI=h_hi,
-                    Q_VAL=Q,
-                    M_PAD=m_pad,
-                    HAS_RMSNORM=has_rmsnorm,
-                    HAS_DRES=has_dres,
-                    STORE_DA=need_dq,
-                    COMPUTE_DBS=need_dbs,
-                    COMPUTE_DPS=need_dps,
-                    COMPUTE_DW_RMS=need_dwrms,
-                    SKIP_SLOT0=skip_slot0,
-                    HAS_EXTRA_BLOCK=has_extra_block,
-                    COMPUTE_DEB=need_deb,
-                    HAS_SPLIT_DOUT=has_split_dout,
-                    DUAL_DPS=dual_dps,
-                    ACCUM_DBS=accum_dbs,
-                    ALIGNED_H8=aligned_h8,
-                    num_warps=4,
-                )
-            else:
-                num_warps = 8 if h_pad >= 2048 else 4
-                _fused_bar_rmsnorm_bwd_kernel[(N,)](
-                    bs,
-                    ps_saved,
-                    eb,
-                    q,
-                    w_rms,
-                    dout,
-                    dout1,
-                    dout2,
-                    dres,
-                    inv_rms_m,
-                    weights,
-                    logits,
-                    inv_rms_out,
-                    da,
-                    dbs,
-                    deb,
-                    dps,
-                    dpb_buf,
-                    dw_part,
-                    gbs,
-                    N,
-                    K,
-                    bs.stride(0),
-                    bs.stride(1) if K > 0 else 0,
-                    ps_saved.stride(0),
-                    eb.stride(0) if has_extra_block else 0,
-                    q.stride(0),
-                    w_rms.stride(0) if has_rmsnorm else 0,
-                    stride_dout_n,
-                    stride_dout1_n,
-                    stride_dout2_n,
-                    stride_dout_q,
-                    dres.stride(0) if has_dres else 0,
-                    inv_rms_m.stride(0),
-                    weights.stride(0),
-                    weights.stride(1),
-                    inv_rms_out.stride(0) if has_rmsnorm else 0,
-                    dbs.stride(0) if need_dbs else 0,
-                    dbs.stride(1) if need_dbs else 0,
-                    deb.stride(0) if need_deb else 0,
-                    dps.stride(0) if need_dps else 0,
-                    dpb_buf.stride(0) if dual_dps else 0,
-                    dw_part.stride(0) if need_dwrms else 0,
-                    dw_part.stride(1) if need_dwrms else 0,
-                    gbs.stride(0) if accum_dbs else 0,
-                    gbs.stride(1) if accum_dbs else 0,
-                    scale,
-                    H=H,
-                    H_PAD=h_pad,
-                    Q_VAL=Q,
-                    M_PAD=m_pad,
-                    HAS_RMSNORM=has_rmsnorm,
-                    HAS_DRES=has_dres,
-                    STORE_DA=need_dq,
-                    COMPUTE_DBS=need_dbs,
-                    COMPUTE_DPS=need_dps,
-                    COMPUTE_DW_RMS=need_dwrms,
-                    SKIP_SLOT0=skip_slot0,
-                    HAS_EXTRA_BLOCK=has_extra_block,
-                    COMPUTE_DEB=need_deb,
-                    HAS_SPLIT_DOUT=has_split_dout,
-                    DUAL_DPS=dual_dps,
-                    ACCUM_DBS=accum_dbs,
-                    num_warps=num_warps,
-                )
-
-        dq = None
-        if need_dq:
-            coeff = da * (inv_rms_m.unsqueeze(-1) * scale)
-            ps_idx = K + 1 if has_extra_block else K
-            dq_f = torch.einsum("nq,nh->qh", coeff[:, ps_idx, :], ps_saved.float())
-            if has_extra_block:
-                dq_f = dq_f + torch.einsum("nq,nh->qh", coeff[:, K, :], eb.float())
-            if K > 0:
-                dq_f = dq_f + torch.einsum("nmq,nmh->qh", coeff[:, :K, :], bs.float())
-            dq = dq_f.to(q_dtype)
-
-        dw_rms = None
-        if need_dwrms:
-            dw_rms = dw_part.sum(dim=0).view(wrms_shape).to(wrms_dtype)
-
-        dbs_out = (
-            dbs_full
-            if need_dbs
-            else (torch.zeros_like(bs).view(*orig_lead, K, H) if ctx.needs_input_grad[0] else None)
-        )
-        deb_out = deb.view(*orig_lead, H) if need_deb else None
-        if dual_dps:
-            dpa_out = dps.view(*orig_lead, H)
-            dpb_out = dpb_buf.view(*orig_lead, H)
-        elif need_dps:
-            dps_view = dps.view(*orig_lead, H)
-            dpa_out = dps_view if need_dpa else None
-            dpb_out = dps_view if need_dpb else None
-        else:
-            dpa_out = None
-            dpb_out = None
-
-        return dbs_out, dpa_out, dpb_out, deb_out, dq, dw_rms, None, None, None, None, None, None, None, None, None
 
 
 def fused_block_attn_res_rmsnorm(

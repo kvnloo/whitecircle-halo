@@ -290,14 +290,15 @@ def _dense_absmax_i32_kernel(
         tl.atomic_add(sr_seed_ptr, 1)
     stride = tl.num_programs(0).to(tl.int64) * BLOCK_SIZE
     n_el = tl.multiple_of(n_elements.to(tl.int64), 8) if ALIGNED_N8 else n_elements.to(tl.int64)
-    local_max = tl.zeros((), dtype=tl.float32)
+    vec_max = tl.zeros((BLOCK_SIZE,), dtype=tl.float32)
     base = pid * BLOCK_SIZE
     offs_blk = tl.arange(0, BLOCK_SIZE)
     while base < n_el:
         offs = base + offs_blk.to(tl.int64)
         vals = tl.load((x_ptr + base) + offs_blk, mask=offs < n_el, other=0.0).to(tl.float32)
-        local_max = tl.maximum(local_max, tl.max(tl.abs(vals), axis=0))
+        vec_max = tl.maximum(vec_max, tl.abs(vals))
         base += stride
+    local_max = tl.max(vec_max, axis=0)
     tl.atomic_max(out_i32_ptr, local_max.to(tl.int32, bitcast=True))
 
 
@@ -323,7 +324,7 @@ def _dense_absmax_i32_2d_kernel(
     k_lim = tl.multiple_of(K.to(tl.int64), 8) if ALIGNED_K8 else K.to(tl.int64)
     m_lim = M.to(tl.int64)
     offs_k_base = tl.arange(0, BLOCK_K).to(tl.int64)
-    local_max = tl.zeros((), dtype=tl.float32)
+    vec_max = tl.zeros((BLOCK_K,), dtype=tl.float32)
     row = pid_m
     while row < m_lim:
         row_ptr = x_ptr + row * sxm
@@ -331,9 +332,10 @@ def _dense_absmax_i32_2d_kernel(
         while k0 < k_lim:
             offs_k = k0 + offs_k_base
             vals = tl.load(row_ptr + offs_k, mask=offs_k < k_lim, other=0.0).to(tl.float32)
-            local_max = tl.maximum(local_max, tl.max(tl.abs(vals), axis=0))
+            vec_max = tl.maximum(vec_max, tl.abs(vals))
             k0 += BLOCK_K
         row += row_stride
+    local_max = tl.max(vec_max, axis=0)
     tl.atomic_max(out_i32_ptr, local_max.to(tl.int32, bitcast=True))
 
 

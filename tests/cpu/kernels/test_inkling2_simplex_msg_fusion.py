@@ -27,8 +27,9 @@ def _audit_cubin(
     ptr_count: int,
     num_warps: int,
     num_stages: int = 2,
+    extra_div16: tuple[int, ...] = (),
 ) -> dict[str, int]:
-    attrs = {(i,): [["tt.divisibility", 16]] for i in range(ptr_count)}
+    attrs = {(i,): [["tt.divisibility", 16]] for i in (*range(ptr_count), *extra_div16)}
     src = ASTSource(fn=fn, signature=sig, constexprs=consts, attrs=attrs)
     compiled = triton_compile(
         src,
@@ -77,17 +78,30 @@ def test_sm120_sass_zero_spill_zero_approx_vectorized() -> None:
         "out_ptr": "*bf16",
         "inv_r_ptr": "*fp32",
         "M_ROWS": "i32",
+        "N_CUR": "i32",
+        "stride_h_g": "i64",
+        "stride_ir_g": "i64",
         "eps": "fp32",
     }
     st = _audit_cubin(
         sm._unweighted_rms_norm_cast_kernel,
         sig_unw,
-        {"H": 2304, "BLOCK_H": 4096, "SINGLE_TILE": True, "ACC_FP64": False},
+        {"H": 2304, "BLOCK_H": 4096, "SINGLE_TILE": True, "ACC_FP64": False, "STRIDED_G": False},
         ptr_count=3,
         num_warps=8,
     )
     assert st["stack"] == 0 and st["local"] == 0 and st["stl"] == 0 and st["ldl"] == 0
     assert st["ptx_approx"] == 0 and st["ldg128"] > 0 and st["stg128"] > 0 and st["lu16"] == 0
+    st_strided = _audit_cubin(
+        sm._unweighted_rms_norm_cast_kernel,
+        sig_unw,
+        {"H": 2304, "BLOCK_H": 4096, "SINGLE_TILE": True, "ACC_FP64": False, "STRIDED_G": True},
+        ptr_count=3,
+        num_warps=8,
+        extra_div16=(5,),
+    )
+    assert st_strided["stack"] == 0 and st_strided["local"] == 0 and st_strided["stl"] == 0 and st_strided["ldl"] == 0
+    assert st_strided["ptx_approx"] == 0 and st_strided["ldg128"] > 0 and st_strided["stg128"] > 0 and st_strided["lu16"] == 0
 
     sig_fwd = {
         "fg_mg_ptr": "*bf16",
@@ -1237,6 +1251,119 @@ print("SIMPLEX_RMSNORM_BWD_ROGU_OK")
     proc = subprocess.run([sys.executable, "-c", script], env=env, capture_output=True, text=True, check=False)
     assert proc.returncode == 0, f"Subprocess failed:\nSTDOUT:\n{proc.stdout}\nSTDERR:\n{proc.stderr}"
     assert "SIMPLEX_RMSNORM_BWD_ROGU_OK" in proc.stdout
+
+
+def test_sm120_cute_simplex_superkernels_zero_spill_vectorized(tmp_path: pathlib.Path) -> None:
+    """Offline sm_120a SASS audit for CuTe-DSL Simplex BMM, MsgGate Fwd, and MsgGate Bwd RoGu superkernels."""
+    import shutil  # noqa: PLC0415
+
+    if not sm._HAS_CUTE_SIMPLEX_BMM or shutil.which("cuobjdump") is None:
+        pytest.skip("cutlass.cute or cuobjdump unavailable")
+    import cutlass  # noqa: PLC0415
+    import cutlass.cute as cute  # noqa: PLC0415
+    from quack.compile_utils import make_fake_stream  # noqa: PLC0415
+
+    def _audit_cute(op, args) -> dict[str, int]:
+        compiled = cute.compile(
+            op,
+            *args,
+            make_fake_stream(),
+            options=f"--enable-tvm-ffi --gpu-arch sm_120a --keep-cubin --dump-dir {tmp_path}",
+        )
+        cubin = compiled.artifacts.CUBIN
+        data = pathlib.Path(cubin).read_bytes() if isinstance(cubin, str) else cubin
+        with tempfile.NamedTemporaryFile(suffix=".cubin") as f:
+            f.write(data)
+            f.flush()
+            res = subprocess.check_output(["cuobjdump", "--dump-resource-usage", f.name], text=True)
+            sass = subprocess.check_output(["cuobjdump", "--dump-sass", f.name], text=True)
+        m_reg = re.search(r"REG:(\d+)", res)
+        m_stack = re.search(r"STACK:(\d+)", res)
+        m_local = re.search(r"LOCAL:(\d+)", res)
+        assert m_reg and m_stack and m_local, res
+        return {
+            "reg": int(m_reg.group(1)),
+            "stack": int(m_stack.group(1)),
+            "local": int(m_local.group(1)),
+            "ldg128": sass.count("LDG.E.128"),
+            "stg128": sass.count("STG.E.128"),
+            "lu16": sass.count("LDG.E.U16"),
+            "bar": sass.count("BAR.SYNC"),
+        }
+
+    n_sym, g_sym, m_sym = cute.sym_int(), cute.sym_int(), cute.sym_int()
+    f32, bf16 = cutlass.Float32, cutlass.BFloat16
+
+    def _ft(dt, shape, stride, align=16):
+        return cute.runtime.make_fake_tensor(dt, shape, stride=stride, assumed_align=align)
+
+    st_bmm = _audit_cute(
+        sm._SimplexBmmK64AliasedSm120(),
+        [
+            _ft(bf16, (g_sym, m_sym, 64), (cute.sym_int(divisibility=8), 64, 1)),
+            _ft(bf16, (g_sym, 64, 4608), (64 * 4608, 4608, 1)),
+            _ft(bf16, (g_sym, m_sym, 4608), (cute.sym_int(divisibility=8), 4608, 1)),
+        ],
+    )
+    assert st_bmm["stack"] == 0 and st_bmm["local"] == 0 and st_bmm["reg"] <= 96 and st_bmm["bar"] <= 4
+
+    st_fwd = _audit_cute(
+        sm._SimplexMsgGateRmsnormFwdSm120(3, True, True),
+        [
+            _ft(bf16, (3, n_sym, 4608), (cute.sym_int(divisibility=8), 4608, 1)),
+            _ft(bf16, (1, n_sym, 2304), (cute.sym_int(divisibility=8), 2304, 1)),
+            _ft(f32, (n_sym, 2304), (2304, 1)),
+            _ft(f32, (n_sym, 2304), (2304, 1)),
+            _ft(f32, (n_sym, 3), (cute.sym_int(), cute.sym_int()), 4),
+            _ft(bf16, (1, 2304), (2304, 1)),
+            _ft(bf16, (n_sym, 2304), (2304, 1)),
+            _ft(bf16, (n_sym, 2304), (2304, 1)),
+            _ft(bf16, (n_sym, 2304), (2304, 1)),
+            _ft(f32, (3, n_sym), (cute.sym_int(), 1), 4),
+            f32(1e-6),
+        ],
+    )
+    assert (
+        st_fwd["stack"] == 0
+        and st_fwd["local"] == 0
+        and st_fwd["reg"] <= 96
+        and st_fwd["lu16"] == 0
+        and st_fwd["ldg128"] >= 10
+        and st_fwd["stg128"] >= 3
+        and st_fwd["bar"] <= 2
+    )
+
+    st_bwd = _audit_cute(
+        sm._SimplexMsgGateRmsnormBwdRoguSm120(3, True, True, True, True),
+        [
+            _ft(bf16, (3, n_sym, 4608), (cute.sym_int(divisibility=8), 4608, 1)),
+            _ft(bf16, (1, n_sym, 2304), (cute.sym_int(divisibility=8), 2304, 1)),
+            _ft(f32, (n_sym, 2304), (2304, 1)),
+            _ft(f32, (n_sym, 2304), (2304, 1)),
+            _ft(f32, (n_sym, 3), (cute.sym_int(), cute.sym_int()), 4),
+            _ft(bf16, (1, 2304), (2304, 1)),
+            _ft(f32, (3, n_sym), (cute.sym_int(), 1), 4),
+            _ft(bf16, (n_sym, 2304), (2304, 1)),
+            _ft(bf16, (n_sym, 2304), (2304, 1)),
+            _ft(bf16, (n_sym, 2304), (2304, 1)),
+            _ft(f32, (n_sym, 2304), (cute.sym_int(divisibility=8), 1)),
+            _ft(f32, (n_sym, 2304), (cute.sym_int(divisibility=8), 1)),
+            _ft(bf16, (3, n_sym, 4608), (cute.sym_int(divisibility=8), 4608, 1)),
+            _ft(f32, (1, n_sym, 2304), (cute.sym_int(divisibility=8), 2304, 1)),
+            _ft(f32, (n_sym, 2304), (2304, 1)),
+            _ft(f32, (n_sym, 2304), (2304, 1)),
+            _ft(f32, (n_sym, 3), (3, 1), 4),
+        ],
+    )
+    assert (
+        st_bwd["stack"] == 0
+        and st_bwd["local"] == 0
+        and st_bwd["reg"] <= 128
+        and st_bwd["lu16"] == 0
+        and st_bwd["ldg128"] >= 16
+        and st_bwd["stg128"] >= 8
+        and st_bwd["bar"] <= 8
+    )
 
 
 if __name__ == "__main__":

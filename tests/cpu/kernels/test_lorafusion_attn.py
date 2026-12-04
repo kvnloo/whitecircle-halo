@@ -549,6 +549,8 @@ def test_sm120_offline_zero_spill_and_128bit_vectorization():
                 "COMPUTE_DA": True,
                 "COMPUTE_DX": True,
                 "ALIGNED_K8": True,
+                "K_DIV_BK": True,
+                "R_EXACT": True,
             },
             {"num_warps": 8, "num_stages": 2},
         ),
@@ -583,6 +585,8 @@ def test_sm120_offline_zero_spill_and_128bit_vectorization():
                 "COMPUTE_DA": True,
                 "COMPUTE_DX": True,
                 "ALIGNED_K8": True,
+                "K_DIV_BK": True,
+                "R_EXACT": True,
             },
             {"num_warps": 8, "num_stages": 2},
         ),
@@ -1266,6 +1270,8 @@ def test_sm120_offline_zero_spill_w8_lorafusion_v2():
                 "COMPUTE_DA": True,
                 "COMPUTE_DX": True,
                 "ALIGNED_K8": True,
+                "K_DIV_BK": True,
+                "R_EXACT": True,
             },
             {"num_warps": 8, "num_stages": 2},
             True,
@@ -1283,6 +1289,8 @@ def test_sm120_offline_zero_spill_w8_lorafusion_v2():
                 "COMPUTE_DA": True,
                 "COMPUTE_DX": True,
                 "ALIGNED_K8": True,
+                "K_DIV_BK": True,
+                "R_EXACT": True,
             },
             {"num_warps": 8, "num_stages": 2},
             True,
@@ -1489,6 +1497,149 @@ def test_sm120_offline_zero_scalar_u16_quant_and_moe_unpermute_bwd():
         assert ldg128 > 0 and stg128 > 0, f"{name} missing 128-bit ops: ldg128={ldg128} stg128={stg128}"
         assert ldg16 <= max_ldg16, f"{name} emitted scalar LDG.E.U16={ldg16} > {max_ldg16}"
         assert stg16 <= max_stg16, f"{name} emitted scalar STG.E.U16={stg16} > {max_stg16}"
+
+
+def test_sm120_offline_w14c_sig_bwd_and_moe_cute_invmap(tmp_path):
+    """Offline sm_120 SASS audit for W14-C: sig_bwd nw=8 ns=2 REG<=128, CuTe GatherReduceH2304 EF, & fused build_inv_map."""
+    if shutil.which("cuobjdump") is None or _INTERP_ENV:
+        pytest.skip("cuobjdump unavailable or TRITON_INTERPRET active")
+
+    from halo.kernels import moe_permute as mp  # noqa: PLC0415
+    from halo.kernels.lorafusion_attn import _fused_lora_da_dx_sigmoid_bwd_kernel  # noqa: PLC0415
+
+    target = GPUTarget("cuda", 120, 32)
+    sig_bwd_sig = {
+        "o_ptr": "*bf16",
+        "g_ptr": "*bf16",
+        "dx_base_ptr": "*bf16",
+        "dh_ptr": "*bf16",
+        "a_ptr": "*bf16",
+        "do_out_ptr": "*bf16",
+        "dg_out_ptr": "*bf16",
+        "da_out_ptr": "*fp32",
+        "scaling": "fp32",
+        "N": "i32",
+        "K": "i32",
+        "R": "i32",
+        "M_CHUNK": "i32",
+        "stride_om": "i32",
+        "stride_gm": "i32",
+        "stride_dxm": "i32",
+        "stride_dhm": "i32",
+        "stride_ar": "i32",
+        "stride_dom": "i32",
+        "stride_dgm": "i32",
+        "stride_da_s": "i32",
+        "stride_da_r": "i32",
+    }
+    div16 = {"K", "R", "stride_dhm", "stride_ar", "stride_da_s", "stride_da_r"}
+    dns = set(_fused_lora_da_dx_sigmoid_bwd_kernel.do_not_specialize)
+    attrs = {
+        (idx,): [["tt.divisibility", 16]]
+        for idx, (k, v) in enumerate(sig_bwd_sig.items())
+        if k not in dns and (v.startswith("*") or k in div16)
+    }
+    comp = triton.compile(
+        ASTSource(
+            _fused_lora_da_dx_sigmoid_bwd_kernel,
+            sig_bwd_sig,
+            {
+                "BLOCK_M": 32,
+                "BLOCK_K": 128,
+                "R_PAD": 16,
+                "DIRECT_DA": False,
+                "COMPUTE_DO": True,
+                "COMPUTE_DG": True,
+                "COMPUTE_DA": True,
+                "ALIGNED_8": True,
+                "K_DIV_BK": True,
+                "R_ALIGNED_8": True,
+            },
+            attrs,
+        ),
+        target=target,
+        options={"num_warps": 8, "num_stages": 2},
+    )
+    with tempfile.NamedTemporaryFile(suffix=".cubin") as f:
+        f.write(comp.asm["cubin"])
+        f.flush()
+        res = subprocess.check_output(["cuobjdump", "--dump-resource-usage", f.name], text=True)
+        sass = subprocess.check_output(["cuobjdump", "--dump-sass", f.name], text=True)
+    assert "STACK:0" in res and "LOCAL:0" in res, f"sig_bwd_nw8_ns2 spilled:\n{res}"
+    reg_m = re.search(r"REG:(\d+)", res)
+    assert reg_m is not None and int(reg_m.group(1)) <= 128, f"sig_bwd_nw8_ns2 REG > 128:\n{res}"
+    assert len(re.findall(r"(?:LDG|STG)\.E(?:\.[A-Z0-9]+)*\.U?16", sass)) == 0, "sig_bwd_nw8_ns2 emitted scalar U16"
+
+    # Fused build_inv_map Triton kernels: zero spill.
+    for name, fn, sig, consts in (
+        (
+            "build_inv_map_scatter",
+            mp._build_inv_map_scatter_kernel,
+            {"sorted_tok_ptr": "*i64", "counts_ptr": "*i32", "inv_map_ptr": "*i64", "n_sorted": "i32", "recv_N": "i32"},
+            {"WIDTH": 8, "BLOCK": 256},
+        ),
+        (
+            "sort_inv_map_w8",
+            mp._sort_inv_map_w8_kernel,
+            {"inv_map_ptr": "*i64", "counts_ptr": "*i32", "recv_N": "i32", "n_sorted": "i32"},
+            {"BLOCK_R": 128},
+        ),
+    ):
+        a = {(i,): [["tt.divisibility", 16]] for i, (_, v) in enumerate(sig.items()) if v.startswith("*")}
+        c_inv = triton.compile(ASTSource(fn, sig, consts, a), target=target, options={"num_warps": 4})
+        with tempfile.NamedTemporaryFile(suffix=".cubin") as f:
+            f.write(c_inv.asm["cubin"])
+            f.flush()
+            res = subprocess.check_output(["cuobjdump", "--dump-resource-usage", f.name], text=True)
+        assert "STACK:0" in res and "LOCAL:0" in res, f"{name} spilled:\n{res}"
+
+    # CuTe-DSL _GatherReduceH2304Sm120 offline sm_120 cubin audit (REG<=40, STACK:0, 8x LDG.128, 1x STG.128).
+    if mp._HAS_CUTE_GATHER_REDUCE:
+        for has_w in (True, False):
+            d_dir = tmp_path / f"gr_w{int(has_w)}"
+            d_dir.mkdir()
+            k_obj = mp._GatherReduceH2304Sm120(top_k=8, has_weight=has_w)
+            sn, so = mp._cute.sym_int(), mp._cute.sym_int()
+            mp._cute.compile(
+                k_obj,
+                mp._cute.runtime.make_fake_tensor(mp._CuteBF16, (sn, 2304), stride=(2304, 1), assumed_align=16),
+                mp._cute.runtime.make_fake_tensor(mp._CuteBF16, (sn,), stride=(1,), assumed_align=16),
+                mp._cute.runtime.make_fake_tensor(mp._CuteInt64, (so, 8), stride=(8, 1), assumed_align=16),
+                mp._cute.runtime.make_fake_tensor(mp._CuteBF16, (so, 2304), stride=(2304, 1), assumed_align=16),
+                mp._CuteInt64(0),
+                mp._quack_make_fake_stream(),
+                options=f"--enable-tvm-ffi --gpu-arch sm_120a --keep-cubin --dump-dir {d_dir}",
+            )
+            cubins = list(d_dir.glob("*.cubin"))
+            assert len(cubins) == 1, f"expected 1 cubin in {d_dir}"
+            res = subprocess.check_output(["cuobjdump", "--dump-resource-usage", str(cubins[0])], text=True)
+            sass = subprocess.check_output(["cuobjdump", "--dump-sass", str(cubins[0])], text=True)
+            assert "STACK:0" in res and "LOCAL:0" in res, f"GatherReduce has_w={has_w} spilled:\n{res}"
+            reg_m = re.search(r"REG:(\d+)", res)
+            assert reg_m is not None and int(reg_m.group(1)) <= 40, f"GatherReduce REG > 40:\n{res}"
+            assert len(re.findall(r"LDG\.E(?:\.[A-Z0-9]+)*\.128", sass)) == 8
+            assert len(re.findall(r"STG\.E(?:\.[A-Z0-9]+)*\.128", sass)) == 1
+            assert len(re.findall(r"\bBAR\.SYNC\b", sass)) == 1
+
+
+def _body_moe_gather_reduce_cpu_skips_cute() -> None:
+    from halo.kernels import moe_permute as mp  # noqa: PLC0415
+
+    assert mp._is_sm120_device(0) is False
+    n_out, top_k, hidden = 4, 8, 2304
+    tok_idx = torch.arange(n_out, dtype=torch.long).repeat_interleave(top_k)
+    inv_map = mp.build_inv_map(tok_idx, n_out, top_k)
+    src = _realistic_bf16((n_out * top_k, hidden), seed=911)
+    w = _realistic_bf16((n_out * top_k, 1), seed=912).squeeze(-1)
+    got = mp._gather_reduce(src, inv_map, w)
+    ref = mp.padded_gather_reduce(src, inv_map, w)
+    assert got.shape == (n_out, hidden) and got.dtype == torch.bfloat16
+    _assert_exact_parity(got, ref.double())
+
+
+def test_moe_gather_reduce_cpu_skips_cute_safely():
+    """Verify CPU BF16 (H=2304, top_k=8) skips CuTe-DSL safely without calling torch.cuda.current_device()."""
+    _run_in_interpreter("_body_moe_gather_reduce_cpu_skips_cute")
 
 
 if __name__ == "__main__":

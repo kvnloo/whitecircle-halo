@@ -1515,6 +1515,8 @@ def _lora_bwd_da_dx_kernel(
     COMPUTE_DA: tl.constexpr,
     COMPUTE_DX: tl.constexpr,
     ALIGNED_K8: tl.constexpr = False,
+    K_DIV_BK: tl.constexpr = False,
+    R_EXACT: tl.constexpr = False,
 ):
     """Single-read wide-x + wide-dX_base kernel computing ``dA`` partials and direct (optionally in-place) ``dX``."""
     pid_s = tl.program_id(0)
@@ -1525,68 +1527,111 @@ def _lora_bwd_da_dx_kernel(
     m_iters = tl.cdiv(tl.maximum(m_end - m_start, 0), BLOCK_M)
 
     k_base = pid_k.to(tl.int64) * BLOCK_K
-    offs_k = k_base + tl.arange(0, BLOCK_K)
-    k_lim = tl.multiple_of(K, 8) if ALIGNED_K8 else K
-    k_mask = offs_k < k_lim
+    offs_k = k_base + tl.max_contiguous(tl.multiple_of(tl.arange(0, BLOCK_K), 16), 16)
     offs_r = tl.arange(0, R_PAD)
-    r_mask = offs_r < R
+    if not K_DIV_BK:
+        k_lim = tl.multiple_of(K, 8) if ALIGNED_K8 else K
+        k_mask = offs_k < k_lim
+    if not R_EXACT:
+        r_mask = offs_r < R
 
     sxm = tl.multiple_of(stride_xm.to(tl.int64), 8) if ALIGNED_K8 else stride_xm.to(tl.int64)
     sdxb = tl.multiple_of(stride_dxbm.to(tl.int64), 8) if ALIGNED_K8 else stride_dxbm.to(tl.int64)
     sdxo = tl.multiple_of(stride_dxom.to(tl.int64), 8) if ALIGNED_K8 else stride_dxom.to(tl.int64)
     sar = tl.multiple_of(stride_ar.to(tl.int64), 8) if ALIGNED_K8 else stride_ar.to(tl.int64)
+    sdhm = tl.multiple_of(stride_dhm.to(tl.int64), 8) if R_EXACT else stride_dhm.to(tl.int64)
 
     if COMPUTE_DX:
-        a_tile = tl.load(
-            a_ptr + offs_r[:, None].to(tl.int64) * sar + offs_k[None, :],
-            mask=r_mask[:, None] & k_mask[None, :],
-            other=0.0,
-        )
+        a_ptrs = a_ptr + offs_r[:, None].to(tl.int64) * sar + offs_k[None, :]
+        if K_DIV_BK and R_EXACT:
+            a_tile = tl.load(a_ptrs)
+        elif K_DIV_BK:
+            a_tile = tl.load(a_ptrs, mask=r_mask[:, None], other=0.0)
+        elif R_EXACT:
+            a_tile = tl.load(a_ptrs, mask=k_mask[None, :], other=0.0)
+        else:
+            a_tile = tl.load(a_ptrs, mask=r_mask[:, None] & k_mask[None, :], other=0.0)
     if COMPUTE_DA:
         da_acc = tl.zeros((R_PAD, BLOCK_K), dtype=tl.float32)
 
     for it in range(m_iters):
         offs_m = m_start + it * BLOCK_M + tl.arange(0, BLOCK_M)
         m_mask = offs_m < m_end
-        offs_m64 = offs_m.to(tl.int64)
+        offs_m64 = tl.where(m_mask, offs_m, 0).to(tl.int64)
 
-        dh_tile = tl.load(
-            dh_ptr + offs_m64[:, None] * stride_dhm + offs_r[None, :],
-            mask=m_mask[:, None] & r_mask[None, :],
-            other=0.0,
-        )
-
-        if COMPUTE_DA:
-            x_tile = tl.load(
-                x_ptr + offs_m64[:, None] * sxm + offs_k[None, :],
-                mask=m_mask[:, None] & k_mask[None, :],
+        if R_EXACT:
+            dh_tile = tl.load(
+                dh_ptr + offs_m64[:, None] * sdhm + offs_r[None, :],
+                mask=m_mask[:, None],
                 other=0.0,
             )
+        else:
+            dh_tile = tl.load(
+                dh_ptr + offs_m64[:, None] * sdhm + offs_r[None, :],
+                mask=m_mask[:, None] & r_mask[None, :],
+                other=0.0,
+            )
+
+        if COMPUTE_DA:
+            if K_DIV_BK:
+                x_tile = tl.load(
+                    x_ptr + offs_m64[:, None] * sxm + offs_k[None, :],
+                    mask=m_mask[:, None],
+                    other=0.0,
+                    eviction_policy="evict_first",
+                )
+            else:
+                x_tile = tl.load(
+                    x_ptr + offs_m64[:, None] * sxm + offs_k[None, :],
+                    mask=m_mask[:, None] & k_mask[None, :],
+                    other=0.0,
+                    eviction_policy="evict_first",
+                )
             da_acc = tl.dot(tl.trans(dh_tile), x_tile, da_acc, input_precision="ieee", out_dtype=tl.float32)
 
         if COMPUTE_DX:
             dx_delta = tl.dot(dh_tile, a_tile, input_precision="ieee", out_dtype=tl.float32)
-            dx_b = tl.load(
-                dx_base_ptr + offs_m64[:, None] * sdxb + offs_k[None, :],
-                mask=m_mask[:, None] & k_mask[None, :],
-                other=0.0,
-            ).to(tl.float32)
-            dx_val = (dx_b + scaling * dx_delta).to(dx_out_ptr.dtype.element_ty)
-            tl.store(
-                dx_out_ptr + offs_m64[:, None] * sdxo + offs_k[None, :],
-                dx_val,
-                mask=m_mask[:, None] & k_mask[None, :],
-            )
+            if K_DIV_BK:
+                dx_b = tl.load(
+                    dx_base_ptr + offs_m64[:, None] * sdxb + offs_k[None, :],
+                    mask=m_mask[:, None],
+                    other=0.0,
+                    eviction_policy="evict_first",
+                ).to(tl.float32)
+                dx_val = (dx_b + scaling * dx_delta).to(dx_out_ptr.dtype.element_ty)
+                tl.store(
+                    dx_out_ptr + offs_m64[:, None] * sdxo + offs_k[None, :],
+                    dx_val,
+                    mask=m_mask[:, None],
+                )
+            else:
+                mk_mask = m_mask[:, None] & k_mask[None, :]
+                dx_b = tl.load(
+                    dx_base_ptr + offs_m64[:, None] * sdxb + offs_k[None, :],
+                    mask=mk_mask,
+                    other=0.0,
+                    eviction_policy="evict_first",
+                ).to(tl.float32)
+                dx_val = (dx_b + scaling * dx_delta).to(dx_out_ptr.dtype.element_ty)
+                tl.store(
+                    dx_out_ptr + offs_m64[:, None] * sdxo + offs_k[None, :],
+                    dx_val,
+                    mask=mk_mask,
+                )
 
     if COMPUTE_DA:
         da_base = da_out_ptr if DIRECT_DA else (da_out_ptr + pid_s.to(tl.int64) * stride_da_s)
         da_scaled = da_acc * scaling
         da_val = da_scaled.to(da_out_ptr.dtype.element_ty) if DIRECT_DA else da_scaled
-        tl.store(
-            da_base + offs_r[:, None].to(tl.int64) * stride_da_r + offs_k[None, :],
-            da_val,
-            mask=r_mask[:, None] & k_mask[None, :],
-        )
+        da_ptrs = da_base + offs_r[:, None].to(tl.int64) * stride_da_r + offs_k[None, :]
+        if K_DIV_BK and R_EXACT:
+            tl.store(da_ptrs, da_val)
+        elif K_DIV_BK:
+            tl.store(da_ptrs, da_val, mask=r_mask[:, None])
+        elif R_EXACT:
+            tl.store(da_ptrs, da_val, mask=k_mask[None, :])
+        else:
+            tl.store(da_ptrs, da_val, mask=r_mask[:, None] & k_mask[None, :])
 
 
 @triton.jit(do_not_specialize=["N", "M_CHUNK", "SPLIT_M"])
@@ -1895,6 +1940,12 @@ def _fused_lora_bwd_da_dx_chunk(
             )
         )
     )
+    r_exact = (
+        (r_dim == r_pad)
+        and ((r_dim % 8) == 0)
+        and (dh_c.data_ptr() % 16 == 0)
+        and (dh_c.stride(0) % 8 == 0)
+    )
     num_warps = 8
     done_cnt = _get_done_cnt_buffer(x_c.device, n_k_blocks) if (opt_on and compute_da and not direct_da and split_m <= 4) else None
     if opt_on and done_cnt is not None:
@@ -1986,6 +2037,8 @@ def _fused_lora_bwd_da_dx_chunk(
         COMPUTE_DA=compute_da,
         COMPUTE_DX=compute_dx,
         ALIGNED_K8=aligned_k8,
+        K_DIV_BK=(k_dim % block_k == 0),
+        R_EXACT=r_exact,
         num_warps=num_warps,
         num_stages=2,
     )
@@ -3030,43 +3083,32 @@ def _fused_lora_da_dx_sigmoid_bwd_kernel(
                 other=0.0,
             )
         if K_DIV_BK:
-            g_tile = tl.load(g_ptr + offs_m64[:, None] * sgm + k_off + offs_k[None, :], mask=m_mask[:, None], other=0.0)
+            g_tile = tl.load(
+                g_ptr + offs_m64[:, None] * sgm + k_off + offs_k[None, :],
+                mask=m_mask[:, None],
+                other=0.0,
+                eviction_policy="evict_first",
+            )
+            s = tl.sigmoid(g_tile.to(tl.float32))
             if COMPUTE_DA or COMPUTE_DG:
-                o_tile = tl.load(
+                o_f = tl.load(
                     o_ptr + offs_m64[:, None] * som + k_off + offs_k[None, :],
                     mask=m_mask[:, None],
                     other=0.0,
-                )
+                    eviction_policy="evict_first",
+                ).to(tl.float32)
+            if COMPUTE_DA:
+                gated_q = (o_f * s).to(o_ptr.dtype.element_ty)
+                da_acc = tl.dot(tl.trans(dh_tile), gated_q, da_acc, input_precision="ieee", out_dtype=tl.float32)
             if need_dx:
+                lora_dx = tl.dot(dh_tile, a_tile, input_precision="ieee", out_dtype=tl.float32)
                 dx_base = tl.load(
                     dx_base_ptr + offs_m64[:, None] * sdxm + k_off + offs_k[None, :],
                     mask=m_mask[:, None],
                     other=0.0,
+                    eviction_policy="evict_first",
                 )
-        else:
-            k_mask = (k_off + offs_k) < K
-            mk_mask = m_mask[:, None] & k_mask[None, :]
-            g_tile = tl.load(g_ptr + offs_m64[:, None] * sgm + k_off + offs_k[None, :], mask=mk_mask, other=0.0)
-            if COMPUTE_DA or COMPUTE_DG:
-                o_tile = tl.load(o_ptr + offs_m64[:, None] * som + k_off + offs_k[None, :], mask=mk_mask, other=0.0)
-            if need_dx:
-                dx_base = tl.load(
-                    dx_base_ptr + offs_m64[:, None] * sdxm + k_off + offs_k[None, :],
-                    mask=mk_mask,
-                    other=0.0,
-                )
-
-        s = tl.sigmoid(g_tile.to(tl.float32))
-        if COMPUTE_DA or COMPUTE_DG:
-            o_f = o_tile.to(tl.float32)
-        if COMPUTE_DA:
-            gated_q = (o_f * s).to(o_ptr.dtype.element_ty)
-            da_acc = tl.dot(tl.trans(dh_tile), gated_q, da_acc, input_precision="ieee", out_dtype=tl.float32)
-
-        if need_dx:
-            lora_dx = tl.dot(dh_tile, a_tile, input_precision="ieee", out_dtype=tl.float32)
-            d_gated_f = (dx_base.to(tl.float32) + lora_dx * scaling).to(o_ptr.dtype.element_ty).to(tl.float32)
-            if K_DIV_BK:
+                d_gated_f = (dx_base.to(tl.float32) + lora_dx * scaling).to(o_ptr.dtype.element_ty).to(tl.float32)
                 if COMPUTE_DO:
                     tl.store(
                         do_out_ptr + offs_m64[:, None] * sdom + k_off + offs_k[None, :],
@@ -3079,9 +3121,35 @@ def _fused_lora_da_dx_sigmoid_bwd_kernel(
                         (d_gated_f * o_f * s * (1.0 - s)).to(dg_out_ptr.dtype.element_ty),
                         mask=m_mask[:, None],
                     )
-            else:
-                k_mask = (k_off + offs_k) < K
-                mk_mask = m_mask[:, None] & k_mask[None, :]
+        else:
+            k_mask = (k_off + offs_k) < K
+            mk_mask = m_mask[:, None] & k_mask[None, :]
+            g_tile = tl.load(
+                g_ptr + offs_m64[:, None] * sgm + k_off + offs_k[None, :],
+                mask=mk_mask,
+                other=0.0,
+                eviction_policy="evict_first",
+            )
+            s = tl.sigmoid(g_tile.to(tl.float32))
+            if COMPUTE_DA or COMPUTE_DG:
+                o_f = tl.load(
+                    o_ptr + offs_m64[:, None] * som + k_off + offs_k[None, :],
+                    mask=mk_mask,
+                    other=0.0,
+                    eviction_policy="evict_first",
+                ).to(tl.float32)
+            if COMPUTE_DA:
+                gated_q = (o_f * s).to(o_ptr.dtype.element_ty)
+                da_acc = tl.dot(tl.trans(dh_tile), gated_q, da_acc, input_precision="ieee", out_dtype=tl.float32)
+            if need_dx:
+                lora_dx = tl.dot(dh_tile, a_tile, input_precision="ieee", out_dtype=tl.float32)
+                dx_base = tl.load(
+                    dx_base_ptr + offs_m64[:, None] * sdxm + k_off + offs_k[None, :],
+                    mask=mk_mask,
+                    other=0.0,
+                    eviction_policy="evict_first",
+                )
+                d_gated_f = (dx_base.to(tl.float32) + lora_dx * scaling).to(o_ptr.dtype.element_ty).to(tl.float32)
                 if COMPUTE_DO:
                     tl.store(
                         do_out_ptr + offs_m64[:, None] * sdom + k_off + offs_k[None, :],
