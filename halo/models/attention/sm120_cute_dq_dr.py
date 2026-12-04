@@ -11,7 +11,7 @@ from typing import Any
 
 import torch
 
-from halo.env import env_str
+from halo.env import env_str, inkling_attn_dq_interior_fast_enabled
 from halo.hardware import is_sm120_gpu
 from halo.kernels.jit_cache import ensure_fa4_kernel_cache_env, load_or_compile_cute_dsl
 
@@ -38,7 +38,7 @@ _WS_DQ_DR_KERNEL_CLASS: type | None = None
 _WARPSPEC_DQDR_KERNEL_CLASS: type | None = None
 _dq_dr_compile_cache: dict[tuple[torch.dtype, int, int, int, int], Any] = {}
 _ws_dq_dr_compile_cache: dict[tuple[torch.dtype, int, int, int], Any] = {}
-_warpspec_dqdr_compile_cache: dict[tuple[torch.dtype, int, int, int, bool, bool], Any] = {}
+_warpspec_dqdr_compile_cache: dict[tuple[torch.dtype, int, int, int, bool, bool, bool], Any] = {}
 
 
 def cute_dq_dr_mode() -> str:
@@ -1526,6 +1526,7 @@ def _get_warpspec_dqdr_kernel_class() -> type:
             num_stages: int = 2,
             has_valid_mask: bool = False,
             window_fits_extent: bool = False,
+            interior_fast: bool = False,
         ) -> None:
             self.dtype = dtype
             self.head_dim = head_dim
@@ -1537,6 +1538,7 @@ def _get_warpspec_dqdr_kernel_class() -> type:
             self.num_stages = num_stages
             self.has_valid_mask = has_valid_mask
             self.window_fits_extent = window_fits_extent
+            self.interior_fast = interior_fast
 
             self.num_mma_warps = 8
             self.num_mma_threads = 256
@@ -1630,7 +1632,7 @@ def _get_warpspec_dqdr_kernel_class() -> type:
             mdQ: cute.Tensor,
             mdR: cute.Tensor,
             mFirstK: cute.Tensor,
-            mValid: Optional[cute.Tensor],
+            mValid: Optional[cute.Tensor],  # noqa: UP045 - CuTe DSL requires this spelling.
             softmax_scale: Float32,
             stream: cuda.CUstream = None,
         ):
@@ -1750,7 +1752,7 @@ def _get_warpspec_dqdr_kernel_class() -> type:
             mdQ: cute.Tensor,
             mdR: cute.Tensor,
             mFirstK: cute.Tensor,
-            mValid: Optional[cute.Tensor],
+            mValid: Optional[cute.Tensor],  # noqa: UP045 - CuTe DSL requires this spelling.
             tma_atom_Q: cute.CopyAtom,
             tma_atom_K: cute.CopyAtom,
             tma_atom_V: cute.CopyAtom,
@@ -2199,37 +2201,62 @@ def _get_warpspec_dqdr_kernel_class() -> type:
                     acc_S_mn = layout_utils.reshape_acc_to_mn(acc_S)
                     acc_dP_mn = layout_utils.reshape_acc_to_mn(acc_dP)
 
-                    for ck in cutlass.range_constexpr(num_k_cols):
-                        k_loc = Int32(tScS_mn[0, ck][1])
-                        kc = k_start + k_loc
-                        if const_expr(self.has_valid_mask):
-                            k_ok = (kc < seq_len) and (Int32(mValid[batch_idx, kc]) > 0)
-                        else:
-                            k_ok = kc < seq_len
-                        for rq in cutlass.range_constexpr(num_q_rows):
-                            qr = row_q_idx[rq]
-                            ok = k_ok and (kc <= qr) and (kc >= row_fk[rq])
-                            s_val = acc_S_mn[rq, ck]
-                            if need_bias:
-                                if const_expr(self.window_fits_extent):  # noqa: SIM114
-                                    d_off = row_q_loc[rq] + 64 - k_loc
-                                    rel = Float32(sScr_wg[row_q_loc[rq], d_off])
-                                    s_val = s_val + rel * Float32(_LOG2E)
-                                elif qr - kc < extent:
-                                    d_off = row_q_loc[rq] + 64 - k_loc
-                                    rel = Float32(sScr_wg[row_q_loc[rq], d_off])
-                                    s_val = s_val + rel * Float32(_LOG2E)
-                            p_val = (
-                                cute.math.exp2(s_val - row_lse[rq], fastmath=True)
-                                if ok
-                                else Float32(0.0)
-                            )
-                            ds_val = (
-                                p_val * (acc_dP_mn[rq, ck] - row_delta[rq])
-                                if ok
-                                else Float32(0.0)
-                            )
-                            acc_S_mn[rq, ck] = ds_val
+                    interior = (
+                        (k_start + self.tile_n <= seq_len)
+                        and (q_start + self.tile_m <= seq_len)
+                        and (q_start >= k_start + self.tile_n - 1)
+                        and (Int32(mFirstK[batch_idx, cutlass.min(q_start + self.tile_m - 1, seq_len - 1)]) <= k_start)
+                    ) if const_expr(self.interior_fast and not self.has_valid_mask) else False
+                    if interior:
+                        for ck in cutlass.range_constexpr(num_k_cols):
+                            k_loc = Int32(tScS_mn[0, ck][1])
+                            kc = k_start + k_loc
+                            for rq in cutlass.range_constexpr(num_q_rows):
+                                qr = row_q_idx[rq]
+                                s_val = acc_S_mn[rq, ck]
+                                if need_bias:
+                                    if const_expr(self.window_fits_extent):  # noqa: SIM114
+                                        d_off = row_q_loc[rq] + 64 - k_loc
+                                        rel = Float32(sScr_wg[row_q_loc[rq], d_off])
+                                        s_val = s_val + rel * Float32(_LOG2E)
+                                    elif qr - kc < extent:
+                                        d_off = row_q_loc[rq] + 64 - k_loc
+                                        rel = Float32(sScr_wg[row_q_loc[rq], d_off])
+                                        s_val = s_val + rel * Float32(_LOG2E)
+                                p_val = cute.math.exp2(s_val - row_lse[rq], fastmath=True)
+                                acc_S_mn[rq, ck] = p_val * (acc_dP_mn[rq, ck] - row_delta[rq])
+                    else:
+                        for ck in cutlass.range_constexpr(num_k_cols):
+                            k_loc = Int32(tScS_mn[0, ck][1])
+                            kc = k_start + k_loc
+                            if const_expr(self.has_valid_mask):
+                                k_ok = (kc < seq_len) and (Int32(mValid[batch_idx, kc]) > 0)
+                            else:
+                                k_ok = kc < seq_len
+                            for rq in cutlass.range_constexpr(num_q_rows):
+                                qr = row_q_idx[rq]
+                                ok = k_ok and (kc <= qr) and (kc >= row_fk[rq])
+                                s_val = acc_S_mn[rq, ck]
+                                if need_bias:
+                                    if const_expr(self.window_fits_extent):  # noqa: SIM114
+                                        d_off = row_q_loc[rq] + 64 - k_loc
+                                        rel = Float32(sScr_wg[row_q_loc[rq], d_off])
+                                        s_val = s_val + rel * Float32(_LOG2E)
+                                    elif qr - kc < extent:
+                                        d_off = row_q_loc[rq] + 64 - k_loc
+                                        rel = Float32(sScr_wg[row_q_loc[rq], d_off])
+                                        s_val = s_val + rel * Float32(_LOG2E)
+                                p_val = (
+                                    cute.math.exp2(s_val - row_lse[rq], fastmath=True)
+                                    if ok
+                                    else Float32(0.0)
+                                )
+                                ds_val = (
+                                    p_val * (acc_dP_mn[rq, ck] - row_delta[rq])
+                                    if ok
+                                    else Float32(0.0)
+                                )
+                                acc_S_mn[rq, ck] = ds_val
 
                     if need_bias:
                         cute.arch.barrier(
@@ -2369,10 +2396,12 @@ def compile_sm120_warpspec_factored_dq_dr(
     gqa_groups: int,
     window_fits_extent: bool,
     has_valid_mask: bool,
+    interior_fast: bool | None = None,
     extra_options: str = "",
 ) -> Any:
     """Compile (or fetch cached) symbolic-shape TVM-FFI `Sm120WarpSpecFactoredBwdDqDr` kernel."""
-    key = (dtype, head_dim, d_rel, gqa_groups, window_fits_extent, has_valid_mask)
+    interior_fast = inkling_attn_dq_interior_fast_enabled() if interior_fast is None else interior_fast
+    key = (dtype, head_dim, d_rel, gqa_groups, window_fits_extent, has_valid_mask, interior_fast)
     if not extra_options and key in _warpspec_dqdr_compile_cache:
         return _warpspec_dqdr_compile_cache[key]
 
@@ -2399,6 +2428,7 @@ def compile_sm120_warpspec_factored_dq_dr(
             num_stages=2,
             has_valid_mask=has_valid_mask,
             window_fits_extent=window_fits_extent,
+            interior_fast=interior_fast,
         )
 
         sym_b = cute.sym_int32()
@@ -2454,7 +2484,7 @@ def compile_sm120_warpspec_factored_dq_dr(
     ensure_fa4_kernel_cache_env()
     compiled = load_or_compile_cute_dsl(
         "sm120_warpspec_factored_dq_dr",
-        (str(dtype), head_dim, d_rel, gqa_groups, window_fits_extent, has_valid_mask),
+        (str(dtype), head_dim, d_rel, gqa_groups, window_fits_extent, has_valid_mask, interior_fast),
         [__file__],
         _compile,
     )
@@ -2548,7 +2578,7 @@ def can_use_sm120_warpspec_factored_dq_dr(
     dev_ctx = torch.cuda.device(query.device) if query.device.type == "cuda" else contextlib.nullcontext()
     with dev_ctx:
         if torch.cuda.is_current_stream_capturing():
-            cache_key = (query.dtype, D, D_REL, H // H_KV, window_fits_extent, valid is not None)
+            cache_key = (query.dtype, D, D_REL, H // H_KV, window_fits_extent, valid is not None, inkling_attn_dq_interior_fast_enabled())
             if cache_key not in _warpspec_dqdr_compile_cache:
                 return False
     return True

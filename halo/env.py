@@ -203,6 +203,16 @@ def inkling_dkdv_interior_fast_enabled() -> bool:
     return env_flag("HALO_INKLING_DKDV_INTERIOR_FAST")
 
 
+def inkling_attn_fwd_interior_fast_enabled() -> bool:
+    """Skip attention forward elementwise masks only on fully in-band tiles."""
+    return env_flag("HALO_INKLING_ATTN_FWD_INTERIOR_FAST")
+
+
+def inkling_attn_dq_interior_fast_enabled() -> bool:
+    """Skip attention dQ elementwise masks only on fully in-band tiles."""
+    return env_flag("HALO_INKLING_ATTN_DQ_INTERIOR_FAST")
+
+
 def deferred_metric_logging_enabled() -> bool:
     """1-step deferred pinned async D2H scalar logging for single-GPU SFT (eliminates per-step ``.item()`` syncs)."""
     return env_flag("HALO_DEFERRED_METRIC_LOGGING", default=True)

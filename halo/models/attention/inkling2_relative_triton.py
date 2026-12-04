@@ -14,7 +14,13 @@ import torch
 import triton
 import triton.language as tl
 
-from halo.env import env_flag, env_str, inkling_nvfp4_attn_layer_policy
+from halo.env import (
+    env_flag,
+    env_str,
+    inkling_attn_dq_interior_fast_enabled,
+    inkling_attn_fwd_interior_fast_enabled,
+    inkling_nvfp4_attn_layer_policy,
+)
 from halo.hardware import is_sm120_gpu
 from halo.models.attention.sm120_cute_dq_dr import (
     can_use_sm120_cute_dq_dr,
@@ -450,6 +456,7 @@ def _inkling2_attn_fwd_kernel(
     BLOCK_M: tl.constexpr,
     BLOCK_N: tl.constexpr,
     RING_BIAS: tl.constexpr = False,
+    INTERIOR_FAST: tl.constexpr = False,
 ):
     # Reverse-CTA causal scheduling: launch longest query blocks first for balanced SM waves.
     pid_m = (tl.num_programs(0) - 1) - tl.program_id(0)
@@ -472,6 +479,8 @@ def _inkling2_attn_fwd_kernel(
     fk_base = FirstK + b * stride_fb
     first_k = tl.load(fk_base + offs_m * stride_fm, mask=mask_m, other=S)
     lo_k = tl.load(fk_base + q_start * stride_fm)
+    if INTERIOR_FAST and not HAS_VALID_MASK:
+        hi_first_k = tl.max(tl.where(mask_m, first_k, 0), axis=0)
 
     # Fused sink online softmax init: m_i = sink * LOG2E, l_i = 1.0
     LOG2E: tl.constexpr = 1.4426950408889634
@@ -498,7 +507,19 @@ def _inkling2_attn_fwd_kernel(
         qk = tl.dot(q, tl.trans(k), out_dtype=tl.float32) * qk_scale
 
         dist = (offs_m[:, None] - offs_n[None, :]).to(tl.int32)
-        valid_qk = (offs_n[None, :] <= offs_m[:, None]) & (offs_n[None, :] >= first_k[:, None]) & mask_n[None, :]
+        if INTERIOR_FAST and not HAS_VALID_MASK:
+            interior = (
+                (q_start + BLOCK_M <= S)
+                & (start_n + BLOCK_N <= S)
+                & (start_n + BLOCK_N - 1 <= q_start)
+                & (start_n >= hi_first_k)
+            )
+        else:
+            interior = False
+        if interior:
+            valid_qk = tl.full((BLOCK_M, BLOCK_N), True, tl.int1)
+        else:
+            valid_qk = (offs_n[None, :] <= offs_m[:, None]) & (offs_n[None, :] >= first_k[:, None]) & mask_n[None, :]
         if HAS_VALID_MASK:
             v_mask = tl.load(valid_base + offs_n * stride_mn, mask=mask_n, other=0) > 0
             valid_qk = valid_qk & v_mask[None, :]
@@ -540,7 +561,8 @@ def _inkling2_attn_fwd_kernel(
                     bias_off = bias_row_off[:, None] + safe_dist * stride_be
                 rel = tl.load(bias_base + bias_off, mask=bias_mask, other=0.0).to(tl.float32)
             qk = qk + rel * LOG2E
-        qk = tl.where(valid_qk, qk, float("-inf"))
+        if not interior:
+            qk = tl.where(valid_qk, qk, float("-inf"))
 
         m_ij = tl.maximum(m_i, tl.max(qk, axis=1))
         p = tl.math.exp2(qk - m_ij[:, None])
@@ -637,6 +659,7 @@ def _inkling2_attn_bwd_dq_kernel(
     BLOCK_N: tl.constexpr,
     INPLACE_ZERO_MASKED: tl.constexpr = False,
     RING_BIAS: tl.constexpr = False,
+    INTERIOR_FAST: tl.constexpr = False,
 ):
     pid_m = (tl.num_programs(0) - 1) - tl.program_id(0)
     pid_bh = tl.program_id(1)
@@ -668,7 +691,7 @@ def _inkling2_attn_bwd_dq_kernel(
     fk_base = FirstK + b * stride_fb
     first_k = tl.load(fk_base + offs_m * stride_fm, mask=mask_m, other=S)
     lo_k = tl.load(fk_base + q_start * stride_fm)
-    if RING_BIAS and WRITE_DBIAS and INPLACE_ZERO_MASKED:
+    if (RING_BIAS and WRITE_DBIAS and INPLACE_ZERO_MASKED) or (INTERIOR_FAST and not HAS_VALID_MASK):
         hi_first_k = tl.max(tl.where(mask_m, first_k, 0), axis=0)
 
     dq = tl.zeros([BLOCK_M, HEAD_DIM], dtype=tl.float32)
@@ -695,7 +718,19 @@ def _inkling2_attn_bwd_dq_kernel(
         qk = tl.dot(q, tl.trans(k), out_dtype=tl.float32) * qk_scale
 
         dist = (offs_m[:, None] - offs_n[None, :]).to(tl.int32)
-        valid_qk = (offs_n[None, :] <= offs_m[:, None]) & (offs_n[None, :] >= first_k[:, None]) & mask_n[None, :]
+        if INTERIOR_FAST and not HAS_VALID_MASK:
+            interior = (
+                (q_start + BLOCK_M <= S)
+                & (start_n + BLOCK_N <= S)
+                & (start_n + BLOCK_N - 1 <= q_start)
+                & (start_n >= hi_first_k)
+            )
+        else:
+            interior = False
+        if interior:
+            valid_qk = tl.full((BLOCK_M, BLOCK_N), True, tl.int1)
+        else:
+            valid_qk = (offs_n[None, :] <= offs_m[:, None]) & (offs_n[None, :] >= first_k[:, None]) & mask_n[None, :]
         if HAS_VALID_MASK:
             v_mask = tl.load(valid_base + offs_n * stride_mn, mask=mask_n, other=0) > 0
             valid_qk = valid_qk & v_mask[None, :]
@@ -749,7 +784,10 @@ def _inkling2_attn_bwd_dq_kernel(
                         other=0.0,
                     ).to(tl.float32)
                 qk = qk + rel * LOG2E
-        p = tl.where(valid_qk, tl.math.exp2(qk - lse2[:, None]), 0.0)
+        p = (
+            tl.math.exp2(qk - lse2[:, None])
+            if interior else tl.where(valid_qk, tl.math.exp2(qk - lse2[:, None]), 0.0)
+        )
 
         dp = tl.dot(do, tl.trans(v), out_dtype=tl.float32)
         ds = p * (dp - Di[:, None])
@@ -1214,6 +1252,7 @@ class _Inkling2RelativeTritonFn(torch.autograd.Function):
             BIAS_CONTIG_E=position_bias.stride(3) == 1,
             BLOCK_M=bm,
             BLOCK_N=bn,
+            INTERIOR_FAST=inkling_attn_fwd_interior_fast_enabled(),
             num_warps=nw,
             num_stages=ns,
             **fwd_extra,
@@ -1300,6 +1339,7 @@ class _Inkling2RelativeTritonFn(torch.autograd.Function):
                 BIAS_CONTIG_E=position_bias.stride(3) == 1,
                 BLOCK_M=bm,
                 BLOCK_N=bn,
+                INTERIOR_FAST=inkling_attn_dq_interior_fast_enabled(),
                 num_warps=nw,
                 num_stages=ns,
             )
@@ -2622,6 +2662,7 @@ class _Inkling2RelativeTritonFactoredFn(torch.autograd.Function):
                         BLOCK_M=bm,
                         BLOCK_N=bn,
                         RING_BIAS=use_ring,
+                        INTERIOR_FAST=inkling_attn_fwd_interior_fast_enabled(),
                         num_warps=nw,
                         num_stages=ns,
                         **fwd_extra,
@@ -3199,6 +3240,7 @@ class _Inkling2RelativeTritonFactoredFn(torch.autograd.Function):
                         BLOCK_N=bn,
                         INPLACE_ZERO_MASKED=needs_dr,
                         RING_BIAS=use_ring,
+                        INTERIOR_FAST=inkling_attn_dq_interior_fast_enabled(),
                         num_warps=nw,
                         num_stages=ns,
                     )

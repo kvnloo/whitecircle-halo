@@ -12,7 +12,7 @@ from typing import Any, Optional
 
 import torch
 
-from halo.env import env_str
+from halo.env import env_str, inkling_attn_fwd_interior_fast_enabled
 from halo.hardware import is_sm120_gpu
 from halo.kernels.jit_cache import ensure_fa4_kernel_cache_env, load_or_compile_cute_dsl
 
@@ -31,8 +31,8 @@ _SUPPORTED_DTYPES = (torch.bfloat16, torch.float16)
 _CUTE_DEPS_AVAILABLE: bool | None = None
 _KERNEL_CLASS: type | None = None
 _FACTORED_KERNEL_CLASS: type | None = None
-_fwd_compile_cache: dict[tuple[torch.dtype, int, int, bool, bool], Any] = {}
-_factored_fwd_compile_cache: dict[tuple[torch.dtype, int, int, int, bool, bool], Any] = {}
+_fwd_compile_cache: dict[tuple[torch.dtype, int, int, bool, bool, bool], Any] = {}
+_factored_fwd_compile_cache: dict[tuple[torch.dtype, int, int, int, bool, bool, bool, bool], Any] = {}
 
 
 def warpspec_factored_fwd_mode() -> str:
@@ -108,6 +108,7 @@ def _get_kernel_class() -> type:
             num_stages: int = 2,
             has_valid_mask: bool = False,
             window_fits_extent: bool = True,
+            interior_fast: bool = False,
         ):
             self.dtype = dtype
             self.head_dim = head_dim
@@ -118,6 +119,7 @@ def _get_kernel_class() -> type:
             self.num_stages = num_stages
             self.has_valid_mask = has_valid_mask
             self.window_fits_extent = window_fits_extent
+            self.interior_fast = interior_fast
 
             # 2 MMA warpgroups (8 warps = 256 threads) + 1 Producer warpgroup (4 warps = 128 threads) = 384 threads.
             self.num_mma_warps = 8
@@ -195,7 +197,7 @@ def _get_kernel_class() -> type:
             mBias: cute.Tensor,  # (B, S, H, EXTENT)
             mSinks: cute.Tensor,  # (B, H, S)
             mFirstK: cute.Tensor,  # (B, S) Int32
-            mValid: Optional[cute.Tensor],  # (B, S) Int8 or None
+            mValid: Optional[cute.Tensor],  # noqa: UP045 - CuTe DSL requires this spelling.
             mO: cute.Tensor,  # (B, S, H, D)
             mLSE: cute.Tensor,  # (B, H, S) Float32
             softmax_scale: Float32,
@@ -303,7 +305,7 @@ def _get_kernel_class() -> type:
             mBias: cute.Tensor,
             mSinks: cute.Tensor,
             mFirstK: cute.Tensor,
-            mValid: Optional[cute.Tensor],
+            mValid: Optional[cute.Tensor],  # noqa: UP045 - CuTe DSL requires this spelling.
             mO: cute.Tensor,
             mLSE: cute.Tensor,
             tma_atom_Q: cute.CopyAtom,
@@ -655,23 +657,30 @@ def _get_kernel_class() -> type:
 
                     acc_S_mn = layout_utils.reshape_acc_to_mn(acc_S)
                     ncol = cute.size(acc_S_mn.shape[1])
-                    if const_expr(self.has_valid_mask):
-                        for c in cutlass.range_constexpr(ncol):
-                            kc = k_start + Int32(tScS_mn[0, c][1])
-                            v_ok = (kc < seq_len) and (Int32(mValid[batch_idx, kc]) > 0)
+                    interior = (
+                        (k_start + self.tile_n <= seq_len)
+                        and (q_start + self.tile_m <= seq_len)
+                        and (q_start >= k_start + self.tile_n - 1)
+                        and (Int32(mFirstK[batch_idx, cutlass.min(q_start + self.tile_m - 1, seq_len - 1)]) <= k_start)
+                    ) if const_expr(self.interior_fast and not self.has_valid_mask) else False
+                    if not interior:
+                        if const_expr(self.has_valid_mask):
+                            for c in cutlass.range_constexpr(ncol):
+                                kc = k_start + Int32(tScS_mn[0, c][1])
+                                v_ok = (kc < seq_len) and (Int32(mValid[batch_idx, kc]) > 0)
+                                for r in cutlass.range_constexpr(num_rows):
+                                    qr = row_q_idx[r]
+                                    fk = row_first_k[r]
+                                    if not (v_ok and (kc <= qr) and (kc >= fk)):
+                                        acc_S_mn[r, c] = -Float32.inf
+                        else:
                             for r in cutlass.range_constexpr(num_rows):
                                 qr = row_q_idx[r]
                                 fk = row_first_k[r]
-                                if not (v_ok and (kc <= qr) and (kc >= fk)):
-                                    acc_S_mn[r, c] = -Float32.inf
-                    else:
-                        for r in cutlass.range_constexpr(num_rows):
-                            qr = row_q_idx[r]
-                            fk = row_first_k[r]
-                            for c in cutlass.range_constexpr(ncol):
-                                kc = k_start + Int32(tScS_mn[r, c][1])
-                                if not ((kc <= qr) and (kc >= fk) and (kc < seq_len)):
-                                    acc_S_mn[r, c] = -Float32.inf
+                                for c in cutlass.range_constexpr(ncol):
+                                    kc = k_start + Int32(tScS_mn[r, c][1])
+                                    if not ((kc <= qr) and (kc >= fk) and (kc < seq_len)):
+                                        acc_S_mn[r, c] = -Float32.inf
 
                     # 3) Online softmax + acc_O rescale.
                     acc_O_mn = layout_utils.reshape_acc_to_mn(acc_O)
@@ -765,10 +774,12 @@ def compile_sm120_warpspec_fwd(
     gqa_groups: int,
     window_fits_extent: bool,
     has_valid_mask: bool,
+    interior_fast: bool | None = None,
     extra_options: str = "",
 ) -> Any:
     """Compile (or fetch cached) symbolic-shape TVM-FFI `Sm120WarpSpecAttnFwd` kernel."""
-    key = (dtype, head_dim, gqa_groups, window_fits_extent, has_valid_mask)
+    interior_fast = inkling_attn_fwd_interior_fast_enabled() if interior_fast is None else interior_fast
+    key = (dtype, head_dim, gqa_groups, window_fits_extent, has_valid_mask, interior_fast)
     if not extra_options and key in _fwd_compile_cache:
         return _fwd_compile_cache[key]
 
@@ -792,6 +803,7 @@ def compile_sm120_warpspec_fwd(
             num_stages=2,
             has_valid_mask=has_valid_mask,
             window_fits_extent=window_fits_extent,
+            interior_fast=interior_fast,
         )
 
         sym_b = cute.sym_int32()
@@ -842,7 +854,7 @@ def compile_sm120_warpspec_fwd(
     ensure_fa4_kernel_cache_env()
     compiled = load_or_compile_cute_dsl(
         "sm120_warpspec_fwd",
-        (str(dtype), head_dim, gqa_groups, window_fits_extent, has_valid_mask),
+        (str(dtype), head_dim, gqa_groups, window_fits_extent, has_valid_mask, interior_fast),
         [__file__],
         _compile,
     )
@@ -930,7 +942,7 @@ def can_use_sm120_warpspec_fwd(
         return False
     # Never trigger a cold CuTe-DSL JIT compile inside CUDA Graph capture.
     if torch.cuda.is_current_stream_capturing():
-        cache_key = (query.dtype, D, H // H_KV, window_fits_extent, valid is not None)
+        cache_key = (query.dtype, D, H // H_KV, window_fits_extent, valid is not None, inkling_attn_fwd_interior_fast_enabled())
         if cache_key not in _fwd_compile_cache:
             return False
     return True
@@ -1030,6 +1042,7 @@ def _get_factored_kernel_class() -> type:
             num_stages_p: int = 1,
             has_valid_mask: bool = False,
             window_fits_extent: bool = True,
+            interior_fast: bool = False,
         ):
             self.dtype = dtype
             self.head_dim = head_dim
@@ -1042,6 +1055,7 @@ def _get_factored_kernel_class() -> type:
             self.num_stages_p = num_stages_p
             self.has_valid_mask = has_valid_mask
             self.window_fits_extent = window_fits_extent
+            self.interior_fast = interior_fast
 
             self.num_mma_warps = 8
             self.num_mma_threads = 256
@@ -1136,7 +1150,7 @@ def _get_factored_kernel_class() -> type:
             mP: cute.Tensor,
             mSinks: cute.Tensor,
             mFirstK: cute.Tensor,
-            mValid: Optional[cute.Tensor],
+            mValid: Optional[cute.Tensor],  # noqa: UP045 - CuTe DSL requires this spelling.
             mO: cute.Tensor,
             mLSE: cute.Tensor,
             softmax_scale: Float32,
@@ -1247,7 +1261,7 @@ def _get_factored_kernel_class() -> type:
             mP: cute.Tensor,
             mSinks: cute.Tensor,
             mFirstK: cute.Tensor,
-            mValid: Optional[cute.Tensor],
+            mValid: Optional[cute.Tensor],  # noqa: UP045 - CuTe DSL requires this spelling.
             mO: cute.Tensor,
             mLSE: cute.Tensor,
             tma_atom_Q: cute.CopyAtom,
@@ -1650,23 +1664,30 @@ def _get_factored_kernel_class() -> type:
                                     )
 
                     # Mask
-                    if const_expr(self.has_valid_mask):
-                        for c in cutlass.range_constexpr(ncol):
-                            kc = k_start + Int32(tScS_mn[0, c][1])
-                            v_ok = (kc < seq_len) and (Int32(mValid[batch_idx, kc]) > 0)
+                    interior = (
+                        (k_start + self.tile_n <= seq_len)
+                        and (q_start + self.tile_m <= seq_len)
+                        and (q_start >= k_start + self.tile_n - 1)
+                        and (Int32(mFirstK[batch_idx, cutlass.min(q_start + self.tile_m - 1, seq_len - 1)]) <= k_start)
+                    ) if const_expr(self.interior_fast and not self.has_valid_mask) else False
+                    if not interior:
+                        if const_expr(self.has_valid_mask):
+                            for c in cutlass.range_constexpr(ncol):
+                                kc = k_start + Int32(tScS_mn[0, c][1])
+                                v_ok = (kc < seq_len) and (Int32(mValid[batch_idx, kc]) > 0)
+                                for r in cutlass.range_constexpr(num_rows):
+                                    qr = row_q_idx[r]
+                                    fk = row_first_k[r]
+                                    if not (v_ok and (kc <= qr) and (kc >= fk)):
+                                        acc_S_mn[r, c] = -Float32.inf
+                        else:
                             for r in cutlass.range_constexpr(num_rows):
                                 qr = row_q_idx[r]
                                 fk = row_first_k[r]
-                                if not (v_ok and (kc <= qr) and (kc >= fk)):
-                                    acc_S_mn[r, c] = -Float32.inf
-                    else:
-                        for r in cutlass.range_constexpr(num_rows):
-                            qr = row_q_idx[r]
-                            fk = row_first_k[r]
-                            for c in cutlass.range_constexpr(ncol):
-                                kc = k_start + Int32(tScS_mn[r, c][1])
-                                if not ((kc <= qr) and (kc >= fk) and (kc < seq_len)):
-                                    acc_S_mn[r, c] = -Float32.inf
+                                for c in cutlass.range_constexpr(ncol):
+                                    kc = k_start + Int32(tScS_mn[r, c][1])
+                                    if not ((kc <= qr) and (kc >= fk) and (kc < seq_len)):
+                                        acc_S_mn[r, c] = -Float32.inf
 
                     # 3) Exact 1-warp online softmax (zero barriers, zero sRowMax/sRowSum).
                     acc_O_mn = layout_utils.reshape_acc_to_mn(acc_O)
@@ -1748,10 +1769,12 @@ def compile_sm120_warpspec_factored_fwd(
     gqa_groups: int,
     window_fits_extent: bool,
     has_valid_mask: bool,
+    interior_fast: bool | None = None,
     extra_options: str = "",
 ) -> Any:
     """Compile (or fetch cached) symbolic-shape TVM-FFI `Sm120WarpSpecFactoredAttnFwd` kernel."""
-    key = (dtype, head_dim, d_rel, gqa_groups, window_fits_extent, has_valid_mask)
+    interior_fast = inkling_attn_fwd_interior_fast_enabled() if interior_fast is None else interior_fast
+    key = (dtype, head_dim, d_rel, gqa_groups, window_fits_extent, has_valid_mask, interior_fast)
     if not extra_options and key in _factored_fwd_compile_cache:
         return _factored_fwd_compile_cache[key]
 
@@ -1776,6 +1799,7 @@ def compile_sm120_warpspec_factored_fwd(
             num_stages=2,
             has_valid_mask=has_valid_mask,
             window_fits_extent=window_fits_extent,
+            interior_fast=interior_fast,
         )
 
         sym_b = cute.sym_int32()
@@ -1827,7 +1851,7 @@ def compile_sm120_warpspec_factored_fwd(
     ensure_fa4_kernel_cache_env()
     compiled = load_or_compile_cute_dsl(
         "sm120_warpspec_factored_fwd",
-        (str(dtype), head_dim, d_rel, gqa_groups, window_fits_extent, has_valid_mask),
+        (str(dtype), head_dim, d_rel, gqa_groups, window_fits_extent, has_valid_mask, interior_fast),
         [__file__],
         _compile,
     )
@@ -1915,7 +1939,7 @@ def can_use_sm120_warpspec_factored_fwd(
     dev_ctx = torch.cuda.device(query.device) if query.device.type == "cuda" else contextlib.nullcontext()
     with dev_ctx:
         if torch.cuda.is_current_stream_capturing():
-            cache_key = (query.dtype, D, D_REL, H // H_KV, window_fits_extent, valid is not None)
+            cache_key = (query.dtype, D, D_REL, H // H_KV, window_fits_extent, valid is not None, inkling_attn_fwd_interior_fast_enabled())
             if cache_key not in _factored_fwd_compile_cache:
                 return False
     return True

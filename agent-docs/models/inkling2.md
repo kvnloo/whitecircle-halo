@@ -23,6 +23,8 @@ On SM120, `HALO_INKLING_NVFP4_ATTN` opts factored relative-bias attention into n
 
 SM120 factored `dK`/`dV` can launch the longest key columns first with one CTA per tile, or skip elementwise masking on a full tile inside the causal band and within one document. Tiles with a key validity mask and all diagonal, window-edge and tail tiles keep elementwise masking ([flags](../reference/configuration-reference.md#environment-variables)). Neither option changes the GEMMs or accumulation order.
 
+The BF16 forward and `dQ` kernels can omit elementwise causal and window checks on full tiles inside a document's attention band. A partial query or key tile, the causal diagonal, window and document edges, and any row with a key validity mask keep their elementwise checks. The SM120 CuTe kernels and Triton fallback use separate forward and `dQ` switches ([environment variables](../reference/configuration-reference.md#environment-variables)); their existing reverse query-tile scheduling already launches the heavier causal tiles first.
+
 ## EP layer
 
 `EPInkling2MoELayer` (`halo/distributed/expert_parallel/families/inkling2.py`) claims `Inkling2SparseMoeBlock` / `model_type: inkling2`, `inkling2_text`. It is the group-limited template at one group with no shared expert. The router logits run in fp32 even when a loader cast the router weight to the run dtype. The expert combine is the module's own `Inkling2SoftcappedSwiGLU`, so the two softcaps stay in the EP path.

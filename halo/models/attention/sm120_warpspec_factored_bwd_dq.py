@@ -11,7 +11,7 @@ from typing import Any, Optional
 
 import torch
 
-from halo.env import inkling_cute_full_dq_mode
+from halo.env import inkling_attn_dq_interior_fast_enabled, inkling_cute_full_dq_mode
 from halo.hardware import is_sm120_gpu
 from halo.kernels.jit_cache import ensure_fa4_kernel_cache_env, load_or_compile_cute_dsl
 
@@ -35,7 +35,7 @@ _BARRIER_EPI = 5
 
 _cute_deps_available: bool | None = None
 _kernel_class: type | None = None
-_bwd_dq_compile_cache: dict[tuple[torch.dtype, int, int, int, bool, bool, bool], Any] = {}
+_bwd_dq_compile_cache: dict[tuple[torch.dtype, int, int, int, bool, bool, bool, bool], Any] = {}
 
 
 def cute_full_dq_mode() -> str:
@@ -102,6 +102,7 @@ def _get_kernel_class() -> type:
             has_valid_mask: bool = False,
             compute_dq: bool = True,
             compute_dr: bool = True,
+            interior_fast: bool = False,
         ):
             self.dtype = dtype
             self.head_dim = head_dim
@@ -114,6 +115,7 @@ def _get_kernel_class() -> type:
             self.has_valid_mask = has_valid_mask
             self.compute_dq = compute_dq
             self.compute_dr = compute_dr
+            self.interior_fast = interior_fast
 
             self.num_mma_warps = 8
             self.num_mma_threads = 256
@@ -810,45 +812,74 @@ def _get_kernel_class() -> type:
                     acc_S_mn = layout_utils.reshape_acc_to_mn(acc_S)
                     acc_dP_mn = layout_utils.reshape_acc_to_mn(acc_dP)
 
-                    for rq in cutlass.range_constexpr(num_q_rows):
-                        m_loc_r = Int32(tScS_mn[rq, 0][0])
-                        qr = q_wg_base + m_loc_r
-                        row_slot_r = row_base + m_loc_r
-                        lse2_r = Float32(sLSE[row_slot_r])
-                        di_r = Float32(sDelta[row_slot_r])
-                        fk_r = Int32(sFirstK[row_slot_r])
-                        q_in_bounds = qr < seq_len
-                        for ck in cutlass.range_constexpr(num_k_cols):
-                            n_loc_c = Int32(tScS_mn[0, ck][1])
-                            kc = k_start + n_loc_c
-                            if const_expr(self.has_valid_mask and mValid is not None):
-                                k_valid_i = Int32(0)
-                                if kc < seq_len:
-                                    k_valid_i = Int32(Int32(mValid[batch_idx, kc]) > Int32(0))
-                                k_valid_ok = k_valid_i != Int32(0)
-                            else:
-                                k_valid_ok = kc < seq_len
-                            ok = k_valid_ok and q_in_bounds and (kc <= qr) and (kc >= fk_r)
-                            s_val = acc_S_mn[rq, ck]
-                            if need_bias:  # noqa: SIM102
-                                if ok and (qr - kc < extent):
-                                    d_col = m_loc_r + Int32(64) - n_loc_c
-                                    rel_val = Float32(
-                                        sScr1[m_loc_r, d_col - Int32(64)]
-                                        if d_col >= Int32(64)
-                                        else sScr0[m_loc_r, d_col]
-                                    )
-                                    s_val = s_val + rel_val * Float32(_LOG2E)
-                            p_val = (
-                                cute.math.exp2(s_val - lse2_r, fastmath=True)
-                                if ok
-                                else Float32(0.0)
-                            )
-                            # Guard with `ok` so arbitrary future V values cannot leak NaN into masked dS.
-                            ds_val = (
-                                p_val * (acc_dP_mn[rq, ck] - di_r) if ok else Float32(0.0)
-                            )
-                            acc_dP_mn[rq, ck] = ds_val
+                    interior = (
+                        (k_start + self.tile_n <= seq_len)
+                        and (q_start + self.tile_m <= seq_len)
+                        and (q_start >= k_start + self.tile_n - 1)
+                        and (Int32(mFirstK[batch_idx, cutlass.min(q_start + self.tile_m - 1, seq_len - 1)]) <= k_start)
+                    ) if const_expr(self.interior_fast and not self.has_valid_mask) else False
+                    if interior:
+                        for rq in cutlass.range_constexpr(num_q_rows):
+                            m_loc_r = Int32(tScS_mn[rq, 0][0])
+                            row_slot_r = row_base + m_loc_r
+                            qr = q_wg_base + m_loc_r
+                            lse2_r = Float32(sLSE[row_slot_r])
+                            di_r = Float32(sDelta[row_slot_r])
+                            for ck in cutlass.range_constexpr(num_k_cols):
+                                n_loc_c = Int32(tScS_mn[0, ck][1])
+                                kc = k_start + n_loc_c
+                                s_val = acc_S_mn[rq, ck]
+                                if need_bias:  # noqa: SIM102
+                                    if qr - kc < extent:
+                                        d_col = m_loc_r + Int32(64) - n_loc_c
+                                        rel_val = Float32(
+                                            sScr1[m_loc_r, d_col - Int32(64)]
+                                            if d_col >= Int32(64)
+                                            else sScr0[m_loc_r, d_col]
+                                        )
+                                        s_val = s_val + rel_val * Float32(_LOG2E)
+                                p_val = cute.math.exp2(s_val - lse2_r, fastmath=True)
+                                acc_dP_mn[rq, ck] = p_val * (acc_dP_mn[rq, ck] - di_r)
+                    else:
+                        for rq in cutlass.range_constexpr(num_q_rows):
+                            m_loc_r = Int32(tScS_mn[rq, 0][0])
+                            qr = q_wg_base + m_loc_r
+                            row_slot_r = row_base + m_loc_r
+                            lse2_r = Float32(sLSE[row_slot_r])
+                            di_r = Float32(sDelta[row_slot_r])
+                            fk_r = Int32(sFirstK[row_slot_r])
+                            q_in_bounds = qr < seq_len
+                            for ck in cutlass.range_constexpr(num_k_cols):
+                                n_loc_c = Int32(tScS_mn[0, ck][1])
+                                kc = k_start + n_loc_c
+                                if const_expr(self.has_valid_mask and mValid is not None):
+                                    k_valid_i = Int32(0)
+                                    if kc < seq_len:
+                                        k_valid_i = Int32(Int32(mValid[batch_idx, kc]) > Int32(0))
+                                    k_valid_ok = k_valid_i != Int32(0)
+                                else:
+                                    k_valid_ok = kc < seq_len
+                                ok = k_valid_ok and q_in_bounds and (kc <= qr) and (kc >= fk_r)
+                                s_val = acc_S_mn[rq, ck]
+                                if need_bias:  # noqa: SIM102
+                                    if ok and (qr - kc < extent):
+                                        d_col = m_loc_r + Int32(64) - n_loc_c
+                                        rel_val = Float32(
+                                            sScr1[m_loc_r, d_col - Int32(64)]
+                                            if d_col >= Int32(64)
+                                            else sScr0[m_loc_r, d_col]
+                                        )
+                                        s_val = s_val + rel_val * Float32(_LOG2E)
+                                p_val = (
+                                    cute.math.exp2(s_val - lse2_r, fastmath=True)
+                                    if ok
+                                    else Float32(0.0)
+                                )
+                                # Masked values must not multiply arbitrary future V values into dS.
+                                ds_val = (
+                                    p_val * (acc_dP_mn[rq, ck] - di_r) if ok else Float32(0.0)
+                                )
+                                acc_dP_mn[rq, ck] = ds_val
 
                     cute.arch.barrier(
                         barrier_id=_BARRIER_WG0_LOCAL + wg_idx,
@@ -1112,10 +1143,12 @@ def compile_sm120_warpspec_factored_bwd_dq(
     compute_dq: bool,
     compute_dr: bool,
     has_valid_mask: bool,
+    interior_fast: bool | None = None,
     extra_options: str = "",
 ) -> Any:
     """Compile (or fetch cached) symbolic-shape TVM-FFI ``Sm120WarpSpecFactoredBwdDq`` kernel."""
-    key = (dtype, head_dim, d_rel, gqa_groups, compute_dq, compute_dr, has_valid_mask)
+    interior_fast = inkling_attn_dq_interior_fast_enabled() if interior_fast is None else interior_fast
+    key = (dtype, head_dim, d_rel, gqa_groups, compute_dq, compute_dr, has_valid_mask, interior_fast)
     if not extra_options and key in _bwd_dq_compile_cache:
         return _bwd_dq_compile_cache[key]
 
@@ -1141,6 +1174,7 @@ def compile_sm120_warpspec_factored_bwd_dq(
             has_valid_mask=has_valid_mask,
             compute_dq=compute_dq,
             compute_dr=compute_dr,
+            interior_fast=interior_fast,
         )
 
         sym_b = cute.sym_int32()
@@ -1200,7 +1234,7 @@ def compile_sm120_warpspec_factored_bwd_dq(
     ensure_fa4_kernel_cache_env()
     compiled = load_or_compile_cute_dsl(
         "sm120_warpspec_factored_bwd_dq",
-        (str(dtype), head_dim, d_rel, gqa_groups, compute_dq, compute_dr, has_valid_mask),
+        (str(dtype), head_dim, d_rel, gqa_groups, compute_dq, compute_dr, has_valid_mask, interior_fast),
         [__file__],
         _compile,
     )
@@ -1348,6 +1382,7 @@ def can_use_sm120_warpspec_factored_bwd_dq(
                 compute_dq,
                 compute_dr,
                 valid is not None,
+                inkling_attn_dq_interior_fast_enabled(),
             )
             if cache_key not in _bwd_dq_compile_cache:
                 return _reject_runtime(
