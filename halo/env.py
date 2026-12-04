@@ -196,3 +196,8 @@ def inkling_cute_full_dq_mode() -> str:
 def deferred_metric_logging_enabled() -> bool:
     """1-step deferred pinned async D2H scalar logging for single-GPU SFT (eliminates per-step ``.item()`` syncs)."""
     return env_flag("HALO_DEFERRED_METRIC_LOGGING", default=True)
+
+
+def inkling_router_lora_opt_enabled() -> bool:
+    """Zero-cat two-adapter LoRA, exact softcap CE, and fused AdamW with clipping."""
+    return env_flag("HALO_INKLING_ROUTER_LORA_OPT", default=True)

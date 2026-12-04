@@ -74,16 +74,18 @@ def _weighted_unpermute_bwd_kernel(
     grad_out_stride,
     weight_grad,
     BLOCK_H: tl.constexpr,
+    ALIGNED_GO: tl.constexpr = False,
 ):
     # One program per sorted row j: grad_expert[j] = w[j] * grad_out[tok[j]], grad_w[j] = <grad_out[tok[j]], y[j]>.
     row = tl.program_id(0).to(tl.int64)
     token = tl.load(token_idx_ptr + row).to(tl.int64)
     weight = tl.load(weight_ptr + row).to(tl.float32)
+    go_stride = tl.multiple_of(grad_out_stride.to(tl.int64), 8) if ALIGNED_GO else grad_out_stride.to(tl.int64)
     dot = tl.zeros((BLOCK_H,), dtype=tl.float32)
     for start in range(0, hidden, BLOCK_H):
         cols = start + tl.arange(0, BLOCK_H)
         mask = cols < hidden
-        grad = tl.load(grad_out_ptr + token * grad_out_stride + cols, mask=mask, other=0.0).to(tl.float32)
+        grad = tl.load(grad_out_ptr + token * go_stride + cols, mask=mask, other=0.0).to(tl.float32)
         tl.store(grad_expert_ptr + row * hidden + cols, grad * weight, mask=mask)
         if weight_grad:
             y = tl.load(expert_out_ptr + row * hidden + cols, mask=mask, other=0.0).to(tl.float32)
@@ -204,6 +206,7 @@ class MoEWeightedUnpermute(torch.autograd.Function):
         grad_expert = torch.empty((n_sorted, hidden), device=grad_out.device, dtype=grad_out.dtype)
         grad_weights = torch.empty(n_sorted if ctx.weight_grad else 0, device=grad_out.device, dtype=torch.float32)
         if n_sorted:
+            aligned_go = (grad_out.data_ptr() % 16 == 0) and (grad_out.stride(0) % 8 == 0)
             _weighted_unpermute_bwd_kernel[(n_sorted,)](
                 grad_out,
                 # Unread without the weight gradient; grad_expert has expert_out's dtype, so the binary is the same.
@@ -216,6 +219,7 @@ class MoEWeightedUnpermute(torch.autograd.Function):
                 grad_out.stride(0),
                 int(ctx.weight_grad),
                 BLOCK_H=_BLOCK_H,
+                ALIGNED_GO=aligned_go,
             )
         return grad_expert, grad_weights.to(weights.dtype) if ctx.weight_grad else None, None, None
 

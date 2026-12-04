@@ -2402,6 +2402,7 @@ class _Inkling2RelativeTritonFactoredFn(torch.autograd.Function):
         fwd_cfg: tuple[int, int, int, int],
         bwd_dq_cfg: tuple[int, int, int, int],
         bwd_dkdv_cfg: tuple[int, int, int, int],
+        ds_extent: int = 0,
     ) -> torch.Tensor:
         B, H, S, D = query.shape
         H_KV = key.shape[1]
@@ -2601,6 +2602,11 @@ class _Inkling2RelativeTritonFactoredFn(torch.autograd.Function):
             )
 
         has_saved_bias = saved_bias is not None
+        eff_ds_extent = (
+            ds_extent
+            if (ds_extent > 0 and ds_extent <= E and window_fits_extent and (use_ring or can_bwd_linear_ds_reuse))
+            else E
+        )
         ctx.save_for_backward(
             query, key, value, rel_states, proj_c, sinks_3d, out, lse, first_k, last_q,
             valid if has_valid else torch.empty(0, device=query.device, dtype=torch.int8),
@@ -2608,6 +2614,7 @@ class _Inkling2RelativeTritonFactoredFn(torch.autograd.Function):
         )
         ctx.has_valid = has_valid
         ctx.has_saved_bias = has_saved_bias
+        ctx.ds_extent = eff_ds_extent
         ctx.ring_mode = active_ring
         ctx.scaling = scaling
         ctx.window_fits_extent = window_fits_extent
@@ -2880,7 +2887,19 @@ class _Inkling2RelativeTritonFactoredFn(torch.autograd.Function):
                 bias_bsh = bias_saved if bias_saved.is_contiguous() else bias_saved.contiguous()
                 bias = bias_bsh.transpose(1, 2)
             elif use_factored_dkdv_ds:
-                bias_bsh = torch.empty((B, S, H, E), device=query.device, dtype=rel_states.dtype)
+                ds_extent = getattr(ctx, "ds_extent", E)
+                if ds_extent < E and (
+                    not (needs_dq and needs_dr and B * S >= 2048 and S >= 128)
+                    or D != 128
+                    or D_REL != 16
+                    or E < 64
+                    or (E & (E - 1)) != 0
+                    or warpspec_dkdv_mode() == "off"
+                    or cute_dq_dr_mode() == "off"
+                    or not is_sm120_gpu(query.device)
+                ):
+                    ds_extent = E
+                bias_bsh = torch.empty((B, S, H, ds_extent), device=query.device, dtype=rel_states.dtype)
                 bias = bias_bsh.transpose(1, 2)
             elif not skip_bias_bsh:
                 rel_c = rel_states if rel_states.is_contiguous() else rel_states.contiguous()
@@ -3112,7 +3131,7 @@ class _Inkling2RelativeTritonFactoredFn(torch.autograd.Function):
                     grad_r = None
 
             del bias_bsh, bias
-            return grad_q, grad_k, grad_v, grad_r, None, grad_sinks, None, None, None, None, None, None, None, None
+            return grad_q, grad_k, grad_v, grad_r, None, grad_sinks, None, None, None, None, None, None, None, None, None, None
 
         if needs_dq or needs_dr:
             if use_warpspec_full_dq and rel_c_full is not None:
@@ -3223,7 +3242,7 @@ class _Inkling2RelativeTritonFactoredFn(torch.autograd.Function):
             if not needs_dv:
                 grad_v = None
 
-        return grad_q, grad_k, grad_v, grad_r, None, grad_sinks, None, None, None, None, None, None, None, None
+        return grad_q, grad_k, grad_v, grad_r, None, grad_sinks, None, None, None, None, None, None, None, None, None
 
 
 def inkling2_relative_triton_factored_attention(
@@ -3250,6 +3269,11 @@ def inkling2_relative_triton_factored_attention(
     valid = get_valid_mask(attention_mask)
     extent = proj.shape[-1]
     window_fits_extent = (sliding_window is not None and sliding_window <= extent) or (extent >= S)
+    ds_extent = extent
+    if sliding_window is not None and window_fits_extent:
+        w_pow2 = 1 << max(6, (int(sliding_window) - 1).bit_length())
+        if w_pow2 < extent:
+            ds_extent = w_pow2
     return _Inkling2RelativeTritonFactoredFn.apply(
         query,
         key,
@@ -3265,4 +3289,5 @@ def inkling2_relative_triton_factored_attention(
         fwd_cfg,
         bwd_dq_cfg,
         bwd_dkdv_cfg,
+        int(ds_extent),
     )

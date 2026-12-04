@@ -678,5 +678,50 @@ def test_softcap_ce_nvfp4_sm120_cuobjdump_zero_spill():
         assert len(re.findall(r"LDG\.E(?:\.[A-Z0-9]+)*\.128", sass)) >= 1, f"{name} missing LDG.E.128"
 
 
+def test_unaligned_k_interior_tiles_emit_ldg128_zero_spill():
+    """Verify ALIGNED_K8=False (e.g., vocab=200058) still emits LDG.E.128 on interior full tiles with STACK:0."""
+    import re  # noqa: PLC0415
+    import shutil  # noqa: PLC0415
+    import tempfile  # noqa: PLC0415
+
+    import triton  # noqa: PLC0415
+    from triton.backends.compiler import GPUTarget  # noqa: PLC0415
+    from triton.compiler import ASTSource  # noqa: PLC0415
+
+    if shutil.which("cuobjdump") is None or os.environ.get("TRITON_INTERPRET") == "1":
+        pytest.skip("cuobjdump unavailable or TRITON_INTERPRET active")
+
+    target = GPUTarget("cuda", 120, 32)
+    sig_mx = {
+        "x_ptr": "*bf16", "q_ptr": "*fp8e4nv", "sf_ptr": "*u8",
+        "M": "i32", "K": "i32", "K_PAD": "i32", "RM": "i32", "RK": "i32",
+        "stride_xm": "i32", "stride_xk": "i32",
+    }
+    sig_fp4 = {
+        "x_ptr": "*bf16", "amax_i32_ptr": "*i32", "pts_out_ptr": "*fp32", "sr_seed_ptr": "*i32",
+        "q_ptr": "*u8", "sf_ptr": "*fp8e4nv",
+        "M": "i32", "K": "i32", "K_HALF_PAD": "i32", "RM": "i32", "RK": "i32",
+        "stride_xm": "i32", "stride_xk": "i32",
+    }
+    for name, fn, sig, consts in (
+        ("mxfp8_unaligned_k", m._quantize_2d_mxfp8_blocked_kernel, sig_mx, {"CONTIG_K": True, "ALIGNED_XM": True, "ALIGNED_K8": False}),
+        (
+            "nvfp4_bwd_sr_unaligned_k",
+            m._quantize_2d_nvfp4_bwd_sr_blocked_kernel,
+            sig_fp4,
+            {"USE_E4M3_CEIL": True, "USE_PTX": True, "CONTIG_K": True, "ALIGNED_XM": True, "ALIGNED_K8": False, "RK_PER_CTA": 2},
+        ),
+    ):
+        attrs = {(i,): [["tt.divisibility", 16]] for i, (_, v) in enumerate(sig.items()) if v.startswith("*")}
+        comp = triton.compile(ASTSource(fn, sig, consts, attrs), target=target, options={"num_warps": 4, "num_stages": 2})
+        with tempfile.NamedTemporaryFile(suffix=".cubin") as f:
+            f.write(comp.asm["cubin"])
+            f.flush()
+            res = subprocess.check_output(["cuobjdump", "--dump-resource-usage", f.name], text=True)
+            sass = subprocess.check_output(["cuobjdump", "--dump-sass", f.name], text=True)
+        assert "STACK:0" in res and "LOCAL:0" in res, f"{name} spilled:\n{res}"
+        assert len(re.findall(r"LDG\.E(?:\.[A-Z0-9]+)*\.128", sass)) >= 4, f"{name} missing interior LDG.E.128"
+
+
 if __name__ == "__main__":
     raise SystemExit(pytest.main([__file__, "-v"]))

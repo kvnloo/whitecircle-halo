@@ -32,6 +32,7 @@ class NonFiniteStepGuardMixin:
     # The verdict on the step about to be taken: a host skip, or (step, device flag) for a toolkit optimizer.
     _skip_next_optimizer_step = False
     _device_skip: tuple[int, torch.Tensor] | None = None
+    _pending_fused_verdict: tuple[int, DeviceStepSkipMixin, torch.Tensor] | None = None
     # (step, optimizer) of the step an optimizer took under a device flag the host has not read yet.
     _unread_verdict: tuple[int, DeviceStepSkipMixin] | None = None
     # That step's norm in host memory (pinned on CUDA), and the event its copy completes at.
@@ -60,11 +61,20 @@ class NonFiniteStepGuardMixin:
             trainer = trainer_ref()
             return trainer is not None and trainer._hand_over_verdict(opt)
 
+        def finish_fused(opt) -> None:
+            trainer = trainer_ref()
+            if trainer is not None:
+                trainer._finish_fused_verdict(opt)
+
         if isinstance(current, types.MethodType):
             stock_step = current.__func__
 
             def step(opt, *args, **kwargs):
-                return None if skips(opt) else stock_step(opt, *args, **kwargs)
+                if skips(opt):
+                    return None
+                res = stock_step(opt, *args, **kwargs)
+                finish_fused(opt)
+                return res
 
             optimizer.step = types.MethodType(step, optimizer)
         else:
@@ -74,7 +84,9 @@ class NonFiniteStepGuardMixin:
             def step(*args, **kwargs):
                 opt = optimizer_ref()
                 if not skips(opt):
-                    return current(*args, **kwargs)
+                    res = current(*args, **kwargs)
+                    finish_fused(opt)
+                    return res
                 # The scheduler's wrapper, bypassed here, marks the step taken; unmarked, its next step warns.
                 opt._opt_called = True
                 return None
@@ -101,6 +113,31 @@ class NonFiniteStepGuardMixin:
         self._tr_loss.copy_(self._tr_loss_before_step)
         return True
 
+    def _finish_fused_verdict(self, optimizer) -> None:
+        """Complete deferred async host norm copy and loss rollback after 1-launch fused norm+clip+step."""
+        if self._pending_fused_verdict is None:
+            return
+        (step, pending_opt, fallback_norm), self._pending_fused_verdict = self._pending_fused_verdict, None
+        outputs = (
+            pending_opt.take_last_fused_clip_outputs()
+            if hasattr(pending_opt, "take_last_fused_clip_outputs")
+            else None
+        )
+        if outputs is not None:
+            out_norm, out_skip = outputs
+            torch.where(out_skip, self._tr_loss_before_step, self._tr_loss, out=self._tr_loss)
+            if self._verdict_norm is None:
+                self._verdict_norm = torch.empty((), dtype=torch.float32, pin_memory=out_norm.is_cuda)
+                self._verdict_copied = torch.cuda.Event() if out_norm.is_cuda else None
+            self._verdict_norm.copy_(out_norm, non_blocking=True)
+            if self._verdict_copied is not None:
+                self._verdict_copied.record(torch.cuda.current_stream(out_norm.device))
+            self._unread_verdict = (step, pending_opt)
+        else:
+            flag = self._copy_norm_to_host(fallback_norm)
+            torch.where(flag, self._tr_loss_before_step, self._tr_loss, out=self._tr_loss)
+            self._unread_verdict = (step, pending_opt)
+
     def _get_grad_norm(self, model, grad_norm=None):
         """HF's pre-step gradient norm, plus the verdict the step reads. A loss scaler on accelerate's wrapper (fp16)
         owns overflow steps, skipping them and lowering its scale, so no verdict is taken."""
@@ -109,8 +146,12 @@ class NonFiniteStepGuardMixin:
         if isinstance(self.optimizer, AcceleratedOptimizer) and self.optimizer.scaler is not None:
             return grad_norm
         step = self.state.global_step + 1
-        if isinstance(grad_norm, torch.Tensor) and isinstance(_stepped_optimizer(self.optimizer), DeviceStepSkipMixin):
-            self._device_skip = (step, self._copy_norm_to_host(grad_norm))
+        stepped_opt = _stepped_optimizer(self.optimizer)
+        if isinstance(grad_norm, torch.Tensor) and isinstance(stepped_opt, DeviceStepSkipMixin):
+            if hasattr(stepped_opt, "has_pending_fused_clip") and stepped_opt.has_pending_fused_clip():
+                self._pending_fused_verdict = (step, stepped_opt, grad_norm)
+            else:
+                self._device_skip = (step, self._copy_norm_to_host(grad_norm))
         else:
             norm = float(materialize_dtensor(grad_norm)) if isinstance(grad_norm, torch.Tensor) else float(grad_norm)
             self._skip_next_optimizer_step = not self._record_verdict(step, norm)

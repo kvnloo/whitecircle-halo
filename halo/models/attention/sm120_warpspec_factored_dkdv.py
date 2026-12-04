@@ -298,6 +298,7 @@ def _get_kernel_class() -> type:
             grid_dim = (n_group_size, num_kv_heads * batch_size, num_n_groups)
 
             qk_scale_log2 = Float32(softmax_scale * _LOG2E)
+            ds_extent = cute.size(mDS.shape[3]) if const_expr(mDS is not None) else cute.size(mP.shape[1])
             self.kernel(
                 tma_tensor_Q,
                 tma_tensor_K,
@@ -325,6 +326,7 @@ def _get_kernel_class() -> type:
                 qk_scale_log2,
                 Int32(seq_len),
                 Int32(cute.size(mP.shape[1])),
+                Int32(ds_extent),
                 Int32(num_kv_heads),
                 Int32(num_n_blocks),
                 Int32(n_group_size),
@@ -373,6 +375,7 @@ def _get_kernel_class() -> type:
             qk_scale_log2: Float32,
             seq_len: Int32,
             extent: Int32,
+            ds_extent: Int32,
             num_kv_heads: Int32,
             num_n_blocks: Int32,
             n_group_size: Int32,
@@ -470,8 +473,8 @@ def _get_kernel_class() -> type:
             q_end = cutlass.min(hi_q + 1, seq_len)
             m_block_max = cute.ceil_div(q_end, self.tile_m)
             m_tiles = cutlass.max(m_block_max - m_block_min, Int32(0)) if is_active_n else Int32(0)
-            extent_blocks = extent // self.tile_n
-            slot_block = n_block & (extent_blocks - 1)
+            ds_extent_blocks = ds_extent // self.tile_n
+            slot_block = n_block & (ds_extent_blocks - 1)
             slot_start = slot_block * self.tile_n
 
             pipeline_init_wait(cluster_shape_mn=(1, 1))
@@ -702,7 +705,6 @@ def _get_kernel_class() -> type:
                     pipeline_kv.consumer_wait(kv_cons_state)
                     cute.copy(smem_atom_Kmajor, smem_thr_K.partition_S(sK_wg), smem_thr_K.retile(rK))
                     cute.copy(smem_atom_Kmajor, smem_thr_K.partition_S(sV_wg), smem_thr_K.retile(rV))
-                    cute.arch.fence_view_async_shared()
                     cute.arch.sync_warp()
                     pipeline_kv.consumer_release(kv_cons_state)
 
@@ -842,7 +844,6 @@ def _get_kernel_class() -> type:
                                 smem_thr_st_C.partition_D(sScr1_R),
                             )
 
-                            cute.arch.fence_view_async_shared()
                             cute.arch.sync_warp()
                             pipeline_rp.consumer_release(rp_cons_state)
                             rp_cons_state.advance()
@@ -943,7 +944,6 @@ def _get_kernel_class() -> type:
                             smem_thr_st_C.retile(rC_bf16),
                             smem_thr_st_C.partition_D(sdS_wg),
                         )
-                        cute.arch.fence_view_async_shared()
                         cute.arch.barrier(
                             barrier_id=_BARRIER_WG0_LOCAL + wg_idx,
                             number_of_threads=self.num_threads_per_wg,
@@ -959,7 +959,6 @@ def _get_kernel_class() -> type:
                             smem_thr_P_dkv,
                             smem_thr_dO_dkv,
                         )
-                        cute.arch.fence_view_async_shared()
                         cute.arch.sync_warp()
                         pipeline_do.consumer_release(do_cons_state)
                         do_cons_state.advance()
@@ -974,7 +973,6 @@ def _get_kernel_class() -> type:
                             smem_thr_P_dkv,
                             smem_thr_Q_dkv,
                         )
-                        cute.arch.fence_view_async_shared()
                         cute.arch.sync_warp()
                         pipeline_q.consumer_release(q_cons_state)
                         q_cons_state.advance()
@@ -1133,6 +1131,7 @@ def compile_sm120_warpspec_factored_dkdv(
         sym_hkv = cute.sym_int32()
         sym_s = cute.sym_int32()
         sym_e = cute.sym_int32(divisibility=tile_n)
+        sym_ds_e = cute.sym_int32(divisibility=tile_n)
 
         mQ = make_fake_tensor(cutlass_dt, (sym_b, sym_h, sym_s, head_dim), divisibility=8)
         mK = make_fake_tensor(cutlass_dt, (sym_b, sym_hkv, sym_s, head_dim), divisibility=8)
@@ -1145,7 +1144,7 @@ def compile_sm120_warpspec_factored_dkdv(
         mdK = make_fake_tensor(cutlass_dt, (sym_b, sym_hkv, sym_s, head_dim), divisibility=8)
         mdV = make_fake_tensor(cutlass_dt, (sym_b, sym_hkv, sym_s, head_dim), divisibility=8)
         mDS = (
-            make_fake_tensor(cutlass_dt, (sym_b, sym_s, sym_h, sym_e), divisibility=8)
+            make_fake_tensor(cutlass_dt, (sym_b, sym_s, sym_h, sym_ds_e), divisibility=8)
             if write_ds
             else None
         )
@@ -1281,8 +1280,12 @@ def can_use_sm120_warpspec_factored_dkdv(
         return False
     if valid is not None and valid.shape != (B, S):
         return False
-    if write_ds and (ds_bsh is None or ds_bsh.shape != (B, S, H, E)):
-        return False
+    if write_ds:
+        if ds_bsh is None or ds_bsh.dim() != 4 or ds_bsh.shape[:3] != (B, S, H):
+            return False
+        ds_E = ds_bsh.shape[3]
+        if ds_E < WARPSPEC_DKDV_TILE_N or (ds_E & (ds_E - 1)) != 0 or ds_E > E:
+            return False
     if lse.stride(-1) != 1 or delta.stride(-1) != 1:
         return False
     if not (

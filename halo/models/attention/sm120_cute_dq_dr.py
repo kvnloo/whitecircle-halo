@@ -671,10 +671,10 @@ def can_use_sm120_cute_dq_dr(
         or first_k.dtype != torch.int32
     ):
         return False
-    B, H, S, E = ds.shape
+    B, H, S, E_ds = ds.shape
     H_KV = key.shape[1]
     D = key.shape[3]
-    D_REL = proj.shape[0]
+    D_REL, E = proj.shape
     if B <= 0 or H <= 0 or H_KV <= 0 or S <= 0 or H % H_KV != 0:
         return False
     if (S % CUTE_DQ_DR_BM) != 0 or (S % CUTE_DQ_DR_BN) != 0:
@@ -684,6 +684,11 @@ def can_use_sm120_cute_dq_dr(
     if D not in _SUPPORTED_HEAD_DIMS or D_REL not in _SUPPORTED_D_RELS:
         return False
     if E < CUTE_DQ_DR_BN or (E & (E - 1)) != 0:
+        return False
+    if E_ds < CUTE_DQ_DR_BN or (E_ds & (E_ds - 1)) != 0 or E_ds > E:
+        return False
+    use_ws = _should_use_ws_dq_dr(B, S, D, D_REL, E, mode)
+    if not use_ws and E_ds != E:
         return False
     if key.shape != (B, H_KV, S, D) or proj.shape != (D_REL, E):
         return False
@@ -882,6 +887,7 @@ def _get_ws_dq_dr_kernel_class() -> type:
             self.tma_bytes_P = 6 * cute.size_in_bytes(self.dtype, self.sP_chunk_layout)
 
             seq_len = cute.size(mDS_t.shape[0])
+            ds_extent = cute.size(mDS_t.shape[1])
             extent = cute.size(mP.shape[1])
             num_heads = cute.size(mDS_t.shape[2])
             batch_size = cute.size(mDS_t.shape[3])
@@ -903,6 +909,7 @@ def _get_ws_dq_dr_kernel_class() -> type:
                 Float32(softmax_scale),
                 Int32(seq_len),
                 Int32(extent),
+                Int32(ds_extent),
                 self.sDS_layout,
                 self.sK_layout,
                 self.sP_chunks_layout,
@@ -931,6 +938,7 @@ def _get_ws_dq_dr_kernel_class() -> type:
             softmax_scale: Float32,
             seq_len: Int32,
             extent: Int32,
+            ds_extent: Int32,
             sDS_layout: cute.ComposedLayout,
             sK_layout: cute.ComposedLayout,
             sP_chunks_layout: cute.ComposedLayout,
@@ -1004,7 +1012,7 @@ def _get_ws_dq_dr_kernel_class() -> type:
             k_end = cutlass.min(q_start + self.tile_m, seq_len)
             n_block_max = cute.ceil_div(k_end, self.tile_n)
             n_tiles = cutlass.max(n_block_max - n_block_min, Int32(0))
-            extent_blocks = extent // self.tile_n
+            ds_extent_blocks = ds_extent // self.tile_n
 
             pipeline_init_wait(cluster_shape_mn=(1, 1))
 
@@ -1039,7 +1047,7 @@ def _get_ws_dq_dr_kernel_class() -> type:
 
                     for n_it in cutlass.range(n_tiles, unroll=1):
                         nb = n_block_min + n_it
-                        slot_b = nb & (extent_blocks - 1)
+                        slot_b = nb & (ds_extent_blocks - 1)
                         pipeline_ds.producer_acquire(ds_prod_state)
                         load_DS(
                             src_idx=slot_b,
@@ -1190,7 +1198,6 @@ def _get_ws_dq_dr_kernel_class() -> type:
                                 sDS[q_row, k_loc, ds_st] = val
                                 d_off = r_in_w + warp_d_bias - k_loc
                                 sScratch[r_in_w, d_off & 31, scr_base + (d_off >> 5)] = val
-                    cute.arch.fence_view_async_shared()
                     cute.arch.sync_warp()
 
                     cute.arch.barrier(
@@ -1208,7 +1215,6 @@ def _get_ws_dq_dr_kernel_class() -> type:
                         smem_thr_dS_dq,
                         smem_thr_Kt_dq,
                     )
-                    cute.arch.fence_view_async_shared()
                     cute.arch.sync_warp()
                     pipeline_ds.consumer_release(ds_cons_state)
                     ds_cons_state.advance()
@@ -1234,7 +1240,6 @@ def _get_ws_dq_dr_kernel_class() -> type:
                             smem_thr_sh_dr,
                             smem_thr_P_dr,
                         )
-                    cute.arch.fence_view_async_shared()
                     cute.arch.sync_warp()
                     pipeline_p.consumer_release(p_cons_state)
                     p_cons_state.advance()
@@ -1317,12 +1322,13 @@ def compile_sm120_ws_dq_dr(
         sym_hkv = cute.sym_int32()
         sym_s = cute.sym_int32()
         sym_e = cute.sym_int32(divisibility=_WS_DQ_DR_TILE_N)
+        sym_ds_e = cute.sym_int32(divisibility=_WS_DQ_DR_TILE_N)
 
         def _s32() -> Any:
             return cute.sym_int32(divisibility=8)
 
         mDS = cute.runtime.make_fake_tensor(
-            cutlass_dt, (sym_b, sym_h, sym_s, sym_e), stride=(_s32(), _s32(), _s32(), 1), assumed_align=16
+            cutlass_dt, (sym_b, sym_h, sym_s, sym_ds_e), stride=(_s32(), _s32(), _s32(), 1), assumed_align=16
         )
         mK = cute.runtime.make_fake_tensor(
             cutlass_dt, (sym_b, sym_hkv, sym_s, head_dim), stride=(_s32(), _s32(), _s32(), 1), assumed_align=16
@@ -1382,10 +1388,10 @@ def launch_sm120_cute_dq_dr(
     scaling: float,
 ) -> None:
     """Launch compiled SM120 CuTe-DSL fused ``bwd_dq_from_ds + dR`` kernel."""
-    B, H, S, E = ds.shape
+    B, H, S, _ = ds.shape
     H_KV = key.shape[1]
     D = key.shape[3]
-    D_REL = proj.shape[0]
+    D_REL, E = proj.shape
     if _should_use_ws_dq_dr(B, S, D, D_REL, E, cute_dq_dr_mode()):
         compiled = compile_sm120_ws_dq_dr(
             dtype=ds.dtype,
@@ -1684,7 +1690,7 @@ def _get_warpspec_dqdr_kernel_class() -> type:
             num_heads = cute.size(mQ_t.shape[2])
             batch_size = cute.size(mQ_t.shape[3])
             num_m_blocks = cute.ceil_div(seq_len, self.tile_m)
-            grid_dim = (num_m_blocks, num_heads, batch_size)
+            grid_dim = (num_heads * batch_size, num_m_blocks, 1)
             qk_scale_log2 = Float32(softmax_scale * _LOG2E)
 
             self.kernel(
@@ -1712,6 +1718,7 @@ def _get_warpspec_dqdr_kernel_class() -> type:
                 qk_scale_log2,
                 Int32(seq_len),
                 Int32(cute.size(mP.shape[1])),
+                Int32(num_heads),
                 self.sK_2s_layout,
                 self.sV_2s_layout,
                 self.sQ_layout,
@@ -1756,6 +1763,7 @@ def _get_warpspec_dqdr_kernel_class() -> type:
             qk_scale_log2: Float32,
             seq_len: Int32,
             extent: Int32,
+            num_heads: Int32,
             sK_2s_layout: cute.ComposedLayout,
             sV_2s_layout: cute.ComposedLayout,
             sQ_layout: cute.ComposedLayout,
@@ -1768,9 +1776,11 @@ def _get_warpspec_dqdr_kernel_class() -> type:
             SharedStorage: cutlass.Constexpr,
         ):
             warp_idx = cute.arch.make_warp_uniform(cute.arch.warp_idx())
-            bidx, head_idx, batch_idx = cute.arch.block_idx()
-            gdx, _, _ = cute.arch.grid_dim()
-            m_block = (gdx - 1) - bidx
+            bh_idx, bidy, _ = cute.arch.block_idx()
+            _, gdy, _ = cute.arch.grid_dim()
+            m_block = (gdy - 1) - bidy
+            batch_idx = bh_idx // num_heads
+            head_idx = bh_idx % num_heads
             kv_head_idx = head_idx // self.qhead_per_kvhead
 
             if warp_idx == self.tma_warp_id:
@@ -2090,7 +2100,6 @@ def _get_warpspec_dqdr_kernel_class() -> type:
                     cute.copy(smem_atom_Kmajor, smem_thr_Q.partition_S(sQ_wg), smem_thr_Q.retile(rQ))
                     cute.copy(smem_atom_Kmajor, smem_thr_Q.partition_S(sdO_wg), smem_thr_Q.retile(rdO))
                     cute.copy(smem_atom_R, smem_thr_R.partition_S(sR_wg), smem_thr_R.retile(rR))
-                    cute.arch.fence_view_async_shared()
                     cute.arch.sync_warp()
                     pipeline_qdo.consumer_release(qdo_cons_state)
 
@@ -2148,7 +2157,6 @@ def _get_warpspec_dqdr_kernel_class() -> type:
                         tSsV_qk[None, None, None, v_cons_state.index],
                         smem_thr_V_qk,
                     )
-                    cute.arch.fence_view_async_shared()
                     cute.arch.sync_warp()
                     pipeline_v.consumer_release(v_cons_state)
                     v_cons_state.advance()
@@ -2183,7 +2191,6 @@ def _get_warpspec_dqdr_kernel_class() -> type:
                                 smem_thr_st_C.retile(rB32_bf16),
                                 smem_thr_st_C.partition_D(sScr_c),
                             )
-                        cute.arch.fence_view_async_shared()
                         cute.arch.barrier(
                             barrier_id=_BARRIER_WG0_LOCAL + wg_idx,
                             number_of_threads=self.num_threads_per_wg,
@@ -2236,7 +2243,6 @@ def _get_warpspec_dqdr_kernel_class() -> type:
                         smem_thr_st_C.retile(rDS_bf16),
                         smem_thr_st_C.partition_D(sdS_wg),
                     )
-                    cute.arch.fence_view_async_shared()
                     cute.arch.barrier(
                         barrier_id=_BARRIER_WG0_LOCAL + wg_idx,
                         number_of_threads=self.num_threads_per_wg,
@@ -2252,7 +2258,6 @@ def _get_warpspec_dqdr_kernel_class() -> type:
                         smem_thr_dS_dq,
                         smem_thr_Kt_dq,
                     )
-                    cute.arch.fence_view_async_shared()
                     cute.arch.sync_warp()
                     pipeline_k.consumer_release(k_cons_state)
                     k_cons_state.advance()
@@ -2284,7 +2289,6 @@ def _get_warpspec_dqdr_kernel_class() -> type:
                                     sScr_wg[row_q_loc[rq], row_q_loc[rq] + 64 - k_loc] = self.dtype(
                                         acc_S_mn[rq, ck]
                                     )
-                        cute.arch.fence_view_async_shared()
                         cute.arch.barrier(
                             barrier_id=_BARRIER_WG0_LOCAL + wg_idx,
                             number_of_threads=self.num_threads_per_wg,
@@ -2303,7 +2307,6 @@ def _get_warpspec_dqdr_kernel_class() -> type:
                                 smem_thr_sh_dr,
                                 smem_thr_P_dr,
                             )
-                        cute.arch.fence_view_async_shared()
                         cute.arch.sync_warp()
                         pipeline_p.consumer_release(p_cons_state)
                         p_cons_state.advance()

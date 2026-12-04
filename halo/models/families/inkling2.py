@@ -18,7 +18,7 @@ import transformers.models.inkling2_loop.modeling_inkling2_loop as inkling2_loop
 import triton
 import triton.language as tl
 
-from halo.env import env_flag
+from halo.env import env_flag, inkling_router_lora_opt_enabled
 from halo.kernels.inkling2_qkv_post_fuse import (
     fused_dyn_short_conv_norm_bwd,
     fused_dyn_short_conv_norm_fwd,
@@ -1136,6 +1136,10 @@ class _FusedSigmoidGateLoraLinearFn(torch.autograd.Function):
         need_db = ctx.needs_input_grad[4]
 
         d_lora_b = None
+        do_out: torch.Tensor | None = None
+        dg_out: torch.Tensor | None = None
+        d_lora_a: torch.Tensor | None = None
+
         if need_db:
             if dy.shape[0] > 0:
                 z1 = dy[:1, :1]
@@ -1143,14 +1147,11 @@ class _FusedSigmoidGateLoraLinearFn(torch.autograd.Function):
             else:
                 d_lora_b = torch.zeros_like(lora_b_w)
 
-        do_out: torch.Tensor | None = None
-        dg_out: torch.Tensor | None = None
-        d_lora_a: torch.Tensor | None = None
         if need_do or need_dg or need_da:
             d_h = torch.mm(dy, lora_b_w)
             dx_base = _sigmoid_gate_lora_bwd_dx_base(dy, base_w, ctx.op_wt_bwd) if (need_do or need_dg) else None
-            dg_out_2d: torch.Tensor | None = None
-            dg_packed_3d: torch.Tensor | None = None
+            dg_out_2d = None
+            dg_packed_3d = None
             if need_dg and pack_meta is not None and len(o_shape) == 3 and o_2d.shape[0] > 0:
                 w_tot, off_g = pack_meta
                 b_sz, s_len, o_dim = o_shape
@@ -3163,6 +3164,122 @@ def _softcap_ce_to_mxfp8_kernel(
         sf_ptrs = sf_ptr + (rm_idx * rk_tot + rk_base[:, None]) * 512 + sf_row_off + offs_k4[None, :]
         tl.store(sf_ptrs, tl.reshape(code_u8, [N_RK_128, 4]), mask=rk_mask[:, None])
 
+@triton.jit(do_not_specialize=["n_rows", "n_cols", "rk_total"])
+def _softcap_ce_to_mxfp8_opt_kernel(
+    x_ptr,
+    y_ptr,
+    loss_ptr,
+    hit_ptr,
+    q_ptr,
+    sf_u32_ptr,
+    stride_x_row,
+    n_rows,
+    n_cols,
+    n_cols_load,
+    n_cols_pad,
+    rk_total,
+    inv_denom,
+    softcap,
+    inv_softcap,
+    HAS_SOFTCAP: tl.constexpr,
+    RETURN_HITS: tl.constexpr,
+    BLOCK_SIZE: tl.constexpr,
+):
+    """SM120 exact ``_pure_tanh`` + ``MUFU.EX2`` + ``STG.E.32`` SF 2-pass Softcap CE -> MXFP8 kernel."""
+    row = tl.program_id(0).to(tl.int64)
+    rm_idx = row // 128
+    r_in_128 = row % 128
+    r4 = r_in_128 // 32
+    r32 = r_in_128 % 32
+    rk_tot = rk_total.to(tl.int64)
+    v_load = tl.multiple_of(n_cols_load, 16)
+    v_pad = tl.multiple_of(n_cols_pad, 16)
+    v_pad64 = v_pad.to(tl.int64)
+
+    N_BLKS_32: tl.constexpr = BLOCK_SIZE // 32
+    N_RK_128: tl.constexpr = BLOCK_SIZE // 128
+    offs_blk = tl.arange(0, BLOCK_SIZE)
+    offs_rk = tl.arange(0, N_RK_128).to(tl.int64)
+    sf_row_u32 = r4 + r32 * 4
+    log2e = 1.4426950408889634
+
+    if row >= n_rows:
+        zero_u32 = tl.zeros((N_RK_128,), dtype=tl.uint32)
+        for col0 in range(0, v_pad, BLOCK_SIZE):
+            rk_base = (col0 // 128) + offs_rk
+            rk_mask = rk_base < rk_tot
+            tl.store(sf_u32_ptr + (rm_idx * rk_tot + rk_base) * 128 + sf_row_u32, zero_u32, mask=rk_mask)
+        return
+
+    s_row = tl.multiple_of(stride_x_row, 16).to(tl.int64)
+    row_ptr = x_ptr + row * s_row
+    y = tl.load(y_ptr + row).to(tl.int64)
+
+    target_val = tl.load(row_ptr + y).to(tl.float32)
+    if HAS_SOFTCAP:  # noqa: SIM108
+        target_logit = softcap * _pure_tanh(target_val * inv_softcap)
+    else:
+        target_logit = target_val
+
+    m = float("-inf")
+    d = 0.0
+    argmax_idx = tl.zeros((), dtype=tl.int64)
+    for col0 in range(0, v_load, BLOCK_SIZE):
+        offs = tl.max_contiguous(tl.multiple_of(col0 + offs_blk, 16), BLOCK_SIZE)
+        load_col = offs < v_load
+        valid_col = offs < n_cols
+        x = tl.load(row_ptr + offs, mask=load_col, other=0.0).to(tl.float32)
+        if HAS_SOFTCAP:
+            x = softcap * _pure_tanh(x * inv_softcap)
+        x = tl.where(valid_col, x, float("-inf"))
+        block_max = tl.max(x, axis=0)
+        if RETURN_HITS:
+            is_max = x == block_max
+            first_idx = tl.min(tl.where(is_max, offs, n_cols), axis=0).to(tl.int64)
+            argmax_idx = tl.where(block_max > m, first_idx, argmax_idx)
+        m_new = tl.maximum(m, block_max)
+        d = d * tl.math.exp2((m - m_new) * log2e) + tl.sum(tl.math.exp2((x - m_new) * log2e), axis=0)
+        m = m_new
+
+    lse = m + tl.log(d)
+    tl.store(loss_ptr + row, lse - target_logit)
+    if RETURN_HITS:
+        tl.store(hit_ptr + row, (argmax_idx == y).to(tl.float32))
+
+    q_row_ptr = q_ptr + row * v_pad64
+    shifts = (tl.arange(0, 4) * 8).to(tl.uint32)
+    for col0 in range(0, v_pad, BLOCK_SIZE):
+        offs = tl.max_contiguous(tl.multiple_of(col0 + offs_blk, 16), BLOCK_SIZE)
+        load_col = offs < v_load
+        pad_col = offs < v_pad
+        valid_col = offs < n_cols
+        x_raw = tl.load(row_ptr + offs, mask=load_col, other=0.0, eviction_policy="evict_first").to(tl.float32)
+        if HAS_SOFTCAP:
+            t = _pure_tanh(x_raw * inv_softcap)
+            logit = softcap * t
+        else:
+            t = 0.0
+            logit = x_raw
+        prob = tl.math.exp2((logit - lse) * log2e)
+        dx = tl.where(offs.to(tl.int64) == y, prob - 1.0, prob) * inv_denom
+        if HAS_SOFTCAP:
+            dx = dx * (1.0 - t * t)
+        dx = tl.where(valid_col, dx, 0.0)
+
+        dx_blk = tl.reshape(dx, [N_BLKS_32, 32])
+        amax = tl.max(tl.abs(dx_blk), axis=1)
+        code_u8, inv_scale = _e8m0_rceil_scale_and_inv(amax)
+        q_f8 = tl.reshape(
+            tl.minimum(tl.maximum(dx_blk * inv_scale[:, None], -448.0), 448.0),
+            [BLOCK_SIZE],
+        ).to(tl.float8e4nv)
+        tl.store(q_row_ptr + offs, q_f8, mask=pad_col, eviction_policy="evict_first")
+
+        sf_u32 = tl.sum(tl.reshape(code_u8, [N_RK_128, 4]).to(tl.uint32) << shifts[None, :], axis=1)
+        rk_base = (col0 // 128) + offs_rk
+        rk_mask = rk_base < rk_tot
+        tl.store(sf_u32_ptr + (rm_idx * rk_tot + rk_base) * 128 + sf_row_u32, sf_u32, mask=rk_mask)
+
 
 @triton.jit(do_not_specialize=["n_rows", "n_cols", "n_cols_load"])
 def _softcap_ce_lse_amax_kernel(
@@ -3432,6 +3549,22 @@ class _CompactedChunkedSoftcapCE(torch.autograd.Function):
         sr_seed_counter = _ensure_sr_seed_counter(device) if can_fuse_ce_nvfp4 else None
         block_size_fp4 = min(2048, max(128, triton.next_power_of_2(vocab_size)))
         num_warps_fp4 = 8 if block_size_fp4 >= 1024 else 4
+        opt_ce = can_fuse_ce_mxfp8 and inkling_router_lora_opt_enabled() and active_hidden.is_cuda
+        inv_softcap_f = (1.0 / softcap_f) if has_softcap else 0.0
+        if opt_ce and n_active > 4096:
+            sm_count = int(torch.cuda.get_device_properties(device).multi_processor_count)
+            n_tiles_h = max(1, (weight.shape[1] + 127) // 128)
+            wave_chunk_rows = max(128, (sm_count // n_tiles_h) * 128)
+            if wave_chunk_rows < eff_chunk_rows:
+                eff_chunk_rows = wave_chunk_rows
+
+        loss_all = torch.empty((n_active,), device=device, dtype=torch.float32) if opt_ce else None
+        hit_all = (
+            torch.empty((n_active,), device=device, dtype=torch.float32)
+            if (opt_ce and return_token_accuracy)
+            else loss_all
+        )
+
 
         for start in range(0, n_active, eff_chunk_rows):
             end = min(start + eff_chunk_rows, n_active)
@@ -3446,25 +3579,34 @@ class _CompactedChunkedSoftcapCE(torch.autograd.Function):
                 w_n = w_bf16.shape[0]
                 raw_buf = torch.empty((m_rows, vocab_pad), device=device, dtype=h_c.dtype)
                 torch.mm(h_c, w_bf16.t(), out=raw_buf[:, :w_n])
-                if w_n < vocab_pad:
+                if w_n < vocab_pad and not opt_ce:
                     raw_buf[:, w_n:].zero_()
                 raw = raw_buf[:, :vocab_size]
                 del raw_buf
             elif can_fuse_ce and vocab_pad > vocab_size and bias is None:
                 raw_buf = torch.empty((m_rows, vocab_pad), device=device, dtype=h_c.dtype)
                 torch.mm(h_c, weight.t(), out=raw_buf[:, :vocab_size])
-                raw_buf[:, vocab_size:].zero_()
+                if not opt_ce:
+                    raw_buf[:, vocab_size:].zero_()
                 raw = raw_buf[:, :vocab_size]
                 del raw_buf
             elif w_bf16 is not None and w_bf16.shape[0] > vocab_size:
                 raw = torch.mm(h_c, w_bf16.t())[:, :vocab_size]
+            elif opt_ce and bias is None and (m_rows % 8) != 0:
+                m_pad = ((m_rows + 7) // 8) * 8
+                h_pad = F.pad(h_c, (0, 0, 0, m_pad - m_rows))
+                raw = torch.mm(h_pad, weight.t())[:m_rows]
             else:
                 raw = F.linear(h_c, weight, bias)
             if raw.stride(-1) != 1:
                 raw = raw.contiguous()
 
-            loss_1d = torch.empty((m_rows,), device=device, dtype=torch.float32)
-            hit_1d = torch.empty((m_rows,), device=device, dtype=torch.float32) if return_token_accuracy else loss_1d
+            if loss_all is not None:
+                loss_1d = loss_all[start:end]
+                hit_1d = hit_all[start:end] if (return_token_accuracy and hit_all is not None) else loss_1d
+            else:
+                loss_1d = torch.empty((m_rows,), device=device, dtype=torch.float32)
+                hit_1d = torch.empty((m_rows,), device=device, dtype=torch.float32) if return_token_accuracy else loss_1d
 
             raw_stride0 = raw.stride(0)
             n_cols_load = min(raw_stride0, vocab_pad)
@@ -3530,31 +3672,56 @@ class _CompactedChunkedSoftcapCE(torch.autograd.Function):
                 rm = (m_rows + 127) // 128
                 q_f8 = torch.empty((m_rows, vocab_pad), device=device, dtype=torch.float8_e4m3fn)
                 sf_u8 = torch.empty((rm, rk_total, 32, 4, 4), device=device, dtype=torch.uint8)
-                _softcap_ce_to_mxfp8_kernel[(rm * 128,)](
-                    raw,
-                    y_c,
-                    loss_1d,
-                    hit_1d,
-                    q_f8,
-                    sf_u8,
-                    raw_stride0,
-                    m_rows,
-                    vocab_size,
-                    n_cols_load,
-                    vocab_pad,
-                    rk_total,
-                    inv_denom,
-                    softcap_f,
-                    HAS_SOFTCAP=has_softcap,
-                    RETURN_HITS=return_token_accuracy,
-                    BLOCK_SIZE=block_size,
-                    num_warps=num_warps,
-                    num_stages=1,
-                )
+                if opt_ce:
+                    _softcap_ce_to_mxfp8_opt_kernel[(rm * 128,)](
+                        raw,
+                        y_c,
+                        loss_1d,
+                        hit_1d,
+                        q_f8,
+                        sf_u8.view(torch.uint32),
+                        raw_stride0,
+                        m_rows,
+                        vocab_size,
+                        n_cols_load,
+                        vocab_pad,
+                        rk_total,
+                        inv_denom,
+                        softcap_f,
+                        inv_softcap_f,
+                        HAS_SOFTCAP=has_softcap,
+                        RETURN_HITS=return_token_accuracy,
+                        BLOCK_SIZE=block_size,
+                        num_warps=num_warps,
+                        num_stages=2,
+                    )
+                else:
+                    _softcap_ce_to_mxfp8_kernel[(rm * 128,)](
+                        raw,
+                        y_c,
+                        loss_1d,
+                        hit_1d,
+                        q_f8,
+                        sf_u8,
+                        raw_stride0,
+                        m_rows,
+                        vocab_size,
+                        n_cols_load,
+                        vocab_pad,
+                        rk_total,
+                        inv_denom,
+                        softcap_f,
+                        HAS_SOFTCAP=has_softcap,
+                        RETURN_HITS=return_token_accuracy,
+                        BLOCK_SIZE=block_size,
+                        num_warps=num_warps,
+                        num_stages=1,
+                    )
                 del raw
-                total_loss = total_loss + loss_1d.sum()
-                if return_token_accuracy:
-                    total_hits = total_hits + hit_1d.sum()
+                if loss_all is None:
+                    total_loss = total_loss + loss_1d.sum()
+                    if return_token_accuracy:
+                        total_hits = total_hits + hit_1d.sum()
                 dh_c = dense_lowp_mm_bwd_mxfp8_prequant(q_f8, sf_u8, lm_pair, out_dtype=grad_hidden.dtype)
                 del q_f8, sf_u8
                 grad_hidden[start:end] = dh_c
@@ -3577,9 +3744,10 @@ class _CompactedChunkedSoftcapCE(torch.autograd.Function):
                 num_warps=num_warps,
             )
 
-            total_loss = total_loss + loss_1d.sum()
-            if return_token_accuracy:
-                total_hits = total_hits + hit_1d.sum()
+            if loss_all is None:
+                total_loss = total_loss + loss_1d.sum()
+                if return_token_accuracy:
+                    total_hits = total_hits + hit_1d.sum()
 
             if need_dh:
                 dh_c = (
@@ -3593,6 +3761,10 @@ class _CompactedChunkedSoftcapCE(torch.autograd.Function):
             if need_db:
                 grad_bias.add_(raw.float().sum(dim=0))
 
+        if loss_all is not None:
+            total_loss = loss_all.sum()
+            if return_token_accuracy and hit_all is not None:
+                total_hits = hit_all.sum()
         loss = total_loss * inv_denom
         token_accuracy = total_hits / float(n_active) if return_token_accuracy else total_hits
         ctx.save_for_backward(

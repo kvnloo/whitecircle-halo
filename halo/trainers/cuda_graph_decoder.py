@@ -21,15 +21,17 @@ import triton
 import triton.language as tl
 from transformers.modeling_outputs import BaseModelOutputWithPast, MoeModelOutputWithPast
 
-from halo.env import env_flag, env_int
+from halo.env import env_flag, env_int, inkling_router_lora_opt_enabled
 from halo.hardware import is_sm120_gpu
 from halo.kernels.jit_cache import cached_free_vram_bytes, invalidate_vram_free_cache
 from halo.kernels.logprobs import lookup_cpu_mask_all_ones
 from halo.kernels.lorafusion_attn import (
     fused_lora_bwd_da_dx,
+    fused_lora_bwd_da_dx_ptrs,
     fused_lora_bwd_dy_dh_db_packed,
     fused_lora_fwd_b_add_inplace_packed,
     fused_mxfp8_quant_and_lora_a,
+    fused_mxfp8_quant_and_lora_a_ptrs,
     fused_sigmoid_mxfp8_quant_and_lora_a,
     record_lora_tile_meta_refs,
 )
@@ -316,10 +318,17 @@ def _dense_base_fwd_and_lora_a(
     lora_a_w: torch.Tensor | None,
     *,
     proj_role: str,
+    lora_a_weights: tuple[torch.Tensor, ...] | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor | None, object | None]:
-    """Dispatch frozen dense base forward (NVFP4 / MXFP8 / BF16) + optional LoRA-A matmul."""
+    """Dispatch frozen dense base forward (NVFP4 / MXFP8 / BF16) + optional LoRA-A matmul (zero-cat when ptrs given)."""
     m_rows = x_2d.shape[0]
     n_out, k_in = base_w.shape
+    use_ptrs = (
+        lora_a_weights is not None
+        and len(lora_a_weights) > 1
+        and inkling_router_lora_opt_enabled()
+        and all(a.dtype == x_2d.dtype for a in lora_a_weights)
+    )
     pair_mode = resolve_dense_proj_pair_mode(
         proj_role,
         m_rows,
@@ -337,9 +346,16 @@ def _dense_base_fwd_and_lora_a(
         if pair is not None:
             if pair.fwd_fmt == "nvfp4" and pair.op_w_fwd is not None:
                 base_out = dense_lowp_mm_fwd(x_2d, pair)
-                h = torch.mm(x_2d, lora_a_w.t()) if lora_a_w is not None else None
+                if lora_a_weights is not None:
+                    a_cat = torch.cat(lora_a_weights, dim=0) if len(lora_a_weights) > 1 else lora_a_weights[0]
+                    h = torch.mm(x_2d, a_cat.t())
+                else:
+                    h = torch.mm(x_2d, lora_a_w.t()) if lora_a_w is not None else None
             elif pair.fwd_fmt == "mxfp8" and pair.op_w_fwd is not None:
-                if (
+                if use_ptrs and m_rows >= _FUSED_MXFP8_LORA_A_MIN_TOKENS:
+                    op_x, h = fused_mxfp8_quant_and_lora_a_ptrs(x_2d, lora_a_weights, return_operand=True)
+                    base_out = _dense_mxfp8_mm_from_operand(op_x, pair.op_w_fwd)
+                elif (
                     lora_a_w is not None
                     and m_rows >= _FUSED_MXFP8_LORA_A_MIN_TOKENS
                     and lora_a_w.dtype == x_2d.dtype
@@ -348,16 +364,27 @@ def _dense_base_fwd_and_lora_a(
                     base_out = _dense_mxfp8_mm_from_operand(op_x, pair.op_w_fwd)
                 else:
                     base_out = _dense_mxfp8_mm(x_2d, pair.op_w_fwd)
-                    h = torch.mm(x_2d, lora_a_w.t()) if lora_a_w is not None else None
+                    if lora_a_weights is not None:
+                        a_cat = torch.cat(lora_a_weights, dim=0) if len(lora_a_weights) > 1 else lora_a_weights[0]
+                        h = torch.mm(x_2d, a_cat.t())
+                    else:
+                        h = torch.mm(x_2d, lora_a_w.t()) if lora_a_w is not None else None
             else:
                 base_out = torch.mm(x_2d, base_w.t())
-                h = torch.mm(x_2d, lora_a_w.t()) if lora_a_w is not None else None
+                if lora_a_weights is not None:
+                    a_cat = torch.cat(lora_a_weights, dim=0) if len(lora_a_weights) > 1 else lora_a_weights[0]
+                    h = torch.mm(x_2d, a_cat.t())
+                else:
+                    h = torch.mm(x_2d, lora_a_w.t()) if lora_a_w is not None else None
             bwd_spec: object | None = pair if (pair.bwd_fmt != "bf16" and pair.op_wt_bwd is not None) else None
             return base_out, h, bwd_spec
 
     mx_ops = _get_dense_mxfp8_weight_ops(base_w) if m_rows >= _dense_mxfp8_min_tokens() else None
     if mx_ops is not None:
-        if (
+        if use_ptrs and m_rows >= _FUSED_MXFP8_LORA_A_MIN_TOKENS:
+            op_x, h = fused_mxfp8_quant_and_lora_a_ptrs(x_2d, lora_a_weights, return_operand=True)
+            base_out = _dense_mxfp8_mm_from_operand(op_x, mx_ops[0])
+        elif (
             lora_a_w is not None
             and m_rows >= _FUSED_MXFP8_LORA_A_MIN_TOKENS
             and lora_a_w.dtype == x_2d.dtype
@@ -366,10 +393,18 @@ def _dense_base_fwd_and_lora_a(
             base_out = _dense_mxfp8_mm_from_operand(op_x, mx_ops[0])
         else:
             base_out = _dense_mxfp8_mm(x_2d, mx_ops[0])
-            h = torch.mm(x_2d, lora_a_w.t()) if lora_a_w is not None else None
+            if lora_a_weights is not None:
+                a_cat = torch.cat(lora_a_weights, dim=0) if len(lora_a_weights) > 1 else lora_a_weights[0]
+                h = torch.mm(x_2d, a_cat.t())
+            else:
+                h = torch.mm(x_2d, lora_a_w.t()) if lora_a_w is not None else None
         return base_out, h, mx_ops[1]
     base_out = torch.mm(x_2d, base_w.t())
-    h = torch.mm(x_2d, lora_a_w.t()) if lora_a_w is not None else None
+    if lora_a_weights is not None:
+        a_cat = torch.cat(lora_a_weights, dim=0) if len(lora_a_weights) > 1 else lora_a_weights[0]
+        h = torch.mm(x_2d, a_cat.t())
+    else:
+        h = torch.mm(x_2d, lora_a_w.t()) if lora_a_w is not None else None
     return base_out, h, None
 
 
@@ -977,8 +1012,13 @@ def _packed_base_and_lora_mxfp8_fwd_raw(
     ranks = tuple(a.shape[0] for a in a_ws)
 
     if n_lora > 0:
-        a_cat = torch.cat(a_ws, dim=0) if n_lora > 1 else a_ws[0]
-        base_all, h_all, op_wt_bwd = _dense_base_fwd_and_lora_a(x_2d, w_cat, a_cat, proj_role="qkv")
+        if n_lora == 2 and inkling_router_lora_opt_enabled():
+            base_all, h_all, op_wt_bwd = _dense_base_fwd_and_lora_a(
+                x_2d, w_cat, None, proj_role="qkv", lora_a_weights=a_ws
+            )
+        else:
+            a_cat = torch.cat(a_ws, dim=0) if n_lora > 1 else a_ws[0]
+            base_all, h_all, op_wt_bwd = _dense_base_fwd_and_lora_a(x_2d, w_cat, a_cat, proj_role="qkv")
         assert h_all is not None
         outs = fused_lora_fwd_b_add_inplace_packed(base_all, h_all, b_ws, splits, lora_indices, scaling)
     else:
@@ -1063,17 +1103,29 @@ def _packed_base_and_lora_mxfp8_bwd_from_dy(
                 if need_dbs[k]:
                     ab_grads[2 * k + 1] = db_list[k]
             if need_dh and dh_all is not None:
-                a_cat = torch.cat(a_ws, dim=0)
-                da_all, dx = fused_lora_bwd_da_dx(
-                    x_2d,
-                    dx,
-                    dh_all,
-                    a_cat,
-                    scaling,
-                    inplace=True,
-                    compute_da=any_da,
-                    compute_dx=need_dx,
-                )
+                if n_lora == 2 and inkling_router_lora_opt_enabled():
+                    da_all, dx = fused_lora_bwd_da_dx_ptrs(
+                        x_2d,
+                        dx,
+                        dh_all,
+                        a_ws,
+                        scaling,
+                        inplace=True,
+                        compute_da=any_da,
+                        compute_dx=need_dx,
+                    )
+                else:
+                    a_cat = torch.cat(a_ws, dim=0)
+                    da_all, dx = fused_lora_bwd_da_dx(
+                        x_2d,
+                        dx,
+                        dh_all,
+                        a_cat,
+                        scaling,
+                        inplace=True,
+                        compute_da=any_da,
+                        compute_dx=need_dx,
+                    )
                 if any_da and da_all is not None:
                     for k, da_k in enumerate(da_all.split(ranks, dim=0)):
                         if need_das[k]:

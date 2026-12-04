@@ -250,7 +250,13 @@ def _quantize_2d_mxfp8_blocked_kernel(
         x_ptrs = x_ptr + rows[:, None] * sxm + (rk_idx * 128) + offs_k128[None, :]
     else:
         x_ptrs = x_ptr + rows[:, None] * stride_xm.to(tl.int64) + cols[None, :] * stride_xk.to(tl.int64)
-    x_f32 = tl.load(x_ptrs, mask=m_mask[:, None] & k_mask[None, :], other=0.0).to(tl.float32)
+    if CONTIG_K and ALIGNED_XM and not ALIGNED_K8:
+        if (rk_idx + 1) * 128 <= K.to(tl.int64):
+            x_f32 = tl.load(x_ptrs, mask=m_mask[:, None], other=0.0).to(tl.float32)
+        else:
+            x_f32 = tl.load(x_ptrs, mask=m_mask[:, None] & k_mask[None, :], other=0.0).to(tl.float32)
+    else:
+        x_f32 = tl.load(x_ptrs, mask=m_mask[:, None] & k_mask[None, :], other=0.0).to(tl.float32)
 
     x_blk = tl.reshape(x_f32, [32, 4, 32])
     amax = tl.max(tl.abs(x_blk), axis=2)
@@ -438,7 +444,13 @@ def _quantize_2d_nvfp4_fwd_blocked_kernel(
                 x_ptrs = x_ptr + rows[:, None] * sxm + (rk_idx * 64) + offs_k64[None, :]
             else:
                 x_ptrs = x_ptr + rows[:, None] * sxm + cols[None, :] * stride_xk.to(tl.int64)
-            x_f32 = tl.load(x_ptrs, mask=m_mask[:, None] & k_mask[None, :], other=0.0).to(tl.float32)
+            if CONTIG_K and ALIGNED_XM and not ALIGNED_K8:
+                if (rk_idx + 1) * 64 <= K.to(tl.int64):
+                    x_f32 = tl.load(x_ptrs, mask=m_mask[:, None], other=0.0).to(tl.float32)
+                else:
+                    x_f32 = tl.load(x_ptrs, mask=m_mask[:, None] & k_mask[None, :], other=0.0).to(tl.float32)
+            else:
+                x_f32 = tl.load(x_ptrs, mask=m_mask[:, None] & k_mask[None, :], other=0.0).to(tl.float32)
 
             y_blk = tl.reshape(x_f32, [32, 4, 16]) * inv_pts
             amax_y = tl.max(tl.abs(y_blk), axis=2)
@@ -510,7 +522,13 @@ def _quantize_2d_nvfp4_bwd_sr_blocked_kernel(
                 x_ptrs = x_ptr + rows[:, None] * sxm + (rk_idx * 64) + offs_k64[None, :]
             else:
                 x_ptrs = x_ptr + rows[:, None] * sxm + cols[None, :] * stride_xk.to(tl.int64)
-            x_f32 = tl.load(x_ptrs, mask=m_mask[:, None] & k_mask[None, :], other=0.0).to(tl.float32)
+            if CONTIG_K and ALIGNED_XM and not ALIGNED_K8:
+                if (rk_idx + 1) * 64 <= K.to(tl.int64):
+                    x_f32 = tl.load(x_ptrs, mask=m_mask[:, None], other=0.0).to(tl.float32)
+                else:
+                    x_f32 = tl.load(x_ptrs, mask=m_mask[:, None] & k_mask[None, :], other=0.0).to(tl.float32)
+            else:
+                x_f32 = tl.load(x_ptrs, mask=m_mask[:, None] & k_mask[None, :], other=0.0).to(tl.float32)
 
             y_blk = tl.reshape(x_f32, [32, 4, 16]) * inv_pts
             amax_y = tl.max(tl.abs(y_blk), axis=2)

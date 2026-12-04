@@ -145,10 +145,14 @@ class GradientClippingMixin:
         ):
             deferred = self._grad_scale_deferring_optimizer(params)
             if deferred is not None:
+                max_norm = getattr(self.args, "max_grad_norm", None)
+                if hasattr(deferred, "try_prepare_fused_clip_step"):
+                    prepared = deferred.try_prepare_fused_clip_step(params, max_norm)
+                    if prepared is not None:
+                        return prepared
                 grads = [p.grad for p in params if p.grad is not None]
                 device = grads[0].device if grads else current_device()
                 global_norm = local_grad_norm(grads, device=device)
-                max_norm = getattr(self.args, "max_grad_norm", None)
                 if is_clipping_enabled(max_norm):
                     deferred.defer_grad_scale(clip_coefficient(float(max_norm), global_norm))
                 return global_norm
@@ -204,6 +208,20 @@ class GradientClippingMixin:
             if not params:
                 return torch.tensor(0.0, device=current_device())
             sync(params)
+            pc = getattr(self, "parallelism_config", None)
+            if (
+                defer_to_optimizer
+                and pc is not None
+                and getattr(pc, "world_size", None) == 1
+                and not getattr(pc, "is_tp_mode", False)
+                and not getattr(pc, "is_pp_mode", False)
+                and not getattr(self, "_fsdp_wrapped", False)
+            ):
+                deferred = self._grad_scale_deferring_optimizer(params)
+                if deferred is not None and hasattr(deferred, "try_prepare_fused_clip_step"):
+                    prepared = deferred.try_prepare_fused_clip_step(params, max_norm)
+                    if prepared is not None:
+                        return prepared
             global_norm = self._compute_global_grad_norm(params)
             # Device-resident: reading the norm back stalls the launch queue.
             if not is_clipping_enabled(max_norm):

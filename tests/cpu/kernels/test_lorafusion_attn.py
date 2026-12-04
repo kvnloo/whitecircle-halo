@@ -606,7 +606,7 @@ def test_sm120_offline_zero_spill_and_128bit_vectorization():
                 "stride_hs": "i32",
                 "stride_hm": "i32",
             },
-            {"R_PAD": 16, "DIRECT_H": True},
+            {"R_PAD": 16, "DIRECT_H": True, "ALIGNED_8": True, "K_DIV_128": True, "R_EXACT": True},
             {"num_warps": 4},
         ),
         (
@@ -629,7 +629,7 @@ def test_sm120_offline_zero_spill_and_128bit_vectorization():
                 "stride_hs": "i32",
                 "stride_hm": "i32",
             },
-            {"R_PAD": 64, "DIRECT_H": True},
+            {"R_PAD": 64, "DIRECT_H": True, "ALIGNED_8": True, "K_DIV_128": True, "R_EXACT": True},
             {"num_warps": 8},
         ),
         (
@@ -1379,6 +1379,116 @@ def _body_strided_ogate_zero_copy() -> None:
 
 def test_strided_ogate_zero_copy_parity():
     _run_in_interpreter("_body_strided_ogate_zero_copy")
+
+
+def test_sm120_offline_zero_scalar_u16_quant_and_moe_unpermute_bwd():
+    """Verify aligned MXFP8+LoRA-A, MXFP8-only, and MoE unpermute-bwd emit 128-bit ops with zero scalar vector U16."""
+    if shutil.which("cuobjdump") is None or _INTERP_ENV:
+        pytest.skip("cuobjdump unavailable or TRITON_INTERPRET active")
+
+    from halo.kernels.lorafusion_attn import (  # noqa: PLC0415
+        _fused_mxfp8_quant_and_lora_a_kernel,
+        _mxfp8_quant_only_blocked_kernel,
+    )
+    from halo.kernels.moe_permute import _weighted_unpermute_bwd_kernel  # noqa: PLC0415
+
+    target = GPUTarget("cuda", 120, 32)
+    mxfp8_lora_sig = {
+        "x_ptr": "*bf16",
+        "a_ptr": "*bf16",
+        "q_ptr": "*fp8e4nv",
+        "sf_ptr": "*u8",
+        "h_out_ptr": "*bf16",
+        "M": "i32",
+        "K": "i32",
+        "R": "i32",
+        "RM": "i32",
+        "RK": "i32",
+        "RK_CHUNK": "i32",
+        "stride_xm": "i32",
+        "stride_ar": "i32",
+        "stride_hs": "i32",
+        "stride_hm": "i32",
+    }
+    specs = [
+        (
+            "mxfp8_quant_lora_a_r64_vec128",
+            _fused_mxfp8_quant_and_lora_a_kernel,
+            mxfp8_lora_sig,
+            {"R_PAD": 64, "DIRECT_H": False, "ALIGNED_8": True, "K_DIV_128": True, "R_EXACT": True},
+            {"num_warps": 8, "num_stages": 2},
+            0,
+            0,
+        ),
+        (
+            "mxfp8_quant_lora_a_r16_vec128",
+            _fused_mxfp8_quant_and_lora_a_kernel,
+            mxfp8_lora_sig,
+            {"R_PAD": 16, "DIRECT_H": True, "ALIGNED_8": True, "K_DIV_128": True, "R_EXACT": True},
+            {"num_warps": 4, "num_stages": 2},
+            0,
+            0,
+        ),
+        (
+            "mxfp8_quant_only_vec128",
+            _mxfp8_quant_only_blocked_kernel,
+            {
+                "x_ptr": "*bf16",
+                "q_ptr": "*fp8e4nv",
+                "sf_ptr": "*u8",
+                "M": "i32",
+                "K": "i32",
+                "RM": "i32",
+                "RK": "i32",
+                "stride_xm": "i32",
+            },
+            {"ALIGNED_XM": True, "K_DIV_128": True},
+            {"num_warps": 4, "num_stages": 2},
+            0,
+            0,
+        ),
+        (
+            "moe_weighted_unpermute_bwd_vec128",
+            _weighted_unpermute_bwd_kernel,
+            {
+                "grad_out_ptr": "*bf16",
+                "expert_out_ptr": "*bf16",
+                "weight_ptr": "*bf16",
+                "token_idx_ptr": "*i64",
+                "grad_expert_ptr": "*bf16",
+                "grad_weight_ptr": "*fp32",
+                "hidden": "i32",
+                "grad_out_stride": "i32",
+                "weight_grad": "i1",
+            },
+            {"BLOCK_H": 1024, "ALIGNED_GO": True},
+            {"num_warps": 4, "num_stages": 2},
+            1,  # Single scalar bf16 weight load weight_ptr[row]
+            0,
+        ),
+    ]
+    div16_keys = {"R", "stride_xm", "stride_ar", "stride_hs", "stride_hm", "hidden"}
+    for name, fn, sig, consts, opts, max_ldg16, max_stg16 in specs:
+        dns = set(getattr(fn, "do_not_specialize", []) or [])
+        attrs = {
+            (idx,): [["tt.divisibility", 16]]
+            for idx, (k, v) in enumerate(sig.items())
+            if k not in dns and (v.startswith("*") or k in div16_keys)
+        }
+        compiled = triton.compile(ASTSource(fn=fn, signature=sig, constexprs=consts, attrs=attrs), target=target, options=opts)
+        with tempfile.NamedTemporaryFile(suffix=".cubin") as f:
+            f.write(compiled.asm["cubin"])
+            f.flush()
+            res = subprocess.check_output(["cuobjdump", "--dump-resource-usage", f.name], text=True)
+            sass = subprocess.check_output(["cuobjdump", "--dump-sass", f.name], text=True)
+        assert "STACK:0" in res and "LOCAL:0" in res, f"{name} spilled:\n{res}"
+        ldg128 = len(re.findall(r"LDG\.E(?:\.[A-Z0-9]+)*\.128|LDGSTS\.E(?:\.[A-Z0-9]+)*\.128", sass))
+        stg128 = len(re.findall(r"STG\.E(?:\.[A-Z0-9]+)*\.128", sass))
+        ldg16 = len(re.findall(r"LDG\.E(?:\.[A-Z0-9]+)*\.U?16", sass))
+        stg16 = len(re.findall(r"STG\.E(?:\.[A-Z0-9]+)*\.U?16", sass))
+        assert ldg128 > 0 and stg128 > 0, f"{name} missing 128-bit ops: ldg128={ldg128} stg128={stg128}"
+        assert ldg16 <= max_ldg16, f"{name} emitted scalar LDG.E.U16={ldg16} > {max_ldg16}"
+        assert stg16 <= max_stg16, f"{name} emitted scalar STG.E.U16={stg16} > {max_stg16}"
 
 
 if __name__ == "__main__":
