@@ -21,7 +21,7 @@ Per-axis support: [Compatibility matrix](README.md#compatibility-matrix). EP run
 
 On SM120, `HALO_INKLING_NVFP4_ATTN` opts factored relative-bias attention into native 4-bit GEMMs for eligible sequence rows. The causal diagonal stays BF16; the default keeps the existing attention dispatch ([environment variables](../reference/configuration-reference.md#environment-variables)).
 
-SM120 factored `dK`/`dV` can schedule key tiles on persistent CTAs and skip elementwise masking on a full tile that lies inside the causal band and within one document. Tiles with a key validity mask and all diagonal, window-edge and tail tiles keep elementwise masking ([flags](../reference/configuration-reference.md#environment-variables)). Neither option changes the GEMMs or accumulation order.
+SM120 factored `dK`/`dV` can launch the longest key columns first with one CTA per tile, or skip elementwise masking on a full tile inside the causal band and within one document. Tiles with a key validity mask and all diagonal, window-edge and tail tiles keep elementwise masking ([flags](../reference/configuration-reference.md#environment-variables)). Neither option changes the GEMMs or accumulation order.
 
 ## EP layer
 

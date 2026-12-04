@@ -1,4 +1,4 @@
-"""Offline index proofs for the SM120 dK/dV persistent schedule and mask-free interior."""
+"""Offline index proofs for the SM120 dK/dV key-first grid and mask-free interior."""
 
 import ast
 from pathlib import Path
@@ -14,23 +14,31 @@ _KERNEL = next(
     for method in node.body
     if isinstance(method, ast.FunctionDef) and method.name == "kernel"
 )
+_CALL = next(
+    method
+    for node in ast.walk(_TREE)
+    if isinstance(node, ast.ClassDef) and node.name == "Sm120WarpSpecFactoredBwdDkDv"
+    for method in node.body
+    if isinstance(method, ast.FunctionDef) and method.name == "__call__"
+)
 
 
-def _expr(name: str, *, occurrence: int = 0):
+def _expr(name: str, *, scope=None):
     matches = [
         node.value
-        for node in ast.walk(_KERNEL)
+        for node in ast.walk(_KERNEL if scope is None else scope)
         if isinstance(node, ast.Assign)
         and any(isinstance(target, ast.Name) and target.id == name for target in node.targets)
     ]
-    return compile(ast.Expression(matches[occurrence]), str(_SOURCE), "eval")
+    return compile(ast.Expression(matches[0]), str(_SOURCE), "eval")
 
 
 _INTERIOR = _expr("interior")
 _EDGE_OK = _expr("ok")
 _BIAS_ALL = _expr("bias_all")
-_WORK_ID = _expr("work_id")
-_N_BLOCK = _expr("n_block", occurrence=0)
+_GRID_DIM = _expr("grid_dim", scope=_CALL)
+_BH_KV = _expr("bh_kv")
+_N_BLOCK = _expr("n_block")
 
 
 def _bounds(length: int, window: int | None, documents: bool):
@@ -119,22 +127,46 @@ def test_tile_partition_exact(
 @pytest.mark.parametrize("length", [97, 1024, 2048, 4096, 8192, 16384])
 @pytest.mark.parametrize("tile_n", [32, 64])
 @pytest.mark.parametrize("window_fits_extent", [False, True])
-def test_persistent_188_ctas_visit_each_job_once(length: int, window_fits_extent: bool, tile_n: int):
+def test_key_first_grid_is_bijective_and_nonpersistent(length: int, window_fits_extent: bool, tile_n: int):
     n_blocks = (length + tile_n - 1) // tile_n
-    num_jobs = n_blocks * 8
-    jobs = set()
-    for pid in range(188):
-        for wave in range((num_jobs + 187) // 188):
-            work = eval(_WORK_ID, {}, {"n_local": pid, "wave": wave})
-            if work < num_jobs:
-                n_block = eval(
-                    _N_BLOCK,
-                    {"const_expr": lambda x: x},
-                    {"num_n_blocks": n_blocks, "n_index": work % n_blocks, "self": type("Config", (), {"window_fits_extent": window_fits_extent})()},
-                )
-                job = (work // n_blocks, n_block)
-                assert job not in jobs
-                jobs.add(job)
-    assert jobs == {(head, n) for head in range(8) for n in range(n_blocks)}
-    ordered = [eval(_N_BLOCK, {"const_expr": lambda x: x}, {"num_n_blocks": n_blocks, "n_index": i, "self": type("Config", (), {"window_fits_extent": window_fits_extent})()}) for i in range(n_blocks)]
-    assert ordered == list(range(n_blocks))
+    for batch_size in (1, 2):
+        num_heads = 8
+        grid = eval(
+            _GRID_DIM,
+            {"const_expr": lambda x: x},
+            {
+                "num_kv_heads": num_heads,
+                "batch_size": batch_size,
+                "num_n_blocks": n_blocks,
+                "self": type("Config", (), {"lpt": True})(),
+            },
+        )
+        assert grid == (num_heads * batch_size, n_blocks, 1)
+        jobs = []
+        for block_y in range(grid[1]):
+            for block_x in range(grid[0]):  # CUDA dispatches x before y.
+                bh_kv = eval(_BH_KV, {}, {"block_x": block_x})
+                n_block = eval(_N_BLOCK, {}, {"block_y": block_y})
+                jobs.append((bh_kv // num_heads, bh_kv % num_heads, n_block))
+        assert len(jobs) == batch_size * num_heads * n_blocks
+        assert len(set(jobs)) == len(jobs)
+        assert set(jobs) == {
+            (batch, head, n)
+            for batch in range(batch_size)
+            for head in range(num_heads)
+            for n in range(n_blocks)
+        }
+        expected = [
+            (batch, head, n)
+            for n in range(n_blocks)
+            for batch in range(batch_size)
+            for head in range(num_heads)
+        ]
+        assert jobs == expected  # The first wave of 188 CTAs starts with the earliest key columns.
+    # Full-causal work decreases with key index; sliding-window work is flat until the tail.
+    costs = []
+    for n in range(n_blocks):
+        ks = n * tile_n
+        last_q = min(length - 1, min(length, ks + tile_n) - 1 + (1023 if window_fits_extent else length - 1))
+        costs.append((last_q + 64) // 64 - ks // 64)
+    assert costs == sorted(costs, reverse=True)
