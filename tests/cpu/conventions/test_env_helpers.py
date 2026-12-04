@@ -84,6 +84,39 @@ def test_inkling_dq_interior_fast_auto_threshold_and_overrides(monkeypatch, seq_
         assert env_mod.inkling_attn_dq_interior_fast_enabled(seq_len) is expected
 
 
+
+def test_inkling_dense_fwd_nvfp4_env_helpers(monkeypatch):
+    for var in (
+        "HALO_INKLING_DENSE_FWD_NVFP4",
+        "HALO_INKLING_DENSE_FWD_NVFP4_SCOPE",
+        "HALO_INKLING_DENSE_FWD_NVFP4_MIN_TOKENS",
+        "HALO_INKLING_DENSE_FWD_NVFP4_AMAX",
+    ):
+        monkeypatch.delenv(var, raising=False)
+    assert env_mod.inkling_dense_fwd_nvfp4_mode() == "off"
+    assert env_mod.inkling_dense_fwd_nvfp4_scope() == "all"
+    assert env_mod.inkling_dense_fwd_nvfp4_min_tokens() == 2048
+    assert env_mod.inkling_dense_fwd_nvfp4_amax_mode() == "exact"
+
+    for raw, expected in (("plain", "plain"), ("rht16", "rht16"), ("rht", "rht16"), ("off", "off"), ("0", "off")):
+        monkeypatch.setenv("HALO_INKLING_DENSE_FWD_NVFP4", raw)
+        assert env_mod.inkling_dense_fwd_nvfp4_mode() == expected
+    monkeypatch.setenv("HALO_INKLING_DENSE_FWD_NVFP4", "invalid_mode")
+    with pytest.raises(ValueError):
+        env_mod.inkling_dense_fwd_nvfp4_mode()
+
+    for raw, expected in (("all", "all"), ("qkv", "qkv"), ("o", "o"), ("o_proj", "o"), ("interior", "interior")):
+        monkeypatch.setenv("HALO_INKLING_DENSE_FWD_NVFP4_SCOPE", raw)
+        assert env_mod.inkling_dense_fwd_nvfp4_scope() == expected
+    monkeypatch.setenv("HALO_INKLING_DENSE_FWD_NVFP4_SCOPE", "bad_scope")
+    with pytest.raises(ValueError):
+        env_mod.inkling_dense_fwd_nvfp4_scope()
+
+    monkeypatch.setenv("HALO_INKLING_DENSE_FWD_NVFP4_MIN_TOKENS", "4096")
+    assert env_mod.inkling_dense_fwd_nvfp4_min_tokens() == 4096
+    monkeypatch.setenv("HALO_INKLING_DENSE_FWD_NVFP4_AMAX", "delayed")
+    assert env_mod.inkling_dense_fwd_nvfp4_amax_mode() == "delayed"
+
 def test_env_flag_empty_value_falls_back_to_default():
     """Compose's ``${HALO_FOO:-}`` and a blank ``--env-file`` line export the name empty; reading that as False would
     disable every default-on knob."""

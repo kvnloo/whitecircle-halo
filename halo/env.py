@@ -281,3 +281,46 @@ def inkling_nvfp4_attn_layer_policy() -> str:
             f"skip_ends, or hybrid_full_pvbwd, got {raw!r}"
         )
     return raw
+
+
+def inkling_dense_fwd_nvfp4_mode() -> str:
+    """Opt-in Inkling dense attention forward NVFP4 mode: off, plain, or rht16."""
+    raw = (env_str("HALO_INKLING_DENSE_FWD_NVFP4", "off") or "off").strip().lower()
+    if raw in ("0", "false", "no", "none", "off"):
+        return "off"
+    if raw in ("plain", "direct"):
+        return "plain"
+    if raw in ("rht16", "rht", "1", "true", "yes", "on"):
+        return "rht16"
+    raise ValueError(
+        f"HALO_INKLING_DENSE_FWD_NVFP4 must be off, plain, or rht16, got {raw!r}"
+    )
+
+
+def inkling_dense_fwd_nvfp4_scope() -> str:
+    """Select which Inkling dense projections use opt-in forward NVFP4: all, qkv, o, or interior."""
+    raw = (env_str("HALO_INKLING_DENSE_FWD_NVFP4_SCOPE", "all") or "all").strip().lower()
+    if raw in ("all", "both"):
+        return "all"
+    if raw == "qkv":
+        return "qkv"
+    if raw in ("o", "o_proj"):
+        return "o"
+    if raw == "interior":
+        return "interior"
+    raise ValueError(
+        f"HALO_INKLING_DENSE_FWD_NVFP4_SCOPE must be all, qkv, o, or interior, got {raw!r}"
+    )
+
+
+def inkling_dense_fwd_nvfp4_min_tokens() -> int:
+    """Minimum token count ``M`` at which opt-in Inkling dense forward NVFP4 activates (default ``2048``)."""
+    return env_positive_int("HALO_INKLING_DENSE_FWD_NVFP4_MIN_TOKENS", 2048)
+
+
+def inkling_dense_fwd_nvfp4_amax_mode() -> str:
+    """Global amax mode for opt-in Inkling dense forward NVFP4: exact (2-read) or delayed (1-read)."""
+    raw = (env_str("HALO_INKLING_DENSE_FWD_NVFP4_AMAX", "exact") or "exact").strip().lower()
+    if raw not in ("exact", "delayed"):
+        raise ValueError(f"HALO_INKLING_DENSE_FWD_NVFP4_AMAX must be exact or delayed, got {raw!r}")
+    return raw

@@ -4991,26 +4991,31 @@ def _packed_attention_forward(upstream, *, is_full: bool):
                     kv_ok = False
 
             if kv_ok:
-                ab_weights: list[torch.Tensor] = []
-                for i in active_indices:
-                    ab_weights.append(loras[i][0].weight)
-                    ab_weights.append(loras[i][1].weight)
-                lora_scale = loras[active_indices[0]][2] if active_indices else 0.0
-                query_states, rel_states, sinks, ogate_raw, key_states, value_states = _FusedPackedQKVPostFn.apply(
-                    hidden_states,
-                    w_cat,
-                    splits,
-                    active_indices,
-                    lora_scale,
-                    q_scale,
-                    r_scale,
-                    pos_arg,
-                    conv_spec,
-                    dw_k,
-                    dw_v,
-                    qrs_meta,
-                    *ab_weights,
-                )
+                prev_interior = getattr(_model_local, "dense_fwd_is_interior", True)
+                _model_local.dense_fwd_is_interior = bool(getattr(self, "_halo_dense_fwd_is_interior", True))
+                try:
+                    ab_weights: list[torch.Tensor] = []
+                    for i in active_indices:
+                        ab_weights.append(loras[i][0].weight)
+                        ab_weights.append(loras[i][1].weight)
+                    lora_scale = loras[active_indices[0]][2] if active_indices else 0.0
+                    query_states, rel_states, sinks, ogate_raw, key_states, value_states = _FusedPackedQKVPostFn.apply(
+                        hidden_states,
+                        w_cat,
+                        splits,
+                        active_indices,
+                        lora_scale,
+                        q_scale,
+                        r_scale,
+                        pos_arg,
+                        conv_spec,
+                        dw_k,
+                        dw_v,
+                        qrs_meta,
+                        *ab_weights,
+                    )
+                finally:
+                    _model_local.dense_fwd_is_interior = prev_interior
                 if not same_qkv:
                     k_sp = _extract_kv_conv_norm_spec(self.k_proj, is_key=True, b_size=b_size, s_len=s_len, conv_mask=conv_mask)
                     if k_sp is not None:
@@ -5041,7 +5046,12 @@ def _packed_attention_forward(upstream, *, is_full: bool):
                 used_fused_post = True
 
         if not used_fused_post:
-            outs = _apply_packed_base_and_lora(hidden_states, w_cat, splits, loras)
+            prev_interior = getattr(_model_local, "dense_fwd_is_interior", True)
+            _model_local.dense_fwd_is_interior = bool(getattr(self, "_halo_dense_fwd_is_interior", True))
+            try:
+                outs = _apply_packed_base_and_lora(hidden_states, w_cat, splits, loras)
+            finally:
+                _model_local.dense_fwd_is_interior = prev_interior
 
             q_raw, r_raw, sink_raw, ogate_raw = outs[0], outs[1], outs[2], outs[3]
             query_states = self.q_proj.norm(q_raw.view(*input_shape, -1, self.q_proj.head_dim), position_ids).transpose(
@@ -5109,15 +5119,20 @@ def _packed_attention_forward(upstream, *, is_full: bool):
             ):
                 o_base_w, (o_lora_a, o_lora_b, o_scaling) = o_info
                 pack_meta = (sum(splits), sum(splits[:3])) if used_fused_post else None
-                attn_output = _FusedSigmoidGateLoraLinearFn.apply(
-                    attn_output,
-                    ogate_raw,
-                    o_base_w,
-                    o_lora_a.weight,
-                    o_lora_b.weight,
-                    o_scaling,
-                    pack_meta,
-                )
+                prev_interior = getattr(_model_local, "dense_fwd_is_interior", True)
+                _model_local.dense_fwd_is_interior = bool(getattr(self, "_halo_dense_fwd_is_interior", True))
+                try:
+                    attn_output = _FusedSigmoidGateLoraLinearFn.apply(
+                        attn_output,
+                        ogate_raw,
+                        o_base_w,
+                        o_lora_a.weight,
+                        o_lora_b.weight,
+                        o_scaling,
+                        pack_meta,
+                    )
+                finally:
+                    _model_local.dense_fwd_is_interior = prev_interior
                 return attn_output, attn_weights
             gated = _FusedSigmoidGate.apply(attn_output, ogate_raw)
         else:

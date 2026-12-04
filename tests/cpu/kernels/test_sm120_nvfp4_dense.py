@@ -562,6 +562,152 @@ def test_dense_nvfp4_proj_env_and_role_resolution(monkeypatch):
     assert cgd._classify_dense_proj_role("model.layers.0.mlp.gate_proj") == "other"
 
 
+def test_inkling_dense_fwd_nvfp4_policy_resolution(monkeypatch):
+    for var in (
+        "HALO_DENSE_NVFP4_PROJ",
+        "HALO_DENSE_NVFP4_MIN_TOKENS",
+        "HALO_DENSE_NVFP4_BWD_MIN_TOKENS",
+        "HALO_INKLING_DENSE_FWD_NVFP4",
+        "HALO_INKLING_DENSE_FWD_NVFP4_SCOPE",
+        "HALO_INKLING_DENSE_FWD_NVFP4_MIN_TOKENS",
+        "HALO_INKLING_DENSE_FWD_NVFP4_AMAX",
+    ):
+        monkeypatch.delenv(var, raising=False)
+
+    # Default off: matches baseline resolve_dense_proj_pair_mode identically.
+    assert (
+        m.resolve_inkling_dense_proj_pair_mode("qkv", 8192, mxfp8_enabled=True, mxfp8_min_tokens=4096, n_out=6552, k_in=2304)
+        == "mxfp8_fwd_nvfp4_bwd"
+    )
+    assert (
+        m.resolve_inkling_dense_proj_pair_mode("o_proj", 8192, mxfp8_enabled=True, mxfp8_min_tokens=4096, n_out=2304, k_in=3072)
+        == "mxfp8_fwd_nvfp4_bwd"
+    )
+
+    # Opt-in rht16 with scope=all, min_tokens=2048: 1k stays safe, >=2k uses rht16 fwd, narrow kv_1024 excluded.
+    monkeypatch.setenv("HALO_INKLING_DENSE_FWD_NVFP4", "rht16")
+    assert (
+        m.resolve_inkling_dense_proj_pair_mode("qkv", 1024, mxfp8_enabled=True, mxfp8_min_tokens=4096, n_out=6552, k_in=2304)
+        == "bf16_fwd_nvfp4_bwd"
+    )
+    assert (
+        m.resolve_inkling_dense_proj_pair_mode("qkv", 2048, mxfp8_enabled=True, mxfp8_min_tokens=4096, n_out=6552, k_in=2304)
+        == "nvfp4_rht16"
+    )
+    assert (
+        m.resolve_inkling_dense_proj_pair_mode("o_proj", 2048, mxfp8_enabled=True, mxfp8_min_tokens=4096, n_out=2304, k_in=3072)
+        == "nvfp4_rht16_fwd_mxfp8_bwd"
+    )
+    assert (
+        m.resolve_inkling_dense_proj_pair_mode("o_proj", 8192, mxfp8_enabled=True, mxfp8_min_tokens=4096, n_out=2304, k_in=3072)
+        == "nvfp4_rht16"
+    )
+    assert (
+        m.resolve_inkling_dense_proj_pair_mode("qkv", 8192, mxfp8_enabled=True, mxfp8_min_tokens=4096, n_out=1024, k_in=2304)
+        is None
+    )
+
+    # Scope gating: qkv / o / interior
+    monkeypatch.setenv("HALO_INKLING_DENSE_FWD_NVFP4_SCOPE", "qkv")
+    assert (
+        m.resolve_inkling_dense_proj_pair_mode("qkv", 8192, mxfp8_enabled=True, mxfp8_min_tokens=4096, n_out=8600, k_in=2304)
+        == "nvfp4_rht16"
+    )
+    assert (
+        m.resolve_inkling_dense_proj_pair_mode("o_proj", 8192, mxfp8_enabled=True, mxfp8_min_tokens=4096, n_out=2304, k_in=3072)
+        == "mxfp8_fwd_nvfp4_bwd"
+    )
+
+    monkeypatch.setenv("HALO_INKLING_DENSE_FWD_NVFP4_SCOPE", "o")
+    assert (
+        m.resolve_inkling_dense_proj_pair_mode("qkv", 8192, mxfp8_enabled=True, mxfp8_min_tokens=4096, n_out=8600, k_in=2304)
+        == "mxfp8_fwd_nvfp4_bwd"
+    )
+    assert (
+        m.resolve_inkling_dense_proj_pair_mode("o_proj", 8192, mxfp8_enabled=True, mxfp8_min_tokens=4096, n_out=2304, k_in=3072)
+        == "nvfp4_rht16"
+    )
+
+    monkeypatch.setenv("HALO_INKLING_DENSE_FWD_NVFP4_SCOPE", "interior")
+    assert (
+        m.resolve_inkling_dense_proj_pair_mode("qkv", 8192, mxfp8_enabled=True, mxfp8_min_tokens=4096, n_out=6552, k_in=2304, is_interior=True)
+        == "nvfp4_rht16"
+    )
+    assert (
+        m.resolve_inkling_dense_proj_pair_mode("qkv", 8192, mxfp8_enabled=True, mxfp8_min_tokens=4096, n_out=8600, k_in=2304, is_interior=False)
+        == "mxfp8_fwd_nvfp4_bwd"
+    )
+
+    monkeypatch.setenv("HALO_INKLING_DENSE_FWD_NVFP4", "plain")
+    monkeypatch.setenv("HALO_INKLING_DENSE_FWD_NVFP4_SCOPE", "all")
+    assert (
+        m.resolve_inkling_dense_proj_pair_mode("o_proj", 8192, mxfp8_enabled=True, mxfp8_min_tokens=4096, n_out=2304, k_in=3072)
+        == "nvfp4"
+    )
+
+
+def _check_rht16_nvfp4_fwd_and_fused_lora(gated: bool, use_rht: bool, amax_mode: str, n_lora: int) -> None:
+    x = _make_realistic_bf16(35, 192, seed=179)
+    w = _make_realistic_bf16(128, 192, seed=180)
+    gate = _make_realistic_bf16(35, 192, seed=181) if gated else None
+    a_list = [_make_realistic_bf16(16, 192, seed=182 + i) for i in range(n_lora)]
+    a_cat = torch.cat(a_list, dim=0)
+
+    x_eff = (x.float() * torch.sigmoid(gate.float())).to(x.dtype) if gate is not None else x
+    if use_rht:
+        xr = m.apply_rht16(x_eff)
+        wr = m.apply_rht16(w)
+        mm_orig = x_eff.float() @ w.float().t()
+        mm_rot = xr.float() @ wr.float().t()
+        assert torch.allclose(mm_rot, mm_orig, atol=1e-3, rtol=1e-3)
+
+    op_ref = m.quantize_2d_nvfp4_fwd_blocked(x_eff, use_rht=use_rht)
+    if n_lora > 1 and not gated:
+        op_fused, h_fused = m.fused_dense_nvfp4_quant_and_lora_a_ptrs(
+            x, a_list, cache_weight=w, amax_mode=amax_mode, use_rht=use_rht
+        )
+    else:
+        op_fused, h_fused = m.fused_dense_nvfp4_quant_and_lora_a(
+            x, a_cat, gate=gate, cache_weight=w, amax_mode=amax_mode, use_rht=use_rht
+        )
+    if amax_mode == "exact":
+        assert torch.equal(op_fused.qdata, op_ref.qdata)
+        assert torch.equal(op_fused.scale, op_ref.scale)
+        assert torch.equal(op_fused.per_tensor_scale, op_ref.per_tensor_scale)
+    else:
+        # Second call exercises single-read delayed path.
+        if n_lora > 1 and not gated:
+            op_fused, h_fused = m.fused_dense_nvfp4_quant_and_lora_a_ptrs(
+                x, a_list, cache_weight=w, amax_mode=amax_mode, use_rht=use_rht
+            )
+        else:
+            op_fused, h_fused = m.fused_dense_nvfp4_quant_and_lora_a(
+                x, a_cat, gate=gate, cache_weight=w, amax_mode=amax_mode, use_rht=use_rht
+            )
+        dq_ref = _dequant_nvfp4_op(op_ref, 192)
+        dq_del = _dequant_nvfp4_op(op_fused, 192)
+        cos_dq = float(F.cosine_similarity(dq_ref.flatten(), dq_del.flatten(), dim=0).item())
+        assert cos_dq > 0.99
+
+    h_ref = x_eff.float() @ a_cat.float().t()
+    assert torch.allclose(h_fused.float(), h_ref, atol=2e-2, rtol=1e-2)
+
+
+@pytest.mark.parametrize(
+    ("gated", "use_rht", "amax_mode", "n_lora"),
+    [
+        (False, True, "exact", 1),
+        (False, True, "exact", 2),
+        (False, True, "delayed", 2),
+        (True, True, "exact", 1),
+        (True, True, "delayed", 1),
+        (False, False, "exact", 1),
+    ],
+)
+def test_rht16_nvfp4_fwd_and_fused_lora(gated, use_rht, amax_mode, n_lora):
+    _run_in_triton_interpret("_check_rht16_nvfp4_fwd_and_fused_lora", gated, use_rht, amax_mode, n_lora)
+
+
 def _check_softcap_ce_to_nvfp4_sr_parity() -> None:
     """Verify 2-pass fused Softcap CE -> Philox-SR NVFP4 matches exact FP32 CE loss, hits, and unbiased grad."""
     import triton  # noqa: PLC0415

@@ -21,7 +21,13 @@ import triton
 import triton.language as tl
 from transformers.modeling_outputs import BaseModelOutputWithPast, MoeModelOutputWithPast
 
-from halo.env import env_flag, env_int, inkling_router_lora_opt_enabled
+from halo.env import (
+    env_flag,
+    env_int,
+    inkling_dense_fwd_nvfp4_amax_mode,
+    inkling_dense_fwd_nvfp4_mode,
+    inkling_router_lora_opt_enabled,
+)
 from halo.hardware import is_sm120_gpu
 from halo.kernels.jit_cache import cached_free_vram_bytes, invalidate_vram_free_cache
 from halo.kernels.logprobs import lookup_cpu_mask_all_ones
@@ -41,9 +47,12 @@ from halo.kernels.sm120_nvfp4_dense import (
     DenseLowpWeightPair,
     dense_lowp_mm_bwd,
     dense_lowp_mm_fwd,
+    dense_lowp_mm_fwd_from_operand,
     dense_nvfp4_proj_mode,
+    fused_dense_nvfp4_quant_and_lora_a,
+    fused_dense_nvfp4_quant_and_lora_a_ptrs,
     get_dense_lowp_weight_pair,
-    resolve_dense_proj_pair_mode,
+    resolve_inkling_dense_proj_pair_mode,
 )
 from halo.models.attention.inkling2_relative_triton import clear_capture_bounds_cache
 from halo.models.families import inkling2 as ink2
@@ -319,8 +328,9 @@ def _dense_base_fwd_and_lora_a(
     *,
     proj_role: str,
     lora_a_weights: tuple[torch.Tensor, ...] | None = None,
+    is_interior: bool = True,
 ) -> tuple[torch.Tensor, torch.Tensor | None, object | None]:
-    """Dispatch frozen dense base forward (NVFP4 / MXFP8 / BF16) + optional LoRA-A matmul (zero-cat when ptrs given)."""
+    """Dispatch frozen dense base forward (NVFP4/RHT16/MXFP8/BF16) + optional LoRA-A matmul."""
     m_rows = x_2d.shape[0]
     n_out, k_in = base_w.shape
     use_ptrs = (
@@ -329,13 +339,14 @@ def _dense_base_fwd_and_lora_a(
         and inkling_router_lora_opt_enabled()
         and all(a.dtype == x_2d.dtype for a in lora_a_weights)
     )
-    pair_mode = resolve_dense_proj_pair_mode(
+    pair_mode = resolve_inkling_dense_proj_pair_mode(
         proj_role,
         m_rows,
         mxfp8_enabled=_dense_mxfp8_enabled(),
         mxfp8_min_tokens=_dense_mxfp8_min_tokens(),
         n_out=n_out,
         k_in=k_in,
+        is_interior=is_interior,
     )
     if pair_mode is not None:
         pair = get_dense_lowp_weight_pair(
@@ -344,14 +355,38 @@ def _dense_base_fwd_and_lora_a(
             min_free_vram_bytes=_DENSE_MXFP8_MIN_FREE_VRAM_BYTES,
         )
         if pair is not None:
-            if pair.fwd_fmt == "nvfp4" and pair.op_w_fwd is not None:
-                base_out = dense_lowp_mm_fwd(x_2d, pair)
-                if lora_a_weights is not None:
-                    a_cat = torch.cat(lora_a_weights, dim=0) if len(lora_a_weights) > 1 else lora_a_weights[0]
-                    h = torch.mm(x_2d, a_cat.t())
+            if pair.fwd_fmt in ("nvfp4", "nvfp4_rht16") and pair.op_w_fwd is not None:
+                use_rht = pair.fwd_fmt == "nvfp4_rht16"
+                amax_mode = inkling_dense_fwd_nvfp4_amax_mode()
+                if (
+                    lora_a_weights is not None
+                    and x_2d.dtype == torch.bfloat16
+                    and all(a.dtype == x_2d.dtype for a in lora_a_weights)
+                ):
+                    op_x, h = fused_dense_nvfp4_quant_and_lora_a_ptrs(
+                        x_2d,
+                        lora_a_weights,
+                        cache_weight=base_w,
+                        amax_mode=amax_mode,
+                        use_rht=use_rht,
+                    )
+                    base_out = dense_lowp_mm_fwd_from_operand(op_x, pair, out_dtype=x_2d.dtype)
+                elif lora_a_w is not None and x_2d.dtype == torch.bfloat16 and lora_a_w.dtype == x_2d.dtype:
+                    op_x, h = fused_dense_nvfp4_quant_and_lora_a(
+                        x_2d,
+                        lora_a_w,
+                        cache_weight=base_w,
+                        amax_mode=amax_mode,
+                        use_rht=use_rht,
+                    )
+                    base_out = dense_lowp_mm_fwd_from_operand(op_x, pair, out_dtype=x_2d.dtype)
                 else:
-                    h = torch.mm(x_2d, lora_a_w.t()) if lora_a_w is not None else None
-            elif pair.fwd_fmt == "mxfp8" and pair.op_w_fwd is not None:
+                    base_out = dense_lowp_mm_fwd(x_2d, pair)
+                    if lora_a_weights is not None:
+                        a_cat = torch.cat(lora_a_weights, dim=0) if len(lora_a_weights) > 1 else lora_a_weights[0]
+                        h = torch.mm(x_2d, a_cat.t())
+                    else:
+                        h = torch.mm(x_2d, lora_a_w.t()) if lora_a_w is not None else None
                 if use_ptrs and m_rows >= _FUSED_MXFP8_LORA_A_MIN_TOKENS:
                     op_x, h = fused_mxfp8_quant_and_lora_a_ptrs(x_2d, lora_a_weights, return_operand=True)
                     base_out = _dense_mxfp8_mm_from_operand(op_x, pair.op_w_fwd)
@@ -857,10 +892,13 @@ class _FusedLoraLinearFn(torch.autograd.Function):
         lora_b_w: torch.Tensor,
         scaling: float,
         proj_role: str = "other",
+        is_interior: bool = True,
     ) -> torch.Tensor:
         x_shape = x.shape
         x_2d = x.reshape(-1, x_shape[-1])
-        base_out, h, op_wt_bwd = _dense_base_fwd_and_lora_a(x_2d, base_w, lora_a_w, proj_role=proj_role)
+        base_out, h, op_wt_bwd = _dense_base_fwd_and_lora_a(
+            x_2d, base_w, lora_a_w, proj_role=proj_role, is_interior=is_interior
+        )
         assert h is not None
         out = base_out.addmm_(h, lora_b_w.t(), beta=1.0, alpha=scaling) if base_out.numel() > 0 else base_out
         ctx.save_for_backward(x_2d, h, base_w, lora_a_w, lora_b_w)
@@ -904,7 +942,7 @@ class _FusedLoraLinearFn(torch.autograd.Function):
             )
             assert dx_2d is not None
             dx = dx_2d.reshape(ctx.x_shape)
-            return dx, None, d_lora_a, d_lora_b, None, None
+            return dx, None, d_lora_a, d_lora_b, None, None, None
 
         d_lora_b = torch.addmm(z1.expand(lora_b_w.shape), dy.t(), h, beta=0.0, alpha=scaling) if need_db else None
         d_lora_a = None
@@ -930,7 +968,7 @@ class _FusedLoraLinearFn(torch.autograd.Function):
                 if need_dx:
                     dx_base = _dense_base_bwd_mm(dy, base_w, op_wt_bwd)
                     dx = torch.addmm(dx_base, d_h, lora_a_w, beta=1.0, alpha=scaling).reshape(ctx.x_shape)
-        return dx, None, d_lora_a, d_lora_b, None, None
+        return dx, None, d_lora_a, d_lora_b, None, None, None
 
 
 def _sigmoid_gate_lora_mxfp8_fwd_raw(
@@ -944,13 +982,15 @@ def _sigmoid_gate_lora_mxfp8_fwd_raw(
     """M1a: single-read ``SigmoidGate`` + MXFP8 quant + LoRA-A, honoring Iter 46 ``o_proj`` NVFP4/MXFP8 mode."""
     m_rows = o_2d.shape[0]
     n_out, k_in = base_w.shape
-    pair_mode = resolve_dense_proj_pair_mode(
+    is_interior = bool(getattr(ink2._model_local, "dense_fwd_is_interior", True))
+    pair_mode = resolve_inkling_dense_proj_pair_mode(
         "o_proj",
         m_rows,
         mxfp8_enabled=_dense_mxfp8_enabled(),
         mxfp8_min_tokens=_dense_mxfp8_min_tokens(),
         n_out=n_out,
         k_in=k_in,
+        is_interior=is_interior,
     )
     if pair_mode is not None:
         pair = get_dense_lowp_weight_pair(
@@ -965,12 +1005,29 @@ def _sigmoid_gate_lora_mxfp8_fwd_raw(
                 base_out = _dense_mxfp8_mm_from_operand(op_x, pair.op_w_fwd)
                 out = base_out.addmm_(h, lora_b_w.t(), beta=1.0, alpha=scaling) if base_out.numel() > 0 else base_out
                 return out, h, bwd_spec
-            if pair.fwd_fmt in ("nvfp4", "mxfp8") and pair.op_w_fwd is not None:
+            if (
+                pair.fwd_fmt in ("nvfp4", "nvfp4_rht16")
+                and pair.op_w_fwd is not None
+                and o_2d.dtype == torch.bfloat16
+                and lora_a_w.dtype == o_2d.dtype
+            ):
+                op_x, h = fused_dense_nvfp4_quant_and_lora_a(
+                    o_2d,
+                    lora_a_w,
+                    gate=g_2d,
+                    cache_weight=base_w,
+                    amax_mode=inkling_dense_fwd_nvfp4_amax_mode(),
+                    use_rht=(pair.fwd_fmt == "nvfp4_rht16"),
+                )
+                base_out = dense_lowp_mm_fwd_from_operand(op_x, pair, out_dtype=o_2d.dtype)
+                out = base_out.addmm_(h, lora_b_w.t(), beta=1.0, alpha=scaling) if base_out.numel() > 0 else base_out
+                return out, h, bwd_spec
+            if pair.fwd_fmt in ("nvfp4", "nvfp4_rht16", "mxfp8") and pair.op_w_fwd is not None:
                 gated = torch.empty_like(o_2d)
                 ink2._launch_sigmoid_gate_fwd(o_2d, g_2d, gated)
                 base_out = (
                     dense_lowp_mm_fwd(gated, pair)
-                    if pair.fwd_fmt == "nvfp4"
+                    if pair.fwd_fmt in ("nvfp4", "nvfp4_rht16")
                     else _dense_mxfp8_mm(gated, pair.op_w_fwd)
                 )
                 h = torch.mm(gated, lora_a_w.t())
@@ -1011,18 +1068,23 @@ def _packed_base_and_lora_mxfp8_fwd_raw(
     b_ws = ab_weights[1::2]
     ranks = tuple(a.shape[0] for a in a_ws)
 
+    is_interior = bool(getattr(ink2._model_local, "dense_fwd_is_interior", True))
     if n_lora > 0:
         if n_lora == 2 and inkling_router_lora_opt_enabled():
             base_all, h_all, op_wt_bwd = _dense_base_fwd_and_lora_a(
-                x_2d, w_cat, None, proj_role="qkv", lora_a_weights=a_ws
+                x_2d, w_cat, None, proj_role="qkv", lora_a_weights=a_ws, is_interior=is_interior
             )
         else:
             a_cat = torch.cat(a_ws, dim=0) if n_lora > 1 else a_ws[0]
-            base_all, h_all, op_wt_bwd = _dense_base_fwd_and_lora_a(x_2d, w_cat, a_cat, proj_role="qkv")
+            base_all, h_all, op_wt_bwd = _dense_base_fwd_and_lora_a(
+                x_2d, w_cat, a_cat, proj_role="qkv", is_interior=is_interior
+            )
         assert h_all is not None
         outs = fused_lora_fwd_b_add_inplace_packed(base_all, h_all, b_ws, splits, lora_indices, scaling)
     else:
-        base_all, _, op_wt_bwd = _dense_base_fwd_and_lora_a(x_2d, w_cat, None, proj_role="qkv")
+        base_all, _, op_wt_bwd = _dense_base_fwd_and_lora_a(
+            x_2d, w_cat, None, proj_role="qkv", is_interior=is_interior
+        )
         outs = list(base_all.split(splits, dim=-1))
         h_all = torch.empty(0, device=x_2d.device, dtype=x_2d.dtype)
     return outs, h_all, ranks, op_wt_bwd
@@ -1207,7 +1269,7 @@ class _FusedPackedBaseAndLoraMXFP8Fn(torch.autograd.Function):
         return (dx_out, None, None, None, None, *ab_grads)
 
 
-def _wrap_lora_linear_fused(module: nn.Module, *, proj_role: str = "other") -> bool:
+def _wrap_lora_linear_fused(module: nn.Module, *, proj_role: str = "other", is_interior: bool = True) -> bool:
     """Wrap a PEFT ``LoraLinear`` instance with ``_FusedLoraLinearFn`` when safe, else fall back."""
     if getattr(module, "_halo_fused_lora_installed", False):
         return False
@@ -1246,7 +1308,7 @@ def _wrap_lora_linear_fused(module: nn.Module, *, proj_role: str = "other") -> b
                     and x.dtype == base_w.dtype == lora_a.weight.dtype == lora_b.weight.dtype
                 ):
                     return _FusedLoraLinearFn.apply(
-                        x, base_w, lora_a.weight, lora_b.weight, float(self.scaling[adapter]), proj_role
+                        x, base_w, lora_a.weight, lora_b.weight, float(self.scaling[adapter]), proj_role, is_interior
                     )
         return orig_forward(x, *args, **kwargs)
 
@@ -1528,7 +1590,7 @@ def install_inkling2_regional_optimizations(backbone: nn.Module) -> dict[str, in
 
     # Patch packed NVFP4/MXFP8 + LoRAFusion B2/B3/B4 + M1a SigmoidGate+MXFP8/NVFP4 hooks onto inkling2 even if HALO_REGIONAL_COMPILE=0.
     if (
-        (_dense_mxfp8_enabled() or dense_nvfp4_proj_mode() != "off")
+        (_dense_mxfp8_enabled() or dense_nvfp4_proj_mode() != "off" or inkling_dense_fwd_nvfp4_mode() != "off")
         and "packed_mxfp8" not in _ink2_module_patches
         and hasattr(ink2, "_FusedPackedBaseAndLoraFn")
     ):
@@ -1598,12 +1660,42 @@ def install_inkling2_regional_optimizations(backbone: nn.Module) -> dict[str, in
         _ink2_module_patches.add("regional_qkv")
         counts["regional_compile"] += 3
 
+    cfg = getattr(backbone, "config", None)
+    loop_start = getattr(cfg, "loop_layer_index_start", None)
+    loop_end = getattr(cfg, "loop_layer_index_end", None)
+    num_layers = getattr(cfg, "num_hidden_layers", None)
+
+    def _is_interior_layer(mod_name: str, mod: nn.Module) -> bool:
+        layer_idx = getattr(mod, "layer_idx", None)
+        if not isinstance(layer_idx, int):
+            parts = mod_name.split(".")
+            if len(parts) >= 2 and parts[0] == "layers" and parts[1].isdigit():
+                layer_idx = int(parts[1])
+        if not isinstance(layer_idx, int):
+            return True
+        if isinstance(loop_start, int) and isinstance(loop_end, int) and loop_end > loop_start:
+            return loop_start <= layer_idx < loop_end
+        if isinstance(num_layers, int) and num_layers > 2:
+            return 0 < layer_idx < num_layers - 1
+        return True
+
     for mod_name, module in backbone.named_modules():
         cls_name = type(module).__name__
+        if cls_name in (
+            "Inkling2LoopSlidingAttention",
+            "Inkling2LoopFullAttention",
+            "Inkling2SlidingAttention",
+            "Inkling2FullAttention",
+        ):
+            module._halo_dense_fwd_is_interior = _is_interior_layer(mod_name, module)
 
         # 1. Fused addmm PEFT LoRA Linear
         if use_lora_addmm and hasattr(module, "lora_A") and hasattr(module, "lora_B") and hasattr(module, "base_layer"):
-            if _wrap_lora_linear_fused(module, proj_role=_classify_dense_proj_role(mod_name)):
+            if _wrap_lora_linear_fused(
+                module,
+                proj_role=_classify_dense_proj_role(mod_name),
+                is_interior=_is_interior_layer(mod_name, module),
+            ):
                 counts["lora_addmm"] += 1
             continue
 
