@@ -25,6 +25,7 @@ from halo.distributed.expert_parallel.families.roster import MOE_LAYER_MAP, froz
 from halo.distributed.expert_parallel.parallelize import apply_ep_layers
 from halo.distributed.pipeline_parallel.model_rules import reject_unsupported_pp_structure
 from halo.distributed.tensor_parallel.parallelize_attention import reject_unshardable_tp_model
+from halo.kernels import sm120_nvfp4_dense as dense_nvfp4
 from halo.model_loading.lazy_safetensors.conversion import MergeMessageQueries
 from halo.models.attention.layout import attention_layout, attention_layout_from_config
 from halo.models.families.inkling2 import (
@@ -32,10 +33,12 @@ from halo.models.families.inkling2 import (
     UPSTREAM_MESSAGE_ATTENTION_RESIDUAL_FORWARD,
     _block_attention_residual_forward,
     _message_attention_residual_forward,
+    _recorded_dense_fwd_call_site,
     _router_forward,
     apply_inkling2_patches,
+    resolve_dense_fwd_call_site,
 )
-from halo.models.introspection.loops import layer_passes, parameter_calls
+from halo.models.introspection.loops import call_ordinal, layer_passes, parameter_calls, pass_of_cache_offset
 from halo.models.moe.family_specs import INKLING2, INKLING2_LOOP, find_moe_family_spec
 from halo.models.mtp.spec import require_mtp_head_spec
 from tests.common.ep_reference import ep_layers
@@ -150,6 +153,108 @@ def test_layer_passes_and_parameter_calls():
     assert named[f"{text}.message_input.query"] == PASSES - 1
     assert named[f"{text}.layers.0.self_attn.q_proj.linear.weight"] == 1
     assert all(count == 1 for name, count in named.items() if "vision_tower" in name)
+
+
+MINI_LOOP = {"num_hidden_layers": 24, "loop_layer_index_start": 6, "loop_layer_index_end": 18, "loop_num_passes": 3}
+
+
+def _mini_visit(visit: int) -> tuple[int, int, bool]:
+    """The layer, pass and looped flag of one of Mini's 48 layer calls, in call order: six layers, the twelve looped
+    ones three times, six layers."""
+    if not 6 <= visit < 42:
+        return (visit if visit < 6 else visit - 24), 0, False
+    return 6 + (visit - 6) % 12, (visit - 6) // 12, True
+
+
+def test_the_forward_nvfp4_call_sites_count_minis_layer_calls(monkeypatch):
+    """One forward of the patched tiny model at Mini's loop geometry: the pass read off each call's ``cache_offset``
+    is the pass the driver is on, the attention forwards record ordinals 0 to 47 in call order, and each forward NVFP4
+    scope takes the wide projections it names."""
+    for var in (
+        "HALO_DENSE_NVFP4_PROJ",
+        "HALO_DENSE_NVFP4_MIN_TOKENS",
+        "HALO_DENSE_NVFP4_BWD_MIN_TOKENS",
+        "HALO_INKLING_DENSE_FWD_NVFP4",
+        "HALO_INKLING_DENSE_FWD_NVFP4_SCOPE",
+        "HALO_INKLING_DENSE_FWD_NVFP4_MIN_TOKENS",
+    ):
+        monkeypatch.delenv(var, raising=False)
+    monkeypatch.setenv("HALO_INKLING_DENSE_FWD_NVFP4", "rht16")
+    torch.manual_seed(0)
+    model = tiny_family_model(TINY_MOE_FAMILIES["inkling2_loop_text"], overrides=MINI_LOOP)
+    excite_messages(model)
+    offsets: list[tuple[int, int]] = []
+    sites = []
+    handles = [
+        layer.register_forward_pre_hook(
+            lambda _module, _args, kwargs, index=index: offsets.append((index, kwargs.get("cache_offset", 0))),
+            with_kwargs=True,
+        )
+        for index, layer in enumerate(model.model.layers)
+    ]
+    handles += [
+        layer.self_attn.o_proj.linear.register_forward_hook(
+            lambda _module, _args, _output: sites.append(resolve_dense_fwd_call_site())
+        )
+        for layer in model.model.layers
+    ]
+    try:
+        with torch.no_grad():
+            model(input_ids=_input_ids())
+    finally:
+        for handle in handles:
+            handle.remove()
+
+    assert [(index, pass_of_cache_offset(model.config, offset)) for index, offset in offsets] == [
+        (layer, loop_pass) for layer, loop_pass, _looped in (_mini_visit(visit) for visit in range(48))
+    ]
+    assert [(site.visit, site.loop_pass, site.is_interior) for site in sites] == [
+        (visit, *_mini_visit(visit)[1:]) for visit in range(48)
+    ]
+    assert resolve_dense_fwd_call_site().visit is None
+
+    def upgraded(scope: str, role: str) -> int:
+        monkeypatch.setenv("HALO_INKLING_DENSE_FWD_NVFP4_SCOPE", scope)
+        n_out, k_in = (6552, 2304) if role == "qkv" else (2304, 3072)
+        modes = [
+            dense_nvfp4.resolve_inkling_dense_proj_pair_mode(
+                role, 8192, mxfp8_enabled=True, mxfp8_min_tokens=4096, n_out=n_out, k_in=k_in, site=site
+            )
+            for site in sites
+        ]
+        return sum(dense_nvfp4._split_mode(mode)[0] != "mxfp8" for mode in modes)
+
+    scopes = ("all", "qkv", "o", "interior", "qkv_interior", "core_qkv", "core_all", "qkv_skip4")
+    assert {scope: (upgraded(scope, "qkv"), upgraded(scope, "o_proj")) for scope in scopes} == {
+        "all": (48, 48),
+        "qkv": (48, 0),
+        "o": (0, 48),
+        "interior": (36, 36),
+        "qkv_interior": (36, 0),
+        "core_qkv": (12, 0),
+        "core_all": (12, 12),
+        "qkv_skip4": (40, 0),
+    }
+
+    # Off: the attention forward records no call site, so no scope can move a dispatch.
+    monkeypatch.setenv("HALO_INKLING_DENSE_FWD_NVFP4", "off")
+    with _recorded_dense_fwd_call_site(model.model.layers[START].self_attn, 0):
+        unrecorded = resolve_dense_fwd_call_site()
+    assert unrecorded == dense_nvfp4.DenseFwdCallSite()
+
+
+def test_call_ordinal_ranks_layer_calls_in_call_order():
+    """The layers before the loop come first, then each pass over the looped layers, then the layers after it; a model
+    that loops nothing ranks its layers as they are called."""
+    mini_visits = [_mini_visit(visit)[:2] for visit in range(48)]
+    assert [call_ordinal((1,) * 6 + (3,) * 12 + (1,) * 6, *call) for call in mini_visits] == list(range(48))
+    order = (
+        [(layer, 0) for layer in range(START)]
+        + [(layer, loop_pass) for loop_pass in range(PASSES) for layer in range(START, END)]
+        + [(layer, 0) for layer in range(END, DEPTH)]
+    )
+    assert [call_ordinal(EXPECTED_PASSES, layer, loop_pass) for layer, loop_pass in order] == list(range(len(order)))
+    assert [call_ordinal((1,) * DEPTH, layer, 0) for layer in range(DEPTH)] == list(range(DEPTH))
 
 
 def test_the_attention_layout_counts_every_pass():

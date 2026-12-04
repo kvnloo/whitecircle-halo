@@ -5,10 +5,12 @@ and short convolutions using native ``causal_conv1d_fn(..., seq_idx=...)`` on CU
 
 from __future__ import annotations
 
+import contextlib
 import functools
 import math
 import threading
 import weakref
+from collections.abc import Iterator
 
 import torch
 import torch.nn as nn
@@ -18,7 +20,7 @@ import transformers.models.inkling2_loop.modeling_inkling2_loop as inkling2_loop
 import triton
 import triton.language as tl
 
-from halo.env import env_flag, inkling_router_lora_opt_enabled
+from halo.env import env_flag, inkling_dense_fwd_nvfp4_mode, inkling_router_lora_opt_enabled
 from halo.kernels.inkling2_qkv_post_fuse import (
     fused_dyn_short_conv_norm_bwd,
     fused_dyn_short_conv_norm_fwd,
@@ -34,6 +36,7 @@ from halo.kernels.lorafusion_attn import (
     fused_lora_fwd_b_add_inplace_packed,
 )
 from halo.kernels.sm120_nvfp4_dense import (
+    DenseFwdCallSite,
     _ensure_sr_seed_counter,
     dense_lowp_mm_bwd,
     dense_lowp_mm_bwd_mxfp8_prequant,
@@ -74,6 +77,7 @@ from halo.models.families.inkling2_simplex_msg import (
     unpack_simplex_layer_messages,
 )
 from halo.models.gradient_checkpointing import patch_layer_forward
+from halo.models.introspection.loops import call_ordinal, layer_passes, pass_of_cache_offset
 from halo.models.introspection.param_roles import FP32_INTERLAYER_RESIDUAL_ATTR
 from halo.models.segment_markers import positions_restart
 from halo.models.upstream.upstream_guard import takes_legacy_cache_names, verify_upstream_parameters
@@ -4852,13 +4856,45 @@ def _should_use_fused_qkv_post(n_tokens: int) -> bool:
     return _FUSED_L2_CLIP_ENABLED and n_tokens >= _FUSED_BLOCK_RES_MIN_TOKENS
 
 
+def _resolve_dense_fwd_call_site(attention, cache_offset: int) -> DenseFwdCallSite:
+    """``attention``'s call site: its loop pass and its rank among the forward's layer calls in call order."""
+    calls_per_layer = layer_passes(attention.config)
+    loop_passes = calls_per_layer[attention.layer_idx]
+    loop_pass = pass_of_cache_offset(attention.config, cache_offset) if loop_passes > 1 else 0
+    return DenseFwdCallSite(
+        is_interior=loop_passes > 1,
+        loop_pass=loop_pass,
+        loop_passes=loop_passes,
+        visit=call_ordinal(calls_per_layer, attention.layer_idx, loop_pass),
+        visits=sum(calls_per_layer),
+    )
+
+
+@contextlib.contextmanager
+def _recorded_dense_fwd_call_site(attention, cache_offset: int) -> Iterator[None]:
+    """Record ``attention``'s call site for ``resolve_dense_fwd_call_site`` for the length of its forward, so every
+    wide dense projection it calls, packed or single, takes the same scope decision in the forward and in a
+    checkpoint's recompute."""
+    recorded = getattr(_model_local, "dense_fwd_call_site", None)
+    if inkling_dense_fwd_nvfp4_mode() != "off":
+        _model_local.dense_fwd_call_site = _resolve_dense_fwd_call_site(attention, cache_offset)
+    try:
+        yield
+    finally:
+        _model_local.dense_fwd_call_site = recorded
+
+
+def resolve_dense_fwd_call_site(is_interior: bool = True) -> DenseFwdCallSite:
+    """The call site the attention forward in progress recorded, else one that knows only ``is_interior``."""
+    site = getattr(_model_local, "dense_fwd_call_site", None)
+    return site if site is not None else DenseFwdCallSite(is_interior=is_interior)
+
+
 def _packed_attention_forward(upstream, *, is_full: bool):
     """Packs frozen base projections ``[W_q; W_r; W_sink; W_ogate]`` (plus ``W_k, W_v`` on non-looped layers where
     Q/K/V share ``hidden_states``) into 1 fat GEMM + 1 packed LoRA ``A`` GEMM + fused sigmoid gate."""
 
-    @takes_legacy_cache_names
-    @functools.wraps(upstream)
-    def forward(self, *args, **kwargs):
+    def run(self, *args, **kwargs):
         if not _PACKED_ATTN_PROJS_ENABLED:
             return upstream(self, *args, **kwargs)
         # Bind arguments cleanly for both SlidingAttention and FullAttention call signatures.
@@ -4991,31 +5027,26 @@ def _packed_attention_forward(upstream, *, is_full: bool):
                     kv_ok = False
 
             if kv_ok:
-                prev_interior = getattr(_model_local, "dense_fwd_is_interior", True)
-                _model_local.dense_fwd_is_interior = bool(getattr(self, "_halo_dense_fwd_is_interior", True))
-                try:
-                    ab_weights: list[torch.Tensor] = []
-                    for i in active_indices:
-                        ab_weights.append(loras[i][0].weight)
-                        ab_weights.append(loras[i][1].weight)
-                    lora_scale = loras[active_indices[0]][2] if active_indices else 0.0
-                    query_states, rel_states, sinks, ogate_raw, key_states, value_states = _FusedPackedQKVPostFn.apply(
-                        hidden_states,
-                        w_cat,
-                        splits,
-                        active_indices,
-                        lora_scale,
-                        q_scale,
-                        r_scale,
-                        pos_arg,
-                        conv_spec,
-                        dw_k,
-                        dw_v,
-                        qrs_meta,
-                        *ab_weights,
-                    )
-                finally:
-                    _model_local.dense_fwd_is_interior = prev_interior
+                ab_weights: list[torch.Tensor] = []
+                for i in active_indices:
+                    ab_weights.append(loras[i][0].weight)
+                    ab_weights.append(loras[i][1].weight)
+                lora_scale = loras[active_indices[0]][2] if active_indices else 0.0
+                query_states, rel_states, sinks, ogate_raw, key_states, value_states = _FusedPackedQKVPostFn.apply(
+                    hidden_states,
+                    w_cat,
+                    splits,
+                    active_indices,
+                    lora_scale,
+                    q_scale,
+                    r_scale,
+                    pos_arg,
+                    conv_spec,
+                    dw_k,
+                    dw_v,
+                    qrs_meta,
+                    *ab_weights,
+                )
                 if not same_qkv:
                     k_sp = _extract_kv_conv_norm_spec(self.k_proj, is_key=True, b_size=b_size, s_len=s_len, conv_mask=conv_mask)
                     if k_sp is not None:
@@ -5046,12 +5077,7 @@ def _packed_attention_forward(upstream, *, is_full: bool):
                 used_fused_post = True
 
         if not used_fused_post:
-            prev_interior = getattr(_model_local, "dense_fwd_is_interior", True)
-            _model_local.dense_fwd_is_interior = bool(getattr(self, "_halo_dense_fwd_is_interior", True))
-            try:
-                outs = _apply_packed_base_and_lora(hidden_states, w_cat, splits, loras)
-            finally:
-                _model_local.dense_fwd_is_interior = prev_interior
+            outs = _apply_packed_base_and_lora(hidden_states, w_cat, splits, loras)
 
             q_raw, r_raw, sink_raw, ogate_raw = outs[0], outs[1], outs[2], outs[3]
             query_states = self.q_proj.norm(q_raw.view(*input_shape, -1, self.q_proj.head_dim), position_ids).transpose(
@@ -5119,26 +5145,27 @@ def _packed_attention_forward(upstream, *, is_full: bool):
             ):
                 o_base_w, (o_lora_a, o_lora_b, o_scaling) = o_info
                 pack_meta = (sum(splits), sum(splits[:3])) if used_fused_post else None
-                prev_interior = getattr(_model_local, "dense_fwd_is_interior", True)
-                _model_local.dense_fwd_is_interior = bool(getattr(self, "_halo_dense_fwd_is_interior", True))
-                try:
-                    attn_output = _FusedSigmoidGateLoraLinearFn.apply(
-                        attn_output,
-                        ogate_raw,
-                        o_base_w,
-                        o_lora_a.weight,
-                        o_lora_b.weight,
-                        o_scaling,
-                        pack_meta,
-                    )
-                finally:
-                    _model_local.dense_fwd_is_interior = prev_interior
+                attn_output = _FusedSigmoidGateLoraLinearFn.apply(
+                    attn_output,
+                    ogate_raw,
+                    o_base_w,
+                    o_lora_a.weight,
+                    o_lora_b.weight,
+                    o_scaling,
+                    pack_meta,
+                )
                 return attn_output, attn_weights
             gated = _FusedSigmoidGate.apply(attn_output, ogate_raw)
         else:
             gated = (attn_output.float() * torch.sigmoid(ogate_raw.float())).to(attn_output.dtype)
         attn_output = self.o_proj.linear(gated)
         return attn_output, attn_weights
+
+    @takes_legacy_cache_names
+    @functools.wraps(upstream)
+    def forward(self, *args, **kwargs):
+        with _recorded_dense_fwd_call_site(self, kwargs.get("cache_offset", 0)):
+            return run(self, *args, **kwargs)
 
     return forward
 

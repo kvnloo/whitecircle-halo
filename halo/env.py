@@ -298,18 +298,18 @@ def inkling_dense_fwd_nvfp4_mode() -> str:
 
 
 def inkling_dense_fwd_nvfp4_scope() -> str:
-    """Select which Inkling dense projections use opt-in forward NVFP4: all, qkv, o, or interior."""
+    """Select which Inkling dense projections use opt-in forward NVFP4: all, qkv, o, interior, qkv_interior, core_all,
+    core_qkv, or qkv_skip4."""
     raw = (env_str("HALO_INKLING_DENSE_FWD_NVFP4_SCOPE", "all") or "all").strip().lower()
     if raw in ("all", "both"):
         return "all"
-    if raw == "qkv":
-        return "qkv"
-    if raw in ("o", "o_proj"):
+    if raw in ("qkv", "o", "interior", "qkv_interior", "core_all", "core_qkv", "qkv_skip4"):
+        return raw
+    if raw == "o_proj":
         return "o"
-    if raw == "interior":
-        return "interior"
     raise ValueError(
-        f"HALO_INKLING_DENSE_FWD_NVFP4_SCOPE must be all, qkv, o, or interior, got {raw!r}"
+        "HALO_INKLING_DENSE_FWD_NVFP4_SCOPE must be all, qkv, o, interior, qkv_interior, core_all, core_qkv, or "
+        f"qkv_skip4, got {raw!r}"
     )
 
 

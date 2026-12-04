@@ -70,6 +70,7 @@ _VALID_MODES = (
 )
 _VALID_DENSE_NVFP4_PROJ_MODES = ("off", "o_proj", "qkv", "all", "bwd", "o_proj_qkv_bwd")
 _DENSE_NVFP4_MIN_DIM = 2048
+_QKV_SKIP_EDGE_VISITS = 4
 _LM_HEAD_BWD_ONLY_MIN_TOKENS = 512
 _DENSE_LOWP_MIN_FREE_VRAM_BYTES = 4 * (1024**3)
 _LM_HEAD_CHUNK_ROWS = 1024
@@ -170,6 +171,59 @@ def resolve_dense_proj_pair_mode(
     return None
 
 
+@dataclass(frozen=True)
+class DenseFwdCallSite:
+    """One wide dense projection call's place in an Inkling forward: whether its layer loops, which pass of the looped
+    layers it runs in, and its ordinal among the forward's layer calls. ``loop_pass`` and ``visit`` are ``None`` when
+    no attention forward recorded the call."""
+
+    is_interior: bool = True
+    loop_pass: int | None = None
+    loop_passes: int = 1
+    visit: int | None = None
+    visits: int = 1
+
+
+def _scope_upgrades(scope: str, role: str, site: DenseFwdCallSite) -> bool:
+    """Whether ``HALO_INKLING_DENSE_FWD_NVFP4_SCOPE`` takes the forward NVFP4 upgrade for a ``role`` projection called
+    at ``site``. ``core_all``, ``core_qkv`` and ``qkv_skip4`` refuse a call site that cannot place the call."""
+    if scope == "qkv_skip4":
+        if site.visit is None:
+            raise ValueError(
+                "HALO_INKLING_DENSE_FWD_NVFP4_SCOPE=qkv_skip4 needs the call's ordinal among the forward's layer "
+                "calls, which only the looped model's attention forward records"
+            )
+        if site.visits <= 2 * _QKV_SKIP_EDGE_VISITS:
+            raise ValueError(
+                f"HALO_INKLING_DENSE_FWD_NVFP4_SCOPE=qkv_skip4 skips {_QKV_SKIP_EDGE_VISITS} layer calls at each end "
+                f"and needs more than {2 * _QKV_SKIP_EDGE_VISITS} per forward; this model makes {site.visits}"
+            )
+        return role == "qkv" and _QKV_SKIP_EDGE_VISITS <= site.visit < site.visits - _QKV_SKIP_EDGE_VISITS
+    if scope in ("core_all", "core_qkv"):
+        if not site.is_interior:
+            return False
+        if site.loop_pass is None:
+            raise ValueError(
+                f"HALO_INKLING_DENSE_FWD_NVFP4_SCOPE={scope} needs the call's loop pass, which only the looped "
+                "model's attention forward records"
+            )
+        if site.loop_passes < 3:
+            raise ValueError(
+                f"HALO_INKLING_DENSE_FWD_NVFP4_SCOPE={scope} takes the passes between a loop's first and last and "
+                f"needs at least 3; this model loops {site.loop_passes} times"
+            )
+        return 0 < site.loop_pass < site.loop_passes - 1 and (scope == "core_all" or role == "qkv")
+    if scope == "qkv_interior":
+        return role == "qkv" and site.is_interior
+    if scope == "qkv":
+        return role == "qkv"
+    if scope == "o":
+        return role == "o_proj"
+    if scope == "interior":
+        return site.is_interior
+    return True
+
+
 def resolve_inkling_dense_proj_pair_mode(
     role: str,
     m_rows: int,
@@ -178,13 +232,13 @@ def resolve_inkling_dense_proj_pair_mode(
     mxfp8_min_tokens: int,
     n_out: int | None = None,
     k_in: int | None = None,
-    is_interior: bool = True,
+    site: DenseFwdCallSite | None = None,
 ) -> str | None:
     """Resolve ``DenseLowpWeightPair`` mode for Inkling dense attention projections.
 
     When ``HALO_INKLING_DENSE_FWD_NVFP4`` is ``plain`` or ``rht16``, upgrades eligible wide
     (``min(n_out, k_in) >= 2048``) forward projections at ``m_rows >= HALO_INKLING_DENSE_FWD_NVFP4_MIN_TOKENS``
-    according to ``HALO_INKLING_DENSE_FWD_NVFP4_SCOPE`` (``all|qkv|o|interior``), while preserving
+    where ``HALO_INKLING_DENSE_FWD_NVFP4_SCOPE`` takes the ``role`` projection at ``site``, while preserving
     backward precision from ``HALO_DENSE_NVFP4_PROJ`` / ``HALO_DENSE_MXFP8``.
     """
     base_mode = resolve_dense_proj_pair_mode(
@@ -202,12 +256,8 @@ def resolve_inkling_dense_proj_pair_mode(
         return base_mode
     if m_rows < inkling_dense_fwd_nvfp4_min_tokens():
         return base_mode
-    scope = inkling_dense_fwd_nvfp4_scope()
-    if scope == "qkv" and role != "qkv":
-        return base_mode
-    if scope == "o" and role != "o_proj":
-        return base_mode
-    if scope == "interior" and not is_interior:
+    site = site if site is not None else DenseFwdCallSite()
+    if not _scope_upgrades(inkling_dense_fwd_nvfp4_scope(), role, site):
         return base_mode
 
     # Preserve exact backward format selected by baseline policy (matching cuda_graph_decoder fallback).
@@ -1739,6 +1789,7 @@ def dense_lowp_linear(
 
 __all__ = [
     "ColfaxDenseConfig",
+    "DenseFwdCallSite",
     "DenseLowpWeightPair",
     "apply_rht16",
     "clear_lm_head_bf16_pad_cache",

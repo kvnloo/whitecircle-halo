@@ -4,6 +4,8 @@ model, the expert-load record and the attention layout count every call a layer 
 
 from __future__ import annotations
 
+from collections.abc import Sequence
+
 import torch.nn as nn
 
 from halo.models.introspection.config_access import text_config
@@ -27,6 +29,39 @@ def layer_passes(config) -> tuple[int, ...]:
     if passes <= 1 or start is None or end is None:
         return (1,) * depth
     return tuple(passes if start <= index < end else 1 for index in range(depth))
+
+
+def pass_of_cache_offset(config, cache_offset: int) -> int:
+    """The pass a looped layer's call belongs to, read off the ``cache_offset`` transformers hands that call: 0 on the
+    first pass, which uses the layer's own cache slots, and from there the slots of the copies the text model appends
+    after its layers, one span per pass. Returns 0 for a model that loops nothing. Raises ``ValueError`` when the
+    offset names no pass of a looped model."""
+    if cache_offset == 0:
+        return 0
+    text = text_config(config)
+    depth = getattr(text, "num_hidden_layers", None)
+    start, end = getattr(text, "loop_layer_index_start", None), getattr(text, "loop_layer_index_end", None)
+    passes = getattr(text, "loop_num_passes", None) or 1
+    span = end - start if isinstance(start, int) and isinstance(end, int) else 0
+    if not isinstance(depth, int) or span <= 0 or passes <= 1:
+        return 0
+    loop_pass, remainder = divmod(cache_offset - (depth - start), span)
+    loop_pass += 1
+    if remainder != 0 or not 0 < loop_pass < passes:
+        raise ValueError(f"cache_offset {cache_offset} names no pass of a model that loops {passes} times")
+    return loop_pass
+
+
+def call_ordinal(calls_per_layer: Sequence[int], layer_idx: int, loop_pass: int) -> int:
+    """A layer call's rank among the forward's layer calls, in call order, from :func:`layer_passes`: the layers before
+    the looped span, each pass over the span, then the layers after it."""
+    looped = [index for index, count in enumerate(calls_per_layer) if count > 1]
+    if not looped or layer_idx < looped[0]:
+        return layer_idx
+    first, last = looped[0], looped[-1]
+    if layer_idx <= last:
+        return first + loop_pass * len(looped) + layer_idx - first
+    return first + calls_per_layer[first] * len(looped) + layer_idx - last - 1
 
 
 def is_looped(config) -> bool:

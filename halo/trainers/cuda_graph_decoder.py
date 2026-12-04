@@ -330,7 +330,9 @@ def _dense_base_fwd_and_lora_a(
     lora_a_weights: tuple[torch.Tensor, ...] | None = None,
     is_interior: bool = True,
 ) -> tuple[torch.Tensor, torch.Tensor | None, object | None]:
-    """Dispatch frozen dense base forward (NVFP4/RHT16/MXFP8/BF16) + optional LoRA-A matmul."""
+    """Dispatch frozen dense base forward (NVFP4/RHT16/MXFP8/BF16) + optional LoRA-A matmul.
+
+    ``is_interior`` stands in for the call site when no attention forward recorded one."""
     m_rows = x_2d.shape[0]
     n_out, k_in = base_w.shape
     use_ptrs = (
@@ -346,7 +348,7 @@ def _dense_base_fwd_and_lora_a(
         mxfp8_min_tokens=_dense_mxfp8_min_tokens(),
         n_out=n_out,
         k_in=k_in,
-        is_interior=is_interior,
+        site=ink2.resolve_dense_fwd_call_site(is_interior),
     )
     if pair_mode is not None:
         pair = get_dense_lowp_weight_pair(
@@ -983,7 +985,6 @@ def _sigmoid_gate_lora_mxfp8_fwd_raw(
     """M1a: single-read ``SigmoidGate`` + MXFP8 quant + LoRA-A, honoring Iter 46 ``o_proj`` NVFP4/MXFP8 mode."""
     m_rows = o_2d.shape[0]
     n_out, k_in = base_w.shape
-    is_interior = bool(getattr(ink2._model_local, "dense_fwd_is_interior", True))
     pair_mode = resolve_inkling_dense_proj_pair_mode(
         "o_proj",
         m_rows,
@@ -991,7 +992,7 @@ def _sigmoid_gate_lora_mxfp8_fwd_raw(
         mxfp8_min_tokens=_dense_mxfp8_min_tokens(),
         n_out=n_out,
         k_in=k_in,
-        is_interior=is_interior,
+        site=ink2.resolve_dense_fwd_call_site(),
     )
     if pair_mode is not None:
         pair = get_dense_lowp_weight_pair(
@@ -1069,23 +1070,18 @@ def _packed_base_and_lora_mxfp8_fwd_raw(
     b_ws = ab_weights[1::2]
     ranks = tuple(a.shape[0] for a in a_ws)
 
-    is_interior = bool(getattr(ink2._model_local, "dense_fwd_is_interior", True))
     if n_lora > 0:
         if n_lora == 2 and inkling_router_lora_opt_enabled():
             base_all, h_all, op_wt_bwd = _dense_base_fwd_and_lora_a(
-                x_2d, w_cat, None, proj_role="qkv", lora_a_weights=a_ws, is_interior=is_interior
+                x_2d, w_cat, None, proj_role="qkv", lora_a_weights=a_ws
             )
         else:
             a_cat = torch.cat(a_ws, dim=0) if n_lora > 1 else a_ws[0]
-            base_all, h_all, op_wt_bwd = _dense_base_fwd_and_lora_a(
-                x_2d, w_cat, a_cat, proj_role="qkv", is_interior=is_interior
-            )
+            base_all, h_all, op_wt_bwd = _dense_base_fwd_and_lora_a(x_2d, w_cat, a_cat, proj_role="qkv")
         assert h_all is not None
         outs = fused_lora_fwd_b_add_inplace_packed(base_all, h_all, b_ws, splits, lora_indices, scaling)
     else:
-        base_all, _, op_wt_bwd = _dense_base_fwd_and_lora_a(
-            x_2d, w_cat, None, proj_role="qkv", is_interior=is_interior
-        )
+        base_all, _, op_wt_bwd = _dense_base_fwd_and_lora_a(x_2d, w_cat, None, proj_role="qkv")
         outs = list(base_all.split(splits, dim=-1))
         h_all = torch.empty(0, device=x_2d.device, dtype=x_2d.dtype)
     return outs, h_all, ranks, op_wt_bwd
@@ -1682,14 +1678,6 @@ def install_inkling2_regional_optimizations(backbone: nn.Module) -> dict[str, in
 
     for mod_name, module in backbone.named_modules():
         cls_name = type(module).__name__
-        if cls_name in (
-            "Inkling2LoopSlidingAttention",
-            "Inkling2LoopFullAttention",
-            "Inkling2SlidingAttention",
-            "Inkling2FullAttention",
-        ):
-            module._halo_dense_fwd_is_interior = _is_interior_layer(mod_name, module)
-
         # 1. Fused addmm PEFT LoRA Linear
         if use_lora_addmm and hasattr(module, "lora_A") and hasattr(module, "lora_B") and hasattr(module, "base_layer"):
             if _wrap_lora_linear_fused(

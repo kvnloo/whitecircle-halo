@@ -105,11 +105,21 @@ def test_inkling_dense_fwd_nvfp4_env_helpers(monkeypatch):
     with pytest.raises(ValueError):
         env_mod.inkling_dense_fwd_nvfp4_mode()
 
-    for raw, expected in (("all", "all"), ("qkv", "qkv"), ("o", "o"), ("o_proj", "o"), ("interior", "interior")):
+    for raw, expected in (
+        ("all", "all"),
+        ("qkv", "qkv"),
+        ("o", "o"),
+        ("o_proj", "o"),
+        ("interior", "interior"),
+        ("qkv_interior", "qkv_interior"),
+        ("core_all", "core_all"),
+        ("core_qkv", "core_qkv"),
+        ("qkv_skip4", "qkv_skip4"),
+    ):
         monkeypatch.setenv("HALO_INKLING_DENSE_FWD_NVFP4_SCOPE", raw)
         assert env_mod.inkling_dense_fwd_nvfp4_scope() == expected
     monkeypatch.setenv("HALO_INKLING_DENSE_FWD_NVFP4_SCOPE", "bad_scope")
-    with pytest.raises(ValueError):
+    with pytest.raises(ValueError, match="qkv_skip4"):
         env_mod.inkling_dense_fwd_nvfp4_scope()
 
     monkeypatch.setenv("HALO_INKLING_DENSE_FWD_NVFP4_MIN_TOKENS", "4096")
