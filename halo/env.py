@@ -220,7 +220,7 @@ def inkling_nvfp4_attn_mode() -> str:
 
 def inkling_nvfp4_attn_min_seq() -> int:
     """Minimum sequence length per row for opt-in NVFP4 attention."""
-    return env_positive_int("HALO_INKLING_NVFP4_ATTN_MIN_SEQ", 2048)
+    return env_positive_int("HALO_INKLING_NVFP4_ATTN_MIN_SEQ", 8192)
 
 
 def inkling_nvfp4_attn_reuse_max_seq() -> int:
@@ -237,8 +237,11 @@ def inkling_nvfp4_attn_p_sr_mode() -> str:
 
 
 def inkling_nvfp4_attn_layer_policy() -> str:
-    """Select all layers, sliding layers, or all except the first and last two."""
+    """Select all layers, sliding layers, end-excluded layers, or mixed full-layer precision."""
     raw = (env_str("HALO_INKLING_NVFP4_ATTN_LAYER_POLICY", "all") or "all").strip().lower()
-    if raw not in ("all", "sliding_only", "skip_ends"):
-        raise ValueError(f"HALO_INKLING_NVFP4_ATTN_LAYER_POLICY must be all, sliding_only, or skip_ends, got {raw!r}")
+    if raw not in ("all", "sliding_only", "skip_ends", "hybrid_full_pvbwd"):
+        raise ValueError(
+            "HALO_INKLING_NVFP4_ATTN_LAYER_POLICY must be all, sliding_only, skip_ends, "
+            f"or hybrid_full_pvbwd, got {raw!r}"
+        )
     return raw

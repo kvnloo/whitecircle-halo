@@ -34,7 +34,7 @@ def test_nvfp4_attention_default_off_and_per_row_threshold(monkeypatch: pytest.M
     monkeypatch.delenv("HALO_INKLING_NVFP4_ATTN", raising=False)
     monkeypatch.delenv("HALO_INKLING_NVFP4_ATTN_MIN_SEQ", raising=False)
     assert inkling_nvfp4_attn_mode() == "off"
-    assert inkling_nvfp4_attn_min_seq() == 2048
+    assert inkling_nvfp4_attn_min_seq() == 8192
     assert nvfp4.can_use_sm120_nvfp4_warpspec_attn(*_inputs(batch=1, seq=4096)) is False
 
     with (
@@ -45,7 +45,8 @@ def test_nvfp4_attention_default_off_and_per_row_threshold(monkeypatch: pytest.M
     ):
         monkeypatch.setenv("HALO_INKLING_NVFP4_ATTN", "all")
         assert nvfp4.can_use_sm120_nvfp4_warpspec_attn(*_inputs(batch=8, seq=1024)) is False
-        assert nvfp4.can_use_sm120_nvfp4_warpspec_attn(*_inputs(batch=1, seq=2048)) is True
+        assert nvfp4.can_use_sm120_nvfp4_warpspec_attn(*_inputs(batch=1, seq=4096)) is False
+        assert nvfp4.can_use_sm120_nvfp4_warpspec_attn(*_inputs(batch=1, seq=8192)) is True
         monkeypatch.setenv("HALO_INKLING_NVFP4_ATTN_MIN_SEQ", "4096")
         assert nvfp4.can_use_sm120_nvfp4_warpspec_attn(*_inputs(batch=1, seq=2048)) is False
         assert nvfp4.can_use_sm120_nvfp4_warpspec_attn(*_inputs(batch=1, seq=4096)) is True
@@ -71,15 +72,43 @@ def test_nvfp4_attention_reuse_rounding_and_layer_policy(monkeypatch: pytest.Mon
     assert attn._nvfp4_layer_allowed(1, True) is True
     for layer_idx in (None, 0, 46, 47):
         assert attn._nvfp4_layer_allowed(layer_idx, True) is False
+    monkeypatch.setenv("HALO_INKLING_NVFP4_ATTN_LAYER_POLICY", "hybrid_full_pvbwd")
+    assert inkling_nvfp4_attn_layer_policy() == "hybrid_full_pvbwd"
+    assert attn._nvfp4_layer_allowed(4, True) is True
+    assert attn._nvfp4_layer_allowed(5, False) is True
     monkeypatch.setenv("HALO_INKLING_NVFP4_ATTN_P_SR", "all")
     assert inkling_nvfp4_attn_p_sr_mode() == "all"
     monkeypatch.setenv("HALO_INKLING_NVFP4_ATTN_P_SR", "off")
     assert inkling_nvfp4_attn_p_sr_mode() == "off"
 
 
+@pytest.mark.parametrize("window_fits_extent, expected_qk", [(True, True), (False, False)])
+def test_nvfp4_hybrid_full_pvbwd_dispatches_per_layer(
+    monkeypatch: pytest.MonkeyPatch, window_fits_extent: bool, expected_qk: bool
+) -> None:
+    monkeypatch.setenv("HALO_INKLING_NVFP4_ATTN", "pv_bwd")
+    monkeypatch.setenv("HALO_INKLING_NVFP4_ATTN_LAYER_POLICY", "hybrid_full_pvbwd")
+    monkeypatch.setenv("HALO_INKLING_NVFP4_ATTN_MIN_SEQ", "2048")
+    q, k, v, rel, proj, sinks, first_k, _ = _inputs(batch=1, seq=2048)
+    prep = tuple(torch.empty(0) for _ in range(9))
+    with (
+        mock.patch.object(attn, "can_use_sm120_nvfp4_warpspec_attn", return_value=True),
+        mock.patch.object(attn, "launch_sm120_nvfp4_warpspec_fwd", return_value=prep) as launch,
+    ):
+        ctx = mock.Mock()
+        attn._Inkling2RelativeTritonFactoredFn.forward(
+            ctx, q, k, v, rel, proj, sinks.unsqueeze(-1), first_k, first_k, None,
+            1.0, window_fits_extent, 4 if window_fits_extent else 5,
+            (64, 64, 4, 1), (64, 64, 4, 1), (64, 64, 4, 1), 64,
+        )
+    assert launch.call_args.kwargs["nvfp4_qk"] is expected_qk
+    assert ctx.nvfp4_qk is expected_qk
+
+
 @pytest.mark.parametrize("needs_grad", [False, True])
 def test_nvfp4_backward_returns_one_gradient_per_forward_input(monkeypatch: pytest.MonkeyPatch, needs_grad: bool) -> None:
     monkeypatch.setenv("HALO_INKLING_NVFP4_ATTN", "all")
+    monkeypatch.setenv("HALO_INKLING_NVFP4_ATTN_MIN_SEQ", "2048")
     monkeypatch.setenv("HALO_INKLING_NVFP4_ATTN_LAYER_POLICY", "all")
     q, k, v, rel, proj, sinks, first_k, _ = _inputs(batch=1, seq=2048)
     grad_q = torch.empty_like(q)
@@ -104,6 +133,7 @@ def test_nvfp4_backward_returns_one_gradient_per_forward_input(monkeypatch: pyte
 
 def test_nvfp4_forward_releases_quantization_above_reuse_limit(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setenv("HALO_INKLING_NVFP4_ATTN", "all")
+    monkeypatch.setenv("HALO_INKLING_NVFP4_ATTN_MIN_SEQ", "2048")
     monkeypatch.setenv("HALO_INKLING_NVFP4_ATTN_REUSE_MAX_SEQ", "2048")
     monkeypatch.setenv("HALO_INKLING_NVFP4_ATTN_LAYER_POLICY", "all")
     prep = tuple(torch.empty(0) for _ in range(9))

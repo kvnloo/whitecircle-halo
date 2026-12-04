@@ -2452,7 +2452,11 @@ class _Inkling2RelativeTritonFactoredFn(torch.autograd.Function):
         if can_use_sm120_nvfp4_warpspec_attn(
             query, key, value, rel_states, proj_c, sinks_3d, first_k, valid
         ) and _nvfp4_layer_allowed(layer_idx, window_fits_extent):
-            nvfp4_qk = nvfp4_warpspec_attn_mode() == "all"
+            nvfp4_qk = (
+                window_fits_extent
+                if inkling_nvfp4_attn_layer_policy() == "hybrid_full_pvbwd"
+                else nvfp4_warpspec_attn_mode() == "all"
+            )
             dev_ctx = torch.cuda.device(query.device) if query.is_cuda else contextlib.nullcontext()
             with dev_ctx:
                 fwd_prep = launch_sm120_nvfp4_warpspec_fwd(
