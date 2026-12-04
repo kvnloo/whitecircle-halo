@@ -74,12 +74,18 @@ def test_warpspec_dkdv_guards_threshold_layouts_and_capture(monkeypatch: pytest.
         mock.patch.object(wsdkdv, "_check_cute_deps", return_value=True),
         mock.patch.object(torch.cuda, "is_current_stream_capturing", return_value=False),
     ):
-        # Auto mode protects 1024x1 (B*S < 2048), enables >= 2048
+        # Auto mode protects < 1024 tokens, enables >= 1024
+        assert (
+            wsdkdv.can_use_sm120_warpspec_factored_dkdv(
+                *_make_tensors(B=1, S=512, E=64), use_ring=True, window_fits_extent=True, write_ds=True
+            )
+            is False
+        )
         assert (
             wsdkdv.can_use_sm120_warpspec_factored_dkdv(
                 *_make_tensors(B=1, S=1024, E=64), use_ring=True, window_fits_extent=True, write_ds=True
             )
-            is False
+            is True
         )
         t_win = _make_tensors(B=8, S=1024, E=64, transposed_qkv=True, with_valid=True, with_ds=True)
         t_full = _make_tensors(B=1, S=2048, E=64, transposed_qkv=False, with_valid=False, with_ds=False)
@@ -109,11 +115,11 @@ def test_warpspec_dkdv_guards_threshold_layouts_and_capture(monkeypatch: pytest.
             is False
         )
 
-        # Forced on allows 1024x1; forced off disables all
+        # Forced on allows < 1024; forced off disables all
         monkeypatch.setenv("HALO_INKLING2_WARPSPEC_DKDV", "on")
         assert (
             wsdkdv.can_use_sm120_warpspec_factored_dkdv(
-                *_make_tensors(B=1, S=1024, E=64), use_ring=True, window_fits_extent=True, write_ds=True
+                *_make_tensors(B=1, S=512, E=64), use_ring=True, window_fits_extent=True, write_ds=True
             )
             is True
         )
@@ -211,6 +217,7 @@ def test_warpspec_dkdv_offline_sm120a_sass_zero_spill() -> None:
             assert "UTMALDG" in sass and "HMMA" in sass, f"{tag} missing TMA/HMMA"
             if wds:
                 assert "STG.E.128" in sass, f"{tag} missing STG.E.128"
+                assert len(re.findall(r"STG\.E\.U16", sass)) <= 2, f"{tag} too many scalar STG.E.U16"
 
 
 if __name__ == "__main__":

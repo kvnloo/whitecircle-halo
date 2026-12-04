@@ -18,8 +18,13 @@ from halo.env import env_flag, env_str
 from halo.hardware import is_sm120_gpu
 from halo.models.attention.sm120_cute_dq_dr import (
     can_use_sm120_cute_dq_dr,
+    can_use_sm120_warpspec_factored_dq_dr,
+    cute_dq_dr_mode,
     launch_sm120_cute_dq_dr,
+    launch_sm120_warpspec_factored_dq_dr,
     warm_sm120_cute_dq_dr,
+    warm_sm120_warpspec_factored_dq_dr,
+    warpspec_dqdr_mode,
 )
 from halo.models.attention.sm120_warpspec_factored_bwd_dq import (
     can_use_sm120_warpspec_factored_bwd_dq,
@@ -31,11 +36,16 @@ from halo.models.attention.sm120_warpspec_factored_dkdv import (
     can_use_sm120_warpspec_factored_dkdv,
     launch_sm120_warpspec_factored_dkdv,
     warm_sm120_warpspec_factored_dkdv,
+    warpspec_dkdv_mode,
 )
 from halo.models.attention.sm120_warpspec_fwd import (
+    can_use_sm120_warpspec_factored_fwd,
     can_use_sm120_warpspec_fwd,
+    launch_sm120_warpspec_factored_fwd,
     launch_sm120_warpspec_fwd,
+    warm_sm120_warpspec_factored_fwd,
     warm_sm120_warpspec_fwd,
+    warpspec_factored_fwd_mode,
 )
 
 logger = logging.getLogger(__name__)
@@ -1404,6 +1414,13 @@ def warm_inkling2_relative_triton_kernels(calls, *, dtype: torch.dtype, device: 
                     gqa_groups=call.heads // call.kv_heads,
                     device=device,
                 )
+                warm_sm120_warpspec_factored_fwd(
+                    dtype=dtype,
+                    head_dim=call.head_dim,
+                    d_rel=16,
+                    gqa_groups=call.heads // call.kv_heads,
+                    device=device,
+                )
                 warm_sm120_warpspec_factored_dkdv(
                     dtype=dtype,
                     head_dim=call.head_dim,
@@ -1419,13 +1436,26 @@ def warm_inkling2_relative_triton_kernels(calls, *, dtype: torch.dtype, device: 
                     gqa_groups=call.heads // call.kv_heads,
                     device=device,
                 )
-                warm_sm120_warpspec_factored_bwd_dq(
-                    dtype=dtype,
-                    head_dim=call.head_dim,
-                    d_rel=16,
-                    gqa_groups=call.heads // call.kv_heads,
-                    device=device,
-                )
+                full_dq_m = cute_full_dq_mode()
+                ws_dqdr_m = warpspec_dqdr_mode()
+                if full_dq_m == "on" or (full_dq_m == "auto" and ws_dqdr_m != "on"):
+                    warm_sm120_warpspec_factored_bwd_dq(
+                        dtype=dtype,
+                        head_dim=call.head_dim,
+                        d_rel=16,
+                        gqa_groups=call.heads // call.kv_heads,
+                        device=device,
+                    )
+                if ws_dqdr_m != "off" and (
+                    ws_dqdr_m == "on" or full_dq_m == "off" or not _reuse_ds_enabled()
+                ):
+                    warm_sm120_warpspec_factored_dq_dr(
+                        dtype=dtype,
+                        head_dim=call.head_dim,
+                        d_rel=16,
+                        gqa_groups=call.heads // call.kv_heads,
+                        device=device,
+                    )
     logger.info(f"Compiled SM120 Triton kernels for {len(calls)} inkling2_relative_flex signature(s) (factored_mode={mode})")
 
 
@@ -2414,13 +2444,14 @@ class _Inkling2RelativeTritonFactoredFn(torch.autograd.Function):
         )
         if use_recompute:
             rel_c = rel_states if rel_states.is_contiguous() else rel_states.contiguous()
-            bias_bsh = torch.empty((B, S, H, E), device=query.device, dtype=rel_states.dtype)
-            _launch_causal_panel_bias_prod(rel_c, proj_c, bias_bsh, first_k, ring_mode=active_ring)
-            if can_use_sm120_warpspec_fwd(
+            if (
+                bias_bytes > _FACTORED_SAVE_BIAS_MAX_BYTES or warpspec_factored_fwd_mode() == "on"
+            ) and can_use_sm120_warpspec_factored_fwd(
                 query,
                 key,
                 value,
-                bias_bsh,
+                rel_c,
+                proj_c,
                 sinks_3d,
                 first_k,
                 valid,
@@ -2429,11 +2460,12 @@ class _Inkling2RelativeTritonFactoredFn(torch.autograd.Function):
                 use_ring=use_ring,
                 window_fits_extent=window_fits_extent,
             ):
-                launch_sm120_warpspec_fwd(
+                launch_sm120_warpspec_factored_fwd(
                     query,
                     key,
                     value,
-                    bias_bsh,
+                    rel_c,
+                    proj_c,
                     sinks_3d,
                     first_k,
                     valid,
@@ -2443,39 +2475,93 @@ class _Inkling2RelativeTritonFactoredFn(torch.autograd.Function):
                     window_fits_extent=window_fits_extent,
                 )
             else:
-                bias = bias_bsh.transpose(1, 2)
-                fwd_extra = {"maxnreg": 168} if (bm, bn, nw, ns) == DEFAULT_SM120_FWD_SLIDING_CFG else {}
-                _inkling2_attn_fwd_kernel[(triton.cdiv(S, bm), B * H)](
-                    query, key, value, bias, sinks_3d, out, lse,
-                    first_k, valid_buf,
-                    query.stride(0), query.stride(1), query.stride(2), query.stride(3),
-                    key.stride(0), key.stride(1), key.stride(2), key.stride(3),
-                    value.stride(0), value.stride(1), value.stride(2), value.stride(3),
-                    bias.stride(0), bias.stride(1), bias.stride(2), bias.stride(3),
-                    sinks_3d.stride(0), sinks_3d.stride(1), sinks_3d.stride(2),
-                    out.stride(0), out.stride(1), out.stride(2), out.stride(3),
-                    lse.stride(0), lse.stride(1), lse.stride(2),
-                    first_k.stride(0), first_k.stride(1),
-                    valid_buf.stride(0), valid_buf.stride(1),
-                    S, E,
-                    scaling,
-                    H=H,
-                    GQA_GROUPS=gqa_groups,
-                    HEAD_DIM=D,
-                    HAS_VALID_MASK=has_valid,
-                    WINDOW_FITS_EXTENT=window_fits_extent,
-                    BIAS_CONTIG_E=True,
-                    BLOCK_M=bm,
-                    BLOCK_N=bn,
-                    RING_BIAS=use_ring,
-                    num_warps=nw,
-                    num_stages=ns,
-                    **fwd_extra,
+                bias_bsh = torch.empty((B, S, H, E), device=query.device, dtype=rel_states.dtype)
+                _launch_causal_panel_bias_prod(rel_c, proj_c, bias_bsh, first_k, ring_mode=active_ring)
+                if can_use_sm120_warpspec_fwd(
+                    query,
+                    key,
+                    value,
+                    bias_bsh,
+                    sinks_3d,
+                    first_k,
+                    valid,
+                    out,
+                    lse,
+                    use_ring=use_ring,
+                    window_fits_extent=window_fits_extent,
+                ):
+                    launch_sm120_warpspec_fwd(
+                        query,
+                        key,
+                        value,
+                        bias_bsh,
+                        sinks_3d,
+                        first_k,
+                        valid,
+                        out,
+                        lse,
+                        scaling,
+                        window_fits_extent=window_fits_extent,
+                    )
+                else:
+                    bias = bias_bsh.transpose(1, 2)
+                    fwd_extra = {"maxnreg": 168} if (bm, bn, nw, ns) == DEFAULT_SM120_FWD_SLIDING_CFG else {}
+                    _inkling2_attn_fwd_kernel[(triton.cdiv(S, bm), B * H)](
+                        query, key, value, bias, sinks_3d, out, lse,
+                        first_k, valid_buf,
+                        query.stride(0), query.stride(1), query.stride(2), query.stride(3),
+                        key.stride(0), key.stride(1), key.stride(2), key.stride(3),
+                        value.stride(0), value.stride(1), value.stride(2), value.stride(3),
+                        bias.stride(0), bias.stride(1), bias.stride(2), bias.stride(3),
+                        sinks_3d.stride(0), sinks_3d.stride(1), sinks_3d.stride(2),
+                        out.stride(0), out.stride(1), out.stride(2), out.stride(3),
+                        lse.stride(0), lse.stride(1), lse.stride(2),
+                        first_k.stride(0), first_k.stride(1),
+                        valid_buf.stride(0), valid_buf.stride(1),
+                        S, E,
+                        scaling,
+                        H=H,
+                        GQA_GROUPS=gqa_groups,
+                        HEAD_DIM=D,
+                        HAS_VALID_MASK=has_valid,
+                        WINDOW_FITS_EXTENT=window_fits_extent,
+                        BIAS_CONTIG_E=True,
+                        BLOCK_M=bm,
+                        BLOCK_N=bn,
+                        RING_BIAS=use_ring,
+                        num_warps=nw,
+                        num_stages=ns,
+                        **fwd_extra,
+                    )
+                    del bias
+                can_bwd_linear_ds_reuse = (
+                    (not use_ring)
+                    and ring_bias_mode() == "auto"
+                    and _reuse_ds_enabled()
+                    and _factored_dkdv_ds_enabled()
+                    and window_fits_extent
+                    and (B * S >= 1024)
+                    and (S <= E)
+                    and ((S & 31) == 0)
+                    and D == 128
+                    and D_REL == 16
+                    and (H % H_KV == 0)
+                    and E >= 64
+                    and ((E & (E - 1)) == 0)
+                    and can_use_ring_bias_layout(E, dkdv_ring_bn)
+                    and warpspec_dkdv_mode() != "off"
+                    and cute_dq_dr_mode() != "off"
+                    and is_sm120_gpu(query.device)
+                    and (not torch.compiler.is_compiling())
+                    and query.dtype in (torch.bfloat16, torch.float16)
+                    and key.dtype == query.dtype
+                    and value.dtype == query.dtype
+                    and rel_c.dtype == query.dtype
+                    and proj_c.dtype == query.dtype
                 )
-                del bias
-            if bias_bytes <= _FACTORED_SAVE_BIAS_MAX_BYTES:
-                saved_bias = bias_bsh
-            del bias_bsh
+                if bias_bytes <= _FACTORED_SAVE_BIAS_MAX_BYTES and not can_bwd_linear_ds_reuse:
+                    saved_bias = bias_bsh
+                del bias_bsh
         else:
             bm, bn, nw, ns = fwd_cfg
             slice_w = triton.next_power_of_2(bm + bn - 1)
@@ -2569,9 +2655,13 @@ class _Inkling2RelativeTritonFactoredFn(torch.autograd.Function):
         # pairs Sm120WarpSpecFactoredBwdDkDv with zero-atomic Sm120WarpSpecFactoredBwdDq
         # (on-the-fly R @ P + register-resident dQ & dR), eliminating the 384 MB..1.5 GB bias_bsh buffer,
         # bias_prod, Triton bwd_dq, and dr_contract.
+        # Yields to HALO_INKLING2_WARPSPEC_DQDR=on when HALO_INKLING_CUTE_FULL_DQ is left at auto.
         use_warpspec_full_dq = False
         rel_c_full: torch.Tensor | None = None
-        if (not ctx.window_fits_extent) and (needs_dq or needs_dr):
+        prefer_full_dq = cute_full_dq_mode() == "on" or (
+            cute_full_dq_mode() == "auto" and warpspec_dqdr_mode() != "on"
+        )
+        if prefer_full_dq and (not ctx.window_fits_extent) and (needs_dq or needs_dr):
             rel_c_full = (
                 rel_states
                 if (rel_states.stride(-1) == 1 and (rel_states.stride(1) % D_REL) == 0)
@@ -2659,13 +2749,27 @@ class _Inkling2RelativeTritonFactoredFn(torch.autograd.Function):
         if use_recompute_bwd:
             active_ring = ctx.ring_mode
             use_ring = active_ring != "off"
+            # When S <= E under RING_BIAS="auto" (e.g. 1024x1), ring slot == linear key index (k % E == k),
+            # so if forward omitted saved_bias for SM120 linear dS-reuse, backward runs factored dkdv -> CuTe dQ+dR
+            # while keeping 1024x1 forward 100% on the exact Triton path.
+            effective_ring = use_ring or (
+                (not ctx.has_saved_bias)
+                and ring_bias_mode() == "auto"
+                and ctx.window_fits_extent
+                and (B * S >= 1024)
+                and (S <= E)
+                and (needs_dk or needs_dv)
+                and (needs_dq or needs_dr)
+                and D == 128
+                and D_REL == 16
+            )
 
             # Opt-in ring dS-reuse path (RING_BIAS + WINDOW_FITS_EXTENT only):
             # bwd_dkdv writes ring BF16 dS via coalesced STG.E.128 (+ explicit 0.0 on invalid/padded keys),
             # and pure dQ = scale * dS @ K consumes it via 100% LDGSTS.E.BYPASS.128!
             use_ds_reuse = (
                 _reuse_ds_enabled()
-                and use_ring
+                and effective_ring
                 and ctx.window_fits_extent
                 and (needs_dk or needs_dv)
                 and (needs_dq or needs_dr)
@@ -2692,30 +2796,91 @@ class _Inkling2RelativeTritonFactoredFn(torch.autograd.Function):
                 and valid_buf.stride(-1) == 1
             )
 
-            if ctx.has_saved_bias:
-                bias_bsh = bias_saved if bias_saved.is_contiguous() else bias_saved.contiguous()
-            elif use_factored_dkdv_ds:
-                bias_bsh = torch.empty((B, S, H, E), device=query.device, dtype=rel_states.dtype)
-            else:
-                rel_c = rel_states if rel_states.is_contiguous() else rel_states.contiguous()
-                bias_bsh = torch.empty((B, S, H, E), device=query.device, dtype=rel_states.dtype)
-                _launch_causal_panel_bias_prod(rel_c, proj_c, bias_bsh, first_k, ring_mode=active_ring)
-            bias = bias_bsh.transpose(1, 2)
+            use_factored_dqdr = False
+            rel_c_ws = (
+                rel_states
+                if (rel_states.stride(-1) == 1 and (rel_states.stride(1) % D_REL) == 0)
+                else rel_states.contiguous()
+            )
+            if (not use_warpspec_full_dq) and (not use_ds_reuse) and (needs_dq or needs_dr) and warpspec_dqdr_mode() != "off":
+                grad_q = torch.empty((B, H, S, D), device=query.device, dtype=query.dtype)
+                grad_r = torch.empty((B, S, H, D_REL), device=query.device, dtype=rel_states.dtype)
+                use_factored_dqdr = can_use_sm120_warpspec_factored_dq_dr(
+                    query,
+                    key,
+                    value,
+                    rel_c_ws,
+                    proj_c,
+                    grad_out,
+                    lse,
+                    delta,
+                    grad_q,
+                    grad_r,
+                    first_k,
+                    valid_opt,
+                    window_fits_extent=ctx.window_fits_extent,
+                )
+                if not use_factored_dqdr:
+                    grad_q = None
+                    grad_r = None
 
-            # Run bwd_dkdv FIRST (on-the-fly R @ P -> write-only ring dS when use_factored_dkdv_ds, else read Bias)!
             if needs_dk or needs_dv:
                 grad_k = torch.empty((B, H_KV, S, D), device=query.device, dtype=key.dtype)
                 grad_v = torch.empty((B, H_KV, S, D), device=query.device, dtype=value.dtype)
+
+            can_skip_bias_for_dkdv = (not (needs_dk or needs_dv)) or (
+                (not use_ds_reuse)
+                and can_use_sm120_warpspec_factored_dkdv(
+                    query,
+                    key,
+                    value,
+                    rel_states,
+                    proj_c,
+                    grad_out,
+                    lse,
+                    delta,
+                    grad_k,
+                    grad_v,
+                    None,
+                    first_k,
+                    last_q,
+                    valid_opt,
+                    use_ring=use_ring,
+                    window_fits_extent=ctx.window_fits_extent,
+                    write_ds=False,
+                )
+            )
+            can_skip_bias_for_dqdr = (not (needs_dq or needs_dr)) or use_factored_dqdr or use_warpspec_full_dq
+            skip_bias_bsh = (
+                (not ctx.has_saved_bias)
+                and (not use_factored_dkdv_ds)
+                and (not use_ds_reuse)
+                and can_skip_bias_for_dkdv
+                and can_skip_bias_for_dqdr
+            )
+
+            bias_bsh: torch.Tensor | None = None
+            bias: torch.Tensor | None = None
+            if ctx.has_saved_bias:
+                bias_bsh = bias_saved if bias_saved.is_contiguous() else bias_saved.contiguous()
+                bias = bias_bsh.transpose(1, 2)
+            elif use_factored_dkdv_ds:
+                bias_bsh = torch.empty((B, S, H, E), device=query.device, dtype=rel_states.dtype)
+                bias = bias_bsh.transpose(1, 2)
+            elif not skip_bias_bsh:
+                rel_c = rel_states if rel_states.is_contiguous() else rel_states.contiguous()
+                bias_bsh = torch.empty((B, S, H, E), device=query.device, dtype=rel_states.dtype)
+                _launch_causal_panel_bias_prod(rel_c, proj_c, bias_bsh, first_k, ring_mode=active_ring)
+                bias = bias_bsh.transpose(1, 2)
+
+            # Run bwd_dkdv FIRST (on-the-fly R @ P -> write-only ring dS when use_factored_dkdv_ds, else read Bias)!
+            if needs_dk or needs_dv:
                 if use_factored_dkdv_ds:
-                    rel_c = (
-                        rel_states
-                        if (rel_states.stride(-1) == 1 and (rel_states.stride(1) % D_REL) == 0)
-                        else rel_states.contiguous()
-                    )
+                    rel_c = rel_c_ws
                     if can_use_sm120_warpspec_factored_dkdv(
                         query, key, value, rel_c, proj_c, grad_out, lse, delta, grad_k, grad_v,
                         bias_bsh, first_k, last_q, valid_opt,
-                        use_ring=use_ring, window_fits_extent=True, write_ds=True,
+                        use_ring=effective_ring, window_fits_extent=True, write_ds=True,
                     ):
                         launch_sm120_warpspec_factored_dkdv(
                             query, key, value, rel_c, proj_c, grad_out, lse, delta, grad_k, grad_v,
@@ -2795,7 +2960,7 @@ class _Inkling2RelativeTritonFactoredFn(torch.autograd.Function):
                         BIAS_CONTIG_E=True,
                         BLOCK_M=bm,
                         BLOCK_N=bn,
-                        RING_BIAS=use_ring,
+                        RING_BIAS=effective_ring,
                         WRITE_DS=use_ds_reuse,
                         num_warps=nw,
                         num_stages=ns,
@@ -2839,7 +3004,10 @@ class _Inkling2RelativeTritonFactoredFn(torch.autograd.Function):
                     if needs_dr:
                         if grad_r is None:
                             grad_r = torch.empty((B, S, H, D_REL), device=query.device, dtype=rel_states.dtype)
-                        _launch_causal_panel_dr_contract(bias_bsh, proj_c, grad_r, first_k, ring_mode=active_ring)
+                        _launch_causal_panel_dr_contract(
+                            bias_bsh, proj_c, grad_r, first_k,
+                            ring_mode="slot" if effective_ring else active_ring,
+                        )
             elif needs_dq or needs_dr:
                 if use_warpspec_full_dq and rel_c_full is not None:
                     dev_ctx_fb = (
@@ -2860,6 +3028,24 @@ class _Inkling2RelativeTritonFactoredFn(torch.autograd.Function):
                             query, key, value, rel_c_full, proj_c, grad_out, lse, delta,
                             grad_q, grad_r, first_k, valid_opt, ctx.scaling,
                         )
+                elif use_factored_dqdr:
+                    assert grad_q is not None and grad_r is not None
+                    launch_sm120_warpspec_factored_dq_dr(
+                        query,
+                        key,
+                        value,
+                        rel_c_ws,
+                        proj_c,
+                        grad_out,
+                        lse,
+                        delta,
+                        grad_q,
+                        grad_r,
+                        first_k,
+                        valid_opt,
+                        ctx.scaling,
+                        window_fits_extent=ctx.window_fits_extent,
+                    )
                 else:
                     grad_q = torch.empty((B, H, S, D), device=query.device, dtype=query.dtype)
                     bm, bn, nw, ns = _resolve_sm120_dq_cfg(
@@ -2907,6 +3093,8 @@ class _Inkling2RelativeTritonFactoredFn(torch.autograd.Function):
                         _launch_causal_panel_dr_contract(bias_bsh, proj_c, grad_r, first_k, ring_mode=active_ring)
                 if not needs_dq:
                     grad_q = None
+                if not needs_dr:
+                    grad_r = None
 
             del bias_bsh, bias
             return grad_q, grad_k, grad_v, grad_r, None, grad_sinks, None, None, None, None, None, None, None, None

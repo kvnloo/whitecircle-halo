@@ -137,5 +137,80 @@ def test_warpspec_fwd_offline_sm120a_sass_zero_spill():
             assert "UTMA" in sass and "HMMA" in sass and "SETMAXREG" in sass, f"{tag} missing TMA/HMMA/SETMAXREG"
 
 
+def test_warpspec_factored_fwd_guard(monkeypatch):
+    monkeypatch.delenv("HALO_INKLING2_WARPSPEC_FWD", raising=False)
+    monkeypatch.delenv("HALO_INKLING2_WARPSPEC_FACTORED_FWD", raising=False)
+    B, H, H_KV, S, D, D_REL, E = 2, 24, 8, 1024, 128, 16, 1024
+    dtype = torch.bfloat16
+    q = torch.empty((B, H, S, D), dtype=dtype)
+    k = torch.empty((B, H_KV, S, D), dtype=dtype)
+    v = torch.empty((B, H_KV, S, D), dtype=dtype)
+    rel = torch.empty((B, S, H, D_REL), dtype=dtype)
+    proj = torch.empty((D_REL, E), dtype=dtype)
+    sinks_3d = torch.empty((B, H, S), dtype=dtype)
+    fk = torch.zeros((B, S), dtype=torch.int32)
+    valid = torch.ones((B, S), dtype=torch.int8)
+    out = torch.empty((B, S, H, D), dtype=dtype)
+    lse = torch.empty((B, H, S), dtype=torch.float32)
+
+    assert ws.can_use_sm120_warpspec_factored_fwd(
+        q, k, v, rel, proj, sinks_3d, fk, valid, out, lse, use_ring=True, window_fits_extent=True
+    ) is False
+
+    with (
+        mock.patch.object(torch.Tensor, "is_cuda", new_callable=mock.PropertyMock, return_value=True),
+        mock.patch.object(ws, "is_sm120_gpu", return_value=True),
+        mock.patch.object(ws, "_check_cute_deps", return_value=True),
+        mock.patch.object(torch.cuda, "is_current_stream_capturing", return_value=False),
+    ):
+        assert ws.can_use_sm120_warpspec_factored_fwd(
+            q, k, v, rel, proj, sinks_3d, fk, valid, out, lse, use_ring=True, window_fits_extent=True
+        ) is True
+        assert ws.can_use_sm120_warpspec_factored_fwd(
+            q, k, v, rel, proj, sinks_3d, fk, valid, out, lse, use_ring=False, window_fits_extent=True
+        ) is False
+        monkeypatch.setenv("HALO_INKLING2_WARPSPEC_FACTORED_FWD", "on")
+        assert ws.can_use_sm120_warpspec_factored_fwd(
+            q, k, v, rel, proj, sinks_3d, fk, valid, out, lse, use_ring=False, window_fits_extent=True
+        ) is True
+        monkeypatch.setenv("HALO_INKLING2_WARPSPEC_FACTORED_FWD", "off")
+        assert ws.can_use_sm120_warpspec_factored_fwd(
+            q, k, v, rel, proj, sinks_3d, fk, valid, out, lse, use_ring=True, window_fits_extent=True
+        ) is False
+
+
+def test_warpspec_factored_fwd_offline_sm120a_sass_zero_spill():
+    if not ws._check_cute_deps():
+        pytest.skip("CuTe-DSL / quack / flash_attn.cute dependencies not installed")
+
+    with tempfile.TemporaryDirectory() as tmpdir:
+        for tag, win_fits, has_valid in [
+            ("win_nomask", True, False),
+            ("full_valid", False, True),
+        ]:
+            dump_dir = Path(tmpdir) / tag
+            dump_dir.mkdir(parents=True, exist_ok=True)
+            ws.compile_sm120_warpspec_factored_fwd(
+                dtype=torch.bfloat16,
+                head_dim=128,
+                d_rel=16,
+                gqa_groups=3,
+                window_fits_extent=win_fits,
+                has_valid_mask=has_valid,
+                extra_options=f"--keep-cubin --gpu-arch sm_120a --dump-dir {dump_dir}",
+            )
+            cubins = sorted(glob.glob(f"{dump_dir}/*.cubin"))
+            assert cubins, f"No cubin emitted for {tag}"
+            cubin = cubins[-1]
+            res = subprocess.check_output(["cuobjdump", "-res-usage", cubin], text=True)
+            sass = subprocess.check_output(["cuobjdump", "-sass", cubin], text=True)
+            reg_m = re.search(r"REG:(\d+)", res)
+            assert reg_m is not None and int(reg_m.group(1)) <= 168, f"{tag} REG too high: {res}"
+            assert "STACK:0" in res and "LOCAL:0" in res, f"{tag} stack/local spill: {res}"
+            assert len(re.findall(r"\bSTL\b", sass)) == 0, f"{tag} emitted STL"
+            assert len(re.findall(r"\bLDL\b", sass)) == 0, f"{tag} emitted LDL"
+            assert "UTMA" in sass and "HMMA" in sass and "SETMAXREG" in sass
+
+
 if __name__ == "__main__":
     raise SystemExit(pytest.main([__file__, "-v"]))

@@ -19,7 +19,7 @@ logger = logging.getLogger(__name__)
 
 WARPSPEC_DKDV_TILE_M = 64
 WARPSPEC_DKDV_TILE_N = 64
-_WARPSPEC_DKDV_AUTO_MIN_TOKENS = 2048
+_WARPSPEC_DKDV_AUTO_MIN_TOKENS = 1024
 _SUPPORTED_HEAD_DIMS = (128,)
 _SUPPORTED_D_RELS = (16,)
 _SUPPORTED_DTYPES = (torch.bfloat16, torch.float16)
@@ -186,6 +186,8 @@ def _get_kernel_class() -> type:
             mbar_q_struct = cute.struct.MemRange[cutlass.Int64, self.num_stages * 2]
             mbar_do_struct = cute.struct.MemRange[cutlass.Int64, self.num_stages * 2]
             mbar_rp_struct = cute.struct.MemRange[cutlass.Int64, self.num_stages * 2]
+            vec_q_f32_struct = cute.struct.Align[cute.struct.MemRange[Float32, 2 * self.tile_m], 16]
+            vec_q_i32_struct = cute.struct.Align[cute.struct.MemRange[Int32, 2 * self.tile_m], 16]
 
             @cute.struct
             class SharedStorage:
@@ -193,6 +195,9 @@ def _get_kernel_class() -> type:
                 mbar_ptr_Q: mbar_q_struct
                 mbar_ptr_dO: mbar_do_struct
                 mbar_ptr_RP: mbar_rp_struct
+                sLSE: vec_q_f32_struct
+                sDelta: vec_q_f32_struct
+                sFirstK: vec_q_i32_struct
                 sQ: sQ_struct
                 sdO: sdO_struct
                 sR: sR_struct
@@ -278,7 +283,9 @@ def _get_kernel_class() -> type:
             num_kv_heads = cute.size(mK_t.shape[2])
             batch_size = cute.size(mK_t.shape[3])
             num_n_blocks = cute.ceil_div(seq_len, self.tile_n)
-            grid_dim = (num_kv_heads, batch_size, num_n_blocks)
+            n_group_size = cutlass.min(Int32(16), num_n_blocks)
+            num_n_groups = cute.ceil_div(num_n_blocks, n_group_size)
+            grid_dim = (n_group_size, num_kv_heads * batch_size, num_n_groups)
 
             qk_scale_log2 = Float32(softmax_scale * _LOG2E)
             self.kernel(
@@ -308,6 +315,9 @@ def _get_kernel_class() -> type:
                 qk_scale_log2,
                 Int32(seq_len),
                 Int32(cute.size(mP.shape[1])),
+                Int32(num_kv_heads),
+                Int32(num_n_blocks),
+                Int32(n_group_size),
                 self.sKV_2s_layout,
                 self.sQ_layout,
                 self.sdO_layout,
@@ -353,6 +363,9 @@ def _get_kernel_class() -> type:
             qk_scale_log2: Float32,
             seq_len: Int32,
             extent: Int32,
+            num_kv_heads: Int32,
+            num_n_blocks: Int32,
+            n_group_size: Int32,
             sKV_2s_layout: cute.ComposedLayout,
             sQ_layout: cute.ComposedLayout,
             sdO_layout: cute.ComposedLayout,
@@ -364,7 +377,11 @@ def _get_kernel_class() -> type:
             SharedStorage: cutlass.Constexpr,
         ):
             warp_idx = cute.arch.make_warp_uniform(cute.arch.warp_idx())
-            kv_head_idx, batch_idx, n_block = cute.arch.block_idx()
+            n_local, bh_kv, n_group = cute.arch.block_idx()
+            n_block = n_group * n_group_size + n_local
+            is_active_n = n_block < num_n_blocks
+            batch_idx = bh_kv // num_kv_heads
+            kv_head_idx = bh_kv % num_kv_heads
 
             if warp_idx == self.tma_warp_id:
                 for tma_atom in (
@@ -438,11 +455,11 @@ def _get_kernel_class() -> type:
 
             k_start = n_block * self.tile_n
             last_n = cutlass.min(k_start + self.tile_n - 1, seq_len - 1)
-            hi_q = Int32(mLastQ[batch_idx, last_n])
+            hi_q = Int32(mLastQ[batch_idx, last_n]) if is_active_n else Int32(-1)
             m_block_min = k_start // self.tile_m
             q_end = cutlass.min(hi_q + 1, seq_len)
             m_block_max = cute.ceil_div(q_end, self.tile_m)
-            m_tiles = cutlass.max(m_block_max - m_block_min, Int32(0))
+            m_tiles = cutlass.max(m_block_max - m_block_min, Int32(0)) if is_active_n else Int32(0)
             extent_blocks = extent // self.tile_n
             slot_block = n_block & (extent_blocks - 1)
             slot_start = slot_block * self.tile_n
@@ -452,7 +469,7 @@ def _get_kernel_class() -> type:
             # Producer: WG2 (warps 8..11; warp 8 issues async TMA G2S).
             if warp_idx >= self.num_mma_warps:
                 cute.arch.setmaxregister_decrease(self.num_regs_load)
-                if warp_idx == self.tma_warp_id:
+                if warp_idx == self.tma_warp_id and is_active_n:
                     mK_cur = mK[None, None, kv_head_idx, batch_idx]
                     mV_cur = mV[None, None, kv_head_idx, batch_idx]
                     gK = cute.local_tile(mK_cur, (self.tile_n, self.tile_hdim), (n_block, 0))
@@ -575,6 +592,10 @@ def _get_kernel_class() -> type:
                 sScr1 = sScratch[None, None, wg_idx * 2 + 1]
                 sP_wg = sScr0
                 sdS_wg = sScr1
+                vec_q_layout = cute.make_layout((2, self.tile_m), stride=(self.tile_m, 1))
+                sLSE_wg = storage.sLSE.get_tensor(vec_q_layout)[wg_idx, None]
+                sDelta_wg = storage.sDelta.get_tensor(vec_q_layout)[wg_idx, None]
+                sFirstK_wg = storage.sFirstK.get_tensor(vec_q_layout)[wg_idx, None]
 
                 rK = thr_mma_kq.make_fragment_A(thr_mma_kq.partition_A(sK_wg))
                 rV = thr_mma_kq.make_fragment_A(thr_mma_kq.partition_A(sV_wg))
@@ -658,12 +679,13 @@ def _get_kernel_class() -> type:
                 kv_cons_state = pipeline_custom.make_pipeline_state(
                     cutlass.pipeline.PipelineUserType.Consumer, 1
                 )
-                pipeline_kv.consumer_wait(kv_cons_state)
-                cute.copy(smem_atom_Kmajor, smem_thr_K.partition_S(sK_wg), smem_thr_K.retile(rK))
-                cute.copy(smem_atom_Kmajor, smem_thr_K.partition_S(sV_wg), smem_thr_K.retile(rV))
-                cute.arch.fence_view_async_shared()
-                cute.arch.sync_warp()
-                pipeline_kv.consumer_release(kv_cons_state)
+                if is_active_n:
+                    pipeline_kv.consumer_wait(kv_cons_state)
+                    cute.copy(smem_atom_Kmajor, smem_thr_K.partition_S(sK_wg), smem_thr_K.retile(rK))
+                    cute.copy(smem_atom_Kmajor, smem_thr_K.partition_S(sV_wg), smem_thr_K.retile(rV))
+                    cute.arch.fence_view_async_shared()
+                    cute.arch.sync_warp()
+                    pipeline_kv.consumer_release(kv_cons_state)
 
                 cST = cute.make_identity_tensor((32, self.tile_m))
                 tScST_mn = layout_utils.reshape_acc_to_mn(thr_mma_kq.partition_C(cST))
@@ -708,6 +730,17 @@ def _get_kernel_class() -> type:
                     for m_it in cutlass.range(m_tiles, unroll=1):
                         mb = m_block_min + m_it
                         q_start = mb * self.tile_m
+
+                        # Hoist LSE / Delta / FirstK global loads to top of m_it to overlap with R@P + K@Q^T + V@dO^T.
+                        lse_reg = Float32(0.0)
+                        delta_reg = Float32(0.0)
+                        fk_reg = seq_len
+                        if tidx_wg < self.tile_m:
+                            q_load = q_start + tidx_wg
+                            if q_load < seq_len:
+                                lse_reg = Float32(mLSE[batch_idx, head_idx, q_load])
+                                delta_reg = Float32(mDelta[batch_idx, head_idx, q_load])
+                                fk_reg = Int32(mFirstK[batch_idx, q_load])
 
                         need_bias = const_expr(self.window_fits_extent) or (
                             q_start - (k_start + self.tile_n - 1) < extent
@@ -824,11 +857,14 @@ def _get_kernel_class() -> type:
                             number_of_threads=self.num_mma_threads,
                         )
 
-                        if need_bias:
-                            cute.arch.barrier(
-                                barrier_id=_BARRIER_WG0_LOCAL + wg_idx,
-                                number_of_threads=self.num_threads_per_wg,
-                            )
+                        if tidx_wg < self.tile_m:
+                            sLSE_wg[tidx_wg] = lse_reg
+                            sDelta_wg[tidx_wg] = delta_reg
+                            sFirstK_wg[tidx_wg] = fk_reg
+                        cute.arch.barrier(
+                            barrier_id=_BARRIER_WG0_LOCAL + wg_idx,
+                            number_of_threads=self.num_threads_per_wg,
+                        )
                         acc_ST.store(acc_ST.load() * qk_scale_log2)
                         acc_ST_mn = layout_utils.reshape_acc_to_mn(acc_ST)
                         acc_dPT_mn = layout_utils.reshape_acc_to_mn(acc_dPT)
@@ -837,9 +873,9 @@ def _get_kernel_class() -> type:
                             m_loc = Int32(tScST_mn[0, cq][1])
                             qc = q_start + m_loc
                             if qc < seq_len:
-                                lse2 = Float32(mLSE[batch_idx, head_idx, qc])
-                                di = Float32(mDelta[batch_idx, head_idx, qc])
-                                fk = Int32(mFirstK[batch_idx, qc])
+                                lse2 = sLSE_wg[m_loc]
+                                di = sDelta_wg[m_loc]
+                                fk = sFirstK_wg[m_loc]
                                 m_sub = m_loc & 31
                                 is_h1 = m_loc >= 32
                                 for rk in cutlass.range_constexpr(num_k_rows):
@@ -925,11 +961,8 @@ def _get_kernel_class() -> type:
                         q_cons_state.advance()
 
                         if const_expr(self.write_ds and self.window_fits_extent and mDS is not None):
-                            hi_fk = Int32(
-                                mFirstK[
-                                    batch_idx, cutlass.min(q_start + self.tile_m - 1, seq_len - 1)
-                                ]
-                            )
+                            hi_fk_loc = cutlass.min(self.tile_m - 1, seq_len - 1 - q_start)
+                            hi_fk = sFirstK_wg[hi_fk_loc]
                             is_interior = (
                                 (k_start + self.tile_n <= seq_len)
                                 and (k_start + self.tile_n - 1 <= q_start)
@@ -940,12 +973,12 @@ def _get_kernel_class() -> type:
                             k_col = wg_idx * 32 + k_sub
                             g_k = k_start + k_col
                             g_slot = slot_start + k_col
+                            atom_g128 = cute.make_copy_atom(
+                                cute.nvgpu.CopyUniversalOp(), self.dtype, num_bits_per_copy=128
+                            )
+                            mDS_8 = cute.logical_divide(mDS, (None, None, None, 8))
+                            g_slot_8 = g_slot // 8
                             if is_interior:
-                                atom_g128 = cute.make_copy_atom(
-                                    cute.nvgpu.CopyUniversalOp(), self.dtype, num_bits_per_copy=128
-                                )
-                                mDS_8 = cute.logical_divide(mDS, (None, None, None, 8))
-                                g_slot_8 = g_slot // 8
                                 for half in cutlass.range_constexpr(2):
                                     qr = q_sub + half * 32
                                     if q_start + qr < seq_len:
@@ -961,55 +994,65 @@ def _get_kernel_class() -> type:
                                     qr = q_sub + half * 32
                                     gq = q_start + qr
                                     if gq < seq_len:
-                                        fk_q = Int32(mFirstK[batch_idx, gq])
-                                        for j in cutlass.range_constexpr(8):
-                                            gk = g_k + j
-                                            if (gk < seq_len) and (gk <= gq) and (gk >= fk_q):
-                                                mDS[batch_idx, gq, head_idx, g_slot + j] = sdS_wg[
-                                                    k_sub + j, qr
-                                                ]
+                                        fk_q = sFirstK_wg[qr]
+                                        if (g_k + 7 <= gq) and (g_k >= fk_q) and (g_k + 7 < seq_len):
+                                            v_vec = cute.make_rmem_tensor((8,), self.dtype)
+                                            for j in cutlass.range_constexpr(8):
+                                                v_vec[j] = sdS_wg[k_sub + j, qr]
+                                            g_dst = mDS_8[
+                                                batch_idx, gq, head_idx, (None, g_slot_8)
+                                            ]
+                                            cute.copy(atom_g128, v_vec, g_dst)
+                                        elif (g_k <= gq) and (g_k + 7 >= fk_q) and (g_k < seq_len):
+                                            for j in cutlass.range(8, unroll=1):
+                                                gk = g_k + j
+                                                if (gk < seq_len) and (gk <= gq) and (gk >= fk_q):
+                                                    mDS[batch_idx, gq, head_idx, g_slot + j] = sdS_wg[
+                                                        k_sub + j, qr
+                                                    ]
                         cute.arch.barrier(
                             barrier_id=_BARRIER_WG0_LOCAL + wg_idx,
                             number_of_threads=self.num_threads_per_wg,
                         )
 
                 # Epilogue: scale dK by softmax_scale, store dK/dV via StMatrix -> TMA S2G.
-                acc_dK.store(acc_dK.load() * softmax_scale)
-                rdK = cute.make_rmem_tensor_like(acc_dK, self.dtype)
-                rdV = cute.make_rmem_tensor_like(acc_dV, self.dtype)
-                utils.cvt_f16(acc_dK, rdK)
-                utils.cvt_f16(acc_dV, rdV)
+                if is_active_n:
+                    acc_dK.store(acc_dK.load() * softmax_scale)
+                    rdK = cute.make_rmem_tensor_like(acc_dK, self.dtype)
+                    rdV = cute.make_rmem_tensor_like(acc_dV, self.dtype)
+                    utils.cvt_f16(acc_dK, rdK)
+                    utils.cvt_f16(acc_dV, rdV)
 
-                cute.arch.barrier(barrier_id=_BARRIER_EPI, number_of_threads=self.num_mma_threads)
-                smem_thr_st_dkv = cute.make_tiled_copy_C(smem_store_C, tiled_mma_dkv).get_slice(
-                    tidx_wg
-                )
-                sdK_wg = cute.local_tile(sdK, (32, self.tile_hdim), (wg_idx, 0))
-                sdV_wg = cute.local_tile(sdV, (32, self.tile_hdim), (wg_idx, 0))
-                cute.copy(
-                    smem_store_C, smem_thr_st_dkv.retile(rdK), smem_thr_st_dkv.partition_D(sdK_wg)
-                )
-                cute.copy(
-                    smem_store_C, smem_thr_st_dkv.retile(rdV), smem_thr_st_dkv.partition_D(sdV_wg)
-                )
-                cute.arch.fence_view_async_shared()
-                cute.arch.barrier(barrier_id=_BARRIER_EPI, number_of_threads=self.num_mma_threads)
+                    cute.arch.barrier(barrier_id=_BARRIER_EPI, number_of_threads=self.num_mma_threads)
+                    smem_thr_st_dkv = cute.make_tiled_copy_C(smem_store_C, tiled_mma_dkv).get_slice(
+                        tidx_wg
+                    )
+                    sdK_wg = cute.local_tile(sdK, (32, self.tile_hdim), (wg_idx, 0))
+                    sdV_wg = cute.local_tile(sdV, (32, self.tile_hdim), (wg_idx, 0))
+                    cute.copy(
+                        smem_store_C, smem_thr_st_dkv.retile(rdK), smem_thr_st_dkv.partition_D(sdK_wg)
+                    )
+                    cute.copy(
+                        smem_store_C, smem_thr_st_dkv.retile(rdV), smem_thr_st_dkv.partition_D(sdV_wg)
+                    )
+                    cute.arch.fence_view_async_shared()
+                    cute.arch.barrier(barrier_id=_BARRIER_EPI, number_of_threads=self.num_mma_threads)
 
-                if warp_idx == 0:
-                    mdK_cur = mdK[None, None, kv_head_idx, batch_idx]
-                    mdV_cur = mdV[None, None, kv_head_idx, batch_idx]
-                    gdK = cute.local_tile(mdK_cur, (self.tile_n, self.tile_hdim), (n_block, 0))
-                    gdV = cute.local_tile(mdV_cur, (self.tile_n, self.tile_hdim), (n_block, 0))
-                    store_dK, _, _ = copy_utils.tma_get_copy_fn(
-                        tma_atom_dK, 0, cute.make_layout(1), sdK, gdK, single_stage=True
-                    )
-                    store_dV, _, _ = copy_utils.tma_get_copy_fn(
-                        tma_atom_dV, 0, cute.make_layout(1), sdV, gdV, single_stage=True
-                    )
-                    store_dK()
-                    store_dV()
-                    cute.arch.cp_async_bulk_commit_group()
-                    cute.arch.cp_async_bulk_wait_group(0, read=True)
+                    if warp_idx == 0:
+                        mdK_cur = mdK[None, None, kv_head_idx, batch_idx]
+                        mdV_cur = mdV[None, None, kv_head_idx, batch_idx]
+                        gdK = cute.local_tile(mdK_cur, (self.tile_n, self.tile_hdim), (n_block, 0))
+                        gdV = cute.local_tile(mdV_cur, (self.tile_n, self.tile_hdim), (n_block, 0))
+                        store_dK, _, _ = copy_utils.tma_get_copy_fn(
+                            tma_atom_dK, 0, cute.make_layout(1), sdK, gdK, single_stage=True
+                        )
+                        store_dV, _, _ = copy_utils.tma_get_copy_fn(
+                            tma_atom_dV, 0, cute.make_layout(1), sdV, gdV, single_stage=True
+                        )
+                        store_dK()
+                        store_dV()
+                        cute.arch.cp_async_bulk_commit_group()
+                        cute.arch.cp_async_bulk_wait_group(0, read=True)
 
     _KERNEL_CLASS = Sm120WarpSpecFactoredBwdDkDv
     return _KERNEL_CLASS

@@ -59,12 +59,13 @@ def test_cute_dq_dr_guards_token_threshold_transposed_k_and_capture(monkeypatch:
         mock.patch.object(dqdr, "_check_cute_deps", return_value=True),
         mock.patch.object(torch.cuda, "is_current_stream_capturing", return_value=False),
     ):
-        # Strictly gated to B*S >= 8192 in auto mode (skip 1024x1, 2048x1, 4096x1!)
-        assert dqdr.can_use_sm120_cute_dq_dr(*_make_tensors(B=1, S=1024, E=64)) is False
-        assert dqdr.can_use_sm120_cute_dq_dr(*_make_tensors(B=1, S=2048, E=64)) is False
-        assert dqdr.can_use_sm120_cute_dq_dr(*_make_tensors(B=1, S=4096, E=64)) is False
+        # Strictly gated to B*S >= 1024 in auto mode (skip < 1024!)
+        assert dqdr.can_use_sm120_cute_dq_dr(*_make_tensors(B=1, S=512, E=64)) is False
+        assert dqdr.can_use_sm120_cute_dq_dr(*_make_tensors(B=1, S=1024, E=64)) is True
+        assert dqdr.can_use_sm120_cute_dq_dr(*_make_tensors(B=1, S=2048, E=64)) is True
+        assert dqdr.can_use_sm120_cute_dq_dr(*_make_tensors(B=1, S=4096, E=64)) is True
 
-        # Accepted at B*S >= 8192 with BOTH transposed and contiguous K
+        # Accepted at B*S >= 1024 with BOTH transposed and contiguous K
         t_trans = _make_tensors(B=8, S=1024, E=64, transposed_k=True)
         t_contig = _make_tensors(B=1, S=8192, E=64, transposed_k=False)
         assert dqdr.can_use_sm120_cute_dq_dr(*t_trans) is True
@@ -72,7 +73,7 @@ def test_cute_dq_dr_guards_token_threshold_transposed_k_and_capture(monkeypatch:
 
         # Forced on allows smaller B*S; forced off rejects all
         monkeypatch.setenv("HALO_INKLING2_CUTE_DQ_DR", "on")
-        assert dqdr.can_use_sm120_cute_dq_dr(*_make_tensors(B=1, S=1024, E=64)) is True
+        assert dqdr.can_use_sm120_cute_dq_dr(*_make_tensors(B=1, S=512, E=64)) is True
         monkeypatch.setenv("HALO_INKLING2_CUTE_DQ_DR", "off")
         assert dqdr.can_use_sm120_cute_dq_dr(*t_trans) is False
         monkeypatch.delenv("HALO_INKLING2_CUTE_DQ_DR")
@@ -126,6 +127,93 @@ def test_cute_dq_dr_offline_sm120_sass_zero_spill() -> None:
             assert len(re.findall(r"\bLDL\b", sass)) == 0, f"{dt} emitted LDL"
             assert len(re.findall(r"LDG\.E\.U16", sass)) == 0, f"{dt} emitted scalar LDG.E.U16"
             assert "LDGSTS" in sass and "LDSM" in sass and "HMMA" in sass
+
+
+def test_warpspec_factored_dqdr_guards(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.delenv("HALO_INKLING2_WARPSPEC_DQDR", raising=False)
+    B, H, H_KV, S, D, D_REL, E = 2, 24, 8, 1024, 128, 16, 1024
+    dtype = torch.bfloat16
+    q = torch.empty((B, H, S, D), dtype=dtype)
+    k = torch.empty((B, H_KV, S, D), dtype=dtype)
+    v = torch.empty((B, H_KV, S, D), dtype=dtype)
+    rel = torch.empty((B, S, H, D_REL), dtype=dtype)
+    proj = torch.empty((D_REL, E), dtype=dtype)
+    do = torch.empty((B, S, H, D), dtype=dtype)
+    lse = torch.empty((B, H, S), dtype=torch.float32)
+    delta = torch.empty((B, H, S), dtype=torch.float32)
+    dq = torch.empty((B, H, S, D), dtype=dtype)
+    dr = torch.empty((B, S, H, D_REL), dtype=dtype)
+    fk = torch.zeros((B, S), dtype=torch.int32)
+    valid = torch.ones((B, S), dtype=torch.int8)
+
+    assert dqdr.can_use_sm120_warpspec_factored_dq_dr(
+        q, k, v, rel, proj, do, lse, delta, dq, dr, fk, valid, window_fits_extent=False
+    ) is False
+
+    with (
+        mock.patch.object(torch.Tensor, "is_cuda", new_callable=mock.PropertyMock, return_value=True),
+        mock.patch.object(dqdr, "is_sm120_gpu", return_value=True),
+        mock.patch.object(dqdr, "_check_warpspec_dqdr_deps", return_value=True),
+        mock.patch.object(torch.cuda, "is_current_stream_capturing", return_value=False),
+    ):
+        assert dqdr.can_use_sm120_warpspec_factored_dq_dr(
+            q, k, v, rel, proj, do, lse, delta, dq, dr, fk, valid, window_fits_extent=False
+        ) is True
+        monkeypatch.setenv("HALO_INKLING2_WARPSPEC_DQDR", "off")
+        assert dqdr.can_use_sm120_warpspec_factored_dq_dr(
+            q, k, v, rel, proj, do, lse, delta, dq, dr, fk, valid, window_fits_extent=False
+        ) is False
+
+
+def test_warpspec_factored_dqdr_warmup_covers_valid_mask_variants(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.delenv("HALO_INKLING2_WARPSPEC_DQDR", raising=False)
+    compiled: list[tuple[bool, bool]] = []
+
+    def _fake_compile(**kwargs):
+        compiled.append((kwargs["window_fits_extent"], kwargs["has_valid_mask"]))
+        return object()
+
+    with (
+        mock.patch.object(dqdr, "is_sm120_gpu", return_value=True),
+        mock.patch.object(dqdr, "_check_warpspec_dqdr_deps", return_value=True),
+        mock.patch.object(dqdr, "compile_sm120_warpspec_factored_dq_dr", side_effect=_fake_compile),
+    ):
+        dqdr.warm_sm120_warpspec_factored_dq_dr(
+            dtype=torch.bfloat16, head_dim=128, d_rel=16, gqa_groups=3, device=torch.device("cpu")
+        )
+    assert compiled == [(False, False), (False, True)]
+
+
+def test_warpspec_factored_dqdr_offline_sm120a_sass_zero_spill() -> None:
+    if shutil.which("cuobjdump") is None:
+        pytest.skip("cuobjdump not found in PATH")
+    if not dqdr._check_cute_deps():
+        pytest.skip("CuTe-DSL / quack dependencies not installed")
+
+    with tempfile.TemporaryDirectory() as tmpdir:
+        for wfe in (False, True):
+            dump_dir = Path(tmpdir) / f"wfe_{int(wfe)}"
+            dump_dir.mkdir(parents=True, exist_ok=True)
+            dqdr.compile_sm120_warpspec_factored_dq_dr(
+                dtype=torch.bfloat16,
+                head_dim=128,
+                d_rel=16,
+                gqa_groups=3,
+                window_fits_extent=wfe,
+                has_valid_mask=True,
+                extra_options=f"--keep-cubin --gpu-arch sm_120a --dump-dir {dump_dir}",
+            )
+            cubins = sorted(glob.glob(f"{dump_dir}/*.cubin"))
+            assert cubins, f"No cubin emitted for wfe={wfe}"
+            cubin = cubins[-1]
+            res = subprocess.check_output(["cuobjdump", "-res-usage", cubin], text=True)
+            sass = subprocess.check_output(["cuobjdump", "-sass", cubin], text=True)
+            reg_m = re.search(r"REG:(\d+)", res)
+            assert reg_m is not None and int(reg_m.group(1)) <= 168, f"wfe={wfe} REG too high: {res}"
+            assert "STACK:0" in res and "LOCAL:0" in res, f"wfe={wfe} spill: {res}"
+            assert len(re.findall(r"\bSTL\b", sass)) == 0, f"wfe={wfe} emitted STL"
+            assert len(re.findall(r"\bLDL\b", sass)) == 0, f"wfe={wfe} emitted LDL"
+            assert "UTMALDG" in sass and "HMMA" in sass and "SETMAXREG" in sass
 
 
 if __name__ == "__main__":
