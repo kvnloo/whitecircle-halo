@@ -12,7 +12,7 @@ import math
 import os
 import weakref
 from pathlib import Path
-from typing import NamedTuple, Optional
+from typing import NamedTuple
 
 import torch
 import torch.nn.functional as F
@@ -50,11 +50,14 @@ except Exception:
     _HAS_QUACK_BLOCKSCALED = False
 
 try:
+    import cuda.bindings.driver as _cuda_driver
     import cutlass
     import cutlass.cute as cute
     import quack.utils as _quack_utils
-    from cutlass import BFloat16, Boolean, Float32, Int64, const_expr
+    from cutlass import BFloat16, Boolean, Float16, Float32, Int32, Int64, Uint32, const_expr
     from cutlass.cute.runtime import make_ptr
+    from cutlass.utils import SmemAllocator as _CuteSmemAllocator
+    from quack.compile_utils import make_fake_stream as _quack_make_fake_stream
     from quack.compile_utils import make_fake_tensor as _quack_fake_tensor
     from quack.cute_dsl_utils import get_max_active_clusters as _quack_get_max_active_clusters
     from quack.cute_dsl_utils import mlir_namedtuple
@@ -111,6 +114,9 @@ _w8a8_fwd_cache: dict[int, torch.Tensor] = {}
 _w8a8_bwd_cache: dict[int, tuple[torch.Tensor, torch.Tensor] | None] = {}
 _w4a4_weighted_amax_cache: dict[bool, object] = {}
 _w4a4_scatter_cache: dict[tuple[bool, bool], object] = {}
+_w4a4_gather_cute_cache: dict[tuple[int, int, bool, bool, bool], object] = {}
+_w4a4_glu_fwd_cute_cache: dict[tuple[int, int, bool, bool, int, bool, bool, bool], object] = {}
+_w4a4_glu_bwd_cute_cache: dict[tuple[int, int, bool, bool, bool, bool, bool], object] = {}
 _bank_layer_position: dict[int, tuple[int, int]] = {}
 _sr_seed_counters: dict[int, torch.Tensor] = {}
 
@@ -1341,7 +1347,7 @@ def _fused_softcapped_glu_bwd_varlen_nvfp4_kernel(
     offs_r32 = tl.arange(0, 32)
     offs_k64 = tl.arange(0, 64)
     offs_k32 = tl.arange(0, 32)
-    offs_k4 = tl.arange(0, 4)
+    sfa_u32_ptr = sfa_ptr.to(tl.pointer_type(tl.uint32))
 
     m_start = 0
     for e in range(NUM_EXPERTS):
@@ -1364,23 +1370,38 @@ def _fused_softcapped_glu_bwd_varlen_nvfp4_kernel(
                     m_mask = r_local < m_len
                     row_i32 = m_start + r_local
                     out_row = row_i32.to(tl.int64)
-                    cols = (rk_half * 64 + offs_k64).to(tl.int64)
-                    row_2k = out_row[:, None] * TWO_K
+                    cols = tl.max_contiguous(tl.multiple_of(rk_half * 64 + offs_k64, 64), 64).to(tl.int64)
+                    cols32 = tl.max_contiguous(tl.multiple_of(rk_half * 32 + offs_k32, 32), 32).to(tl.int64)
+                    row_k = tl.multiple_of(out_row[:, None] * K, [1, 64])
+                    row_2k = tl.multiple_of(out_row[:, None] * TWO_K, [1, 64])
 
-                    dout = tl.load(dmid_ptr + out_row[:, None] * K + cols[None, :], mask=m_mask[:, None], other=0.0).to(
-                        tl.float32
-                    )
+                    dout = tl.load(
+                        tl.multiple_of(dmid_ptr + row_k + cols[None, :], [1, 64]),
+                        mask=m_mask[:, None],
+                        other=0.0,
+                        eviction_policy="evict_first",
+                    ).to(tl.float32)
                     if HAS_ROW_WEIGHT:
                         rw = tl.load(row_weights_ptr + out_row, mask=m_mask, other=0.0).to(tl.float32)
                         dout = dout * rw[:, None]
                     dout_scaled = dout * scale_e
 
-                    gate = tl.load(gu_ptr + row_2k + cols[None, :], mask=m_mask[:, None], other=0.0).to(tl.float32)
+                    gate = tl.load(
+                        tl.multiple_of(gu_ptr + row_2k + cols[None, :], [1, 64]),
+                        mask=m_mask[:, None],
+                        other=0.0,
+                        eviction_policy="evict_first",
+                    ).to(tl.float32)
                     if SAVED_FP8_GU:
                         g_sc = tl.load(gu_sc_ptr + out_row * TWO_RK + rk_half, mask=m_mask, other=0.0).to(tl.float32)
                         gate = gate * g_sc[:, None]
 
-                    up = tl.load(gu_ptr + row_2k + K + cols[None, :], mask=m_mask[:, None], other=0.0).to(tl.float32)
+                    up = tl.load(
+                        tl.multiple_of(gu_ptr + row_2k + K + cols[None, :], [1, 64]),
+                        mask=m_mask[:, None],
+                        other=0.0,
+                        eviction_policy="evict_first",
+                    ).to(tl.float32)
                     if SAVED_FP8_GU:
                         u_sc = tl.load(gu_sc_ptr + out_row * TWO_RK + RK + rk_half, mask=m_mask, other=0.0).to(
                             tl.float32
@@ -1402,24 +1423,32 @@ def _fused_softcapped_glu_bwd_varlen_nvfp4_kernel(
                     qg_u8, scg_fp8 = _quantize_bwd_nvfp4_tile(
                         yg_blk, row_i32, rk_half * 64, TWO_K, sr_seed, USE_MS_EDEN, USE_PTX
                     )
-                    qg_ptrs = qa_ptr + out_row[:, None] * K + (rk_half_i64 * 32 + offs_k32)[None, :].to(tl.int64)
-                    tl.store(qg_ptrs, qg_u8, mask=m_mask[:, None])
-                    sfg_base = (rm_idx * TWO_RK + rk_half_i64) * 512 + r4 * 4
-                    sfg_ptrs = sfa_ptr + sfg_base + offs_r32[:, None].to(tl.int64) * 16 + offs_k4[None, :].to(tl.int64)
-                    tl.store(sfg_ptrs, tl.where(m_mask[:, None], scg_fp8, tl.zeros((32, 4), dtype=tl.float8e4nv)))
+                    tl.store(
+                        tl.multiple_of(qa_ptr + row_k + cols32[None, :], [1, 32]),
+                        qg_u8,
+                        mask=m_mask[:, None],
+                    )
+                    sfg_u32 = tl.where(m_mask, _pack_4xfp8_to_u32(scg_fp8), 0)
+                    tl.store(
+                        sfa_u32_ptr + (rm_idx * TWO_RK + rk_half_i64) * 128 + r4 + offs_r32.to(tl.int64) * 4,
+                        sfg_u32,
+                    )
 
                     # Emit d_up NVFP4 directly into right half [K//2 : K] and SF columns [RK : 2*RK].
                     yu_blk = tl.reshape(dout_scaled * act * (1.0 - tu * tu), [32, 4, 16])
                     qu_u8, scu_fp8 = _quantize_bwd_nvfp4_tile(
                         yu_blk, row_i32, K + rk_half * 64, TWO_K, sr_seed, USE_MS_EDEN, USE_PTX
                     )
-                    qu_ptrs = (
-                        qa_ptr + out_row[:, None] * K + (K_HALF + rk_half_i64 * 32 + offs_k32)[None, :].to(tl.int64)
+                    tl.store(
+                        tl.multiple_of(qa_ptr + row_k + K_HALF + cols32[None, :], [1, 32]),
+                        qu_u8,
+                        mask=m_mask[:, None],
                     )
-                    tl.store(qu_ptrs, qu_u8, mask=m_mask[:, None])
-                    sfu_base = (rm_idx * TWO_RK + RK + rk_half_i64) * 512 + r4 * 4
-                    sfu_ptrs = sfa_ptr + sfu_base + offs_r32[:, None].to(tl.int64) * 16 + offs_k4[None, :].to(tl.int64)
-                    tl.store(sfu_ptrs, tl.where(m_mask[:, None], scu_fp8, tl.zeros((32, 4), dtype=tl.float8e4nv)))
+                    sfu_u32 = tl.where(m_mask, _pack_4xfp8_to_u32(scu_fp8), 0)
+                    tl.store(
+                        sfa_u32_ptr + (rm_idx * TWO_RK + RK + rk_half_i64) * 128 + r4 + offs_r32.to(tl.int64) * 4,
+                        sfu_u32,
+                    )
 
                     next_tile += NUM_PROGS
             tile_cursor = expert_end_tile
@@ -1861,6 +1890,44 @@ def _launch_fused_softcapped_glu_bwd_dw_rkloop(
     has_rw: bool,
     use_ms_eden: bool,
 ) -> None:
+    if (
+        not use_ms_eden
+        and _can_use_sm120_moe_aux_cute(d_mid_c.device)
+        and total_m > 0
+        and (total_m * (k_mid // 16)) % 32 == 0
+        and d_mid_c.dtype == torch.bfloat16
+        and (saved_fp8_gu or gu_c.dtype == torch.bfloat16)
+        and (not has_rw or rw_c.dtype in (torch.float32, torch.bfloat16))
+        and d_mid_c.data_ptr() % 16 == 0
+        and gu_c.data_ptr() % 16 == 0
+        and qdgu_u8.data_ptr() % 16 == 0
+        and sfa_blocked.data_ptr() % 16 == 0
+        and (not saved_fp8_gu or gu_sc_c.data_ptr() % 4 == 0)
+    ):
+        rw_is_bf16 = has_rw and rw_c.dtype == torch.bfloat16
+        compiled = _get_or_compile_glu_bwd_nvfp4_sm120(
+            k_mid, num_experts, saved_fp8_gu, has_rw, True, True, rw_is_bf16
+        )
+        if compiled is not None:
+            gu_u32 = gu_c.view(torch.uint8).view(torch.uint32) if saved_fp8_gu else gu_c.view(torch.uint32)
+            compiled(
+                gu_u32,
+                d_mid_c.view(torch.uint32),
+                wt_g_ratio,
+                amax_dmid_i32,
+                pts_dgu,
+                qdgu_u8.view(torch.uint32),
+                sfa_blocked.view(torch.uint8).view(torch.uint32).reshape(-1),
+                offs_c,
+                seed_counter,
+                float(gate_cap),
+                float(up_cap),
+                float(grad_bound),
+                gu_sc_c.view(torch.uint32) if saved_fp8_gu else None,
+                rw_c if has_rw else None,
+                dw_out,
+            )
+            return
     mode, grid_x, rk_stages = _resolve_glu_bwd_dw_rkloop_schedule(total_m, num_experts, num_sms)
     if mode == "1tile":
         _fused_softcapped_glu_bwd_dw_rkloop_1tile_kernel[(grid_x,)](
@@ -1954,9 +2021,9 @@ if _HAS_QUACK_SM120_EPI:
 
         @mlir_namedtuple
         class EpilogueArguments(NamedTuple):
-            alpha: Optional[Float32 | cute.Tensor] = None
-            mRowWeights: Optional[cute.Tensor] = None
-            mRowAmax: Optional[cute.Tensor] = None
+            alpha: Float32 | cute.Tensor | None = None
+            mRowWeights: cute.Tensor | None = None
+            mRowAmax: cute.Tensor | None = None
             rounding_mode: cutlass.Constexpr[int] = RoundingMode.RN
 
         def epi_to_underlying_arguments(self, args, *, loc=None, ip=None):
@@ -2199,10 +2266,10 @@ if _HAS_QUACK_SM120_EPI:
 
         @mlir_namedtuple
         class EpilogueArguments(NamedTuple):
-            alpha: Optional[Float32 | cute.Tensor] = None
-            mRowWeights: Optional[cute.Tensor] = None
-            mTokIdx: Optional[cute.Tensor] = None
-            mOut: Optional[cute.Tensor] = None
+            alpha: Float32 | cute.Tensor | None = None
+            mRowWeights: cute.Tensor | None = None
+            mTokIdx: cute.Tensor | None = None
+            mOut: cute.Tensor | None = None
             rounding_mode: cutlass.Constexpr[int] = RoundingMode.RN
 
         def epi_to_underlying_arguments(self, args, *, loc=None, ip=None):
@@ -2410,6 +2477,1680 @@ def _run_quack_sm120_nvfp4_scatter_bf16(
         sfb_blocked,
     )
     return out_bf16
+
+
+if _HAS_QUACK_SM120_EPI:
+
+    def _cute_ptx_tanh_approx(x: Float32) -> Float32:
+        return cute.arch.inline_ptx(
+            "tanh.approx.f32 {$w0}, {$r0};",
+            write_only_types=[Float32],
+            read_only_args=[x],
+        )
+
+    def _cute_ptx_rcp_full_f32(b: Float32) -> Float32:
+        return cute.arch.inline_ptx(
+            "div.full.f32 {$w0}, 0f3F800000, {$r0};",
+            write_only_types=[Float32],
+            read_only_args=[b],
+        )
+
+    def _cute_ptx_div_full_f32(a: Float32, b: Float32) -> Float32:
+        return cute.arch.inline_ptx(
+            "{\n"
+            "  .reg .f32 va, vb;\n"
+            "  mov.f32 va, {$r0};\n"
+            "  mov.f32 vb, {$r1};\n"
+            "  div.full.f32 {$w0}, va, vb;\n"
+            "}",
+            write_only_types=[Float32],
+            read_only_args=[a, b],
+        )
+
+    def _cute_ptx_sqrt_approx_ftz_f32(x: Float32) -> Float32:
+        return cute.arch.inline_ptx(
+            "sqrt.approx.ftz.f32 {$w0}, {$r0};",
+            write_only_types=[Float32],
+            read_only_args=[x],
+        )
+
+    def _cute_ptx_libdevice_tanh_f32(x: Float32) -> Float32:
+        """Bit-exact branchless match to CUDA libdevice ``__nv_tanhf`` used by Triton ``tanh``."""
+        return cute.arch.inline_ptx(
+            "{\n"
+            "  .reg .pred p_sm, p_sat;\n"
+            "  .reg .b32 ax, x2, p, sm, big, sgn;\n"
+            "  abs.ftz.f32 ax, {$r0};\n"
+            "  setp.ltu.f32 p_sm, ax, 0f3F19999A;\n"
+            "  mul.f32 x2, {$r0}, {$r0};\n"
+            "  fma.rn.ftz.f32 p, 0f3C80F082, x2, 0fBD563CAE;\n"
+            "  fma.rn.ftz.f32 p, p, x2, 0f3E085941;\n"
+            "  fma.rn.ftz.f32 p, p, x2, 0fBEAAA9ED;\n"
+            "  fma.rn.ftz.f32 p, p, x2, 0f00000000;\n"
+            "  fma.rn.ftz.f32 sm, p, {$r0}, {$r0};\n"
+            "  mul.f32 big, ax, 0f4038AA3B;\n"
+            "  ex2.approx.ftz.f32 big, big;\n"
+            "  add.f32 big, big, 0f3F800000;\n"
+            "  rcp.approx.ftz.f32 big, big;\n"
+            "  fma.rn.ftz.f32 big, big, 0fC0000000, 0f3F800000;\n"
+            "  setp.ge.f32 p_sat, ax, 0f41102CB4;\n"
+            "  selp.f32 big, 0f3F800000, big, p_sat;\n"
+            "  and.b32 sgn, {$r0}, 0x80000000;\n"
+            "  or.b32 big, sgn, big;\n"
+            "  selp.f32 {$w0}, sm, big, p_sm;\n"
+            "}",
+            write_only_types=[Float32],
+            read_only_args=[x],
+        )
+
+    def _cute_ptx_sumsq8_f32(
+        v0: Float32,
+        v1: Float32,
+        v2: Float32,
+        v3: Float32,
+        v4: Float32,
+        v5: Float32,
+        v6: Float32,
+        v7: Float32,
+    ) -> Float32:
+        """Exact 8-element sum-of-squares FMA chain matching Triton ``tl.sum(v * v, axis=2)`` bit-for-bit."""
+        return cute.arch.inline_ptx(
+            "{\n"
+            "  .reg .f32 acc;\n"
+            "  mul.f32 acc, {$r1}, {$r1};\n"
+            "  fma.rn.f32 acc, {$r0}, {$r0}, acc;\n"
+            "  fma.rn.f32 acc, {$r2}, {$r2}, acc;\n"
+            "  fma.rn.f32 acc, {$r3}, {$r3}, acc;\n"
+            "  fma.rn.f32 acc, {$r4}, {$r4}, acc;\n"
+            "  fma.rn.f32 acc, {$r5}, {$r5}, acc;\n"
+            "  fma.rn.f32 acc, {$r6}, {$r6}, acc;\n"
+            "  fma.rn.f32 {$w0}, {$r7}, {$r7}, acc;\n"
+            "}",
+            write_only_types=[Float32],
+            read_only_args=[v0, v1, v2, v3, v4, v5, v6, v7],
+        )
+
+    def _cute_ptx_dot8_f32(
+        a0: Float32,
+        a1: Float32,
+        a2: Float32,
+        a3: Float32,
+        a4: Float32,
+        a5: Float32,
+        a6: Float32,
+        a7: Float32,
+        b0: Float32,
+        b1: Float32,
+        b2: Float32,
+        b3: Float32,
+        b4: Float32,
+        b5: Float32,
+        b6: Float32,
+        b7: Float32,
+    ) -> Float32:
+        """Exact 8-element dot-product FMA chain matching Triton ``tl.sum(a * b, axis=2)`` bit-for-bit."""
+        return cute.arch.inline_ptx(
+            "{\n"
+            "  .reg .f32 acc;\n"
+            "  mul.f32 acc, {$r1}, {$r9};\n"
+            "  fma.rn.f32 acc, {$r0}, {$r8}, acc;\n"
+            "  fma.rn.f32 acc, {$r2}, {$r10}, acc;\n"
+            "  fma.rn.f32 acc, {$r3}, {$r11}, acc;\n"
+            "  fma.rn.f32 acc, {$r4}, {$r12}, acc;\n"
+            "  fma.rn.f32 acc, {$r5}, {$r13}, acc;\n"
+            "  fma.rn.f32 acc, {$r6}, {$r14}, acc;\n"
+            "  fma.rn.f32 {$w0}, {$r7}, {$r15}, acc;\n"
+            "}",
+            write_only_types=[Float32],
+            read_only_args=[a0, a1, a2, a3, a4, a5, a6, a7, b0, b1, b2, b3, b4, b5, b6, b7],
+        )
+
+    def _cute_ptx_triton_sigmoid_f32(x: Float32) -> Float32:
+        """Bit-exact match to Triton ``tl.sigmoid(x)`` (``1 / (1 + ex2(-x * log2(e)))``)."""
+        return cute.arch.inline_ptx(
+            "{\n"
+            "  .reg .b32 t;\n"
+            "  sub.f32 t, 0f00000000, {$r0};\n"
+            "  mul.f32 t, t, 0f3FB8AA3B;\n"
+            "  ex2.approx.f32 t, t;\n"
+            "  add.f32 t, t, 0f3F800000;\n"
+            "  div.full.f32 {$w0}, 0f3F800000, t;\n"
+            "}",
+            write_only_types=[Float32],
+            read_only_args=[x],
+        )
+
+    def _cute_ptx_ld_v4_u32_ef(ptr):
+        return cute.arch.inline_ptx(
+            "ld.global.nc.L1::evict_first.v4.u32 {{$w0}, {$w1}, {$w2}, {$w3}}, [{$r0}];",
+            write_only_types=[Uint32, Uint32, Uint32, Uint32],
+            read_only_args=[ptr.toint()],
+        )
+
+    def _cute_ptx_ld_v4_u32_el(ptr):
+        return cute.arch.inline_ptx(
+            "ld.global.nc.L1::evict_last.v4.u32 {{$w0}, {$w1}, {$w2}, {$w3}}, [{$r0}];",
+            write_only_types=[Uint32, Uint32, Uint32, Uint32],
+            read_only_args=[ptr.toint()],
+        )
+
+    def _cute_ptx_ld_v4_f32_el(ptr):
+        return cute.arch.inline_ptx(
+            "ld.global.nc.L1::evict_last.v4.f32 {{$w0}, {$w1}, {$w2}, {$w3}}, [{$r0}];",
+            write_only_types=[Float32, Float32, Float32, Float32],
+            read_only_args=[ptr.toint()],
+        )
+
+    def _cute_ptx_st_v4_u32(ptr, v0: Uint32, v1: Uint32, v2: Uint32, v3: Uint32) -> None:
+        cute.arch.inline_ptx(
+            "st.global.v4.u32 [{$r0}], {{$r1}, {$r2}, {$r3}, {$r4}};",
+            read_only_args=[ptr.toint(), v0, v1, v2, v3],
+        )
+
+    def _cute_ptx_st_v4_u32_cs(ptr, v0: Uint32, v1: Uint32, v2: Uint32, v3: Uint32) -> None:
+        cute.arch.inline_ptx(
+            "st.global.cs.v4.u32 [{$r0}], {{$r1}, {$r2}, {$r3}, {$r4}};",
+            read_only_args=[ptr.toint(), v0, v1, v2, v3],
+        )
+
+    def _cute_ptx_unpack_bf16x2_to_f32x2(u32_val: Uint32):
+        return cute.arch.inline_ptx(
+            "{\n"
+            "  .reg .b16 h0, h1;\n"
+            "  mov.b32 {h0, h1}, {$r0};\n"
+            "  cvt.f32.bf16 {$w0}, h0;\n"
+            "  cvt.f32.bf16 {$w1}, h1;\n"
+            "}",
+            write_only_types=[Float32, Float32],
+            read_only_args=[u32_val],
+        )
+
+    def _cute_ptx_pack_4xe4m3_to_u32(a0: Float32, a1: Float32, a2: Float32, a3: Float32) -> Uint32:
+        return cute.arch.inline_ptx(
+            "{\n"
+            "  .reg .b16 h0, h1;\n"
+            "  cvt.rn.satfinite.e4m3x2.f32 h0, {$r1}, {$r0};\n"
+            "  cvt.rn.satfinite.e4m3x2.f32 h1, {$r3}, {$r2};\n"
+            "  mov.b32 {$w0}, {h0, h1};\n"
+            "}",
+            write_only_types=[Uint32],
+            read_only_args=[a0, a1, a2, a3],
+        )
+
+    def _cute_ptx_f32_to_e4m3_u8(x: Float32) -> Uint32:
+        return cute.arch.inline_ptx(
+            "{\n"
+            "  .reg .b16 h;\n"
+            "  cvt.rn.satfinite.e4m3x2.f32 h, {$r0}, {$r0};\n"
+            "  cvt.u32.u16 {$w0}, h;\n"
+            "  and.b32 {$w0}, {$w0}, 255;\n"
+            "}",
+            write_only_types=[Uint32],
+            read_only_args=[x],
+        )
+
+    def _cute_ptx_e4m3_u8_to_f32(u8_in_u32: Uint32) -> Float32:
+        return cute.arch.inline_ptx(
+            "{\n"
+            "  .reg .b16 h_e4, h_f16;\n"
+            "  .reg .b32 p_f16;\n"
+            "  cvt.u16.u32 h_e4, {$r0};\n"
+            "  cvt.rn.f16x2.e4m3x2 p_f16, h_e4;\n"
+            "  mov.b32 {h_f16, _}, p_f16;\n"
+            "  cvt.f32.f16 {$w0}, h_f16;\n"
+            "}",
+            write_only_types=[Float32],
+            read_only_args=[u8_in_u32],
+        )
+
+    def _cute_ptx_unpack_4xe4m3_u32_to_f32x4(packed_u32: Uint32):
+        return cute.arch.inline_ptx(
+            "{\n"
+            "  .reg .b16 h_lo, h_hi, f0, f1, f2, f3;\n"
+            "  .reg .b32 p0, p1;\n"
+            "  mov.b32 {h_lo, h_hi}, {$r0};\n"
+            "  cvt.rn.f16x2.e4m3x2 p0, h_lo;\n"
+            "  cvt.rn.f16x2.e4m3x2 p1, h_hi;\n"
+            "  mov.b32 {f0, f1}, p0;\n"
+            "  mov.b32 {f2, f3}, p1;\n"
+            "  cvt.f32.f16 {$w0}, f0;\n"
+            "  cvt.f32.f16 {$w1}, f1;\n"
+            "  cvt.f32.f16 {$w2}, f2;\n"
+            "  cvt.f32.f16 {$w3}, f3;\n"
+            "}",
+            write_only_types=[Float32, Float32, Float32, Float32],
+            read_only_args=[packed_u32],
+        )
+
+    def _cute_ptx_pack_8xe2m1_to_u32(
+        x0: Float32,
+        x1: Float32,
+        x2: Float32,
+        x3: Float32,
+        x4: Float32,
+        x5: Float32,
+        x6: Float32,
+        x7: Float32,
+    ) -> Uint32:
+        return cute.arch.inline_ptx(
+            "{\n"
+            "  .reg .b8 b0, b1, b2, b3;\n"
+            "  cvt.rn.satfinite.e2m1x2.f32 b0, {$r1}, {$r0};\n"
+            "  cvt.rn.satfinite.e2m1x2.f32 b1, {$r3}, {$r2};\n"
+            "  cvt.rn.satfinite.e2m1x2.f32 b2, {$r5}, {$r4};\n"
+            "  cvt.rn.satfinite.e2m1x2.f32 b3, {$r7}, {$r6};\n"
+            "  mov.b32 {$w0}, {b0, b1, b2, b3};\n"
+            "}",
+            write_only_types=[Uint32],
+            read_only_args=[x0, x1, x2, x3, x4, x5, x6, x7],
+        )
+
+    def _cute_ptx_decode_8xe2m1_u32_to_f32x8(packed_u32: Uint32):
+        return cute.arch.inline_ptx(
+            "{\n"
+            "  .reg .b8 b0, b1, b2, b3;\n"
+            "  .reg .b32 p0, p1, p2, p3;\n"
+            "  .reg .b16 h0, h1, h2, h3, h4, h5, h6, h7;\n"
+            "  mov.b32 {b0, b1, b2, b3}, {$r0};\n"
+            "  cvt.rn.bf16x2.e2m1x2 p0, b0;\n"
+            "  cvt.rn.bf16x2.e2m1x2 p1, b1;\n"
+            "  cvt.rn.bf16x2.e2m1x2 p2, b2;\n"
+            "  cvt.rn.bf16x2.e2m1x2 p3, b3;\n"
+            "  mov.b32 {h0, h1}, p0;\n"
+            "  mov.b32 {h2, h3}, p1;\n"
+            "  mov.b32 {h4, h5}, p2;\n"
+            "  mov.b32 {h6, h7}, p3;\n"
+            "  cvt.f32.bf16 {$w0}, h0;\n"
+            "  cvt.f32.bf16 {$w1}, h1;\n"
+            "  cvt.f32.bf16 {$w2}, h2;\n"
+            "  cvt.f32.bf16 {$w3}, h3;\n"
+            "  cvt.f32.bf16 {$w4}, h4;\n"
+            "  cvt.f32.bf16 {$w5}, h5;\n"
+            "  cvt.f32.bf16 {$w6}, h6;\n"
+            "  cvt.f32.bf16 {$w7}, h7;\n"
+            "}",
+            write_only_types=[Float32, Float32, Float32, Float32, Float32, Float32, Float32, Float32],
+            read_only_args=[packed_u32],
+        )
+
+    def _cute_ptx_philox4x32_7_uniform(seed: Uint32, counter: Uint32):
+        return cute.arch.inline_ptx(
+            "{\n"
+            "  .reg .u32 c0, c1, c2, c3, k0, k1, hi0, lo0, hi1, lo1, t;\n"
+            "  mov.u32 c0, {$r1}; mov.u32 c1, 0; mov.u32 c2, 0; mov.u32 c3, 0;\n"
+            "  mov.u32 k0, {$r0}; mov.u32 k1, 0;\n"
+            "  mul.hi.u32 hi0, c0, 0xD2511F53; mul.lo.u32 lo0, c0, 0xD2511F53;\n"
+            "  mul.hi.u32 hi1, c2, 0xCD9E8D57; mul.lo.u32 lo1, c2, 0xCD9E8D57;\n"
+            "  xor.b32 t, hi1, c1; xor.b32 c0, t, k0; mov.u32 c1, lo1;\n"
+            "  xor.b32 t, hi0, c3; xor.b32 c2, t, k1; mov.u32 c3, lo0;\n"
+            "  add.u32 k0, k0, 0x9E3779B9; add.u32 k1, k1, 0xBB67AE85;\n"
+            "  mul.hi.u32 hi0, c0, 0xD2511F53; mul.lo.u32 lo0, c0, 0xD2511F53;\n"
+            "  mul.hi.u32 hi1, c2, 0xCD9E8D57; mul.lo.u32 lo1, c2, 0xCD9E8D57;\n"
+            "  xor.b32 t, hi1, c1; xor.b32 c0, t, k0; mov.u32 c1, lo1;\n"
+            "  xor.b32 t, hi0, c3; xor.b32 c2, t, k1; mov.u32 c3, lo0;\n"
+            "  add.u32 k0, k0, 0x9E3779B9; add.u32 k1, k1, 0xBB67AE85;\n"
+            "  mul.hi.u32 hi0, c0, 0xD2511F53; mul.lo.u32 lo0, c0, 0xD2511F53;\n"
+            "  mul.hi.u32 hi1, c2, 0xCD9E8D57; mul.lo.u32 lo1, c2, 0xCD9E8D57;\n"
+            "  xor.b32 t, hi1, c1; xor.b32 c0, t, k0; mov.u32 c1, lo1;\n"
+            "  xor.b32 t, hi0, c3; xor.b32 c2, t, k1; mov.u32 c3, lo0;\n"
+            "  add.u32 k0, k0, 0x9E3779B9; add.u32 k1, k1, 0xBB67AE85;\n"
+            "  mul.hi.u32 hi0, c0, 0xD2511F53; mul.lo.u32 lo0, c0, 0xD2511F53;\n"
+            "  mul.hi.u32 hi1, c2, 0xCD9E8D57; mul.lo.u32 lo1, c2, 0xCD9E8D57;\n"
+            "  xor.b32 t, hi1, c1; xor.b32 c0, t, k0; mov.u32 c1, lo1;\n"
+            "  xor.b32 t, hi0, c3; xor.b32 c2, t, k1; mov.u32 c3, lo0;\n"
+            "  add.u32 k0, k0, 0x9E3779B9; add.u32 k1, k1, 0xBB67AE85;\n"
+            "  mul.hi.u32 hi0, c0, 0xD2511F53; mul.lo.u32 lo0, c0, 0xD2511F53;\n"
+            "  mul.hi.u32 hi1, c2, 0xCD9E8D57; mul.lo.u32 lo1, c2, 0xCD9E8D57;\n"
+            "  xor.b32 t, hi1, c1; xor.b32 c0, t, k0; mov.u32 c1, lo1;\n"
+            "  xor.b32 t, hi0, c3; xor.b32 c2, t, k1; mov.u32 c3, lo0;\n"
+            "  add.u32 k0, k0, 0x9E3779B9; add.u32 k1, k1, 0xBB67AE85;\n"
+            "  mul.hi.u32 hi0, c0, 0xD2511F53; mul.lo.u32 lo0, c0, 0xD2511F53;\n"
+            "  mul.hi.u32 hi1, c2, 0xCD9E8D57; mul.lo.u32 lo1, c2, 0xCD9E8D57;\n"
+            "  xor.b32 t, hi1, c1; xor.b32 c0, t, k0; mov.u32 c1, lo1;\n"
+            "  xor.b32 t, hi0, c3; xor.b32 c2, t, k1; mov.u32 c3, lo0;\n"
+            "  add.u32 k0, k0, 0x9E3779B9; add.u32 k1, k1, 0xBB67AE85;\n"
+            "  mul.hi.u32 hi0, c0, 0xD2511F53; mul.lo.u32 lo0, c0, 0xD2511F53;\n"
+            "  mul.hi.u32 hi1, c2, 0xCD9E8D57; mul.lo.u32 lo1, c2, 0xCD9E8D57;\n"
+            "  xor.b32 t, hi1, c1; xor.b32 c0, t, k0; mov.u32 c1, lo1;\n"
+            "  xor.b32 t, hi0, c3; xor.b32 c2, t, k1; mov.u32 c3, lo0;\n"
+            "  shr.s32 t, c0, 31; xor.b32 c0, c0, t; cvt.rn.f32.s32 {$w0}, c0; mul.f32 {$w0}, {$w0}, 0f2FFFFFFF;\n"
+            "  shr.s32 t, c1, 31; xor.b32 c1, c1, t; cvt.rn.f32.s32 {$w1}, c1; mul.f32 {$w1}, {$w1}, 0f2FFFFFFF;\n"
+            "  shr.s32 t, c2, 31; xor.b32 c2, c2, t; cvt.rn.f32.s32 {$w2}, c2; mul.f32 {$w2}, {$w2}, 0f2FFFFFFF;\n"
+            "  shr.s32 t, c3, 31; xor.b32 c3, c3, t; cvt.rn.f32.s32 {$w3}, c3; mul.f32 {$w3}, {$w3}, 0f2FFFFFFF;\n"
+            "}",
+            write_only_types=[Float32, Float32, Float32, Float32],
+            read_only_args=[seed, counter],
+        )
+
+    def _cute_ptx_f16_pair_extract_f32(u32_pair: Uint32, is_hi: Int32) -> Float32:
+        return cute.arch.inline_ptx(
+            "{\n"
+            "  .reg .b16 h0, h1, h;\n"
+            "  .reg .pred p;\n"
+            "  mov.b32 {h0, h1}, {$r0};\n"
+            "  setp.ne.s32 p, {$r1}, 0;\n"
+            "  selp.b16 h, h1, h0, p;\n"
+            "  cvt.f32.f16 {$w0}, h;\n"
+            "}",
+            write_only_types=[Float32],
+            read_only_args=[u32_pair, is_hi],
+        )
+
+    def _cute_ptx_f32_to_f16_u16(x: Float32) -> Uint32:
+        return cute.arch.inline_ptx(
+            "{\n"
+            "  .reg .b16 h;\n"
+            "  cvt.rn.f16.f32 h, {$r0};\n"
+            "  cvt.u32.u16 {$w0}, h;\n"
+            "}",
+            write_only_types=[Uint32],
+            read_only_args=[x],
+        )
+
+    def _cute_ptx_i32_bits_to_f32(i_val: Int32) -> Float32:
+        return cute.arch.inline_ptx(
+            "mov.b32 {$w0}, {$r0};",
+            write_only_types=[Float32],
+            read_only_args=[i_val],
+        )
+
+    @cute.jit
+    def _cute_e4m3_ceil_u8(sc_raw: Float32) -> Uint32:
+        sc_c = cute.arch.fmin(cute.arch.fmax(sc_raw, Float32(0.001953125)), Float32(448.0))
+        u8 = _cute_ptx_f32_to_e4m3_u8(sc_c)
+        f_val = _cute_ptx_e4m3_u8_to_f32(u8)
+        need_up = (f_val < sc_c) & (u8 < Uint32(0x7E))
+        return u8 + Uint32(1) if need_up else u8
+
+    @cute.jit
+    def _cute_e4m3_sr_nonneg_u8(sc_raw: Float32, rand_u: Float32) -> Uint32:
+        sc = cute.arch.fmin(cute.arch.fmax(sc_raw, Float32(0.0)), Float32(448.0))
+        is_sub = sc < Float32(0.001953125)
+        sub_u8 = Uint32(1) if rand_u < sc * Float32(512.0) else Uint32(0)
+        sc_pos = cute.arch.fmax(sc, Float32(0.001953125))
+        u8 = _cute_ptx_f32_to_e4m3_u8(sc_pos)
+        sc_f = _cute_ptx_e4m3_u8_to_f32(u8)
+        lo_u8 = u8 - Uint32(1) if ((sc_f > sc_pos) & (u8 > Uint32(1))) else u8
+        hi_u8 = u8 + Uint32(1) if ((sc_f < sc_pos) & (u8 < Uint32(0x7E))) else u8
+        lo_f = _cute_ptx_e4m3_u8_to_f32(lo_u8)
+        hi_f = _cute_ptx_e4m3_u8_to_f32(hi_u8)
+        denom = hi_f - lo_f
+        prob = (sc_pos - lo_f) / denom if denom > Float32(0.0) else Float32(0.0)
+        pos_u8 = hi_u8 if rand_u < prob else lo_u8
+        return sub_u8 if is_sub else pos_u8
+
+    @cute.jit
+    def _cute_sr_e2m1_f32(x: Float32, rand_u: Float32) -> Float32:
+        ax = cute.math.absf(x)
+        step = Float32(0.5) if ax < Float32(2.0) else (Float32(1.0) if ax < Float32(4.0) else Float32(2.0))
+        inv_step = Float32(2.0) if ax < Float32(2.0) else (Float32(1.0) if ax < Float32(4.0) else Float32(0.5))
+        scaled = ax * inv_step
+        lo_i = cute.math.floor(scaled)
+        prob = scaled - lo_i
+        q_mag = Float32(6.0) if ax >= Float32(6.0) else ((lo_i + Float32(1.0) if rand_u < prob else lo_i) * step)
+        return -q_mag if x < Float32(0.0) else q_mag
+
+    @cute.jit
+    def _cute_find_expert(mOffs, out_row: Int32, num_experts: cutlass.Constexpr):
+        lo = Int32(0)
+        hi = Int32(num_experts - 1)
+        n_steps = int(math.ceil(math.log2(max(2, num_experts))))
+        for _ in cutlass.range_constexpr(n_steps):
+            mid = (lo + hi) >> Int32(1)
+            v = mOffs[mid]
+            ge = out_row >= v
+            lo = mid + Int32(1) if ge else lo
+            hi = mid if not ge else hi
+        m_start = Int32(0) if lo == Int32(0) else mOffs[lo - Int32(1)]
+        return lo, m_start
+
+    def _cute_pick_rows_per_cta(k_dim: int) -> tuple[int, int]:
+        n_blk = k_dim // 16
+        rows = 32 // math.gcd(32, n_blk)
+        while rows * n_blk < 128:
+            rows *= 2
+        return rows, rows * n_blk
+
+    class _GatherNvfp4VarlenBlockedSm120:
+        """Zero-barrier, zero-SMEM, 100%-occ SM120 CuTe-DSL NVFP4 varlen gather with L2 streaming hints."""
+
+        def __init__(self, k_dim: int, num_experts: int, use_g_ratio: bool, use_sf_sr: bool, rows_per_cta: int = 4):
+            self.k_dim = k_dim
+            self.num_experts = num_experts
+            self.use_g_ratio = use_g_ratio
+            self.use_sf_sr = use_sf_sr
+            self.rows_per_cta = rows_per_cta
+            self.num_threads = rows_per_cta * 32
+
+        @cute.jit
+        def __call__(
+            self,
+            mQTokU32: cute.Tensor,
+            mScTok: cute.Tensor,
+            mAIdx: cute.Tensor,
+            mGRatio: cute.Tensor,
+            mQAU32: cute.Tensor,
+            mSFAU32: cute.Tensor,
+            mOffs: cute.Tensor,
+            mSrSeed: cute.Tensor | None = None,
+            stream: _cuda_driver.CUstream = None,
+        ):
+            total_m = cute.size(mAIdx.shape[0])
+            grid_x = (total_m + Int32(self.rows_per_cta - 1)) // Int32(self.rows_per_cta)
+            self.kernel(
+                mQTokU32,
+                mScTok,
+                mAIdx,
+                mGRatio,
+                mQAU32,
+                mSFAU32,
+                mOffs,
+                mSrSeed,
+                total_m,
+            ).launch(grid=(grid_x, 1, 1), block=(self.num_threads, 1, 1), stream=stream)
+
+        @cute.kernel
+        def kernel(
+            self,
+            mQTokU32: cute.Tensor,
+            mScTok: cute.Tensor,
+            mAIdx: cute.Tensor,
+            mGRatio: cute.Tensor,
+            mQAU32: cute.Tensor,
+            mSFAU32: cute.Tensor,
+            mOffs: cute.Tensor,
+            mSrSeed: cute.Tensor | None,
+            total_m: Int32,
+        ):
+            bid, _, _ = cute.arch.block_idx()
+            tid, _, _ = cute.arch.thread_idx()
+            warp_id = tid >> Int32(5)
+            lane = tid & Int32(31)
+            out_row = bid * Int32(self.rows_per_cta) + warp_id
+            if out_row < total_m:
+                src_row = Int32(mAIdx[out_row])
+                e, m_start = _cute_find_expert(mOffs, out_row, self.num_experts)
+                g_ratio = mGRatio[e] if const_expr(self.use_g_ratio) else Float32(1.0)
+
+                n_vec = self.k_dim // 32
+                q_row_u32 = self.k_dim // 8
+                src_q_row = Int64(src_row) * Int64(q_row_u32)
+                dst_q_row = Int64(out_row) * Int64(q_row_u32)
+                for v0 in cutlass.range_constexpr(0, n_vec, 32):
+                    if const_expr(v0 + 32 <= n_vec):
+                        v_off = Int64((Int32(v0) + lane) * Int32(4))
+                        q0, q1, q2, q3 = _cute_ptx_ld_v4_u32_el(mQTokU32.iterator + src_q_row + v_off)
+                        _cute_ptx_st_v4_u32(mQAU32.iterator + dst_q_row + v_off, q0, q1, q2, q3)
+                    else:
+                        if lane < Int32(n_vec - v0):
+                            v_off = Int64((Int32(v0) + lane) * Int32(4))
+                            q0, q1, q2, q3 = _cute_ptx_ld_v4_u32_el(mQTokU32.iterator + src_q_row + v_off)
+                            _cute_ptx_st_v4_u32(mQAU32.iterator + dst_q_row + v_off, q0, q1, q2, q3)
+
+                rk_total = self.k_dim // 64
+                sk_total = self.k_dim // 16
+                r_local = out_row - m_start
+                rm_idx = (m_start >> Int32(7)) + e + (r_local >> Int32(7))
+                r4 = (r_local >> Int32(5)) & Int32(3)
+                r32 = r_local & Int32(31)
+                sf_row_off = r32 * Int32(4) + r4
+                sf_rm_base = rm_idx * Int32(rk_total)
+                src_sc_row = Int64(src_row) * Int64(sk_total)
+                sr_seed_sf = Uint32(mSrSeed[0] + Int32(1000003)) if const_expr(self.use_sf_sr) else Uint32(0)
+
+                for rk0 in cutlass.range_constexpr(0, rk_total, 32):
+                    if const_expr(rk0 + 32 <= rk_total):
+                        rk = Int32(rk0) + lane
+                        s0, s1, s2, s3 = _cute_ptx_ld_v4_f32_el(mScTok.iterator + src_sc_row + Int64(rk * Int32(4)))
+                        if const_expr(self.use_g_ratio):
+                            s0, s1, s2, s3 = s0 * g_ratio, s1 * g_ratio, s2 * g_ratio, s3 * g_ratio
+                        if const_expr(self.use_sf_sr):
+                            ctr = Uint32(out_row * Int32(rk_total) + rk)
+                            u0, u1, u2, u3 = _cute_ptx_philox4x32_7_uniform(sr_seed_sf, ctr)
+                            b0 = _cute_e4m3_sr_nonneg_u8(s0, u0)
+                            b1 = _cute_e4m3_sr_nonneg_u8(s1, u1)
+                            b2 = _cute_e4m3_sr_nonneg_u8(s2, u2)
+                            b3 = _cute_e4m3_sr_nonneg_u8(s3, u3)
+                            sf_u32 = b0 | (b1 << Uint32(8)) | (b2 << Uint32(16)) | (b3 << Uint32(24))
+                        else:
+                            s0 = cute.arch.fmin(cute.arch.fmax(s0, Float32(0.001953125)), Float32(448.0))
+                            s1 = cute.arch.fmin(cute.arch.fmax(s1, Float32(0.001953125)), Float32(448.0))
+                            s2 = cute.arch.fmin(cute.arch.fmax(s2, Float32(0.001953125)), Float32(448.0))
+                            s3 = cute.arch.fmin(cute.arch.fmax(s3, Float32(0.001953125)), Float32(448.0))
+                            sf_u32 = _cute_ptx_pack_4xe4m3_to_u32(s0, s1, s2, s3)
+                        mSFAU32[(sf_rm_base + rk) * Int32(128) + sf_row_off] = sf_u32
+                    else:
+                        if lane < Int32(rk_total - rk0):
+                            rk = Int32(rk0) + lane
+                            s0, s1, s2, s3 = _cute_ptx_ld_v4_f32_el(
+                                mScTok.iterator + src_sc_row + Int64(rk * Int32(4))
+                            )
+                            if const_expr(self.use_g_ratio):
+                                s0, s1, s2, s3 = s0 * g_ratio, s1 * g_ratio, s2 * g_ratio, s3 * g_ratio
+                            if const_expr(self.use_sf_sr):
+                                ctr = Uint32(out_row * Int32(rk_total) + rk)
+                                u0, u1, u2, u3 = _cute_ptx_philox4x32_7_uniform(sr_seed_sf, ctr)
+                                b0 = _cute_e4m3_sr_nonneg_u8(s0, u0)
+                                b1 = _cute_e4m3_sr_nonneg_u8(s1, u1)
+                                b2 = _cute_e4m3_sr_nonneg_u8(s2, u2)
+                                b3 = _cute_e4m3_sr_nonneg_u8(s3, u3)
+                                sf_u32 = b0 | (b1 << Uint32(8)) | (b2 << Uint32(16)) | (b3 << Uint32(24))
+                            else:
+                                s0 = cute.arch.fmin(cute.arch.fmax(s0, Float32(0.001953125)), Float32(448.0))
+                                s1 = cute.arch.fmin(cute.arch.fmax(s1, Float32(0.001953125)), Float32(448.0))
+                                s2 = cute.arch.fmin(cute.arch.fmax(s2, Float32(0.001953125)), Float32(448.0))
+                                s3 = cute.arch.fmin(cute.arch.fmax(s3, Float32(0.001953125)), Float32(448.0))
+                                sf_u32 = _cute_ptx_pack_4xe4m3_to_u32(s0, s1, s2, s3)
+                            mSFAU32[(sf_rm_base + rk) * Int32(128) + sf_row_off] = sf_u32
+
+    class _FusedSoftcappedGluFwdSm120:
+        """Zero-barrier, zero-SMEM, zero-STG.E.U16 SM120 CuTe-DSL SoftcappedSwiGLU -> 4/6 NVFP4 forward."""
+
+        def __init__(
+            self,
+            k_dim: int,
+            num_experts: int,
+            use_g_ratio: bool,
+            use_46: bool,
+            scale_mode: int,
+            save_fp8_gu: bool,
+            prepack_bwd_map: bool,
+            use_hw_tanh: bool,
+        ):
+            self.k_dim = k_dim
+            self.num_experts = num_experts
+            self.use_g_ratio = use_g_ratio
+            self.use_46 = use_46
+            self.scale_mode = scale_mode
+            self.save_fp8_gu = save_fp8_gu
+            self.prepack_bwd_map = prepack_bwd_map
+            self.use_hw_tanh = use_hw_tanh
+            self.n_blk = k_dim // 16
+            self.rk = k_dim // 64
+            self.num_threads = 128
+
+        @cute.jit
+        def __call__(
+            self,
+            mGUU32: cute.Tensor,
+            mGRatio: cute.Tensor,
+            mPtsOut: cute.Tensor,
+            mQAU32: cute.Tensor,
+            mSFAU32: cute.Tensor,
+            mOffs: cute.Tensor,
+            gate_cap: Float32,
+            up_cap: Float32,
+            mGuF8U32: cute.Tensor | None = None,
+            mGuScU32: cute.Tensor | None = None,
+            mFwdToBwd: cute.Tensor | None = None,
+            stream: _cuda_driver.CUstream = None,
+        ):
+            total_m = cute.size(mGUU32.shape[0])
+            total_blks = total_m * Int32(self.n_blk)
+            grid_x = (total_blks + Int32(self.num_threads - 1)) // Int32(self.num_threads)
+            self.kernel(
+                mGUU32,
+                mGRatio,
+                mPtsOut,
+                mQAU32,
+                mSFAU32,
+                mOffs,
+                gate_cap,
+                up_cap,
+                mGuF8U32,
+                mGuScU32,
+                mFwdToBwd,
+                total_m,
+            ).launch(grid=(grid_x, 1, 1), block=(self.num_threads, 1, 1), stream=stream)
+
+        @cute.kernel
+        def kernel(
+            self,
+            mGUU32: cute.Tensor,
+            mGRatio: cute.Tensor,
+            mPtsOut: cute.Tensor,
+            mQAU32: cute.Tensor,
+            mSFAU32: cute.Tensor,
+            mOffs: cute.Tensor,
+            gate_cap: Float32,
+            up_cap: Float32,
+            mGuF8U32: cute.Tensor | None,
+            mGuScU32: cute.Tensor | None,
+            mFwdToBwd: cute.Tensor | None,
+            total_m: Int32,
+        ):
+            bid, _, _ = cute.arch.block_idx()
+            tid, _, _ = cute.arch.thread_idx()
+            pts_a = cute.arch.fmax((gate_cap * up_cap) * Float32(1.0 / (448.0 * 6.0)), Float32(1e-12))
+            if bid == Int32(0) and tid == Int32(0):
+                mPtsOut[0] = pts_a
+
+            global_blk = bid * Int32(self.num_threads) + tid
+            out_row = global_blk // Int32(self.n_blk)
+            if out_row < total_m:
+                blk = global_blk - out_row * Int32(self.n_blk)
+                rk = blk >> Int32(2)
+                sub4 = blk & Int32(3)
+                inv_pts_a = _cute_ptx_rcp_full_f32(pts_a)
+                inv_gate_cap = _cute_ptx_rcp_full_f32(gate_cap)
+                inv_up_cap = _cute_ptx_rcp_full_f32(up_cap)
+
+                e, m_start = _cute_find_expert(mOffs, out_row, self.num_experts)
+                g_ratio = mGRatio[e] if const_expr(self.use_g_ratio) else Float32(1.0)
+
+                pack_valid = Boolean(True)
+                dst_row = out_row
+                if const_expr(self.save_fp8_gu and self.prepack_bwd_map):
+                    dst_i32 = mFwdToBwd[out_row]
+                    pack_valid = dst_i32 >= Int32(0)
+                    dst_row = dst_i32 if pack_valid else Int32(0)
+
+                # Load gate[0..15] via 2x 128-bit L1::evict_first loads (mGUU32 is [M, K] uint32 = [M, 2*K] bf16)
+                gu_row_u32 = Int64(out_row) * Int64(self.k_dim)
+                g_blk_u32 = Int64(blk * Int32(8))
+                gp0, gp1, gp2, gp3 = _cute_ptx_ld_v4_u32_ef(mGUU32.iterator + gu_row_u32 + g_blk_u32)
+                gp4, gp5, gp6, gp7 = _cute_ptx_ld_v4_u32_ef(mGUU32.iterator + gu_row_u32 + g_blk_u32 + Int64(4))
+                g0, g1 = _cute_ptx_unpack_bf16x2_to_f32x2(gp0)
+                g2, g3 = _cute_ptx_unpack_bf16x2_to_f32x2(gp1)
+                g4, g5 = _cute_ptx_unpack_bf16x2_to_f32x2(gp2)
+                g6, g7 = _cute_ptx_unpack_bf16x2_to_f32x2(gp3)
+                g8, g9 = _cute_ptx_unpack_bf16x2_to_f32x2(gp4)
+                g10, g11 = _cute_ptx_unpack_bf16x2_to_f32x2(gp5)
+                g12, g13 = _cute_ptx_unpack_bf16x2_to_f32x2(gp6)
+                g14, g15 = _cute_ptx_unpack_bf16x2_to_f32x2(gp7)
+                g_vals = (g0, g1, g2, g3, g4, g5, g6, g7, g8, g9, g10, g11, g12, g13, g14, g15)
+
+                if const_expr(self.save_fp8_gu):
+                    gmax = Float32(0.0)
+                    for i in cutlass.range_constexpr(16):
+                        gmax = cute.arch.fmax(gmax, cute.math.absf(g_vals[i]))
+                    gmax = cute.arch.fmax(gmax, cute.arch.shuffle_sync_bfly(gmax, offset=1))
+                    gmax = cute.arch.fmax(gmax, cute.arch.shuffle_sync_bfly(gmax, offset=2))
+                    g_sc_f16 = Float16(cute.arch.fmax(gmax * Float32(1.0 / 448.0), Float32(6.103515625e-5)))
+                    inv_g_sc = _cute_ptx_rcp_full_f32(Float32(g_sc_f16))
+                    gf0 = _cute_ptx_pack_4xe4m3_to_u32(
+                        cute.arch.fmin(cute.arch.fmax(g0 * inv_g_sc, Float32(-448.0)), Float32(448.0)),
+                        cute.arch.fmin(cute.arch.fmax(g1 * inv_g_sc, Float32(-448.0)), Float32(448.0)),
+                        cute.arch.fmin(cute.arch.fmax(g2 * inv_g_sc, Float32(-448.0)), Float32(448.0)),
+                        cute.arch.fmin(cute.arch.fmax(g3 * inv_g_sc, Float32(-448.0)), Float32(448.0)),
+                    )
+                    gf1 = _cute_ptx_pack_4xe4m3_to_u32(
+                        cute.arch.fmin(cute.arch.fmax(g4 * inv_g_sc, Float32(-448.0)), Float32(448.0)),
+                        cute.arch.fmin(cute.arch.fmax(g5 * inv_g_sc, Float32(-448.0)), Float32(448.0)),
+                        cute.arch.fmin(cute.arch.fmax(g6 * inv_g_sc, Float32(-448.0)), Float32(448.0)),
+                        cute.arch.fmin(cute.arch.fmax(g7 * inv_g_sc, Float32(-448.0)), Float32(448.0)),
+                    )
+                    gf2 = _cute_ptx_pack_4xe4m3_to_u32(
+                        cute.arch.fmin(cute.arch.fmax(g8 * inv_g_sc, Float32(-448.0)), Float32(448.0)),
+                        cute.arch.fmin(cute.arch.fmax(g9 * inv_g_sc, Float32(-448.0)), Float32(448.0)),
+                        cute.arch.fmin(cute.arch.fmax(g10 * inv_g_sc, Float32(-448.0)), Float32(448.0)),
+                        cute.arch.fmin(cute.arch.fmax(g11 * inv_g_sc, Float32(-448.0)), Float32(448.0)),
+                    )
+                    gf3 = _cute_ptx_pack_4xe4m3_to_u32(
+                        cute.arch.fmin(cute.arch.fmax(g12 * inv_g_sc, Float32(-448.0)), Float32(448.0)),
+                        cute.arch.fmin(cute.arch.fmax(g13 * inv_g_sc, Float32(-448.0)), Float32(448.0)),
+                        cute.arch.fmin(cute.arch.fmax(g14 * inv_g_sc, Float32(-448.0)), Float32(448.0)),
+                        cute.arch.fmin(cute.arch.fmax(g15 * inv_g_sc, Float32(-448.0)), Float32(448.0)),
+                    )
+                    f8_row_u32 = Int64(dst_row) * Int64(self.k_dim // 2)
+                    if pack_valid:
+                        _cute_ptx_st_v4_u32_cs(mGuF8U32.iterator + f8_row_u32 + Int64(blk * Int32(4)), gf0, gf1, gf2, gf3)
+                    g_sc_u16 = _cute_ptx_f32_to_f16_u16(Float32(g_sc_f16))
+                    g_sc_hi = cute.arch.shuffle_sync_bfly(g_sc_u16, offset=4)
+                    if pack_valid and ((blk & Int32(7)) == Int32(0)):
+                        mGuScU32[dst_row, rk >> Int32(1)] = g_sc_u16 | (g_sc_hi << Uint32(16))
+
+                rY = cute.make_rmem_tensor((16,), Float32)
+                for i in cutlass.range_constexpr(16):
+                    gv = g_vals[i]
+                    if const_expr(self.use_hw_tanh):
+                        tg = _cute_ptx_tanh_approx(gv * inv_gate_cap)
+                        s = Float32(0.5) + Float32(0.5) * _cute_ptx_tanh_approx(gv * Float32(0.5))
+                    else:
+                        tg = _cute_ptx_libdevice_tanh_f32(gv * inv_gate_cap)
+                        s = _cute_ptx_triton_sigmoid_f32(gv)
+                    rY[i] = (gate_cap * tg) * s
+
+                # Load up[0..15] via 2x 128-bit L1::evict_first loads
+                u_blk_u32 = Int64(self.k_dim // 2) + g_blk_u32
+                up0, up1, up2, up3 = _cute_ptx_ld_v4_u32_ef(mGUU32.iterator + gu_row_u32 + u_blk_u32)
+                up4, up5, up6, up7 = _cute_ptx_ld_v4_u32_ef(mGUU32.iterator + gu_row_u32 + u_blk_u32 + Int64(4))
+                u0, u1 = _cute_ptx_unpack_bf16x2_to_f32x2(up0)
+                u2, u3 = _cute_ptx_unpack_bf16x2_to_f32x2(up1)
+                u4, u5 = _cute_ptx_unpack_bf16x2_to_f32x2(up2)
+                u6, u7 = _cute_ptx_unpack_bf16x2_to_f32x2(up3)
+                u8, u9 = _cute_ptx_unpack_bf16x2_to_f32x2(up4)
+                u10, u11 = _cute_ptx_unpack_bf16x2_to_f32x2(up5)
+                u12, u13 = _cute_ptx_unpack_bf16x2_to_f32x2(up6)
+                u14, u15 = _cute_ptx_unpack_bf16x2_to_f32x2(up7)
+                u_vals = (u0, u1, u2, u3, u4, u5, u6, u7, u8, u9, u10, u11, u12, u13, u14, u15)
+
+                if const_expr(self.save_fp8_gu):
+                    umax = Float32(0.0)
+                    for i in cutlass.range_constexpr(16):
+                        umax = cute.arch.fmax(umax, cute.math.absf(u_vals[i]))
+                    umax = cute.arch.fmax(umax, cute.arch.shuffle_sync_bfly(umax, offset=1))
+                    umax = cute.arch.fmax(umax, cute.arch.shuffle_sync_bfly(umax, offset=2))
+                    u_sc_f16 = Float16(cute.arch.fmax(umax * Float32(1.0 / 448.0), Float32(6.103515625e-5)))
+                    inv_u_sc = _cute_ptx_rcp_full_f32(Float32(u_sc_f16))
+                    uf0 = _cute_ptx_pack_4xe4m3_to_u32(
+                        cute.arch.fmin(cute.arch.fmax(u0 * inv_u_sc, Float32(-448.0)), Float32(448.0)),
+                        cute.arch.fmin(cute.arch.fmax(u1 * inv_u_sc, Float32(-448.0)), Float32(448.0)),
+                        cute.arch.fmin(cute.arch.fmax(u2 * inv_u_sc, Float32(-448.0)), Float32(448.0)),
+                        cute.arch.fmin(cute.arch.fmax(u3 * inv_u_sc, Float32(-448.0)), Float32(448.0)),
+                    )
+                    uf1 = _cute_ptx_pack_4xe4m3_to_u32(
+                        cute.arch.fmin(cute.arch.fmax(u4 * inv_u_sc, Float32(-448.0)), Float32(448.0)),
+                        cute.arch.fmin(cute.arch.fmax(u5 * inv_u_sc, Float32(-448.0)), Float32(448.0)),
+                        cute.arch.fmin(cute.arch.fmax(u6 * inv_u_sc, Float32(-448.0)), Float32(448.0)),
+                        cute.arch.fmin(cute.arch.fmax(u7 * inv_u_sc, Float32(-448.0)), Float32(448.0)),
+                    )
+                    uf2 = _cute_ptx_pack_4xe4m3_to_u32(
+                        cute.arch.fmin(cute.arch.fmax(u8 * inv_u_sc, Float32(-448.0)), Float32(448.0)),
+                        cute.arch.fmin(cute.arch.fmax(u9 * inv_u_sc, Float32(-448.0)), Float32(448.0)),
+                        cute.arch.fmin(cute.arch.fmax(u10 * inv_u_sc, Float32(-448.0)), Float32(448.0)),
+                        cute.arch.fmin(cute.arch.fmax(u11 * inv_u_sc, Float32(-448.0)), Float32(448.0)),
+                    )
+                    uf3 = _cute_ptx_pack_4xe4m3_to_u32(
+                        cute.arch.fmin(cute.arch.fmax(u12 * inv_u_sc, Float32(-448.0)), Float32(448.0)),
+                        cute.arch.fmin(cute.arch.fmax(u13 * inv_u_sc, Float32(-448.0)), Float32(448.0)),
+                        cute.arch.fmin(cute.arch.fmax(u14 * inv_u_sc, Float32(-448.0)), Float32(448.0)),
+                        cute.arch.fmin(cute.arch.fmax(u15 * inv_u_sc, Float32(-448.0)), Float32(448.0)),
+                    )
+                    f8_row_u32 = Int64(dst_row) * Int64(self.k_dim // 2)
+                    if pack_valid:
+                        _cute_ptx_st_v4_u32_cs(
+                            mGuF8U32.iterator + f8_row_u32 + Int64((Int32(self.n_blk) + blk) * Int32(4)),
+                            uf0,
+                            uf1,
+                            uf2,
+                            uf3,
+                        )
+                    u_sc_u16 = _cute_ptx_f32_to_f16_u16(Float32(u_sc_f16))
+                    u_sc_hi = cute.arch.shuffle_sync_bfly(u_sc_u16, offset=4)
+                    if pack_valid and ((blk & Int32(7)) == Int32(0)):
+                        mGuScU32[dst_row, Int32(self.rk // 2) + (rk >> Int32(1))] = u_sc_u16 | (u_sc_hi << Uint32(16))
+
+                amax_y = Float32(0.0)
+                for i in cutlass.range_constexpr(16):
+                    tu = (
+                        _cute_ptx_tanh_approx(u_vals[i] * inv_up_cap)
+                        if const_expr(self.use_hw_tanh)
+                        else _cute_ptx_libdevice_tanh_f32(u_vals[i] * inv_up_cap)
+                    )
+                    xv = rY[i] * (up_cap * tu)
+                    if const_expr(self.use_g_ratio):
+                        xv = xv * g_ratio
+                    yv = xv * inv_pts_a
+                    rY[i] = yv
+                    amax_y = cute.arch.fmax(amax_y, cute.math.absf(yv))
+
+                yy = _cute_ptx_sumsq8_f32(
+                    rY[0], rY[1], rY[2], rY[3], rY[4], rY[5], rY[6], rY[7]
+                ) + _cute_ptx_sumsq8_f32(
+                    rY[8], rY[9], rY[10], rY[11], rY[12], rY[13], rY[14], rY[15]
+                )
+
+                sc6_u8 = _cute_ptx_f32_to_e4m3_u8(
+                    cute.arch.fmin(cute.arch.fmax(amax_y * Float32(1.0 / 6.0), Float32(0.001953125)), Float32(448.0))
+                )
+                sc6_f32 = _cute_ptx_e4m3_u8_to_f32(sc6_u8)
+                inv_sc6 = _cute_ptx_rcp_full_f32(sc6_f32)
+                q6_lo = _cute_ptx_pack_8xe2m1_to_u32(
+                    rY[0] * inv_sc6, rY[1] * inv_sc6, rY[2] * inv_sc6, rY[3] * inv_sc6,
+                    rY[4] * inv_sc6, rY[5] * inv_sc6, rY[6] * inv_sc6, rY[7] * inv_sc6,
+                )
+                q6_hi = _cute_ptx_pack_8xe2m1_to_u32(
+                    rY[8] * inv_sc6, rY[9] * inv_sc6, rY[10] * inv_sc6, rY[11] * inv_sc6,
+                    rY[12] * inv_sc6, rY[13] * inv_sc6, rY[14] * inv_sc6, rY[15] * inv_sc6,
+                )
+
+                q_out_lo = q6_lo
+                q_out_hi = q6_hi
+                sc_out_u8 = sc6_u8
+
+                if const_expr(self.use_46):
+                    d0, d1, d2, d3, d4, d5, d6, d7 = _cute_ptx_decode_8xe2m1_u32_to_f32x8(q6_lo)
+                    e0, e1, e2, e3 = rY[0] - d0 * sc6_f32, rY[1] - d1 * sc6_f32, rY[2] - d2 * sc6_f32, rY[3] - d3 * sc6_f32
+                    e4, e5, e6, e7 = rY[4] - d4 * sc6_f32, rY[5] - d5 * sc6_f32, rY[6] - d6 * sc6_f32, rY[7] - d7 * sc6_f32
+                    err6_lo = _cute_ptx_sumsq8_f32(e0, e1, e2, e3, e4, e5, e6, e7)
+                    qq6_lo = _cute_ptx_sumsq8_f32(d0, d1, d2, d3, d4, d5, d6, d7)
+                    yq6_lo = _cute_ptx_dot8_f32(
+                        rY[0], rY[1], rY[2], rY[3], rY[4], rY[5], rY[6], rY[7],
+                        d0, d1, d2, d3, d4, d5, d6, d7,
+                    )
+
+                    d0, d1, d2, d3, d4, d5, d6, d7 = _cute_ptx_decode_8xe2m1_u32_to_f32x8(q6_hi)
+                    e0, e1, e2, e3 = rY[8] - d0 * sc6_f32, rY[9] - d1 * sc6_f32, rY[10] - d2 * sc6_f32, rY[11] - d3 * sc6_f32
+                    e4, e5, e6, e7 = rY[12] - d4 * sc6_f32, rY[13] - d5 * sc6_f32, rY[14] - d6 * sc6_f32, rY[15] - d7 * sc6_f32
+                    err6 = err6_lo + _cute_ptx_sumsq8_f32(e0, e1, e2, e3, e4, e5, e6, e7)
+                    qq6 = qq6_lo + _cute_ptx_sumsq8_f32(d0, d1, d2, d3, d4, d5, d6, d7)
+                    yq6 = yq6_lo + _cute_ptx_dot8_f32(
+                        rY[8], rY[9], rY[10], rY[11], rY[12], rY[13], rY[14], rY[15],
+                        d0, d1, d2, d3, d4, d5, d6, d7,
+                    )
+
+                    sc4_u8 = _cute_ptx_f32_to_e4m3_u8(
+                        cute.arch.fmin(cute.arch.fmax(amax_y * Float32(0.25), Float32(0.001953125)), Float32(448.0))
+                    )
+                    sc4_f32 = _cute_ptx_e4m3_u8_to_f32(sc4_u8)
+                    inv_sc4 = _cute_ptx_rcp_full_f32(sc4_f32)
+                    q4_lo = _cute_ptx_pack_8xe2m1_to_u32(
+                        rY[0] * inv_sc4, rY[1] * inv_sc4, rY[2] * inv_sc4, rY[3] * inv_sc4,
+                        rY[4] * inv_sc4, rY[5] * inv_sc4, rY[6] * inv_sc4, rY[7] * inv_sc4,
+                    )
+                    q4_hi = _cute_ptx_pack_8xe2m1_to_u32(
+                        rY[8] * inv_sc4, rY[9] * inv_sc4, rY[10] * inv_sc4, rY[11] * inv_sc4,
+                        rY[12] * inv_sc4, rY[13] * inv_sc4, rY[14] * inv_sc4, rY[15] * inv_sc4,
+                    )
+                    d0, d1, d2, d3, d4, d5, d6, d7 = _cute_ptx_decode_8xe2m1_u32_to_f32x8(q4_lo)
+                    e0, e1, e2, e3 = rY[0] - d0 * sc4_f32, rY[1] - d1 * sc4_f32, rY[2] - d2 * sc4_f32, rY[3] - d3 * sc4_f32
+                    e4, e5, e6, e7 = rY[4] - d4 * sc4_f32, rY[5] - d5 * sc4_f32, rY[6] - d6 * sc4_f32, rY[7] - d7 * sc4_f32
+                    err4_lo = _cute_ptx_sumsq8_f32(e0, e1, e2, e3, e4, e5, e6, e7)
+                    qq4_lo = _cute_ptx_sumsq8_f32(d0, d1, d2, d3, d4, d5, d6, d7)
+                    yq4_lo = _cute_ptx_dot8_f32(
+                        rY[0], rY[1], rY[2], rY[3], rY[4], rY[5], rY[6], rY[7],
+                        d0, d1, d2, d3, d4, d5, d6, d7,
+                    )
+
+                    d0, d1, d2, d3, d4, d5, d6, d7 = _cute_ptx_decode_8xe2m1_u32_to_f32x8(q4_hi)
+                    e0, e1, e2, e3 = rY[8] - d0 * sc4_f32, rY[9] - d1 * sc4_f32, rY[10] - d2 * sc4_f32, rY[11] - d3 * sc4_f32
+                    e4, e5, e6, e7 = rY[12] - d4 * sc4_f32, rY[13] - d5 * sc4_f32, rY[14] - d6 * sc4_f32, rY[15] - d7 * sc4_f32
+                    err4 = err4_lo + _cute_ptx_sumsq8_f32(e0, e1, e2, e3, e4, e5, e6, e7)
+                    qq4 = qq4_lo + _cute_ptx_sumsq8_f32(d0, d1, d2, d3, d4, d5, d6, d7)
+                    yq4 = yq4_lo + _cute_ptx_dot8_f32(
+                        rY[8], rY[9], rY[10], rY[11], rY[12], rY[13], rY[14], rY[15],
+                        d0, d1, d2, d3, d4, d5, d6, d7,
+                    )
+
+                    use4 = err4 < err6
+                    q_out_lo = q4_lo if use4 else q6_lo
+                    q_out_hi = q4_hi if use4 else q6_hi
+                    sc_init = sc4_f32 if use4 else sc6_f32
+
+                    if const_expr(self.scale_mode == 1):
+                        qq = qq4 if use4 else qq6
+                        sc_raw = (
+                            _cute_ptx_sqrt_approx_ftz_f32(_cute_ptx_div_full_f32(yy, qq))
+                            if qq > Float32(1e-12)
+                            else sc_init
+                        )
+                        sc_out_u8 = _cute_ptx_f32_to_e4m3_u8(
+                            cute.arch.fmin(cute.arch.fmax(sc_raw, Float32(0.001953125)), Float32(448.0))
+                        )
+                    elif const_expr(self.scale_mode == 2):
+                        yq = yq4 if use4 else yq6
+                        sc_raw = _cute_ptx_div_full_f32(yy, yq) if yq > Float32(1e-12) else sc_init
+                        sc_out_u8 = _cute_ptx_f32_to_e4m3_u8(
+                            cute.arch.fmin(cute.arch.fmax(sc_raw, Float32(0.001953125)), Float32(448.0))
+                        )
+                    else:
+                        sc_out_u8 = sc4_u8 if use4 else sc6_u8
+
+                rQOut = cute.make_rmem_tensor((2,), Uint32)
+                rQOut[0] = q_out_lo
+                rQOut[1] = q_out_hi
+                cute.local_tile(mQAU32[out_row, None], (2,), (blk,)).store(rQOut.load())
+
+                s_x1 = cute.arch.shuffle_sync_bfly(sc_out_u8, offset=1)
+                pair_u16 = sc_out_u8 | (s_x1 << Uint32(8))
+                p_x2 = cute.arch.shuffle_sync_bfly(pair_u16, offset=2)
+                sf_u32 = pair_u16 | (p_x2 << Uint32(16))
+                if sub4 == Int32(0):
+                    r_local = out_row - m_start
+                    rm_idx = (m_start >> Int32(7)) + e + (r_local >> Int32(7))
+                    r4 = (r_local >> Int32(5)) & Int32(3)
+                    r32 = r_local & Int32(31)
+                    mSFAU32[(rm_idx * Int32(self.rk) + rk) * Int32(128) + r32 * Int32(4) + r4] = sf_u32
+
+    class _FusedSoftcappedGluBwdSm120:
+        """SM120 CuTe-DSL Reverse SonicMoE SoftcappedSwiGLU bwd (+ deterministic 0-atomic algebraic dw, BAR<=1)."""
+
+        def __init__(
+            self,
+            k_dim: int,
+            num_experts: int,
+            saved_fp8_gu: bool,
+            has_rw: bool,
+            use_g_ratio: bool,
+            has_dw: bool,
+        ):
+            self.k_dim = k_dim
+            self.num_experts = num_experts
+            self.saved_fp8_gu = saved_fp8_gu
+            self.has_rw = has_rw
+            self.use_g_ratio = use_g_ratio
+            self.has_dw = has_dw
+            self.n_blk = k_dim // 16
+            self.rk = k_dim // 64
+            if has_dw:
+                self.rows_per_cta, self.num_threads = _cute_pick_rows_per_cta(k_dim)
+                self.grp_sz = math.gcd(32, self.n_blk)
+                self.n_grps = self.n_blk // self.grp_sz
+            else:
+                self.rows_per_cta = 1
+                self.num_threads = 128
+                self.grp_sz = 1
+                self.n_grps = 1
+
+        @cute.jit
+        def __call__(
+            self,
+            mGUU32: cute.Tensor,
+            mDMidU32: cute.Tensor,
+            mGRatio: cute.Tensor,
+            mAmaxI32: cute.Tensor,
+            mPtsOut: cute.Tensor,
+            mQAU32: cute.Tensor,
+            mSFAU32: cute.Tensor,
+            mOffs: cute.Tensor,
+            mSrSeed: cute.Tensor,
+            gate_cap: Float32,
+            up_cap: Float32,
+            grad_bound: Float32,
+            mGuScU32: cute.Tensor | None = None,
+            mRW: cute.Tensor | None = None,
+            mDW: cute.Tensor | None = None,
+            stream: _cuda_driver.CUstream = None,
+        ):
+            total_m = cute.size(mDMidU32.shape[0])
+            if const_expr(self.has_dw):
+                grid_x = (total_m + Int32(self.rows_per_cta - 1)) // Int32(self.rows_per_cta)
+            else:
+                total_blks = total_m * Int32(self.n_blk)
+                grid_x = (total_blks + Int32(self.num_threads - 1)) // Int32(self.num_threads)
+            s_part_t = cute.struct.MemRange[Float32, max(1, self.rows_per_cta * self.n_grps)]
+
+            @cute.struct
+            class Shared:
+                s_part: s_part_t
+
+            self.kernel(
+                mGUU32,
+                mDMidU32,
+                mGRatio,
+                mAmaxI32,
+                mPtsOut,
+                mQAU32,
+                mSFAU32,
+                mOffs,
+                mSrSeed,
+                gate_cap,
+                up_cap,
+                grad_bound,
+                mGuScU32,
+                mRW,
+                mDW,
+                total_m,
+                Shared,
+            ).launch(grid=(grid_x, 1, 1), block=(self.num_threads, 1, 1), stream=stream)
+
+        @cute.kernel
+        def kernel(
+            self,
+            mGUU32: cute.Tensor,
+            mDMidU32: cute.Tensor,
+            mGRatio: cute.Tensor,
+            mAmaxI32: cute.Tensor,
+            mPtsOut: cute.Tensor,
+            mQAU32: cute.Tensor,
+            mSFAU32: cute.Tensor,
+            mOffs: cute.Tensor,
+            mSrSeed: cute.Tensor,
+            gate_cap: Float32,
+            up_cap: Float32,
+            grad_bound: Float32,
+            mGuScU32: cute.Tensor | None,
+            mRW: cute.Tensor | None,
+            mDW: cute.Tensor | None,
+            total_m: Int32,
+            Shared: cutlass.Constexpr,
+        ):
+            bid, _, _ = cute.arch.block_idx()
+            tid, _, _ = cute.arch.thread_idx()
+            amax_dmid = _cute_ptx_i32_bits_to_f32(mAmaxI32[0])
+            pts_a = cute.arch.fmax((grad_bound * amax_dmid) * Float32(1.0 / (448.0 * 6.0)), Float32(1e-12))
+            if bid == Int32(0) and tid == Int32(0):
+                mPtsOut[0] = pts_a
+
+            if const_expr(self.has_dw):
+                r_off = tid // Int32(self.n_blk)
+                blk = tid - r_off * Int32(self.n_blk)
+                out_row = bid * Int32(self.rows_per_cta) + r_off
+                smem = _CuteSmemAllocator()
+                st = smem.allocate(Shared)
+                s_part = st.s_part.get_tensor(cute.make_layout((self.rows_per_cta, self.n_grps), stride=(self.n_grps, 1)))
+            else:
+                global_blk = bid * Int32(self.num_threads) + tid
+                out_row = global_blk // Int32(self.n_blk)
+                blk = global_blk - out_row * Int32(self.n_blk)
+                r_off = Int32(0)
+
+            if out_row < total_m:
+                rk = blk >> Int32(2)
+                sub4 = blk & Int32(3)
+                inv_pts_a = _cute_ptx_rcp_full_f32(pts_a)
+                inv_gate_cap = _cute_ptx_rcp_full_f32(gate_cap)
+                inv_up_cap = _cute_ptx_rcp_full_f32(up_cap)
+                sr_seed = Uint32(mSrSeed[0])
+
+                e, m_start = _cute_find_expert(mOffs, out_row, self.num_experts)
+                g_ratio = mGRatio[e] if const_expr(self.use_g_ratio) else Float32(1.0)
+                scale_e = g_ratio * inv_pts_a
+                rw_val = Float32(mRW[out_row]) if const_expr(self.has_rw) else Float32(1.0)
+                dout_mult = rw_val * scale_e if const_expr(self.has_rw) else scale_e
+
+                # Load d_mid[0..15] via 2x 128-bit L1::evict_first loads (mDMidU32 is [M, K//2] uint32)
+                dm_row_u32 = Int64(out_row) * Int64(self.k_dim // 2)
+                dm_blk_u32 = Int64(blk * Int32(8))
+                dp0, dp1, dp2, dp3 = _cute_ptx_ld_v4_u32_ef(mDMidU32.iterator + dm_row_u32 + dm_blk_u32)
+                dp4, dp5, dp6, dp7 = _cute_ptx_ld_v4_u32_ef(mDMidU32.iterator + dm_row_u32 + dm_blk_u32 + Int64(4))
+                d0, d1 = _cute_ptx_unpack_bf16x2_to_f32x2(dp0)
+                d2, d3 = _cute_ptx_unpack_bf16x2_to_f32x2(dp1)
+                d4, d5 = _cute_ptx_unpack_bf16x2_to_f32x2(dp2)
+                d6, d7 = _cute_ptx_unpack_bf16x2_to_f32x2(dp3)
+                d8, d9 = _cute_ptx_unpack_bf16x2_to_f32x2(dp4)
+                d10, d11 = _cute_ptx_unpack_bf16x2_to_f32x2(dp5)
+                d12, d13 = _cute_ptx_unpack_bf16x2_to_f32x2(dp6)
+                d14, d15 = _cute_ptx_unpack_bf16x2_to_f32x2(dp7)
+                d_vals = (d0, d1, d2, d3, d4, d5, d6, d7, d8, d9, d10, d11, d12, d13, d14, d15)
+
+                rYG = cute.make_rmem_tensor((16,), Float32)
+                rYU = cute.make_rmem_tensor((16,), Float32)
+                amax_g = Float32(0.0)
+                amax_u = Float32(0.0)
+                dw_local = Float32(0.0)
+
+                if const_expr(self.saved_fp8_gu):
+                    g_sc = _cute_ptx_f16_pair_extract_f32(mGuScU32[out_row, rk >> Int32(1)], rk & Int32(1))
+                    u_sc = _cute_ptx_f16_pair_extract_f32(
+                        mGuScU32[out_row, Int32(self.rk // 2) + (rk >> Int32(1))], rk & Int32(1)
+                    )
+                    gu_row_u32 = Int64(out_row) * Int64(self.k_dim // 2)
+                    gf0, gf1, gf2, gf3 = _cute_ptx_ld_v4_u32_ef(
+                        mGUU32.iterator + gu_row_u32 + Int64(blk * Int32(4))
+                    )
+                    uf0, uf1, uf2, uf3 = _cute_ptx_ld_v4_u32_ef(
+                        mGUU32.iterator + gu_row_u32 + Int64((Int32(self.n_blk) + blk) * Int32(4))
+                    )
+                    gf_tup = (gf0, gf1, gf2, gf3)
+                    uf_tup = (uf0, uf1, uf2, uf3)
+                    for q in cutlass.range_constexpr(4):
+                        g0, g1, g2, g3 = _cute_ptx_unpack_4xe4m3_u32_to_f32x4(gf_tup[q])
+                        u0, u1, u2, u3 = _cute_ptx_unpack_4xe4m3_u32_to_f32x4(uf_tup[q])
+                        gv = (g0 * g_sc, g1 * g_sc, g2 * g_sc, g3 * g_sc)
+                        uv = (u0 * u_sc, u1 * u_sc, u2 * u_sc, u3 * u_sc)
+                        for j in cutlass.range_constexpr(4):
+                            idx = q * 4 + j
+                            d_v = d_vals[idx]
+                            ds = d_v * dout_mult
+                            g_v = gv[j]
+                            u_v = uv[j]
+                            tg = _cute_ptx_tanh_approx(g_v * inv_gate_cap)
+                            tu = _cute_ptx_tanh_approx(u_v * inv_up_cap)
+                            s = Float32(0.5) + Float32(0.5) * _cute_ptx_tanh_approx(g_v * Float32(0.5))
+                            act = (gate_cap * tg) * s
+                            up_val = up_cap * tu
+                            if const_expr(self.has_dw):
+                                dw_local = dw_local + d_v * (act * up_val)
+                            dact_dg = (Float32(1.0) - tg * tg) * s + act * (Float32(1.0) - s)
+                            yg = ds * up_val * dact_dg
+                            yu = ds * act * (Float32(1.0) - tu * tu)
+                            rYG[idx] = yg
+                            rYU[idx] = yu
+                            amax_g = cute.arch.fmax(amax_g, cute.math.absf(yg))
+                            amax_u = cute.arch.fmax(amax_u, cute.math.absf(yu))
+                else:
+                    gu_row_u32 = Int64(out_row) * Int64(self.k_dim)
+                    g_blk_u32 = Int64(blk * Int32(8))
+                    u_blk_u32 = Int64(self.k_dim // 2) + g_blk_u32
+                    for h in cutlass.range_constexpr(2):
+                        h_off = Int64(h * 4)
+                        gp0, gp1, gp2, gp3 = _cute_ptx_ld_v4_u32_ef(mGUU32.iterator + gu_row_u32 + g_blk_u32 + h_off)
+                        up0, up1, up2, up3 = _cute_ptx_ld_v4_u32_ef(mGUU32.iterator + gu_row_u32 + u_blk_u32 + h_off)
+                        g0, g1 = _cute_ptx_unpack_bf16x2_to_f32x2(gp0)
+                        g2, g3 = _cute_ptx_unpack_bf16x2_to_f32x2(gp1)
+                        g4, g5 = _cute_ptx_unpack_bf16x2_to_f32x2(gp2)
+                        g6, g7 = _cute_ptx_unpack_bf16x2_to_f32x2(gp3)
+                        u0, u1 = _cute_ptx_unpack_bf16x2_to_f32x2(up0)
+                        u2, u3 = _cute_ptx_unpack_bf16x2_to_f32x2(up1)
+                        u4, u5 = _cute_ptx_unpack_bf16x2_to_f32x2(up2)
+                        u6, u7 = _cute_ptx_unpack_bf16x2_to_f32x2(up3)
+                        gv = (g0, g1, g2, g3, g4, g5, g6, g7)
+                        uv = (u0, u1, u2, u3, u4, u5, u6, u7)
+                        for j in cutlass.range_constexpr(8):
+                            idx = h * 8 + j
+                            d_v = d_vals[idx]
+                            ds = d_v * dout_mult
+                            g_v = gv[j]
+                            u_v = uv[j]
+                            tg = _cute_ptx_tanh_approx(g_v * inv_gate_cap)
+                            tu = _cute_ptx_tanh_approx(u_v * inv_up_cap)
+                            s = Float32(0.5) + Float32(0.5) * _cute_ptx_tanh_approx(g_v * Float32(0.5))
+                            act = (gate_cap * tg) * s
+                            up_val = up_cap * tu
+                            if const_expr(self.has_dw):
+                                dw_local = dw_local + d_v * (act * up_val)
+                            dact_dg = (Float32(1.0) - tg * tg) * s + act * (Float32(1.0) - s)
+                            yg = ds * up_val * dact_dg
+                            yu = ds * act * (Float32(1.0) - tu * tu)
+                            rYG[idx] = yg
+                            rYU[idx] = yu
+                            amax_g = cute.arch.fmax(amax_g, cute.math.absf(yg))
+                            amax_u = cute.arch.fmax(amax_u, cute.math.absf(yu))
+
+                scg_u8 = _cute_e4m3_ceil_u8(amax_g * Float32(1.0 / 6.0))
+                inv_scg = _cute_ptx_rcp_full_f32(_cute_ptx_e4m3_u8_to_f32(scg_u8))
+                scu_u8 = _cute_e4m3_ceil_u8(amax_u * Float32(1.0 / 6.0))
+                inv_scu = _cute_ptx_rcp_full_f32(_cute_ptx_e4m3_u8_to_f32(scu_u8))
+                base_ctr = Uint32(out_row * Int32(self.k_dim // 2) + blk * Int32(8))
+
+                ug0, ug1, uu0, uu1 = _cute_ptx_philox4x32_7_uniform(sr_seed, base_ctr)
+                ug2, ug3, uu2, uu3 = _cute_ptx_philox4x32_7_uniform(sr_seed, base_ctr + Uint32(1))
+                ug4, ug5, uu4, uu5 = _cute_ptx_philox4x32_7_uniform(sr_seed, base_ctr + Uint32(2))
+                ug6, ug7, uu6, uu7 = _cute_ptx_philox4x32_7_uniform(sr_seed, base_ctr + Uint32(3))
+                qg_lo = _cute_ptx_pack_8xe2m1_to_u32(
+                    _cute_sr_e2m1_f32(rYG[0] * inv_scg, ug0), _cute_sr_e2m1_f32(rYG[1] * inv_scg, ug1),
+                    _cute_sr_e2m1_f32(rYG[2] * inv_scg, ug2), _cute_sr_e2m1_f32(rYG[3] * inv_scg, ug3),
+                    _cute_sr_e2m1_f32(rYG[4] * inv_scg, ug4), _cute_sr_e2m1_f32(rYG[5] * inv_scg, ug5),
+                    _cute_sr_e2m1_f32(rYG[6] * inv_scg, ug6), _cute_sr_e2m1_f32(rYG[7] * inv_scg, ug7),
+                )
+                qu_lo = _cute_ptx_pack_8xe2m1_to_u32(
+                    _cute_sr_e2m1_f32(rYU[0] * inv_scu, uu0), _cute_sr_e2m1_f32(rYU[1] * inv_scu, uu1),
+                    _cute_sr_e2m1_f32(rYU[2] * inv_scu, uu2), _cute_sr_e2m1_f32(rYU[3] * inv_scu, uu3),
+                    _cute_sr_e2m1_f32(rYU[4] * inv_scu, uu4), _cute_sr_e2m1_f32(rYU[5] * inv_scu, uu5),
+                    _cute_sr_e2m1_f32(rYU[6] * inv_scu, uu6), _cute_sr_e2m1_f32(rYU[7] * inv_scu, uu7),
+                )
+
+                ug0, ug1, uu0, uu1 = _cute_ptx_philox4x32_7_uniform(sr_seed, base_ctr + Uint32(4))
+                ug2, ug3, uu2, uu3 = _cute_ptx_philox4x32_7_uniform(sr_seed, base_ctr + Uint32(5))
+                ug4, ug5, uu4, uu5 = _cute_ptx_philox4x32_7_uniform(sr_seed, base_ctr + Uint32(6))
+                ug6, ug7, uu6, uu7 = _cute_ptx_philox4x32_7_uniform(sr_seed, base_ctr + Uint32(7))
+                qg_hi = _cute_ptx_pack_8xe2m1_to_u32(
+                    _cute_sr_e2m1_f32(rYG[8] * inv_scg, ug0), _cute_sr_e2m1_f32(rYG[9] * inv_scg, ug1),
+                    _cute_sr_e2m1_f32(rYG[10] * inv_scg, ug2), _cute_sr_e2m1_f32(rYG[11] * inv_scg, ug3),
+                    _cute_sr_e2m1_f32(rYG[12] * inv_scg, ug4), _cute_sr_e2m1_f32(rYG[13] * inv_scg, ug5),
+                    _cute_sr_e2m1_f32(rYG[14] * inv_scg, ug6), _cute_sr_e2m1_f32(rYG[15] * inv_scg, ug7),
+                )
+                qu_hi = _cute_ptx_pack_8xe2m1_to_u32(
+                    _cute_sr_e2m1_f32(rYU[8] * inv_scu, uu0), _cute_sr_e2m1_f32(rYU[9] * inv_scu, uu1),
+                    _cute_sr_e2m1_f32(rYU[10] * inv_scu, uu2), _cute_sr_e2m1_f32(rYU[11] * inv_scu, uu3),
+                    _cute_sr_e2m1_f32(rYU[12] * inv_scu, uu4), _cute_sr_e2m1_f32(rYU[13] * inv_scu, uu5),
+                    _cute_sr_e2m1_f32(rYU[14] * inv_scu, uu6), _cute_sr_e2m1_f32(rYU[15] * inv_scu, uu7),
+                )
+                rQG = cute.make_rmem_tensor((2,), Uint32)
+                rQG[0] = qg_lo
+                rQG[1] = qg_hi
+                cute.local_tile(mQAU32[out_row, None], (2,), (blk,)).store(rQG.load())
+                rQU = cute.make_rmem_tensor((2,), Uint32)
+                rQU[0] = qu_lo
+                rQU[1] = qu_hi
+                cute.local_tile(mQAU32[out_row, None], (2,), (Int32(self.n_blk) + blk,)).store(rQU.load())
+
+                sg1 = cute.arch.shuffle_sync_bfly(scg_u8, offset=1)
+                pg = scg_u8 | (sg1 << Uint32(8))
+                sfg_u32 = pg | (cute.arch.shuffle_sync_bfly(pg, offset=2) << Uint32(16))
+
+                su1 = cute.arch.shuffle_sync_bfly(scu_u8, offset=1)
+                pu = scu_u8 | (su1 << Uint32(8))
+                sfu_u32 = pu | (cute.arch.shuffle_sync_bfly(pu, offset=2) << Uint32(16))
+
+                if sub4 == Int32(0):
+                    r_local = out_row - m_start
+                    rm_idx = (m_start >> Int32(7)) + e + (r_local >> Int32(7))
+                    r4 = (r_local >> Int32(5)) & Int32(3)
+                    r32 = r_local & Int32(31)
+                    two_rk = self.rk * 2
+                    row_off = r32 * Int32(4) + r4
+                    mSFAU32[(rm_idx * Int32(two_rk) + rk) * Int32(128) + row_off] = sfg_u32
+                    mSFAU32[(rm_idx * Int32(two_rk) + Int32(self.rk) + rk) * Int32(128) + row_off] = sfu_u32
+
+                if const_expr(self.has_dw):
+                    if const_expr(self.grp_sz >= 2):
+                        dw_local = dw_local + cute.arch.shuffle_sync_bfly(dw_local, offset=1)
+                    if const_expr(self.grp_sz >= 4):
+                        dw_local = dw_local + cute.arch.shuffle_sync_bfly(dw_local, offset=2)
+                    if const_expr(self.grp_sz >= 8):
+                        dw_local = dw_local + cute.arch.shuffle_sync_bfly(dw_local, offset=4)
+                    if const_expr(self.grp_sz >= 16):
+                        dw_local = dw_local + cute.arch.shuffle_sync_bfly(dw_local, offset=8)
+                    if const_expr(self.grp_sz >= 32):
+                        dw_local = dw_local + cute.arch.shuffle_sync_bfly(dw_local, offset=16)
+                    if (blk & Int32(self.grp_sz - 1)) == Int32(0):
+                        s_part[r_off, blk // Int32(self.grp_sz)] = dw_local
+
+            if const_expr(self.has_dw):
+                cute.arch.barrier()
+                if tid < Int32(self.rows_per_cta):
+                    row_w = bid * Int32(self.rows_per_cta) + tid
+                    if row_w < total_m:
+                        acc = Float32(0.0)
+                        for g in cutlass.range_constexpr(self.n_grps):
+                            acc = acc + s_part[tid, g]
+                        mDW[row_w] = acc
+
+
+def _can_use_sm120_moe_aux_cute(device: torch.device | int | None) -> bool:
+    """Whether SM120 CuTe-DSL MoE aux superkernels can run on ``device`` (False on CPU or TRITON_INTERPRET)."""
+    if os.environ.get("TRITON_INTERPRET", "0") == "1":
+        return False
+    return _is_sm120_cuda_device(device)
+
+
+def _get_or_compile_gather_nvfp4_sm120(
+    k_dim: int,
+    num_experts: int,
+    use_g_ratio: bool,
+    use_sf_sr: bool,
+    a_idx_is_i64: bool = False,
+):
+    """Compile and cache ``_GatherNvfp4VarlenBlockedSm120`` once (safe against CUDA graph capture)."""
+    if not _HAS_QUACK_SM120_EPI or k_dim <= 0 or k_dim % 64 != 0 or num_experts < 1:
+        return None
+    key = (k_dim, num_experts, use_g_ratio, use_sf_sr, a_idx_is_i64)
+    cached = _w4a4_gather_cute_cache.get(key)
+    if cached is not None:
+        return cached if cached is not False else None
+    if torch.cuda.is_available() and torch.cuda.is_current_stream_capturing():
+        return None
+
+    def _compile():
+        n_sym, m_sym, sf_sym = cute.sym_int(), cute.sym_int(), cute.sym_int()
+        op = _GatherNvfp4VarlenBlockedSm120(k_dim, num_experts, use_g_ratio, use_sf_sr, 4)
+        idx_dt = Int64 if a_idx_is_i64 else Int32
+        idx_al = 8 if a_idx_is_i64 else 4
+        sr_t = cute.runtime.make_fake_tensor(Int32, (1,), stride=(1,), assumed_align=4) if use_sf_sr else None
+        return cute.compile(
+            op,
+            cute.runtime.make_fake_tensor(Uint32, (n_sym, k_dim // 8), stride=(k_dim // 8, 1), assumed_align=16),
+            cute.runtime.make_fake_tensor(Float32, (n_sym, k_dim // 16), stride=(k_dim // 16, 1), assumed_align=16),
+            cute.runtime.make_fake_tensor(idx_dt, (m_sym,), stride=(1,), assumed_align=idx_al),
+            cute.runtime.make_fake_tensor(Float32, (num_experts,), stride=(1,), assumed_align=4),
+            cute.runtime.make_fake_tensor(Uint32, (m_sym, k_dim // 8), stride=(k_dim // 8, 1), assumed_align=16),
+            cute.runtime.make_fake_tensor(Uint32, (sf_sym,), stride=(1,), assumed_align=16),
+            cute.runtime.make_fake_tensor(Int32, (num_experts,), stride=(1,), assumed_align=4),
+            sr_t,
+            _quack_make_fake_stream(),
+            options="--enable-tvm-ffi --gpu-arch sm_120a",
+        )
+
+    try:
+        compiled = load_or_compile_cute_dsl("sm120_w4a4_gather_nvfp4", key, [Path(__file__)], _compile)
+    except Exception:
+        _w4a4_gather_cute_cache[key] = False
+        return None
+    _w4a4_gather_cute_cache[key] = compiled
+    return compiled
+
+
+def _get_or_compile_glu_fwd_nvfp4_sm120(
+    k_dim: int,
+    num_experts: int,
+    use_g_ratio: bool,
+    use_46: bool,
+    scale_mode: int,
+    save_fp8_gu: bool,
+    prepack_bwd_map: bool,
+    use_hw_tanh: bool,
+):
+    """Compile and cache ``_FusedSoftcappedGluFwdSm120`` once (safe against CUDA graph capture)."""
+    if (
+        not _HAS_QUACK_SM120_EPI
+        or k_dim <= 0
+        or k_dim % 64 != 0
+        or (k_dim // 16) % 8 != 0
+        or num_experts < 1
+    ):
+        return None
+    key = (k_dim, num_experts, use_g_ratio, use_46, scale_mode, save_fp8_gu, prepack_bwd_map, use_hw_tanh)
+    cached = _w4a4_glu_fwd_cute_cache.get(key)
+    if cached is not None:
+        return cached if cached is not False else None
+    if torch.cuda.is_available() and torch.cuda.is_current_stream_capturing():
+        return None
+
+    def _compile():
+        m_sym, sf_sym = cute.sym_int(), cute.sym_int()
+        op = _FusedSoftcappedGluFwdSm120(
+            k_dim, num_experts, use_g_ratio, use_46, scale_mode, save_fp8_gu, prepack_bwd_map, use_hw_tanh
+        )
+        if save_fp8_gu:
+            md_sym = cute.sym_int()
+            f8_t = cute.runtime.make_fake_tensor(
+                Uint32, (md_sym, k_dim // 2), stride=(k_dim // 2, 1), assumed_align=16
+            )
+            sc_t = cute.runtime.make_fake_tensor(
+                Uint32, (md_sym, k_dim // 64), stride=(k_dim // 64, 1), assumed_align=4
+            )
+        else:
+            f8_t = None
+            sc_t = None
+        f2b_t = cute.runtime.make_fake_tensor(Int32, (m_sym,), stride=(1,), assumed_align=4) if (
+            save_fp8_gu and prepack_bwd_map
+        ) else None
+        return cute.compile(
+            op,
+            cute.runtime.make_fake_tensor(Uint32, (m_sym, k_dim), stride=(k_dim, 1), assumed_align=16),
+            cute.runtime.make_fake_tensor(Float32, (num_experts,), stride=(1,), assumed_align=4),
+            cute.runtime.make_fake_tensor(Float32, (1,), stride=(1,), assumed_align=4),
+            cute.runtime.make_fake_tensor(Uint32, (m_sym, k_dim // 8), stride=(k_dim // 8, 1), assumed_align=16),
+            cute.runtime.make_fake_tensor(Uint32, (sf_sym,), stride=(1,), assumed_align=16),
+            cute.runtime.make_fake_tensor(Int32, (num_experts,), stride=(1,), assumed_align=4),
+            Float32(4.0),
+            Float32(25.0),
+            f8_t,
+            sc_t,
+            f2b_t,
+            _quack_make_fake_stream(),
+            options="--enable-tvm-ffi --gpu-arch sm_120a",
+        )
+
+    try:
+        compiled = load_or_compile_cute_dsl("sm120_w4a4_glu_fwd_nvfp4", key, [Path(__file__)], _compile)
+    except Exception:
+        _w4a4_glu_fwd_cute_cache[key] = False
+        return None
+    _w4a4_glu_fwd_cute_cache[key] = compiled
+    return compiled
+
+
+def _get_or_compile_glu_bwd_nvfp4_sm120(
+    k_dim: int,
+    num_experts: int,
+    saved_fp8_gu: bool,
+    has_rw: bool,
+    use_g_ratio: bool,
+    has_dw: bool,
+    rw_is_bf16: bool = False,
+):
+    """Compile and cache ``_FusedSoftcappedGluBwdSm120`` once (safe against CUDA graph capture)."""
+    if (
+        not _HAS_QUACK_SM120_EPI
+        or k_dim <= 0
+        or k_dim % 64 != 0
+        or (k_dim // 16) % 8 != 0
+        or num_experts < 1
+        or (has_dw and _cute_pick_rows_per_cta(k_dim)[1] > 1024)
+    ):
+        return None
+    eff_rw_bf16 = bool(rw_is_bf16) if has_rw else False
+    key = (k_dim, num_experts, saved_fp8_gu, has_rw, use_g_ratio, has_dw, eff_rw_bf16)
+    cached = _w4a4_glu_bwd_cute_cache.get(key)
+    if cached is not None:
+        return cached if cached is not False else None
+    if torch.cuda.is_available() and torch.cuda.is_current_stream_capturing():
+        return None
+
+    def _compile():
+        m_sym, sf_sym = cute.sym_int(), cute.sym_int()
+        op = _FusedSoftcappedGluBwdSm120(k_dim, num_experts, saved_fp8_gu, has_rw, use_g_ratio, has_dw)
+        gu_cols_u32 = (k_dim // 2) if saved_fp8_gu else k_dim
+        gu_t = cute.runtime.make_fake_tensor(Uint32, (m_sym, gu_cols_u32), stride=(gu_cols_u32, 1), assumed_align=16)
+        sc_t = (
+            cute.runtime.make_fake_tensor(Uint32, (m_sym, k_dim // 64), stride=(k_dim // 64, 1), assumed_align=4)
+            if saved_fp8_gu
+            else None
+        )
+        rw_dt = BFloat16 if eff_rw_bf16 else Float32
+        rw_al = 2 if eff_rw_bf16 else 4
+        rw_t = cute.runtime.make_fake_tensor(rw_dt, (m_sym,), stride=(1,), assumed_align=rw_al) if has_rw else None
+        dw_t = cute.runtime.make_fake_tensor(Float32, (m_sym,), stride=(1,), assumed_align=4) if has_dw else None
+        return cute.compile(
+            op,
+            gu_t,
+            cute.runtime.make_fake_tensor(Uint32, (m_sym, k_dim // 2), stride=(k_dim // 2, 1), assumed_align=16),
+            cute.runtime.make_fake_tensor(Float32, (num_experts,), stride=(1,), assumed_align=4),
+            cute.runtime.make_fake_tensor(Int32, (1,), stride=(1,), assumed_align=4),
+            cute.runtime.make_fake_tensor(Float32, (1,), stride=(1,), assumed_align=4),
+            cute.runtime.make_fake_tensor(Uint32, (m_sym, k_dim // 4), stride=(k_dim // 4, 1), assumed_align=16),
+            cute.runtime.make_fake_tensor(Uint32, (sf_sym,), stride=(1,), assumed_align=16),
+            cute.runtime.make_fake_tensor(Int32, (num_experts,), stride=(1,), assumed_align=4),
+            cute.runtime.make_fake_tensor(Int32, (1,), stride=(1,), assumed_align=4),
+            Float32(4.0),
+            Float32(25.0),
+            Float32(23.16),
+            sc_t,
+            rw_t,
+            dw_t,
+            _quack_make_fake_stream(),
+            options="--enable-tvm-ffi --gpu-arch sm_120a",
+        )
+
+    try:
+        compiled = load_or_compile_cute_dsl("sm120_w4a4_glu_bwd_nvfp4", key, [Path(__file__)], _compile)
+    except Exception:
+        _w4a4_glu_bwd_cute_cache[key] = False
+        return None
+    _w4a4_glu_bwd_cute_cache[key] = compiled
+    return compiled
+
+
+def _launch_gather_nvfp4_varlen_blocked(
+    q_tok: torch.Tensor,
+    sc_tok: torch.Tensor,
+    a_idx_c: torch.Tensor,
+    g_ratio: torch.Tensor,
+    qa_u8: torch.Tensor,
+    sfa_blocked: torch.Tensor,
+    offs_c: torch.Tensor,
+    seed_arg: torch.Tensor,
+    *,
+    k_dim: int,
+    num_experts: int,
+    num_progs: int,
+    use_g_ratio: bool,
+    use_sf_sr: bool,
+) -> None:
+    if (
+        _can_use_sm120_moe_aux_cute(qa_u8.device)
+        and qa_u8.shape[0] > 0
+        and a_idx_c.dtype in (torch.int32, torch.int64)
+        and q_tok.data_ptr() % 16 == 0
+        and sc_tok.data_ptr() % 16 == 0
+        and qa_u8.data_ptr() % 16 == 0
+        and sfa_blocked.data_ptr() % 16 == 0
+    ):
+        a_idx_is_i64 = a_idx_c.dtype == torch.int64
+        compiled = _get_or_compile_gather_nvfp4_sm120(k_dim, num_experts, use_g_ratio, use_sf_sr, a_idx_is_i64)
+        if compiled is not None:
+            compiled(
+                q_tok.view(torch.uint32),
+                sc_tok,
+                a_idx_c,
+                g_ratio,
+                qa_u8.view(torch.uint32),
+                sfa_blocked.view(torch.uint8).view(torch.uint32).reshape(-1),
+                offs_c,
+                seed_arg if use_sf_sr else None,
+            )
+            return
+    _gather_nvfp4_varlen_blocked_kernel[(num_progs,)](
+        q_tok,
+        sc_tok,
+        a_idx_c,
+        g_ratio,
+        qa_u8,
+        sfa_blocked,
+        offs_c,
+        seed_arg,
+        K=k_dim,
+        NUM_EXPERTS=num_experts,
+        NUM_PROGS=num_progs,
+        RK_PER_TILE=_pick_rk_per_tile(k_dim),
+        USE_G_RATIO=use_g_ratio,
+        USE_SF_SR=use_sf_sr,
+        num_warps=4,
+        num_stages=2,
+    )
+
+
+def _launch_fused_softcapped_glu_varlen_nvfp4(
+    gu_c: torch.Tensor,
+    g_ratio: torch.Tensor,
+    pts_a: torch.Tensor,
+    qa_u8: torch.Tensor,
+    sfa_blocked: torch.Tensor,
+    gu_f8_arg: torch.Tensor,
+    gu_sc_arg: torch.Tensor,
+    offs_c: torch.Tensor,
+    fwd_to_bwd_arg: torch.Tensor,
+    *,
+    gate_cap: float,
+    up_cap: float,
+    total_m: int,
+    k_dim: int,
+    num_experts: int,
+    num_progs: int,
+    use_g_ratio: bool,
+    use_46: bool,
+    use_rht: bool,
+    scale_mode: int,
+    save_fp8_gu: bool,
+    prepack_bwd: bool,
+    use_hw_tanh: bool,
+) -> None:
+    if (
+        not use_rht
+        and _can_use_sm120_moe_aux_cute(gu_c.device)
+        and total_m > 0
+        and (total_m * (k_dim // 16)) % 32 == 0
+        and gu_c.dtype == torch.bfloat16
+        and gu_c.data_ptr() % 16 == 0
+        and qa_u8.data_ptr() % 16 == 0
+        and sfa_blocked.data_ptr() % 16 == 0
+        and (not save_fp8_gu or (gu_f8_arg.data_ptr() % 16 == 0 and gu_sc_arg.data_ptr() % 4 == 0))
+    ):
+        compiled = _get_or_compile_glu_fwd_nvfp4_sm120(
+            k_dim, num_experts, use_g_ratio, use_46, scale_mode, save_fp8_gu, prepack_bwd, use_hw_tanh
+        )
+        if compiled is not None:
+            compiled(
+                gu_c.view(torch.uint32),
+                g_ratio,
+                pts_a,
+                qa_u8.view(torch.uint32),
+                sfa_blocked.view(torch.uint8).view(torch.uint32).reshape(-1),
+                offs_c,
+                float(gate_cap),
+                float(up_cap),
+                gu_f8_arg.view(torch.uint8).view(torch.uint32) if save_fp8_gu else None,
+                gu_sc_arg.view(torch.uint32) if save_fp8_gu else None,
+                fwd_to_bwd_arg if (save_fp8_gu and prepack_bwd) else None,
+            )
+            return
+    _fused_softcapped_glu_varlen_nvfp4_kernel[(num_progs,)](
+        gu_c,
+        g_ratio,
+        pts_a,
+        qa_u8,
+        sfa_blocked,
+        gu_f8_arg,
+        gu_sc_arg,
+        offs_c,
+        fwd_to_bwd_arg,
+        float(gate_cap),
+        float(up_cap),
+        K=k_dim,
+        NUM_EXPERTS=num_experts,
+        NUM_PROGS=num_progs,
+        USE_G_RATIO=use_g_ratio,
+        USE_46=use_46,
+        USE_RHT=use_rht,
+        SCALE_MODE=scale_mode,
+        SAVE_FP8_GU=save_fp8_gu,
+        PREPACK_BWD_MAP=prepack_bwd,
+        USE_HW_TANH=use_hw_tanh,
+        num_warps=4 if total_m >= 32768 else 8,
+        num_stages=2,
+    )
+
+
+def _launch_fused_softcapped_glu_bwd_varlen_nvfp4(
+    gu_c: torch.Tensor,
+    gu_sc_c: torch.Tensor,
+    d_mid_c: torch.Tensor,
+    rw_c: torch.Tensor,
+    wt_g_ratio: torch.Tensor,
+    amax_dmid_i32: torch.Tensor,
+    pts_dgu: torch.Tensor,
+    qdgu_u8: torch.Tensor,
+    sfa_blocked: torch.Tensor,
+    offs_c: torch.Tensor,
+    seed_counter: torch.Tensor,
+    *,
+    gate_cap: float,
+    up_cap: float,
+    grad_bound: float,
+    k_mid: int,
+    num_experts: int,
+    num_progs: int,
+    saved_fp8_gu: bool,
+    has_rw: bool,
+    use_ms_eden: bool,
+) -> None:
+    if (
+        not use_ms_eden
+        and _can_use_sm120_moe_aux_cute(d_mid_c.device)
+        and d_mid_c.shape[0] > 0
+        and (d_mid_c.shape[0] * (k_mid // 16)) % 32 == 0
+        and d_mid_c.dtype == torch.bfloat16
+        and (saved_fp8_gu or gu_c.dtype == torch.bfloat16)
+        and (not has_rw or rw_c.dtype in (torch.float32, torch.bfloat16))
+        and d_mid_c.data_ptr() % 16 == 0
+        and gu_c.data_ptr() % 16 == 0
+        and qdgu_u8.data_ptr() % 16 == 0
+        and sfa_blocked.data_ptr() % 16 == 0
+        and (not saved_fp8_gu or gu_sc_c.data_ptr() % 4 == 0)
+    ):
+        rw_is_bf16 = has_rw and rw_c.dtype == torch.bfloat16
+        compiled = _get_or_compile_glu_bwd_nvfp4_sm120(
+            k_mid, num_experts, saved_fp8_gu, has_rw, True, False, rw_is_bf16
+        )
+        if compiled is not None:
+            gu_u32 = gu_c.view(torch.uint8).view(torch.uint32) if saved_fp8_gu else gu_c.view(torch.uint32)
+            compiled(
+                gu_u32,
+                d_mid_c.view(torch.uint32),
+                wt_g_ratio,
+                amax_dmid_i32,
+                pts_dgu,
+                qdgu_u8.view(torch.uint32),
+                sfa_blocked.view(torch.uint8).view(torch.uint32).reshape(-1),
+                offs_c,
+                seed_counter,
+                float(gate_cap),
+                float(up_cap),
+                float(grad_bound),
+                gu_sc_c.view(torch.uint32) if saved_fp8_gu else None,
+                rw_c if has_rw else None,
+                None,
+            )
+            return
+    _fused_softcapped_glu_bwd_varlen_nvfp4_kernel[(num_progs,)](
+        gu_c,
+        gu_sc_c,
+        d_mid_c,
+        rw_c,
+        wt_g_ratio,
+        amax_dmid_i32,
+        pts_dgu,
+        qdgu_u8,
+        sfa_blocked,
+        offs_c,
+        seed_counter,
+        float(gate_cap),
+        float(up_cap),
+        float(grad_bound),
+        K=k_mid,
+        NUM_EXPERTS=num_experts,
+        NUM_PROGS=num_progs,
+        SAVED_FP8_GU=saved_fp8_gu,
+        HAS_ROW_WEIGHT=has_rw,
+        USE_G_RATIO=True,
+        USE_MS_EDEN=use_ms_eden,
+        num_warps=8,
+        num_stages=2,
+    )
 
 
 @triton.jit
@@ -3992,7 +5733,7 @@ def _sm120_w4a4_grouped_mm_fwd_op(
             num_warps=4,
             num_stages=2,
         )
-        _gather_nvfp4_varlen_blocked_kernel[(num_progs,)](
+        _launch_gather_nvfp4_varlen_blocked(
             q_tok,
             sc_tok,
             a_idx_c,
@@ -4001,14 +5742,11 @@ def _sm120_w4a4_grouped_mm_fwd_op(
             sfa_blocked,
             offs_c,
             offs_c,
-            K=in_features,
-            NUM_EXPERTS=num_experts,
-            NUM_PROGS=num_progs,
-            RK_PER_TILE=_pick_rk_per_tile(in_features),
-            USE_G_RATIO=True,
-            USE_SF_SR=False,
-            num_warps=4,
-            num_stages=2,
+            k_dim=in_features,
+            num_experts=num_experts,
+            num_progs=num_progs,
+            use_g_ratio=True,
+            use_sf_sr=False,
         )
     else:
         _quantize_varlen_nvfp4_kernel[(num_progs,)](
@@ -4132,7 +5870,7 @@ def _run_sonicmoe_glu_down_fwd(
         gu_sc_arg = pts_a
         fwd_to_bwd_arg = offs_c
 
-    _fused_softcapped_glu_varlen_nvfp4_kernel[(num_progs,)](
+    _launch_fused_softcapped_glu_varlen_nvfp4(
         gu_c,
         g_ratio,
         pts_a,
@@ -4142,20 +5880,19 @@ def _run_sonicmoe_glu_down_fwd(
         gu_sc_arg,
         offs_c,
         fwd_to_bwd_arg,
-        float(gate_cap),
-        float(up_cap),
-        K=in_features,
-        NUM_EXPERTS=num_experts,
-        NUM_PROGS=num_progs,
-        USE_G_RATIO=True,
-        USE_46=use_46,
-        USE_RHT=use_rht,
-        SCALE_MODE=scale_mode,
-        SAVE_FP8_GU=save_fp8_gu,
-        PREPACK_BWD_MAP=prepack_bwd,
-        USE_HW_TANH=(total_m >= 16384),
-        num_warps=4 if total_m >= 32768 else 8,
-        num_stages=2,
+        gate_cap=float(gate_cap),
+        up_cap=float(up_cap),
+        total_m=total_m,
+        k_dim=in_features,
+        num_experts=num_experts,
+        num_progs=num_progs,
+        use_g_ratio=True,
+        use_46=use_46,
+        use_rht=use_rht,
+        scale_mode=scale_mode,
+        save_fp8_gu=save_fp8_gu,
+        prepack_bwd=prepack_bwd,
+        use_hw_tanh=(total_m >= 16384),
     )
 
     alpha_t = (pts_a * g_max).reshape(1)
@@ -4694,7 +6431,7 @@ def _sm120_w4a4_grouped_mm_bwd_gather_op(
         dtype=torch.float8_e4m3fn,
         device=grad_tokens.device,
     )
-    _gather_nvfp4_varlen_blocked_kernel[(num_progs,)](
+    _launch_gather_nvfp4_varlen_blocked(
         q_tok,
         sc_tok,
         a_idx_c,
@@ -4703,14 +6440,11 @@ def _sm120_w4a4_grouped_mm_bwd_gather_op(
         sfa_blocked,
         offs_c,
         seed_counter,
-        K=out_features,
-        NUM_EXPERTS=num_experts,
-        NUM_PROGS=num_progs,
-        RK_PER_TILE=_pick_rk_per_tile(out_features),
-        USE_G_RATIO=True,
-        USE_SF_SR=True,
-        num_warps=4,
-        num_stages=2,
+        k_dim=out_features,
+        num_experts=num_experts,
+        num_progs=num_progs,
+        use_g_ratio=True,
+        use_sf_sr=True,
     )
 
     return _quack_sm120_varlen_blockscaled_gemm(
@@ -4851,7 +6585,7 @@ def _sm120_w4a4_grouped_mm_bwd_gather_wabs_op(
         dtype=torch.float8_e4m3fn,
         device=grad_tokens.device,
     )
-    _gather_nvfp4_varlen_blocked_kernel[(num_progs,)](
+    _launch_gather_nvfp4_varlen_blocked(
         q_tok,
         sc_tok,
         a_idx_c,
@@ -4860,14 +6594,11 @@ def _sm120_w4a4_grouped_mm_bwd_gather_wabs_op(
         sfa_blocked,
         offs_c,
         seed_counter,
-        K=out_features,
-        NUM_EXPERTS=num_experts,
-        NUM_PROGS=num_progs,
-        RK_PER_TILE=_pick_rk_per_tile(out_features),
-        USE_G_RATIO=True,
-        USE_SF_SR=True,
-        num_warps=4,
-        num_stages=2,
+        k_dim=out_features,
+        num_experts=num_experts,
+        num_progs=num_progs,
+        use_g_ratio=True,
+        use_sf_sr=True,
     )
 
     swizzle = env_int("HALO_SM120_NVFP4_SWIZZLE", 1)
@@ -5041,7 +6772,7 @@ def _sm120_w4a4_softcapped_glu_bwd_gate_up_op(
         dtype=torch.float8_e4m3fn,
         device=d_mid.device,
     )
-    _fused_softcapped_glu_bwd_varlen_nvfp4_kernel[(num_progs,)](
+    _launch_fused_softcapped_glu_bwd_varlen_nvfp4(
         gu_c,
         gu_sc_c,
         d_mid_c,
@@ -5053,18 +6784,15 @@ def _sm120_w4a4_softcapped_glu_bwd_gate_up_op(
         sfa_blocked,
         offs_c,
         seed_counter,
-        float(gate_cap),
-        float(up_cap),
-        float(grad_bound),
-        K=k_mid,
-        NUM_EXPERTS=num_experts,
-        NUM_PROGS=num_progs,
-        SAVED_FP8_GU=saved_fp8_gu,
-        HAS_ROW_WEIGHT=has_rw,
-        USE_G_RATIO=True,
-        USE_MS_EDEN=use_ms_eden,
-        num_warps=8,
-        num_stages=2,
+        gate_cap=float(gate_cap),
+        up_cap=float(up_cap),
+        grad_bound=float(grad_bound),
+        k_mid=k_mid,
+        num_experts=num_experts,
+        num_progs=num_progs,
+        saved_fp8_gu=saved_fp8_gu,
+        has_rw=has_rw,
+        use_ms_eden=use_ms_eden,
     )
 
     return _quack_sm120_varlen_blockscaled_gemm(
@@ -5364,7 +7092,7 @@ def _sm120_w4a4_softcapped_glu_bwd_gate_up_scatter_op(
         dtype=torch.float8_e4m3fn,
         device=d_mid.device,
     )
-    _fused_softcapped_glu_bwd_varlen_nvfp4_kernel[(num_progs,)](
+    _launch_fused_softcapped_glu_bwd_varlen_nvfp4(
         gu_c,
         gu_sc_c,
         d_mid_c,
@@ -5376,18 +7104,15 @@ def _sm120_w4a4_softcapped_glu_bwd_gate_up_scatter_op(
         sfa_blocked,
         offs_c,
         seed_counter,
-        float(gate_cap),
-        float(up_cap),
-        float(grad_bound),
-        K=k_mid,
-        NUM_EXPERTS=num_experts,
-        NUM_PROGS=num_progs,
-        SAVED_FP8_GU=saved_fp8_gu,
-        HAS_ROW_WEIGHT=has_rw,
-        USE_G_RATIO=True,
-        USE_MS_EDEN=use_ms_eden,
-        num_warps=8,
-        num_stages=2,
+        gate_cap=float(gate_cap),
+        up_cap=float(up_cap),
+        grad_bound=float(grad_bound),
+        k_mid=k_mid,
+        num_experts=num_experts,
+        num_progs=num_progs,
+        saved_fp8_gu=saved_fp8_gu,
+        has_rw=has_rw,
+        use_ms_eden=use_ms_eden,
     )
     return _run_quack_sm120_nvfp4_scatter_bf16(
         qdgu_u8,

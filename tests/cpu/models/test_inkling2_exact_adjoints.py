@@ -887,10 +887,10 @@ def test_w8_conv_and_l2clip_v2_sm120_sass_and_interpret_parity():
             assert stk == 0 and loc == 0, f"Spill in {name}: {res}"
             assert len(re.findall(r"\bSTL\b", sass)) == 0, f"STL in {name}"
             assert len(re.findall(r"\bLDL\b", sass)) == 0, f"LDL in {name}"
-            assert len(re.findall(r"LDG\.E\.128\b", sass)) > 0, f"No LDG.E.128 in {name}"
-            assert len(re.findall(r"STG\.E\.128\b", sass)) > 0, f"No STG.E.128 in {name}"
-            assert len(re.findall(r"LDG\.E\.U16\b", sass)) == 0, f"Scalar LDG.E.U16 in {name}"
-            assert len(re.findall(r"STG\.E\.U16\b", sass)) == 0, f"Scalar STG.E.U16 in {name}"
+            assert len(re.findall(r"LDG\.E(?:\.\w+)*\.128\b", sass)) > 0, f"No LDG.E.128 in {name}"
+            assert len(re.findall(r"STG\.E(?:\.\w+)*\.128\b", sass)) > 0, f"No STG.E.128 in {name}"
+            assert len(re.findall(r"LDG\.E(?:\.\w+)*\.U16\b", sass)) == 0, f"Scalar LDG.E.U16 in {name}"
+            assert len(re.findall(r"STG\.E(?:\.\w+)*\.U16\b", sass)) == 0, f"Scalar STG.E.U16 in {name}"
 
         sc_fwd_sig = {
             "x_ptr": "*bf16", "w_ptr": "*fp32", "seq_ptr": "*i32", "cm_ptr": "*i8",
@@ -911,18 +911,43 @@ def test_w8_conv_and_l2clip_v2_sm120_sass_and_interpret_parity():
             "stride_seq_b": "i32", "stride_cm_b": "i32", "denom": "fp32",
         }
         _check(
+            "frozen_sc_fwd_v1_vec8", ea._frozen_short_conv_fwd_kernel, sc_fwd_sig,
+            {
+                "K": 4, "BLOCK_S": 16, "BLOCK_H": 128, "HAS_SEQ_IDX": True, "HAS_CONV_MASK": False,
+                "HAS_RESIDUAL": False, "ROUND_CONV_TO_X": False, "ACC_FP64": False, "VEC8": True, "H_DIVISIBLE": True,
+            },
+            nw=4,
+        )
+        _check(
+            "frozen_sc_bwd_v1_vec8", ea._frozen_short_conv_bwd_kernel, sc_bwd_sig,
+            {
+                "K": 4, "BLOCK_S": 16, "BLOCK_H": 128, "HAS_SEQ_IDX": True, "HAS_CONV_MASK": False,
+                "HAS_DRES": False, "ROUND_DY_TO_X": False, "ACC_FP64": False, "VEC8": True, "H_DIVISIBLE": True,
+            },
+            nw=4,
+        )
+        _check(
             "frozen_sc_fwd_v2", ea._frozen_short_conv_fwd_v2_kernel, sc_fwd_sig,
             {
-                "CHUNK_S": 16, "BLOCK_H": 256, "HAS_SEQ_IDX": True, "HAS_CONV_MASK": False,
-                "HAS_RESIDUAL": True, "ROUND_CONV_TO_X": False, "VEC8": True, "ACC_FP64": False,
+                "CHUNK_S": 64, "BLOCK_H": 256, "HAS_SEQ_IDX": True, "HAS_CONV_MASK": False,
+                "HAS_RESIDUAL": True, "ROUND_CONV_TO_X": False, "VEC8": True, "ACC_FP64": False, "H_DIVISIBLE": True,
             },
             nw=1,
+        )
+        sc_fwd_res_fp32_sig = dict(sc_fwd_sig, res_ptr="*fp32", out_ptr="*fp32")
+        _check(
+            "frozen_sc_fwd_v2_res_fp32_nw2", ea._frozen_short_conv_fwd_v2_kernel, sc_fwd_res_fp32_sig,
+            {
+                "CHUNK_S": 64, "BLOCK_H": 256, "HAS_SEQ_IDX": True, "HAS_CONV_MASK": False,
+                "HAS_RESIDUAL": True, "ROUND_CONV_TO_X": True, "VEC8": True, "ACC_FP64": False, "H_DIVISIBLE": True,
+            },
+            nw=2,
         )
         _check(
             "frozen_sc_bwd_v2", ea._frozen_short_conv_bwd_v2_kernel, sc_bwd_sig,
             {
-                "CHUNK_S": 16, "BLOCK_H": 256, "HAS_SEQ_IDX": True, "HAS_CONV_MASK": False,
-                "HAS_DRES": False, "ROUND_DY_TO_X": False, "VEC8": True, "ACC_FP64": False,
+                "CHUNK_S": 64, "BLOCK_H": 256, "HAS_SEQ_IDX": True, "HAS_CONV_MASK": False,
+                "HAS_DRES": False, "ROUND_DY_TO_X": False, "VEC8": True, "ACC_FP64": False, "H_DIVISIBLE": True,
             },
             nw=1,
         )
@@ -944,14 +969,40 @@ def test_w8_conv_and_l2clip_v2_sm120_sass_and_interpret_parity():
         for d_dim, br, nw in ((128, 8, 2), (16, 16, 1)):
             _check(
                 f"l2_clip_fwd_v2_d{d_dim}", ea._output_reused_l2_clip_fwd_v2_kernel, l2_fwd_sig,
-                {"D": d_dim, "BLOCK_R": br, "HAS_SCALE": True, "HAS_LOG_SCALE": True, "VEC8": True, "ACC_FP64": False},
+                {
+                    "D": d_dim, "BLOCK_R": br, "HAS_SCALE": True, "HAS_LOG_SCALE": True,
+                    "VEC8": True, "ACC_FP64": False, "S_DIVISIBLE": True,
+                },
                 nw=nw,
             )
             _check(
                 f"l2_clip_bwd_v2_d{d_dim}", ea._output_reused_l2_clip_bwd_v2_kernel, l2_bwd_sig,
-                {"D": d_dim, "BLOCK_R": br, "HAS_SCALE": True, "HAS_LOG_SCALE": True, "VEC8": True, "ACC_FP64": False},
+                {
+                    "D": d_dim, "BLOCK_R": br, "HAS_SCALE": True, "HAS_LOG_SCALE": True,
+                    "VEC8": True, "ACC_FP64": False, "S_DIVISIBLE": True,
+                },
                 nw=nw,
             )
+        rms_fwd_sig = {
+            "x_ptr": "*bf16", "out_ptr": "*bf16", "inv_r_ptr": "*fp32",
+            "N": "i32", "H_DIM": "i32", "S_LEN": "i32",
+            "stride_x_b_u": "i32", "stride_x_s_u": "i32", "stride_x_h_u": "i32", "eps": "fp32",
+        }
+        rms_bwd_sig = {
+            "out_ptr": "*bf16", "dout_ptr": "*bf16", "inv_r_ptr": "*fp32", "dx_ptr": "*bf16",
+            "N": "i32", "H_DIM": "i32", "S_LEN": "i32",
+            "stride_dout_b_u": "i32", "stride_dout_s_u": "i32", "stride_dout_h_u": "i32",
+        }
+        _check(
+            "rms_norm_fwd_v2_d128", ea._output_reused_rms_norm_fwd_v2_kernel, rms_fwd_sig,
+            {"D": 128, "BLOCK_R": 8, "VEC8": True, "ACC_FP64": False, "S_DIVISIBLE": True},
+            nw=2,
+        )
+        _check(
+            "rms_norm_bwd_v2_d128", ea._output_reused_rms_norm_bwd_v2_kernel, rms_bwd_sig,
+            {"D": 128, "BLOCK_R": 8, "VEC8": True, "ACC_FP64": False, "S_DIVISIBLE": True},
+            nw=2,
+        )
 
     _run_triton_interpret("""
         import math
@@ -989,7 +1040,7 @@ def test_w8_conv_and_l2clip_v2_sm120_sass_and_interpret_parity():
                 B, S, H // 8, x.stride(0) // 8, x.stride(1) // 8, res.stride(0) // 8, res.stride(1) // 8,
                 out_v2.stride(0) // 8, out_v2.stride(1) // 8, seq_idx.stride(0), conv_mask.stride(0), denom,
                 CHUNK_S=16, BLOCK_H=32, HAS_SEQ_IDX=True, HAS_CONV_MASK=use_cm,
-                HAS_RESIDUAL=True, ROUND_CONV_TO_X=True, VEC8=True, ACC_FP64=False, num_warps=1,
+                HAS_RESIDUAL=True, ROUND_CONV_TO_X=True, VEC8=True, ACC_FP64=False, H_DIVISIBLE=True, num_warps=1,
             )
             assert torch.equal(out_ref, out_v2), f"frozen_sc fwd v2 mismatch (cm={use_cm})"
 
@@ -1009,7 +1060,7 @@ def test_w8_conv_and_l2clip_v2_sm120_sass_and_interpret_parity():
                 B, S, H // 8, dy.stride(0) // 8, dy.stride(1) // 8, dx_v2.stride(0) // 8, dx_v2.stride(1) // 8,
                 dres_v2.stride(0) // 8, dres_v2.stride(1) // 8, seq_idx.stride(0), conv_mask.stride(0), denom,
                 CHUNK_S=16, BLOCK_H=32, HAS_SEQ_IDX=True, HAS_CONV_MASK=use_cm,
-                HAS_DRES=True, ROUND_DY_TO_X=True, VEC8=True, ACC_FP64=False, num_warps=1,
+                HAS_DRES=True, ROUND_DY_TO_X=True, VEC8=True, ACC_FP64=False, H_DIVISIBLE=True, num_warps=1,
             )
             assert torch.equal(dx_ref, dx_v2), f"frozen_sc bwd dx v2 mismatch (cm={use_cm})"
             assert torch.equal(dres_ref, dres_v2), f"frozen_sc bwd dres v2 mismatch (cm={use_cm})"
@@ -1025,7 +1076,8 @@ def test_w8_conv_and_l2clip_v2_sm120_sass_and_interpret_parity():
             out_v2 = torch.empty((n_rows, d_dim), dtype=torch.bfloat16)
             nrm_v2 = torch.empty((n_rows,), dtype=torch.float32)
             br, nw = (8, 2) if d_dim >= 128 else (16, 1)
-            ea._output_reused_l2_clip_fwd_v2_kernel[(triton.cdiv(n_rows, br),)](
+            b_v2 = n_rows // (s_len * h_heads)
+            ea._output_reused_l2_clip_fwd_v2_kernel[(h_heads, triton.cdiv(s_len, br), b_v2)](
                 x_t, s2d, pos, out_v2, nrm_v2, n_rows, h_heads, s_len,
                 sxb // 8, sxs // 8, sxh // 8, s2d.stride(0) // 8, pos.stride(0), pos.stride(1),
                 8.0, 0.1, 8192.0, D=d_dim, BLOCK_R=br, HAS_SCALE=True, HAS_LOG_SCALE=True, VEC8=True, ACC_FP64=False,
@@ -1033,7 +1085,7 @@ def test_w8_conv_and_l2clip_v2_sm120_sass_and_interpret_parity():
             )
             dt, _, _, _, sdob, sdos, sdoh = ea._canonicalize_4d_strides(dout, h_heads=4, has_log=True)
             dx_v2 = torch.empty((n_rows, d_dim), dtype=torch.bfloat16)
-            ea._output_reused_l2_clip_bwd_v2_kernel[(triton.cdiv(n_rows, br),)](
+            ea._output_reused_l2_clip_bwd_v2_kernel[(h_heads, triton.cdiv(s_len, br), b_v2)](
                 out_v2, s2d, pos, dt, nrm_v2, dx_v2, n_rows, h_heads, s_len,
                 s2d.stride(0) // 8, sdob // 8, sdos // 8, sdoh // 8, pos.stride(0), pos.stride(1),
                 8.0, 0.1, 8192.0, D=d_dim, BLOCK_R=br, HAS_SCALE=True, HAS_LOG_SCALE=True, VEC8=True, ACC_FP64=False,

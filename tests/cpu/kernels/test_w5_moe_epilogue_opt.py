@@ -60,6 +60,11 @@ def test_env_gating_algebraic_dw_and_fused_wabs(monkeypatch: pytest.MonkeyPatch)
 
     monkeypatch.setenv("HALO_MOE_FUSED_WABS", "off")
     assert not moe_fused_wabs_enabled(torch.device("cpu"))
+    assert not gmm._can_use_sm120_moe_aux_cute(torch.device("cpu"))
+    assert gmm._get_or_compile_glu_bwd_nvfp4_sm120(4480, 128, True, True, True, True, False) is None
+    monkeypatch.setenv("TRITON_INTERPRET", "1")
+    assert not gmm._can_use_sm120_moe_aux_cute(torch.device("cpu"))
+    monkeypatch.delenv("TRITON_INTERPRET", raising=False)
 
     # can_use_sm120_algebraic_dw & supports_sm120_sonicmoe_ffn reject non-NVFP4, misaligned, and below-threshold total_m.
     monkeypatch.delenv("HALO_MOE_ALGEBRAIC_DW", raising=False)
@@ -548,6 +553,122 @@ print(f"SCATTER_SASS_OK ldg64={ldg64} bars={bars} redg={redg}")
             )
         assert res.returncode == 0, f"Scatter SASS failed:\nSTDOUT:\n{res.stdout}\nSTDERR:\n{res.stderr}"
         assert "SCATTER_SASS_OK" in res.stdout
+    finally:
+        os.unlink(script_path)
+
+
+def test_w14a_moe_aux_cute_and_triton_bwd_varlen_zero_spill_sass() -> None:
+    """Offline sm_120a SASS check: W14-A CuTe-DSL gather/glu_fwd/glu_bwd + Triton glu_bwd_varlen zero-spill & vectorized."""
+    cuobjdump = shutil.which("cuobjdump") or "/usr/local/cuda/bin/cuobjdump"
+    if not os.path.exists(cuobjdump):
+        pytest.skip("cuobjdump unavailable")
+
+    sig_varlen = {
+        "gu_ptr": "*fp8e4nv",
+        "gu_sc_ptr": "*fp16",
+        "dmid_ptr": "*bf16",
+        "row_weights_ptr": "*fp32",
+        "g_ratio_ptr": "*fp32",
+        "amax_dmid_i32_ptr": "*i32",
+        "pts_a_out_ptr": "*fp32",
+        "qa_ptr": "*u8",
+        "sfa_ptr": "*fp8e4nv",
+        "offs_ptr": "*i32",
+        "sr_seed_ptr": "*i32",
+        "gate_cap": "fp32",
+        "up_cap": "fp32",
+        "grad_bound": "fp32",
+    }
+    res_vl = triton.compile(
+        triton.compiler.ASTSource(
+            fn=gmm._fused_softcapped_glu_bwd_varlen_nvfp4_kernel,
+            signature=sig_varlen,
+            constexprs={
+                "K": 1152,
+                "NUM_EXPERTS": 128,
+                "NUM_PROGS": 752,
+                "SAVED_FP8_GU": True,
+                "HAS_ROW_WEIGHT": True,
+                "USE_G_RATIO": True,
+                "USE_MS_EDEN": False,
+                "USE_PTX": True,
+            },
+        ),
+        target=GPUTarget("cuda", 120, 32),
+        options={"num_warps": 8, "num_stages": 2},
+    )
+    with tempfile.NamedTemporaryFile(suffix=".cubin", delete=False) as f:
+        f.write(res_vl.asm["cubin"])
+        cubin = f.name
+    try:
+        out_res = subprocess.check_output([cuobjdump, "-res-usage", cubin], text=True)
+        out_sass = subprocess.check_output([cuobjdump, "-sass", cubin], text=True)
+        assert "STACK:0" in out_res and "LOCAL:0" in out_res, out_res
+        assert "STL" not in out_sass and "LDL" not in out_sass
+        assert "STG.E.U8" not in out_sass
+    finally:
+        os.unlink(cubin)
+
+    if not gmm._HAS_QUACK_SM120_EPI:
+        pytest.skip("quack SM120 CuTe-DSL unavailable")
+
+    script = r"""
+import glob, os, re, subprocess
+import halo.kernels.sm120_nvfp4_grouped_mm as gmm
+
+dump_dir = os.environ["CUTE_DSL_DUMP_DIR"]
+cuobjdump = os.environ["CUOBJDUMP_BIN"]
+
+cases = [
+    ("gather_sr0", lambda: gmm._get_or_compile_gather_nvfp4_sm120(2304, 128, True, False, True), 48, 0, True),
+    ("gather_sr1", lambda: gmm._get_or_compile_gather_nvfp4_sm120(2304, 128, True, True, True), 48, 0, True),
+    ("glu_fwd_bf16", lambda: gmm._get_or_compile_glu_fwd_nvfp4_sm120(1152, 128, True, True, 1, False, False, True), 48, 0, True),
+    ("glu_fwd_bf16_hwt0", lambda: gmm._get_or_compile_glu_fwd_nvfp4_sm120(1152, 128, True, True, 1, False, False, False), 56, 0, True),
+    ("glu_fwd_fp8", lambda: gmm._get_or_compile_glu_fwd_nvfp4_sm120(1152, 128, True, True, 1, True, False, True), 64, 0, True),
+    ("glu_bwd_fp8_dw1", lambda: gmm._get_or_compile_glu_bwd_nvfp4_sm120(1152, 128, True, True, True, True, False), 72, 1, True),
+    ("glu_bwd_fp8_dw0", lambda: gmm._get_or_compile_glu_bwd_nvfp4_sm120(1152, 128, True, True, True, False, False), 64, 0, True),
+]
+for name, fn, max_reg, max_bar, forbid_u16 in cases:
+    for old in glob.glob(os.path.join(dump_dir, "*")):
+        os.unlink(old)
+    compiled = fn()
+    assert compiled is not None, name
+    cubins = glob.glob(os.path.join(dump_dir, "*.cubin"))
+    assert cubins, f"no cubin for {name}"
+    res = subprocess.check_output([cuobjdump, "-res-usage", cubins[-1]], text=True)
+    sass = subprocess.check_output([cuobjdump, "-sass", cubins[-1]], text=True)
+    assert "LOCAL:0" in res and "STACK:0" in res, f"{name}: {res}"
+    m_reg = re.search(r"REG:(\d+)", res)
+    assert m_reg is not None and int(m_reg.group(1)) <= max_reg, f"{name}: {res}"
+    bars = sass.count("BAR.SYNC")
+    assert bars <= max_bar, f"{name}: bars={bars} > {max_bar}"
+    assert "STL" not in sass and "LDL" not in sass, f"{name} spilled"
+    assert "STG.E.U8" not in sass and "STG.E.U16" not in sass, f"{name} scalar store"
+    if forbid_u16:
+        assert "LDG.E.U16" not in sass, f"{name} scalar LDG.E.U16"
+print("W14A_MOE_AUX_CUTE_SASS_OK")
+"""
+    with tempfile.NamedTemporaryFile(mode="w", suffix=".py", delete=False) as tf:
+        tf.write(script)
+        script_path = tf.name
+    try:
+        with tempfile.TemporaryDirectory() as tmpdir:
+            env = os.environ.copy()
+            env["CUDA_VISIBLE_DEVICES"] = ""
+            env["CUTE_DSL_ARCH"] = "sm_120a"
+            env["QUACK_ARCH"] = "sm_120a"
+            env["CUTE_DSL_KEEP_CUBIN"] = "1"
+            env["CUTE_DSL_DUMP_DIR"] = tmpdir
+            env["CUOBJDUMP_BIN"] = cuobjdump
+            res = subprocess.run(
+                [sys.executable, script_path],
+                env=env,
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+        assert res.returncode == 0, f"W14-A CuTe SASS failed:\nSTDOUT:\n{res.stdout}\nSTDERR:\n{res.stderr}"
+        assert "W14A_MOE_AUX_CUTE_SASS_OK" in res.stdout
     finally:
         os.unlink(script_path)
 

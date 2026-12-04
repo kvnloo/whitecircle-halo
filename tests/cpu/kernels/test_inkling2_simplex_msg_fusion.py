@@ -882,7 +882,7 @@ print("ADD_RMS_BWD_SPLIT1P_OK")
 
 
 def test_sm120_sass_msg_gate_bwd_split1p() -> None:
-    """Verify _simplex_msg_gate_bwd_split1p_kernel compiles to sm_120 with STACK:0 U16:0 across G/H_SHARED/ACCUM_DU."""
+    """Verify _simplex_msg_gate_bwd_split1p_kernel compiles with STACK:0 U16:0 across G/H_SHARED/HAS_GU."""
     if not pathlib.Path("/usr/local/cuda/bin/cuobjdump").exists():
         pytest.skip("cuobjdump unavailable")
 
@@ -893,6 +893,8 @@ def test_sm120_sass_msg_gate_bwd_split1p() -> None:
         "u1_ptr": "*fp32",
         "alpha_ptr": "*fp32",
         "dout_ptr": "*fp32",
+        "gu0_ptr": "*fp32",
+        "gu1_ptr": "*fp32",
         "dfg_mg_ptr": "*bf16",
         "dh_epi_ptr": "*fp32",
         "du0_ptr": "*fp32",
@@ -911,8 +913,16 @@ def test_sm120_sass_msg_gate_bwd_split1p() -> None:
         "stride_dfg_n": "i32",
         "stride_dh_g": "i32",
         "stride_dh_n": "i32",
+        "stride_gu0_n": "i32",
+        "stride_gu1_n": "i32",
     }
-    for g_val, h_shared, accum_du in ((3, True, False), (3, True, True), (3, False, True), (1, True, True)):
+    for g_val, h_shared, accum_du, has_gu in (
+        (3, True, False, False),
+        (3, True, True, False),
+        (3, True, False, True),
+        (3, False, False, True),
+        (1, True, False, True),
+    ):
         st = _audit_cubin(
             sm._simplex_msg_gate_bwd_split1p_kernel,
             sig_msg_split1p,
@@ -925,8 +935,10 @@ def test_sm120_sass_msg_gate_bwd_split1p() -> None:
                 "ACC_FP64": False,
                 "ALIGNED_H8": True,
                 "ACCUM_DU": accum_du,
+                "HAS_GU0": has_gu,
+                "HAS_GU1": has_gu,
             },
-            ptr_count=11,
+            ptr_count=13,
             num_warps=4,
             num_stages=1,
         )
@@ -935,7 +947,7 @@ def test_sm120_sass_msg_gate_bwd_split1p() -> None:
 
 
 def test_msg_gate_bwd_split1p_interpret_parity() -> None:
-    """Verify _simplex_msg_gate_bwd_split1p_kernel matches multi-tile baseline at H=2304 incl. ACCUM_DU."""
+    """Verify _simplex_msg_gate_bwd_split1p_kernel matches the multi-tile baseline with ACCUM_DU and HAS_GU."""
     script = r"""
 import torch
 from halo.models.families import inkling2_simplex_msg as sm
@@ -943,7 +955,7 @@ from halo.models.families import inkling2_simplex_msg as sm
 torch.manual_seed(51)
 N, H, H_LO, H_HI = 3, 2304, 2048, 256
 for G, h_shared in ((3, True), (3, False), (1, True)):
-    for accum_du in (False, True):
+    for mode in ("fresh", "accum_du", "ro_gu"):
         fg_mg = torch.randn(G, N, 2 * H, dtype=torch.bfloat16) * 0.5
         h = (torch.randn(N, H, dtype=torch.float32) if h_shared else torch.randn(G, N, H, dtype=torch.float32)) * 0.6
         u0 = torch.randn(N, H, dtype=torch.float32) * 0.5
@@ -953,26 +965,46 @@ for G, h_shared in ((3, True), (3, False), (1, True)):
         du0_init = torch.randn(N, H, dtype=torch.float32) * 0.3
         du1_init = torch.randn(N, H, dtype=torch.float32) * 0.3
 
-        def _run(fn, extra):
-            dfg = torch.empty_like(fg_mg)
-            dh = torch.empty_like(h)
-            du0 = du0_init.clone() if accum_du else torch.empty_like(u0)
-            du1 = du1_init.clone() if accum_du else torch.empty_like(u1)
-            ga = torch.empty(N, G, dtype=torch.float32)
-            fn[(N,)](
-                fg_mg, h, u0, u1, alpha, dout, dfg, dh, du0, du1, ga, N,
-                fg_mg.stride(0), fg_mg.stride(1),
-                0 if h_shared else h.stride(0), h.stride(0) if h_shared else h.stride(1),
-                alpha.stride(0), alpha.stride(1),
-                dout.stride(0), dout.stride(1),
-                dfg.stride(0), dfg.stride(1),
-                0 if h_shared else dh.stride(0), dh.stride(0) if h_shared else dh.stride(1),
-                H=H, G=G, H_SHARED=h_shared, ACC_FP64=False, ACCUM_DU=accum_du, **extra,
-            )
-            return dfg, dh, du0, du1, ga
+        ref_accum = mode in ("accum_du", "ro_gu")
+        dfg_r = torch.empty_like(fg_mg)
+        dh_r = torch.empty_like(h)
+        du0_r = du0_init.clone() if ref_accum else torch.empty_like(u0)
+        du1_r = du1_init.clone() if ref_accum else torch.empty_like(u1)
+        ga_r = torch.empty(N, G, dtype=torch.float32)
+        sm._simplex_msg_gate_bwd_kernel[(N,)](
+            fg_mg, h, u0, u1, alpha, dout, dfg_r, dh_r, du0_r, du1_r, ga_r, N,
+            fg_mg.stride(0), fg_mg.stride(1),
+            0 if h_shared else h.stride(0), h.stride(0) if h_shared else h.stride(1),
+            alpha.stride(0), alpha.stride(1),
+            dout.stride(0), dout.stride(1),
+            dfg_r.stride(0), dfg_r.stride(1),
+            0 if h_shared else dh_r.stride(0), dh_r.stride(0) if h_shared else dh_r.stride(1),
+            H=H, G=G, H_SHARED=h_shared, ACC_FP64=False, ACCUM_DU=ref_accum, BLOCK_H=512, num_warps=4,
+        )
+        ref = (dfg_r, dh_r, du0_r, du1_r, ga_r)
 
-        ref = _run(sm._simplex_msg_gate_bwd_kernel, {"BLOCK_H": 512, "num_warps": 4})
-        got = _run(sm._simplex_msg_gate_bwd_split1p_kernel, {"H_LO": H_LO, "H_HI": H_HI, "ALIGNED_H8": True, "num_warps": 4, "num_stages": 1})
+        dfg_g = torch.empty_like(fg_mg)
+        dh_g = torch.empty_like(h)
+        du0_g = du0_init.clone() if mode == "accum_du" else torch.empty_like(u0)
+        du1_g = du1_init.clone() if mode == "accum_du" else torch.empty_like(u1)
+        ga_g = torch.empty(N, G, dtype=torch.float32)
+        has_gu = mode == "ro_gu"
+        gu0_arg = du0_init if has_gu else u0
+        gu1_arg = du1_init if has_gu else u1
+        sm._simplex_msg_gate_bwd_split1p_kernel[(N,)](
+            fg_mg, h, u0, u1, alpha, dout, gu0_arg, gu1_arg, dfg_g, dh_g, du0_g, du1_g, ga_g, N,
+            fg_mg.stride(0), fg_mg.stride(1),
+            0 if h_shared else h.stride(0), h.stride(0) if h_shared else h.stride(1),
+            alpha.stride(0), alpha.stride(1),
+            dout.stride(0), dout.stride(1),
+            dfg_g.stride(0), dfg_g.stride(1),
+            0 if h_shared else dh_g.stride(0), dh_g.stride(0) if h_shared else dh_g.stride(1),
+            gu0_arg.stride(0), gu1_arg.stride(0),
+            H=H, H_LO=H_LO, H_HI=H_HI, G=G, H_SHARED=h_shared, ACC_FP64=False,
+            ALIGNED_H8=True, ACCUM_DU=(mode == "accum_du"), HAS_GU0=has_gu, HAS_GU1=has_gu,
+            num_warps=4, num_stages=1,
+        )
+        got = (dfg_g, dh_g, du0_g, du1_g, ga_g)
         for nm, r_t, g_t in zip(("dfg", "dh", "du0", "du1", "ga"), ref, got, strict=True):
             if r_t.dtype == torch.bfloat16:
                 assert (g_t.view(torch.int16) - r_t.view(torch.int16)).abs().max().item() <= 1, (
@@ -1363,6 +1395,80 @@ def test_sm120_cute_simplex_superkernels_zero_spill_vectorized(tmp_path: pathlib
         and st_bwd["ldg128"] >= 16
         and st_bwd["stg128"] >= 8
         and st_bwd["bar"] <= 8
+    )
+
+    # FP32 h_in variants (live training BAR output is FP32) + zero-SMEM G=1.
+    st_bwd_f32_g1 = _audit_cute(
+        sm._SimplexMsgGateRmsnormBwdRoguSm120(1, True, True, True, True),
+        [
+            _ft(bf16, (1, n_sym, 4608), (cute.sym_int(divisibility=8), 4608, 1)),
+            _ft(f32, (1, n_sym, 2304), (cute.sym_int(divisibility=8), 2304, 1)),
+            _ft(f32, (n_sym, 2304), (2304, 1)),
+            _ft(f32, (n_sym, 2304), (2304, 1)),
+            _ft(f32, (n_sym, 1), (cute.sym_int(), cute.sym_int()), 4),
+            _ft(bf16, (1, 2304), (2304, 1)),
+            _ft(f32, (1, n_sym), (cute.sym_int(), 1), 4),
+            _ft(bf16, (n_sym, 2304), (2304, 1)),
+            _ft(bf16, (n_sym, 2304), (2304, 1)),
+            _ft(bf16, (n_sym, 2304), (2304, 1)),
+            _ft(f32, (n_sym, 2304), (cute.sym_int(divisibility=8), 1)),
+            _ft(f32, (n_sym, 2304), (cute.sym_int(divisibility=8), 1)),
+            _ft(bf16, (1, n_sym, 4608), (cute.sym_int(divisibility=8), 4608, 1)),
+            _ft(f32, (1, n_sym, 2304), (cute.sym_int(divisibility=8), 2304, 1)),
+            _ft(f32, (n_sym, 2304), (2304, 1)),
+            _ft(f32, (n_sym, 2304), (2304, 1)),
+            _ft(f32, (n_sym, 1), (1, 1), 4),
+        ],
+    )
+    assert (
+        st_bwd_f32_g1["stack"] == 0
+        and st_bwd_f32_g1["local"] == 0
+        and st_bwd_f32_g1["reg"] <= 96
+        and st_bwd_f32_g1["lu16"] == 0
+        and st_bwd_f32_g1["bar"] <= 3
+    )
+
+    # Verify FP32 h_in G=3 CuTe-DSL backward compiles zero-spill and CPU tensors cleanly skip CuTe guards.
+    st_bwd_f32_g3 = _audit_cute(
+        sm._SimplexMsgGateRmsnormBwdRoguSm120(3, True, True, True, True),
+        [
+            _ft(bf16, (3, n_sym, 4608), (cute.sym_int(divisibility=8), 4608, 1)),
+            _ft(f32, (1, n_sym, 2304), (cute.sym_int(divisibility=8), 2304, 1)),
+            _ft(f32, (n_sym, 2304), (2304, 1)),
+            _ft(f32, (n_sym, 2304), (2304, 1)),
+            _ft(f32, (n_sym, 3), (cute.sym_int(), cute.sym_int()), 4),
+            _ft(bf16, (1, 2304), (2304, 1)),
+            _ft(f32, (3, n_sym), (cute.sym_int(), 1), 4),
+            _ft(bf16, (n_sym, 2304), (2304, 1)),
+            _ft(bf16, (n_sym, 2304), (2304, 1)),
+            _ft(bf16, (n_sym, 2304), (2304, 1)),
+            _ft(f32, (n_sym, 2304), (cute.sym_int(divisibility=8), 1)),
+            _ft(f32, (n_sym, 2304), (cute.sym_int(divisibility=8), 1)),
+            _ft(bf16, (3, n_sym, 4608), (cute.sym_int(divisibility=8), 4608, 1)),
+            _ft(f32, (1, n_sym, 2304), (cute.sym_int(divisibility=8), 2304, 1)),
+            _ft(f32, (n_sym, 2304), (2304, 1)),
+            _ft(f32, (n_sym, 2304), (2304, 1)),
+            _ft(f32, (n_sym, 3), (3, 1), 4),
+        ],
+    )
+    assert (
+        st_bwd_f32_g3["stack"] == 0
+        and st_bwd_f32_g3["local"] == 0
+        and st_bwd_f32_g3["reg"] <= 128
+        and st_bwd_f32_g3["lu16"] == 0
+        and st_bwd_f32_g3["bar"] <= 8
+    )
+
+    z_bf = torch.zeros((3, 4, 4608), dtype=torch.bfloat16)
+    z_h = torch.zeros((4, 2304), dtype=torch.float32)
+    z_a = torch.zeros((4, 3), dtype=torch.float32)
+    z_w = torch.zeros((2304,), dtype=torch.bfloat16)
+    z_ir = torch.zeros((3, 4), dtype=torch.float32)
+    z_dy = torch.zeros((4, 2304), dtype=torch.bfloat16)
+    assert not sm._try_launch_simplex_msg_bwd_cute(
+        z_bf, z_h, z_h, z_h, z_a, z_w, z_ir, z_dy, z_dy, z_dy, z_h, z_h, z_bf, z_h, z_h, z_h, z_a,
+        h_dim=2304, g_count=3, h_shared=True, rw_shared=True,
+        has_dy0=True, has_dy1=True, has_dy2=True, has_gu0=True, has_gu1=True, acc_fp64=False,
     )
 
 

@@ -16,11 +16,10 @@ _BAR_DEFER_MAX_K = 8
 _BAR_DEFER_MAX_CALLS = 12
 _BAR_DEFER_MAX_Q = 16
 _BAR_DEFER_MIN_N = 2048
-_BAR_DEFER_MAX_N = 8192
+_BAR_DEFER_MAX_N = 10240
 
 _bar_defer_allow_small = False
 _bar_defer_local = threading.local()
-_bar_defer_pending: dict[tuple[int, int], tuple[weakref.ref[torch.Tensor], object]] = {}
 
 
 @triton.jit(do_not_specialize=["N", "K"])
@@ -226,7 +225,7 @@ def _bar_split1p_h_dims(h: int) -> tuple[int, int] | None:
     return None
 
 
-@triton.jit(do_not_specialize=["N", "K"])
+@triton.jit(do_not_specialize=["N", "K", "Q_OFF"])
 def _fused_bar_rmsnorm_bwd_kernel(
     bs_ptr,
     ps_ptr,
@@ -587,7 +586,7 @@ def _fused_bar_rmsnorm_bwd_kernel(
             )
 
 
-@triton.jit(do_not_specialize=["N", "K"])
+@triton.jit(do_not_specialize=["N", "K", "Q_OFF"])
 def _fused_bar_rmsnorm_bwd_split1p_kernel(
     bs_ptr,
     ps_ptr,
@@ -1357,7 +1356,7 @@ class _BarDeferGroup:
         self.skip_slot0 = skip_slot0
         self.num_calls = 0
         self.total_q = 0
-        self.dummy_bs = torch.empty((1,), device=device, dtype=bs_dtype).view((1,) * (len(orig_lead) + 2)).expand(
+        self.dummy_bs = torch.zeros((1,), device=device, dtype=bs_dtype).view((1,) * (len(orig_lead) + 2)).expand(
             *orig_lead, k, h
         )
         self.scratch: _BarDeferScratch | None = None
@@ -1451,7 +1450,7 @@ class _BarDeferGroup:
         return dbs_full
 
 
-def _get_defer_pending() -> dict[tuple[int, int], tuple[weakref.ref[torch.Tensor], object]]:
+def _get_defer_pending() -> dict[int, tuple[weakref.ref[object], object]]:
     pending = getattr(_bar_defer_local, "pending", None)
     if pending is None:
         pending = {}
@@ -1460,26 +1459,29 @@ def _get_defer_pending() -> dict[tuple[int, int], tuple[weakref.ref[torch.Tensor
 
 
 def _pop_bar_defer_group(block_states: torch.Tensor, k: int, q: int) -> _BarDeferGroup | None:
+    prev_fn = block_states.grad_fn
+    if prev_fn is None:
+        return None
     pending = _get_defer_pending()
-    key = (id(block_states), block_states.data_ptr())
+    key = id(prev_fn)
     entry = pending.pop(key, None)
     if entry is None:
         return None
     ref, grp = entry
-    if ref() is not block_states or not isinstance(grp, _BarDeferGroup):
+    if ref() is not prev_fn or not isinstance(grp, _BarDeferGroup):
         return None
     if grp.k != k or grp.num_calls >= _BAR_DEFER_MAX_CALLS or grp.total_q + q > _BAR_DEFER_MAX_Q:
         return None
     return grp
 
 
-def _register_bar_defer_group(bs_ret: torch.Tensor, grp: _BarDeferGroup) -> None:
+def _register_bar_defer_group(ctx_node: object, grp: _BarDeferGroup) -> None:
     if grp.num_calls >= _BAR_DEFER_MAX_CALLS or grp.total_q >= _BAR_DEFER_MAX_Q:
         return
     pending = _get_defer_pending()
-    key = (id(bs_ret), bs_ret.data_ptr())
-    pending[key] = (weakref.ref(bs_ret), grp)
-    weakref.finalize(bs_ret, pending.pop, key, None)
+    key = id(ctx_node)
+    pending[key] = (weakref.ref(ctx_node), grp)
+    weakref.finalize(ctx_node, pending.pop, key, None)
 
 
 def clear_bar_defer_pending() -> None:
@@ -1567,7 +1569,7 @@ def launch_bar_rmsnorm_fwd_raw(
 
 def register_bar_defer_if_eligible(
     block_states: torch.Tensor,
-    bs_ret: torch.Tensor,
+    ctx_node: object,
     *,
     K: int,
     N: int,
@@ -1577,10 +1579,10 @@ def register_bar_defer_if_eligible(
     skip_slot0: bool,
     needs_bs_grad: bool,
 ) -> tuple[_BarDeferGroup | None, int]:
-    """Enroll ``bs_ret`` in a 6-layer block's ``_BarDeferGroup`` when eligible, returning ``(group, call_idx)``."""
+    """Enroll ``ctx_node`` in a 6-layer block's ``_BarDeferGroup`` when eligible, returning ``(group, call_idx)``."""
     if not (
-        torch.is_grad_enabled()
-        and needs_bs_grad
+        needs_bs_grad
+        and block_states.requires_grad
         and _BAR_DEFER_MIN_K <= K <= _BAR_DEFER_MAX_K
         and (N >= _BAR_DEFER_MIN_N if not _bar_defer_allow_small else N > 0)
         and N <= _BAR_DEFER_MAX_N
@@ -1594,7 +1596,7 @@ def register_bar_defer_if_eligible(
     defer_call_idx = defer_group.num_calls
     defer_group.num_calls += 1
     defer_group.total_q += Q
-    _register_bar_defer_group(bs_ret, defer_group)
+    _register_bar_defer_group(ctx_node, defer_group)
     return defer_group, defer_call_idx
 
 
@@ -2272,7 +2274,7 @@ class _FusedBlockAttnResRMSNormFn(torch.autograd.Function):
             outs.append(bs_ret)
             ctx.defer_group, ctx.defer_call_idx = register_bar_defer_if_eligible(
                 block_states,
-                bs_ret,
+                ctx,
                 K=K,
                 N=N,
                 H=H,

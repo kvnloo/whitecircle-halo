@@ -254,10 +254,18 @@ def test_qkv_post_fuse_sm120_cuobjdump_zero_spill_and_zero_approx() -> None:
         if require_vec128:
             assert len(re.findall(r"\bSTL\b", sass)) == 0, f"STL spill in {name}"
             assert len(re.findall(r"\bLDL\b", sass)) == 0, f"LDL spill in {name}"
-            assert len(re.findall(r"LDG\.E\.(?:64|128)\b", sass)) > 0, f"Expected vectorized LDG.E.64/128 in {name}"
-            assert len(re.findall(r"STG\.E\.(?:64|128)\b", sass)) > 0, f"Expected vectorized STG.E.64/128 in {name}"
-            assert len(re.findall(r"LDG\.E\.U16\b", sass)) <= max_u16, f"Unexpected scalar LDG.E.U16 in {name}"
-            assert len(re.findall(r"STG\.E\.U16\b", sass)) <= max_u16, f"Unexpected scalar STG.E.U16 in {name}"
+            assert len(re.findall(r"LDG\.E(?:\.\w+)*\.(?:64|128)\b", sass)) > 0, (
+                f"Expected vectorized LDG.E.64/128 in {name}"
+            )
+            assert len(re.findall(r"STG\.E(?:\.\w+)*\.(?:64|128)\b", sass)) > 0, (
+                f"Expected vectorized STG.E.64/128 in {name}"
+            )
+            assert len(re.findall(r"LDG\.E(?:\.\w+)*\.U16\b", sass)) <= max_u16, (
+                f"Unexpected scalar LDG.E.U16 in {name}"
+            )
+            assert len(re.findall(r"STG\.E(?:\.\w+)*\.U16\b", sass)) <= max_u16, (
+                f"Unexpected scalar STG.E.U16 in {name}"
+            )
 
     def _ptr_attrs(sig):
         return {(i,): [["tt.divisibility", 16]] for i, v in enumerate(sig.values()) if str(v).startswith("*")}
@@ -272,14 +280,15 @@ def test_qkv_post_fuse_sm120_cuobjdump_zero_spill_and_zero_approx() -> None:
         "stride_sb": "i32", "stride_ss": "i32", "stride_pos_b": "i32", "stride_pos_s": "i32",
         "q_threshold": "fp32", "r_threshold": "fp32", "log_alpha": "fp32", "log_n_floor": "fp32",
     }
-    for bt, vec8 in ((1, False), (4, False), (16, True)):
+    for bt, vec8, nw in ((1, False, 4), (4, False, 4), (4, True, 1), (16, True, 4)):
         _check_kernel(
-            f"qrs_fwd_log_bt{bt}_v{int(vec8)}", qpf._fused_qrs_post_fwd_kernel, qrs_fwd_sig,
+            f"qrs_fwd_log_bt{bt}_v{int(vec8)}_nw{nw}", qpf._fused_qrs_post_fwd_kernel, qrs_fwd_sig,
             {
                 "H": 24, "D": 128, "D_REL": 16, "BLOCK_T": bt,
                 "HAS_Q_SCALE": True, "HAS_R_SCALE": True, "HAS_LOG_SCALE": True,
-                "ACC_FP64": False, "VEC8_Q": vec8, "VEC8_R": vec8,
+                "ACC_FP64": False, "VEC8_Q": vec8, "VEC8_R": vec8, "S_DIVISIBLE": vec8,
             },
+            nw=nw,
             attrs=_ptr_attrs(qrs_fwd_sig) if vec8 else None,
             require_vec128=vec8,
             max_u16=2,  # scalar 1-element-per-head sink_raw load/store
@@ -372,7 +381,7 @@ def test_qkv_post_fuse_sm120_cuobjdump_zero_spill_and_zero_approx() -> None:
         {
             "H": 24, "D": 128, "D_REL": 16, "BLOCK_T": 1,
             "HAS_Q_SCALE": True, "HAS_R_SCALE": True, "HAS_LOG_SCALE": False,
-            "ACC_FP64": False, "VEC8_Q": False, "VEC8_R": False,
+            "ACC_FP64": False, "VEC8_Q": False, "VEC8_R": False, "S_DIVISIBLE": False,
         },
     ) == expected_d128_tree + [8, 4, 2, 1]
     qrs_bwd_sig = {
@@ -394,7 +403,7 @@ def test_qkv_post_fuse_sm120_cuobjdump_zero_spill_and_zero_approx() -> None:
                 "H": 24, "D": 128, "D_REL": 16, "BLOCK_T": 8,
                 "HAS_Q_SCALE": True, "HAS_R_SCALE": True, "HAS_LOG_SCALE": True,
                 "WRITE_DSINK": True, "COPY_DOGATE": copy_dg, "ACC_FP64": False,
-                "VEC8_Q": True, "VEC8_R": True, "VEC8_G": copy_dg,
+                "VEC8_Q": True, "VEC8_R": True, "VEC8_G": copy_dg, "S_DIVISIBLE": True,
             },
             attrs=_ptr_attrs(qrs_bwd_sig),
             require_vec128=True,

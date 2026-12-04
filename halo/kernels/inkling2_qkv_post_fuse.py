@@ -152,15 +152,17 @@ def _fused_qrs_post_fwd_kernel(
     ACC_FP64: tl.constexpr,
     VEC8_Q: tl.constexpr = False,
     VEC8_R: tl.constexpr = False,
+    S_DIVISIBLE: tl.constexpr = False,
 ):
     """128-bit vectorized single-pass strided ``(q_raw, r_raw, sink_raw) -> (q_bhsd, r_bshr, sinks_bhs1)``."""
     acc_ty = tl.float64 if ACC_FP64 else tl.float32
-    t_tile = tl.program_id(0).to(tl.int64)
-    b = tl.program_id(1).to(tl.int64)
-    h = tl.program_id(2).to(tl.int64)
+    h = tl.program_id(0).to(tl.int64)
+    t_tile = tl.program_id(1).to(tl.int64)
+    b = tl.program_id(2).to(tl.int64)
 
     s_offs = t_tile * BLOCK_T + tl.arange(0, BLOCK_T).to(tl.int64)
-    s_mask = s_offs < S
+    if not S_DIVISIBLE:
+        s_mask = s_offs < S
     d_offs = tl.arange(0, D)
     r_offs = tl.arange(0, D_REL)
 
@@ -176,7 +178,10 @@ def _fused_qrs_post_fwd_kernel(
 
     # Zero-SFU uniform per-CTA scalar guard: skips div_rn + MUFU.LG2 across all 7 scored points (pos + 1 <= 8192).
     if HAS_LOG_SCALE:
-        pos = tl.load(pos_ptr + b * stride_pos_b + s_offs * stride_pos_s, mask=s_mask, other=0).to(acc_ty)
+        if S_DIVISIBLE:
+            pos = tl.load(pos_ptr + b * stride_pos_b + s_offs * stride_pos_s).to(acc_ty)
+        else:
+            pos = tl.load(pos_ptr + b * stride_pos_b + s_offs * stride_pos_s, mask=s_mask, other=0).to(acc_ty)
         need_log = tl.max(pos, axis=0) + 1.0 > log_n_floor
         if need_log:
             pos_div = (pos + 1.0) / log_n_floor if ACC_FP64 else tl.div_rn(pos + 1.0, log_n_floor)
@@ -186,11 +191,18 @@ def _fused_qrs_post_fwd_kernel(
             lm = tl.full((BLOCK_T,), 1.0, dtype=acc_ty)
 
     # 1. Q: [B, S, H*D] (possibly strided) -> ScaledL2Clip / LogScaledL2Clip -> [B, H, S, D] contiguous!
-    q_raw = tl.load(
-        q_ptr + b * sqb + s_offs[:, None] * sqs + h * D + d_offs[None, :],
-        mask=s_mask[:, None],
-        other=0.0,
-    ).to(acc_ty)
+    if S_DIVISIBLE:
+        q_raw = tl.load(
+            q_ptr + b * sqb + s_offs[:, None] * sqs + h * D + d_offs[None, :],
+            eviction_policy="evict_first",
+        ).to(acc_ty)
+    else:
+        q_raw = tl.load(
+            q_ptr + b * sqb + s_offs[:, None] * sqs + h * D + d_offs[None, :],
+            mask=s_mask[:, None],
+            other=0.0,
+            eviction_policy="evict_first",
+        ).to(acc_ty)
     qy = q_raw * qs[None, :] if HAS_Q_SCALE else q_raw
     q_sum_sq = _exact_tree_sum_last_dim(qy * qy, BLOCK_T, D)
     q_norm = tl.sqrt(q_sum_sq) if ACC_FP64 else tl.sqrt_rn(q_sum_sq)
@@ -202,19 +214,33 @@ def _fused_qrs_post_fwd_kernel(
         q_val = qy * q_factor[:, None]
 
     bh_base = (b * H + h) * S
-    tl.store(q_norm_ptr + bh_base + s_offs, q_norm, mask=s_mask)
-    tl.store(
-        q_out_ptr + (bh_base + s_offs[:, None]) * D + d_offs[None, :],
-        q_val.to(q_out_ptr.dtype.element_ty),
-        mask=s_mask[:, None],
-    )
+    if S_DIVISIBLE:
+        tl.store(q_norm_ptr + bh_base + s_offs, q_norm)
+        tl.store(
+            q_out_ptr + (bh_base + s_offs[:, None]) * D + d_offs[None, :],
+            q_val.to(q_out_ptr.dtype.element_ty),
+        )
+    else:
+        tl.store(q_norm_ptr + bh_base + s_offs, q_norm, mask=s_mask)
+        tl.store(
+            q_out_ptr + (bh_base + s_offs[:, None]) * D + d_offs[None, :],
+            q_val.to(q_out_ptr.dtype.element_ty),
+            mask=s_mask[:, None],
+        )
 
     # 2. R: [B, S, H*D_REL] (strided) -> ScaledL2Clip / LogScaledL2Clip -> [B, S, H, D_REL] contiguous!
-    r_raw = tl.load(
-        r_ptr + b * srb + s_offs[:, None] * srs + h * D_REL + r_offs[None, :],
-        mask=s_mask[:, None],
-        other=0.0,
-    ).to(acc_ty)
+    if S_DIVISIBLE:
+        r_raw = tl.load(
+            r_ptr + b * srb + s_offs[:, None] * srs + h * D_REL + r_offs[None, :],
+            eviction_policy="evict_first",
+        ).to(acc_ty)
+    else:
+        r_raw = tl.load(
+            r_ptr + b * srb + s_offs[:, None] * srs + h * D_REL + r_offs[None, :],
+            mask=s_mask[:, None],
+            other=0.0,
+            eviction_policy="evict_first",
+        ).to(acc_ty)
     ry = r_raw * rs[None, :] if HAS_R_SCALE else r_raw
     r_sum_sq = _exact_tree_sum_last_dim(ry * ry, BLOCK_T, D_REL)
     r_norm = tl.sqrt(r_sum_sq) if ACC_FP64 else tl.sqrt_rn(r_sum_sq)
@@ -226,16 +252,32 @@ def _fused_qrs_post_fwd_kernel(
         r_val = ry * r_factor[:, None]
 
     bsh_offs = (b * S + s_offs) * H + h
-    tl.store(r_norm_ptr + bsh_offs, r_norm, mask=s_mask)
-    tl.store(
-        r_out_ptr + bsh_offs[:, None] * D_REL + r_offs[None, :],
-        r_val.to(r_out_ptr.dtype.element_ty),
-        mask=s_mask[:, None],
-    )
+    if S_DIVISIBLE:
+        tl.store(r_norm_ptr + bsh_offs, r_norm)
+        tl.store(
+            r_out_ptr + bsh_offs[:, None] * D_REL + r_offs[None, :],
+            r_val.to(r_out_ptr.dtype.element_ty),
+        )
+    else:
+        tl.store(r_norm_ptr + bsh_offs, r_norm, mask=s_mask)
+        tl.store(
+            r_out_ptr + bsh_offs[:, None] * D_REL + r_offs[None, :],
+            r_val.to(r_out_ptr.dtype.element_ty),
+            mask=s_mask[:, None],
+        )
 
     # 3. Sink: [B, S, H] (strided) -> [B, H, S, 1] contiguous!
-    s_raw = tl.load(sink_ptr + b * stride_sb + s_offs * stride_ss + h, mask=s_mask, other=0.0)
-    tl.store(sink_out_ptr + bh_base + s_offs, s_raw.to(sink_out_ptr.dtype.element_ty), mask=s_mask)
+    if S_DIVISIBLE:
+        s_raw = tl.load(sink_ptr + b * stride_sb + s_offs * stride_ss + h, eviction_policy="evict_first")
+        tl.store(sink_out_ptr + bh_base + s_offs, s_raw.to(sink_out_ptr.dtype.element_ty))
+    else:
+        s_raw = tl.load(
+            sink_ptr + b * stride_sb + s_offs * stride_ss + h,
+            mask=s_mask,
+            other=0.0,
+            eviction_policy="evict_first",
+        )
+        tl.store(sink_out_ptr + bh_base + s_offs, s_raw.to(sink_out_ptr.dtype.element_ty), mask=s_mask)
 
 
 @triton.jit(
@@ -293,15 +335,17 @@ def _fused_qrs_post_bwd_kernel(
     VEC8_Q: tl.constexpr = False,
     VEC8_R: tl.constexpr = False,
     VEC8_G: tl.constexpr = False,
+    S_DIVISIBLE: tl.constexpr = False,
 ):
     """128-bit vectorized output-reused backward for ``(Q, R, Sink[, dOGate])`` writing directly into packed ``dQKV``."""
     acc_ty = tl.float64 if ACC_FP64 else tl.float32
-    t_tile = tl.program_id(0).to(tl.int64)
-    b = tl.program_id(1).to(tl.int64)
-    h = tl.program_id(2).to(tl.int64)
+    h = tl.program_id(0).to(tl.int64)
+    t_tile = tl.program_id(1).to(tl.int64)
+    b = tl.program_id(2).to(tl.int64)
 
     s_offs = t_tile * BLOCK_T + tl.arange(0, BLOCK_T).to(tl.int64)
-    s_mask = s_offs < S
+    if not S_DIVISIBLE:
+        s_mask = s_offs < S
     d_offs = tl.arange(0, D)
     r_offs = tl.arange(0, D_REL)
 
@@ -313,7 +357,10 @@ def _fused_qrs_post_bwd_kernel(
     sdgs = tl.multiple_of(stride_dgs.to(tl.int64), 8) if VEC8_G else stride_dgs.to(tl.int64)
 
     if HAS_LOG_SCALE:
-        pos = tl.load(pos_ptr + b * stride_pos_b + s_offs * stride_pos_s, mask=s_mask, other=0).to(acc_ty)
+        if S_DIVISIBLE:
+            pos = tl.load(pos_ptr + b * stride_pos_b + s_offs * stride_pos_s).to(acc_ty)
+        else:
+            pos = tl.load(pos_ptr + b * stride_pos_b + s_offs * stride_pos_s, mask=s_mask, other=0).to(acc_ty)
         need_log = tl.max(pos, axis=0) + 1.0 > log_n_floor
         if need_log:
             pos_div = (pos + 1.0) / log_n_floor if ACC_FP64 else tl.div_rn(pos + 1.0, log_n_floor)
@@ -321,100 +368,183 @@ def _fused_qrs_post_bwd_kernel(
             lm = tl.where(pos_div > 1.0, 1.0 + log_alpha * tl.log(ratio_pos), 1.0)
         else:
             lm = tl.full((BLOCK_T,), 1.0, dtype=acc_ty)
-    else:
-        lm = tl.full((BLOCK_T,), 1.0, dtype=acc_ty)
 
     # 1. dQ: read native [B, H, S, D], write directly into dq_out [B, S, ...] (e.g. dy_all[:, off_q:off_q+H*D])!
     bh_base = (b * H + h) * S
-    q_norm = tl.load(q_norm_ptr + bh_base + s_offs, mask=s_mask, other=1.0).to(acc_ty)
-    qz = tl.load(
-        q_out_ptr + (bh_base + s_offs[:, None]) * D + d_offs[None, :],
-        mask=s_mask[:, None],
-        other=0.0,
-    ).to(acc_ty)
-    dq_in = tl.load(
-        dq_attn_ptr + (bh_base + s_offs[:, None]) * D + d_offs[None, :],
-        mask=s_mask[:, None],
-        other=0.0,
-    ).to(acc_ty)
+    if S_DIVISIBLE:
+        q_norm = tl.load(q_norm_ptr + bh_base + s_offs, eviction_policy="evict_first").to(acc_ty)
+        dq_in = tl.load(
+            dq_attn_ptr + (bh_base + s_offs[:, None]) * D + d_offs[None, :],
+            eviction_policy="evict_first",
+        ).to(acc_ty)
+    else:
+        q_norm = tl.load(q_norm_ptr + bh_base + s_offs, mask=s_mask, other=1.0, eviction_policy="evict_first").to(acc_ty)
+        dq_in = tl.load(
+            dq_attn_ptr + (bh_base + s_offs[:, None]) * D + d_offs[None, :],
+            mask=s_mask[:, None],
+            other=0.0,
+            eviction_policy="evict_first",
+        ).to(acc_ty)
 
     q_ratio = q_threshold / (q_norm + 1e-6) if ACC_FP64 else tl.div_rn(q_threshold, q_norm + 1e-6)
     q_clipped = q_ratio < 1.0
-    q_dot = _exact_tree_sum_last_dim(dq_in * qz, BLOCK_T, D)
-    q_denom = lm * q_threshold * tl.maximum(q_norm, 1e-12)
-    q_coeff = q_dot / q_denom if ACC_FP64 else tl.div_rn(q_dot, q_denom)
-    dq_y = tl.where(
-        q_clipped[:, None],
-        (q_ratio * lm)[:, None] * dq_in - q_coeff[:, None] * qz,
-        lm[:, None] * dq_in,
-    )
+    # 0-ULP unclipped fast path: skip q_out_ptr HBM read + binary-tree dot reduction whenever no token in CTA is clipped.
+    if tl.max(q_clipped.to(tl.int32), axis=0) != 0:
+        if S_DIVISIBLE:
+            qz = tl.load(
+                q_out_ptr + (bh_base + s_offs[:, None]) * D + d_offs[None, :],
+                eviction_policy="evict_first",
+            ).to(acc_ty)
+        else:
+            qz = tl.load(
+                q_out_ptr + (bh_base + s_offs[:, None]) * D + d_offs[None, :],
+                mask=s_mask[:, None],
+                other=0.0,
+                eviction_policy="evict_first",
+            ).to(acc_ty)
+        q_dot = _exact_tree_sum_last_dim(dq_in * qz, BLOCK_T, D)
+        q_lm = lm if HAS_LOG_SCALE else 1.0
+        q_denom = q_lm * q_threshold * tl.maximum(q_norm, 1e-12)
+        q_coeff = q_dot / q_denom if ACC_FP64 else tl.div_rn(q_dot, q_denom)
+        if HAS_LOG_SCALE:
+            dq_y = tl.where(
+                q_clipped[:, None],
+                (q_ratio * lm)[:, None] * dq_in - q_coeff[:, None] * qz,
+                lm[:, None] * dq_in,
+            )
+        else:
+            dq_y = tl.where(
+                q_clipped[:, None],
+                q_ratio[:, None] * dq_in - q_coeff[:, None] * qz,
+                dq_in,
+            )
+    else:
+        dq_y = lm[:, None] * dq_in if HAS_LOG_SCALE else dq_in
+
     if HAS_Q_SCALE:
         qs = tl.load(qs_ptr + h * D + d_offs).to(acc_ty)
         dq_x = dq_y * qs[None, :]
     else:
         dq_x = dq_y
-    tl.store(
-        dq_out_ptr + b * sdqb + s_offs[:, None] * sdqs + h * D + d_offs[None, :],
-        dq_x.to(dq_out_ptr.dtype.element_ty),
-        mask=s_mask[:, None],
-    )
+    if S_DIVISIBLE:
+        tl.store(
+            dq_out_ptr + b * sdqb + s_offs[:, None] * sdqs + h * D + d_offs[None, :],
+            dq_x.to(dq_out_ptr.dtype.element_ty),
+        )
+    else:
+        tl.store(
+            dq_out_ptr + b * sdqb + s_offs[:, None] * sdqs + h * D + d_offs[None, :],
+            dq_x.to(dq_out_ptr.dtype.element_ty),
+            mask=s_mask[:, None],
+        )
 
     # 2. dR: read native [B, S, H, D_REL], write directly into dr_out [B, S, ...] (e.g. dy_all[:, off_r:off_r+H*D_REL])!
     bsh_offs = (b * S + s_offs) * H + h
-    r_norm = tl.load(r_norm_ptr + bsh_offs, mask=s_mask, other=1.0).to(acc_ty)
-    rz = tl.load(
-        r_out_ptr + bsh_offs[:, None] * D_REL + r_offs[None, :],
-        mask=s_mask[:, None],
-        other=0.0,
-    ).to(acc_ty)
-    dr_in = tl.load(
-        dr_attn_ptr + bsh_offs[:, None] * D_REL + r_offs[None, :],
-        mask=s_mask[:, None],
-        other=0.0,
-    ).to(acc_ty)
+    if S_DIVISIBLE:
+        r_norm = tl.load(r_norm_ptr + bsh_offs, eviction_policy="evict_first").to(acc_ty)
+        dr_in = tl.load(
+            dr_attn_ptr + bsh_offs[:, None] * D_REL + r_offs[None, :],
+            eviction_policy="evict_first",
+        ).to(acc_ty)
+    else:
+        r_norm = tl.load(r_norm_ptr + bsh_offs, mask=s_mask, other=1.0, eviction_policy="evict_first").to(acc_ty)
+        dr_in = tl.load(
+            dr_attn_ptr + bsh_offs[:, None] * D_REL + r_offs[None, :],
+            mask=s_mask[:, None],
+            other=0.0,
+            eviction_policy="evict_first",
+        ).to(acc_ty)
 
     r_ratio = r_threshold / (r_norm + 1e-6) if ACC_FP64 else tl.div_rn(r_threshold, r_norm + 1e-6)
     r_clipped = r_ratio < 1.0
-    r_dot = _exact_tree_sum_last_dim(dr_in * rz, BLOCK_T, D_REL)
-    r_denom = lm * r_threshold * tl.maximum(r_norm, 1e-12)
-    r_coeff = r_dot / r_denom if ACC_FP64 else tl.div_rn(r_dot, r_denom)
-    dr_y = tl.where(
-        r_clipped[:, None],
-        (r_ratio * lm)[:, None] * dr_in - r_coeff[:, None] * rz,
-        lm[:, None] * dr_in,
-    )
+    if tl.max(r_clipped.to(tl.int32), axis=0) != 0:
+        if S_DIVISIBLE:
+            rz = tl.load(
+                r_out_ptr + bsh_offs[:, None] * D_REL + r_offs[None, :],
+                eviction_policy="evict_first",
+            ).to(acc_ty)
+        else:
+            rz = tl.load(
+                r_out_ptr + bsh_offs[:, None] * D_REL + r_offs[None, :],
+                mask=s_mask[:, None],
+                other=0.0,
+                eviction_policy="evict_first",
+            ).to(acc_ty)
+        r_dot = _exact_tree_sum_last_dim(dr_in * rz, BLOCK_T, D_REL)
+        r_lm = lm if HAS_LOG_SCALE else 1.0
+        r_denom = r_lm * r_threshold * tl.maximum(r_norm, 1e-12)
+        r_coeff = r_dot / r_denom if ACC_FP64 else tl.div_rn(r_dot, r_denom)
+        if HAS_LOG_SCALE:
+            dr_y = tl.where(
+                r_clipped[:, None],
+                (r_ratio * lm)[:, None] * dr_in - r_coeff[:, None] * rz,
+                lm[:, None] * dr_in,
+            )
+        else:
+            dr_y = tl.where(
+                r_clipped[:, None],
+                r_ratio[:, None] * dr_in - r_coeff[:, None] * rz,
+                dr_in,
+            )
+    else:
+        dr_y = lm[:, None] * dr_in if HAS_LOG_SCALE else dr_in
+
     if HAS_R_SCALE:
         rs = tl.load(rs_ptr + h * D_REL + r_offs).to(acc_ty)
         dr_x = dr_y * rs[None, :]
     else:
         dr_x = dr_y
-    tl.store(
-        dr_out_ptr + b * sdrb + s_offs[:, None] * sdrs + h * D_REL + r_offs[None, :],
-        dr_x.to(dr_out_ptr.dtype.element_ty),
-        mask=s_mask[:, None],
-    )
+    if S_DIVISIBLE:
+        tl.store(
+            dr_out_ptr + b * sdrb + s_offs[:, None] * sdrs + h * D_REL + r_offs[None, :],
+            dr_x.to(dr_out_ptr.dtype.element_ty),
+        )
+    else:
+        tl.store(
+            dr_out_ptr + b * sdrb + s_offs[:, None] * sdrs + h * D_REL + r_offs[None, :],
+            dr_x.to(dr_out_ptr.dtype.element_ty),
+            mask=s_mask[:, None],
+        )
 
     # 3. dSink: read native [B, H, S], write directly into dsink_out [B, S, ...] (e.g. dy_all[:, off_s:off_s+H])!
     if WRITE_DSINK:
-        ds = tl.load(dsink_attn_ptr + bh_base + s_offs, mask=s_mask, other=0.0)
-        tl.store(
-            dsink_out_ptr + b * stride_dsb + s_offs * stride_dss + h,
-            ds.to(dsink_out_ptr.dtype.element_ty),
-            mask=s_mask,
-        )
+        if S_DIVISIBLE:
+            ds = tl.load(dsink_attn_ptr + bh_base + s_offs, eviction_policy="evict_first")
+            tl.store(
+                dsink_out_ptr + b * stride_dsb + s_offs * stride_dss + h,
+                ds.to(dsink_out_ptr.dtype.element_ty),
+            )
+        else:
+            ds = tl.load(dsink_attn_ptr + bh_base + s_offs, mask=s_mask, other=0.0, eviction_policy="evict_first")
+            tl.store(
+                dsink_out_ptr + b * stride_dsb + s_offs * stride_dss + h,
+                ds.to(dsink_out_ptr.dtype.element_ty),
+                mask=s_mask,
+            )
 
     # 4. Optional fused dOGate copy directly into packed dy_all[:, off_g:off_g+H*D] in the same launch (0 extra CTA!).
     if COPY_DOGATE:
-        dg = tl.load(
-            dogate_in_ptr + (b * S + s_offs[:, None]) * (H * D) + h * D + d_offs[None, :],
-            mask=s_mask[:, None],
-            other=0.0,
-        )
-        tl.store(
-            dogate_out_ptr + b * sdgb + s_offs[:, None] * sdgs + h * D + d_offs[None, :],
-            dg.to(dogate_out_ptr.dtype.element_ty),
-            mask=s_mask[:, None],
-        )
+        if S_DIVISIBLE:
+            dg = tl.load(
+                dogate_in_ptr + (b * S + s_offs[:, None]) * (H * D) + h * D + d_offs[None, :],
+                eviction_policy="evict_first",
+            )
+            tl.store(
+                dogate_out_ptr + b * sdgb + s_offs[:, None] * sdgs + h * D + d_offs[None, :],
+                dg.to(dogate_out_ptr.dtype.element_ty),
+            )
+        else:
+            dg = tl.load(
+                dogate_in_ptr + (b * S + s_offs[:, None]) * (H * D) + h * D + d_offs[None, :],
+                mask=s_mask[:, None],
+                other=0.0,
+                eviction_policy="evict_first",
+            )
+            tl.store(
+                dogate_out_ptr + b * sdgb + s_offs[:, None] * sdgs + h * D + d_offs[None, :],
+                dg.to(dogate_out_ptr.dtype.element_ty),
+                mask=s_mask[:, None],
+            )
 
 
 def fused_qrs_post_fwd(
@@ -429,8 +559,8 @@ def fused_qrs_post_fwd(
     position_ids: torch.Tensor | None = None,
     log_alpha: float = 0.0,
     log_n_floor: float = 8192.0,
-    block_t: int = 16,
-    num_warps: int = 4,
+    block_t: int = 4,
+    num_warps: int = 1,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
     """Fused strided ``(q_raw, r_raw, sink_raw)`` -> ``(q_bhsd, r_bshr, sinks_bhs1, q_norms, r_norms)``."""
     b_size, s_len, h_heads = sink_raw.shape
@@ -462,7 +592,7 @@ def fused_qrs_post_fwd(
     stride_pos_b = 0 if (not has_log or pos_c.shape[0] == 1) else pos_c.stride(0)
     stride_pos_s = pos_c.stride(1) if has_log else 0
 
-    grid = (triton.cdiv(s_len, block_t), b_size, h_heads)
+    grid = (h_heads, triton.cdiv(s_len, block_t), b_size)
     _fused_qrs_post_fwd_kernel[grid](
         q_raw, r_raw, sink_raw,
         qs_c, rs_c, pos_c,
@@ -476,6 +606,7 @@ def fused_qrs_post_fwd(
         H=h_heads, D=d_dim, D_REL=d_rel, BLOCK_T=block_t,
         HAS_Q_SCALE=has_qs, HAS_R_SCALE=has_rs, HAS_LOG_SCALE=has_log, ACC_FP64=acc_fp64,
         VEC8_Q=_is_vec8(q_raw, d_dim), VEC8_R=_is_vec8(r_raw, d_rel),
+        S_DIVISIBLE=(s_len % block_t == 0),
         num_warps=num_warps,
     )
     return q_out, r_out, sinks, q_norms, r_norms
@@ -537,7 +668,7 @@ def fused_qrs_post_bwd(
     stride_pos_s = pos_c.stride(1) if has_log else 0
     acc_fp64 = q_out.dtype == torch.float64
 
-    grid = (triton.cdiv(s_len, block_t), b_size, h_heads)
+    grid = (h_heads, triton.cdiv(s_len, block_t), b_size)
     _fused_qrs_post_bwd_kernel[grid](
         q_out_c, dq_in, q_norms,
         r_out_c, dr_in, r_norms,
@@ -557,6 +688,7 @@ def fused_qrs_post_bwd(
         VEC8_Q=_is_vec8(dq_out, d_dim),
         VEC8_R=_is_vec8(dr_out, d_rel),
         VEC8_G=(_is_vec8(dg_out_buf, d_dim) if copy_dogate else False),
+        S_DIVISIBLE=(s_len % block_t == 0),
         num_warps=num_warps,
     )
     return dq_out, dr_out, dsink_out if write_dsink else None
@@ -763,22 +895,46 @@ def _norm_vjp_1d(
     D: tl.constexpr,
     IS_L2_CLIP: tl.constexpr,
     ACC_FP64: tl.constexpr,
+    FAST_UNCLIPPED: tl.constexpr = True,
 ):
-    """Exact 1-row L2Clip / UnweightedRMSNorm VJP matching 1D ``tl.sum(..., axis=0)`` to 0 ULP."""
+    """Exact 1-row L2Clip / UnweightedRMSNorm VJP matching 1D ``tl.sum(..., axis=0)`` to 0 ULP.
+
+    When ``IS_L2_CLIP`` and ``FAST_UNCLIPPED``, skips loading ``y_ptr`` + reduction + division if ``ratio >= 1.0``.
+    """
     acc_ty = tl.float64 if ACC_FP64 else tl.float32
-    z = tl.load(y_ptr + row_idx * D + d_offs).to(acc_ty)
-    dout = tl.load(dy_ptr + row_idx * D + d_offs).to(acc_ty)
+    dout_raw = tl.load(dy_ptr + row_idx * D + d_offs)
     st = tl.load(stat_ptr + row_idx).to(acc_ty)
     if IS_L2_CLIP:
         ratio = threshold / (st + 1e-6) if ACC_FP64 else tl.div_rn(threshold, st + 1e-6)
-        dot_dz = tl.sum(dout * z, axis=0)
-        denom_z = threshold * tl.maximum(st, 1e-12)
-        coeff_z = dot_dz / denom_z if ACC_FP64 else tl.div_rn(dot_dz, denom_z)
-        dc = tl.where(ratio < 1.0, ratio * dout - coeff_z * z, dout)
+        if FAST_UNCLIPPED:
+            if ratio < 1.0:
+                z = tl.load(y_ptr + row_idx * D + d_offs).to(acc_ty)
+                dout = dout_raw.to(acc_ty)
+                dot_dz = tl.sum(dout * z, axis=0)
+                denom_z = threshold * tl.maximum(st, 1e-12)
+                coeff_z = dot_dz / denom_z if ACC_FP64 else tl.div_rn(dot_dz, denom_z)
+                dc = (ratio * dout - coeff_z * z).to(dy_ptr.dtype.element_ty)
+            else:
+                dc = dout_raw
+        else:
+            z = tl.load(y_ptr + row_idx * D + d_offs).to(acc_ty)
+            dout = dout_raw.to(acc_ty)
+            dot_dz = tl.sum(dout * z, axis=0)
+            denom_z = threshold * tl.maximum(st, 1e-12)
+            coeff_z = dot_dz / denom_z if ACC_FP64 else tl.div_rn(dot_dz, denom_z)
+            dc = tl.where(ratio < 1.0, ratio * dout - coeff_z * z, dout).to(dy_ptr.dtype.element_ty)
     else:
+        z = tl.load(y_ptr + row_idx * D + d_offs).to(acc_ty)
+        dout = dout_raw.to(acc_ty)
         dot_mean = tl.sum(dout * z, axis=0) / D
-        dc = st * (dout - dot_mean * z)
-    return dc.to(dy_ptr.dtype.element_ty)
+        dc = (st * (dout - dot_mean * z)).to(dy_ptr.dtype.element_ty)
+    return dc
+
+
+def _scn_v2_chunk_s(b_size: int, s_len: int) -> int:
+    """Keep ``CHUNK_S=16`` for ShortConv+Norm v2 (preserves >=4096 CTAs across 188 SMs for H_KV=8)."""
+    del b_size, s_len
+    return 16
 
 
 @triton.jit(
@@ -817,9 +973,9 @@ def _fused_short_conv_norm_fwd_v2_kernel(
 ):
     """128-bit sliding-window ``ShortConv(K=4) + L2Clip/UnweightedRMSNorm`` forward (register-carried S-loop)."""
     acc_ty = tl.float64 if ACC_FP64 else tl.float32
-    s_chunk = tl.program_id(0).to(tl.int64)
-    b = tl.program_id(1).to(tl.int64)
-    h = tl.program_id(2).to(tl.int64)
+    h = tl.program_id(0).to(tl.int64)
+    s_chunk = tl.program_id(1).to(tl.int64)
+    b = tl.program_id(2).to(tl.int64)
 
     stride_xb = _scaled_stride(stride_xb_u, VEC8)
     stride_xs = _scaled_stride(stride_xs_u, VEC8)
@@ -962,11 +1118,11 @@ def _fused_short_conv_norm_bwd_v2_kernel(
     VEC8: tl.constexpr,
     ACC_FP64: tl.constexpr,
 ):
-    """128-bit sliding-window ``Norm(ShortConv(K=4))`` backward computing each row's norm VJP once."""
+    """128-bit sliding-window ``Norm(ShortConv(K=4))`` backward computing each row's norm VJP once (1-loop)."""
     acc_ty = tl.float64 if ACC_FP64 else tl.float32
-    s_chunk = tl.program_id(0).to(tl.int64)
-    b = tl.program_id(1).to(tl.int64)
-    h = tl.program_id(2).to(tl.int64)
+    h = tl.program_id(0).to(tl.int64)
+    s_chunk = tl.program_id(1).to(tl.int64)
+    b = tl.program_id(2).to(tl.int64)
 
     stride_dxb = _scaled_stride(stride_dxb_u, VEC8)
     stride_dxs = _scaled_stride(stride_dxs_u, VEC8)
@@ -987,62 +1143,48 @@ def _fused_short_conv_norm_bwd_v2_kernel(
     cm_base = cm_ptr + b * stride_cm_b
     dy_ty = dy_ptr.dtype.element_ty
 
-    if s0 < S:
-        dc_0 = _norm_vjp_1d(y_ptr, dy_ptr, stat_ptr, bh_base + s0, d_offs, threshold, D, IS_L2_CLIP, ACC_FP64)
-    else:
-        dc_0 = tl.zeros((D,), dtype=dy_ty)
-    if s0 + 1 < S:
-        dc_1 = _norm_vjp_1d(y_ptr, dy_ptr, stat_ptr, bh_base + (s0 + 1), d_offs, threshold, D, IS_L2_CLIP, ACC_FP64)
-    else:
-        dc_1 = tl.zeros((D,), dtype=dy_ty)
-    if s0 + 2 < S:
-        dc_2 = _norm_vjp_1d(y_ptr, dy_ptr, stat_ptr, bh_base + (s0 + 2), d_offs, threshold, D, IS_L2_CLIP, ACC_FP64)
-    else:
-        dc_2 = tl.zeros((D,), dtype=dy_ty)
-
-    if HAS_SEQ_IDX:
-        seq_0 = tl.load(seq_base + s0, mask=(s0 < S), other=-2)
-        seq_1 = tl.load(seq_base + (s0 + 1), mask=(s0 + 1 < S), other=-2)
-        seq_2 = tl.load(seq_base + (s0 + 2), mask=(s0 + 2 < S), other=-2)
-    else:
-        seq_0 = tl.zeros((), dtype=tl.int32)
-        seq_1 = tl.zeros((), dtype=tl.int32)
-        seq_2 = tl.zeros((), dtype=tl.int32)
+    dc_0 = tl.zeros((D,), dtype=dy_ty)
+    dc_1 = tl.zeros((D,), dtype=dy_ty)
+    dc_2 = tl.zeros((D,), dtype=dy_ty)
+    seq_0 = tl.full((), -2, dtype=tl.int32)
+    seq_1 = tl.full((), -2, dtype=tl.int32)
+    seq_2 = tl.full((), -2, dtype=tl.int32)
 
     s_end = tl.minimum(S - s0, CHUNK_S)
-    for t in range(0, s_end):
-        s_cur = s0 + t
-        s_p3 = s_cur + 3
-        if s_p3 < S:
-            dc_3 = _norm_vjp_1d(y_ptr, dy_ptr, stat_ptr, bh_base + s_p3, d_offs, threshold, D, IS_L2_CLIP, ACC_FP64)
-            seq_3 = tl.load(seq_base + s_p3) if HAS_SEQ_IDX else tl.zeros((), dtype=tl.int32)
+    for step in range(0, s_end + 3):
+        s_ld = s0 + step
+        if s_ld < S:
+            dc_3 = _norm_vjp_1d(y_ptr, dy_ptr, stat_ptr, bh_base + s_ld, d_offs, threshold, D, IS_L2_CLIP, ACC_FP64)
+            seq_3 = tl.load(seq_base + s_ld) if HAS_SEQ_IDX else tl.zeros((), dtype=tl.int32)
         else:
             dc_3 = tl.zeros((D,), dtype=dy_ty)
             seq_3 = tl.full((), -2, dtype=tl.int32)
 
-        if HAS_CONV_MASK:
-            m_cur = tl.load(cm_base + s_cur) != 0
-            w0_eff = tl.where(m_cur, w0 + 1.0, 1.0)
-            cm_ok = m_cur
-        else:
-            w0_eff = w0
-            cm_ok = True
+        if step >= 3:
+            s_cur = s0 + (step - 3)
+            if HAS_CONV_MASK:
+                m_cur = tl.load(cm_base + s_cur) != 0
+                w0_eff = tl.where(m_cur, w0 + 1.0, 1.0)
+                cm_ok = m_cur
+            else:
+                w0_eff = w0
+                cm_ok = True
 
-        v1 = (s_cur + 1 < S) & cm_ok
-        v2 = (s_cur + 2 < S) & cm_ok
-        v3 = (s_p3 < S) & cm_ok
-        if HAS_SEQ_IDX:
-            v1 = v1 & (seq_1 == seq_0)
-            v2 = v2 & (seq_2 == seq_0)
-            v3 = v3 & (seq_3 == seq_0)
+            v1 = (s_cur + 1 < S) & cm_ok
+            v2 = (s_cur + 2 < S) & cm_ok
+            v3 = (s_ld < S) & cm_ok
+            if HAS_SEQ_IDX:
+                v1 = v1 & (seq_1 == seq_0)
+                v2 = v2 & (seq_2 == seq_0)
+                v3 = v3 & (seq_3 == seq_0)
 
-        acc = w0_eff * dc_0.to(acc_ty)
-        acc += tl.where(v1, w1 * dc_1.to(acc_ty), 0.0)
-        acc += tl.where(v2, w2 * dc_2.to(acc_ty), 0.0)
-        acc += tl.where(v3, w3 * dc_3.to(acc_ty), 0.0)
+            acc = w0_eff * dc_0.to(acc_ty)
+            acc += tl.where(v1, w1 * dc_1.to(acc_ty), 0.0)
+            acc += tl.where(v2, w2 * dc_2.to(acc_ty), 0.0)
+            acc += tl.where(v3, w3 * dc_3.to(acc_ty), 0.0)
 
-        dx_val = acc / denom if ACC_FP64 else tl.div_rn(acc, denom)
-        tl.store(dx_base + s_cur * stride_dxs, dx_val.to(dx_ptr.dtype.element_ty))
+            dx_val = acc / denom if ACC_FP64 else tl.div_rn(acc, denom)
+            tl.store(dx_base + s_cur * stride_dxs, dx_val.to(dx_ptr.dtype.element_ty))
 
         dc_0 = dc_1
         dc_1 = dc_2
@@ -1089,10 +1231,10 @@ def fused_short_conv_norm_fwd(
     cm_c = conv_mask.contiguous() if has_cm else x_c
 
     if k_size == 4 and s_len > 0:
-        chunk_s = 16 if block_s is None else block_s
+        chunk_s = _scn_v2_chunk_s(b_size, s_len) if block_s is None else block_s
         nw = 1 if num_warps is None else num_warps
         vec8 = _is_vec8(x_c, d_dim)
-        grid = (triton.cdiv(s_len, chunk_s), b_size, num_kv_heads)
+        grid = (num_kv_heads, triton.cdiv(s_len, chunk_s), b_size)
         _fused_short_conv_norm_fwd_v2_kernel[grid](
             x_c, w_use, seq_c, cm_c, out, stat,
             b_size, s_len,
@@ -1155,10 +1297,10 @@ def fused_short_conv_norm_bwd(
     acc_fp64 = y.dtype == torch.float64
 
     if k_size == 4 and s_len > 0:
-        chunk_s = 16 if block_s is None else block_s
+        chunk_s = _scn_v2_chunk_s(b_size, s_len) if block_s is None else block_s
         nw = 1 if num_warps is None else num_warps
         vec8 = _is_vec8(dx_out, d_dim)
-        grid = (triton.cdiv(s_len, chunk_s), b_size, num_kv_heads)
+        grid = (num_kv_heads, triton.cdiv(s_len, chunk_s), b_size)
         _fused_short_conv_norm_bwd_v2_kernel[grid](
             y_c, dy_c, stat, w_use, seq_c, cm_c, dx_out,
             b_size, s_len,
@@ -1489,9 +1631,9 @@ def _fused_dyn_short_conv_norm_fwd_v2_kernel(
 ):
     """128-bit sliding-window ``DynamicShortConv(K=4) + L2Clip/UnweightedRMSNorm`` forward."""
     acc_ty = tl.float64 if ACC_FP64 else tl.float32
-    s_chunk = tl.program_id(0).to(tl.int64)
-    b = tl.program_id(1).to(tl.int64)
-    h = tl.program_id(2).to(tl.int64)
+    h = tl.program_id(0).to(tl.int64)
+    s_chunk = tl.program_id(1).to(tl.int64)
+    b = tl.program_id(2).to(tl.int64)
 
     stride_xb = _scaled_stride(stride_xb_u, VEC8)
     stride_xs = _scaled_stride(stride_xs_u, VEC8)
@@ -1659,11 +1801,11 @@ def _fused_dyn_short_conv_norm_bwd_v2_kernel(
     VEC8: tl.constexpr,
     ACC_FP64: tl.constexpr,
 ):
-    """128-bit sliding-window ``Norm(DynamicShortConv(K=4))`` backward -> direct-write ``dx`` + ``ddw``."""
+    """128-bit sliding-window ``Norm(DynamicShortConv(K=4))`` backward -> direct-write ``dx`` + ``ddw`` (0-ULP)."""
     acc_ty = tl.float64 if ACC_FP64 else tl.float32
-    s_chunk = tl.program_id(0).to(tl.int64)
-    b = tl.program_id(1).to(tl.int64)
-    h = tl.program_id(2).to(tl.int64)
+    h = tl.program_id(0).to(tl.int64)
+    s_chunk = tl.program_id(1).to(tl.int64)
+    b = tl.program_id(2).to(tl.int64)
 
     stride_xb = _scaled_stride(stride_xb_u, VEC8)
     stride_xs = _scaled_stride(stride_xs_u, VEC8)
@@ -1684,33 +1826,23 @@ def _fused_dyn_short_conv_norm_bwd_v2_kernel(
     sw2 = tl.load(sw_ptr + 2 * stride_sw + c_offs).to(acc_ty)
     sw3 = tl.load(sw_ptr + 3 * stride_sw + c_offs).to(acc_ty)
 
-    if s0 < S:
-        dc_0 = _norm_vjp_1d(y_ptr, dy_ptr, stat_ptr, bh_base + s0, d_offs, threshold, D, IS_L2_CLIP, ACC_FP64)
-    else:
-        dc_0 = tl.zeros((D,), dtype=dy_ty)
-    if COMPUTE_DX and s0 + 1 < S:
-        dc_1 = _norm_vjp_1d(y_ptr, dy_ptr, stat_ptr, bh_base + (s0 + 1), d_offs, threshold, D, IS_L2_CLIP, ACC_FP64)
-    else:
-        dc_1 = tl.zeros((D,), dtype=dy_ty)
-    if COMPUTE_DX and s0 + 2 < S:
-        dc_2 = _norm_vjp_1d(y_ptr, dy_ptr, stat_ptr, bh_base + (s0 + 2), d_offs, threshold, D, IS_L2_CLIP, ACC_FP64)
-    else:
-        dc_2 = tl.zeros((D,), dtype=dy_ty)
+    dc_0 = tl.zeros((D,), dtype=dy_ty)
+    dc_1 = tl.zeros((D,), dtype=dy_ty)
+    dc_2 = tl.zeros((D,), dtype=dy_ty)
+    dc_3 = tl.zeros((D,), dtype=dy_ty)
 
     if HAS_SEQ_IDX:
         seq_cur_m3 = tl.load(seq_base + (s0 - 3), mask=(COMPUTE_DDW and s0 >= 3), other=-2)
         seq_cur_m2 = tl.load(seq_base + (s0 - 2), mask=(COMPUTE_DDW and s0 >= 2), other=-2)
         seq_cur_m1 = tl.load(seq_base + (s0 - 1), mask=(COMPUTE_DDW and s0 >= 1), other=-2)
-        seq_0 = tl.load(seq_base + s0, mask=(s0 < S), other=-2)
-        seq_1 = tl.load(seq_base + (s0 + 1), mask=(COMPUTE_DX and s0 + 1 < S), other=-2)
-        seq_2 = tl.load(seq_base + (s0 + 2), mask=(COMPUTE_DX and s0 + 2 < S), other=-2)
     else:
         seq_cur_m3 = tl.zeros((), dtype=tl.int32)
         seq_cur_m2 = tl.zeros((), dtype=tl.int32)
         seq_cur_m1 = tl.zeros((), dtype=tl.int32)
-        seq_0 = tl.zeros((), dtype=tl.int32)
-        seq_1 = tl.zeros((), dtype=tl.int32)
-        seq_2 = tl.zeros((), dtype=tl.int32)
+    seq_0 = tl.full((), -2, dtype=tl.int32)
+    seq_1 = tl.full((), -2, dtype=tl.int32)
+    seq_2 = tl.full((), -2, dtype=tl.int32)
+    seq_3 = tl.full((), -2, dtype=tl.int32)
 
     if COMPUTE_DDW:
         x_base = x_ptr + b * stride_xb + c_offs
@@ -1732,89 +1864,100 @@ def _fused_dyn_short_conv_norm_bwd_v2_kernel(
     ddw_base = ddw_ptr + b * (S * H_KV * 4) + h * 4
 
     s_end = tl.minimum(S - s0, CHUNK_S)
-    for t in range(0, s_end):
-        s_cur = s0 + t
-        g_0 = (dc_0.to(acc_ty) / denom) if ACC_FP64 else tl.div_rn(dc_0.to(acc_ty), denom)
-
-        m_cur = tl.load(cm_base + s_cur) != 0 if HAS_CONV_MASK else True
-
-        if COMPUTE_DX:
-            s_p3 = s_cur + 3
-            if s_p3 < S:
-                dc_3 = _norm_vjp_1d(y_ptr, dy_ptr, stat_ptr, bh_base + s_p3, d_offs, threshold, D, IS_L2_CLIP, ACC_FP64)
-                seq_3 = tl.load(seq_base + s_p3) if HAS_SEQ_IDX else tl.zeros((), dtype=tl.int32)
-            else:
-                dc_3 = tl.zeros((D,), dtype=dy_ty)
-                seq_3 = tl.full((), -2, dtype=tl.int32)
-
-            v0 = m_cur
-            v1 = (s_cur + 1 < S) & m_cur
-            v2 = (s_cur + 2 < S) & m_cur
-            v3 = (s_p3 < S) & m_cur
-            if HAS_SEQ_IDX:
-                v1 = v1 & (seq_1 == seq_0)
-                v2 = v2 & (seq_2 == seq_0)
-                v3 = v3 & (seq_3 == seq_0)
-
-            dw0 = tl.load(dw_base + s_cur * stride_dws + 0, mask=v0, other=0.0).to(acc_ty)
-            dw1 = tl.load(dw_base + (s_cur + 1) * stride_dws + 1, mask=v1, other=0.0).to(acc_ty)
-            dw2 = tl.load(dw_base + (s_cur + 2) * stride_dws + 2, mask=v2, other=0.0).to(acc_ty)
-            dw3 = tl.load(dw_base + s_p3 * stride_dws + 3, mask=v3, other=0.0).to(acc_ty)
-
-            g_1 = (dc_1.to(acc_ty) / denom) if ACC_FP64 else tl.div_rn(dc_1.to(acc_ty), denom)
-            g_2 = (dc_2.to(acc_ty) / denom) if ACC_FP64 else tl.div_rn(dc_2.to(acc_ty), denom)
-            g_3 = (dc_3.to(acc_ty) / denom) if ACC_FP64 else tl.div_rn(dc_3.to(acc_ty), denom)
-
-            dx_acc = g_0
-            dx_acc += tl.where(v0, (sw0 + dw0) * g_0, 0.0)
-            dx_acc += tl.where(v1, (sw1 + dw1) * g_1, 0.0)
-            dx_acc += tl.where(v2, (sw2 + dw2) * g_2, 0.0)
-            dx_acc += tl.where(v3, (sw3 + dw3) * g_3, 0.0)
-            tl.store(dx_base + s_cur * stride_dxs, dx_acc.to(dx_ptr.dtype.element_ty))
-
-        if COMPUTE_DDW:
-            x_cur = tl.load(x_base + s_cur * stride_xs).to(x_ty)
-            vx0 = m_cur
-            vx1 = (s_cur >= 1) & m_m1 & ((seq_cur_m1 == seq_0) if HAS_SEQ_IDX else True)
-            vx2 = (s_cur >= 2) & m_m2 & ((seq_cur_m2 == seq_0) if HAS_SEQ_IDX else True)
-            vx3 = (s_cur >= 3) & m_m3 & ((seq_cur_m3 == seq_0) if HAS_SEQ_IDX else True)
-
-            ddw0 = tl.sum(g_0 * tl.where(vx0, x_cur.to(acc_ty), 0.0), axis=0)
-            ddw1 = tl.sum(g_0 * tl.where(vx1, x_m1.to(acc_ty), 0.0), axis=0)
-            ddw2 = tl.sum(g_0 * tl.where(vx2, x_m2.to(acc_ty), 0.0), axis=0)
-            ddw3 = tl.sum(g_0 * tl.where(vx3, x_m3.to(acc_ty), 0.0), axis=0)
-
-            ddw_row = ddw_base + s_cur * (H_KV * 4)
-            ddw_ty = ddw_ptr.dtype.element_ty
-            tl.store(ddw_row + 0, ddw0.to(ddw_ty))
-            tl.store(ddw_row + 1, ddw1.to(ddw_ty))
-            tl.store(ddw_row + 2, ddw2.to(ddw_ty))
-            tl.store(ddw_row + 3, ddw3.to(ddw_ty))
-
-            x_m3 = x_m2
-            x_m2 = x_m1
-            x_m1 = x_cur
-            if HAS_SEQ_IDX:
-                seq_cur_m3 = seq_cur_m2
-                seq_cur_m2 = seq_cur_m1
-                seq_cur_m1 = seq_0
-            if HAS_CONV_MASK:
-                m_m3 = m_m2
-                m_m2 = m_m1
-                m_m1 = m_cur
+    # Single-loop shift register: inlines _norm_vjp_1d only once (keeps REG low & unlocks L2Clip fast path).
+    n_iters = (s_end + 3) if COMPUTE_DX else s_end
+    for t in range(0, n_iters):
+        s_load = s0 + t
+        if s_load < S:
+            dc_in = _norm_vjp_1d(
+                y_ptr, dy_ptr, stat_ptr, bh_base + s_load, d_offs, threshold, D, IS_L2_CLIP, ACC_FP64,
+                FAST_UNCLIPPED=False,
+            )
+            seq_in = tl.load(seq_base + s_load) if HAS_SEQ_IDX else tl.zeros((), dtype=tl.int32)
+        else:
+            dc_in = tl.zeros((D,), dtype=dy_ty)
+            seq_in = tl.full((), -2, dtype=tl.int32)
 
         if COMPUTE_DX:
             dc_0 = dc_1
             dc_1 = dc_2
             dc_2 = dc_3
+            dc_3 = dc_in
             if HAS_SEQ_IDX:
                 seq_0 = seq_1
                 seq_1 = seq_2
                 seq_2 = seq_3
-        elif s_cur + 1 < S:
-            dc_0 = _norm_vjp_1d(y_ptr, dy_ptr, stat_ptr, bh_base + (s_cur + 1), d_offs, threshold, D, IS_L2_CLIP, ACC_FP64)
+                seq_3 = seq_in
+            ready = t >= 3
+            s_cur = s0 + (t - 3)
+        else:
+            dc_0 = dc_in
             if HAS_SEQ_IDX:
-                seq_0 = tl.load(seq_base + (s_cur + 1))
+                seq_0 = seq_in
+            ready = True
+            s_cur = s0 + t
+
+        if ready:
+            g_0 = (dc_0.to(acc_ty) / denom) if ACC_FP64 else tl.div_rn(dc_0.to(acc_ty), denom)
+            m_cur = tl.load(cm_base + s_cur) != 0 if HAS_CONV_MASK else True
+
+            if COMPUTE_DX:
+                s_p3 = s_cur + 3
+                v0 = m_cur
+                v1 = (s_cur + 1 < S) & m_cur
+                v2 = (s_cur + 2 < S) & m_cur
+                v3 = (s_p3 < S) & m_cur
+                if HAS_SEQ_IDX:
+                    v1 = v1 & (seq_1 == seq_0)
+                    v2 = v2 & (seq_2 == seq_0)
+                    v3 = v3 & (seq_3 == seq_0)
+
+                dw0 = tl.load(dw_base + s_cur * stride_dws + 0, mask=v0, other=0.0).to(acc_ty)
+                dw1 = tl.load(dw_base + (s_cur + 1) * stride_dws + 1, mask=v1, other=0.0).to(acc_ty)
+                dw2 = tl.load(dw_base + (s_cur + 2) * stride_dws + 2, mask=v2, other=0.0).to(acc_ty)
+                dw3 = tl.load(dw_base + s_p3 * stride_dws + 3, mask=v3, other=0.0).to(acc_ty)
+
+                g_1 = (dc_1.to(acc_ty) / denom) if ACC_FP64 else tl.div_rn(dc_1.to(acc_ty), denom)
+                g_2 = (dc_2.to(acc_ty) / denom) if ACC_FP64 else tl.div_rn(dc_2.to(acc_ty), denom)
+                g_3 = (dc_3.to(acc_ty) / denom) if ACC_FP64 else tl.div_rn(dc_3.to(acc_ty), denom)
+
+                dx_acc = g_0
+                dx_acc += tl.where(v0, (sw0 + dw0) * g_0, 0.0)
+                dx_acc += tl.where(v1, (sw1 + dw1) * g_1, 0.0)
+                dx_acc += tl.where(v2, (sw2 + dw2) * g_2, 0.0)
+                dx_acc += tl.where(v3, (sw3 + dw3) * g_3, 0.0)
+                tl.store(dx_base + s_cur * stride_dxs, dx_acc.to(dx_ptr.dtype.element_ty))
+
+            if COMPUTE_DDW:
+                x_cur = tl.load(x_base + s_cur * stride_xs).to(x_ty)
+                vx0 = m_cur
+                vx1 = (s_cur >= 1) & m_m1 & ((seq_cur_m1 == seq_0) if HAS_SEQ_IDX else True)
+                vx2 = (s_cur >= 2) & m_m2 & ((seq_cur_m2 == seq_0) if HAS_SEQ_IDX else True)
+                vx3 = (s_cur >= 3) & m_m3 & ((seq_cur_m3 == seq_0) if HAS_SEQ_IDX else True)
+
+                ddw0 = tl.sum(g_0 * tl.where(vx0, x_cur.to(acc_ty), 0.0), axis=0)
+                ddw1 = tl.sum(g_0 * tl.where(vx1, x_m1.to(acc_ty), 0.0), axis=0)
+                ddw2 = tl.sum(g_0 * tl.where(vx2, x_m2.to(acc_ty), 0.0), axis=0)
+                ddw3 = tl.sum(g_0 * tl.where(vx3, x_m3.to(acc_ty), 0.0), axis=0)
+
+                ddw_row = ddw_base + s_cur * (H_KV * 4)
+                ddw_ty = ddw_ptr.dtype.element_ty
+                tl.store(ddw_row + 0, ddw0.to(ddw_ty))
+                tl.store(ddw_row + 1, ddw1.to(ddw_ty))
+                tl.store(ddw_row + 2, ddw2.to(ddw_ty))
+                tl.store(ddw_row + 3, ddw3.to(ddw_ty))
+
+                x_m3 = x_m2
+                x_m2 = x_m1
+                x_m1 = x_cur
+                if HAS_SEQ_IDX:
+                    seq_cur_m3 = seq_cur_m2
+                    seq_cur_m2 = seq_cur_m1
+                    seq_cur_m1 = seq_0
+                if HAS_CONV_MASK:
+                    m_m3 = m_m2
+                    m_m2 = m_m1
+                    m_m1 = m_cur
 
 
 def fused_dyn_short_conv_norm_fwd(
@@ -1851,10 +1994,10 @@ def fused_dyn_short_conv_norm_fwd(
     cm_c = conv_mask.contiguous() if has_cm else x_c
 
     if k_size == 4 and s_len > 0:
-        chunk_s = 16 if block_s is None else block_s
+        chunk_s = _scn_v2_chunk_s(b_size, s_len) if block_s is None else block_s
         nw = 1 if num_warps is None else num_warps
         vec8 = _is_vec8(x_c, d_dim) and (sw_c.data_ptr() % 16 == 0) and (sw_c.stride(0) % 8 == 0)
-        grid = (triton.cdiv(s_len, chunk_s), b_size, n_heads)
+        grid = (n_heads, triton.cdiv(s_len, chunk_s), b_size)
         _fused_dyn_short_conv_norm_fwd_v2_kernel[grid](
             x_c, dw_c, sw_c, seq_c, cm_c, out, stat, out,
             b_size, s_len,
@@ -1935,10 +2078,10 @@ def fused_dyn_short_conv_norm_bwd(
     acc_fp64 = x_c.dtype == torch.float64
 
     if k_size == 4 and s_len > 0:
-        chunk_s = 16 if block_s is None else block_s
+        chunk_s = _scn_v2_chunk_s(b_size, s_len) if block_s is None else block_s
         nw = 1 if num_warps is None else num_warps
         vec8 = _is_vec8(x_c, d_dim) and _is_vec8(dx_buf, d_dim) and (sw_c.data_ptr() % 16 == 0) and (sw_c.stride(0) % 8 == 0)
-        grid = (triton.cdiv(s_len, chunk_s), b_size, n_heads)
+        grid = (n_heads, triton.cdiv(s_len, chunk_s), b_size)
         _fused_dyn_short_conv_norm_bwd_v2_kernel[grid](
             x_c, dw_c, sw_c, y_c, dy_c, stat, seq_c, cm_c, dx_buf, ddw,
             b_size, s_len,

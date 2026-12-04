@@ -1400,6 +1400,16 @@ def _body_bar_deferred_db_parity() -> None:
 
     prev_small = vf._bar_defer_allow_small
     vf._bar_defer_allow_small = True
+    flush_calls = 0
+    orig_flush = vf._BarDeferGroup.flush
+
+    def _spy_flush(self, bs):
+        nonlocal flush_calls
+        flush_calls += 1
+        assert torch.all(self.dummy_bs == 0)
+        return orig_flush(self, bs)
+
+    vf._BarDeferGroup.flush = _spy_flush
     try:
         torch.manual_seed(17)
         for K, H, has_rms, skip0 in ((2, 64, False, False), (3, 64, True, True), (2, 2304, False, False)):
@@ -1436,6 +1446,7 @@ def _body_bar_deferred_db_parity() -> None:
             loss_r.backward()
 
             # Deferred (chain_blocks=True -> 2-call deferred group + extra boundary call in chained group)
+            before_flushes = flush_calls
             bs_f = bs0.clone().requires_grad_(True)
             x_f = x0.clone().requires_grad_(True)
             q_f, k_f, v_f, bs1, pa_f = vf.fused_block_attn_res_rmsnorm(
@@ -1453,6 +1464,9 @@ def _body_bar_deferred_db_parity() -> None:
                 + (res_f.float() * g0).sum()
             )
             loss_f.backward()
+            assert flush_calls == before_flushes + 1, (
+                f"Expected deferred flush to fire once for K={K}, H={H}, got {flush_calls - before_flushes}"
+            )
 
             assert torch.equal(m_f, m_r)
             if skip0:
@@ -1460,6 +1474,7 @@ def _body_bar_deferred_db_parity() -> None:
             assert _cosine_sim(bs_f.grad, bs_r.grad) > 0.9999, f"bs grad cos={_cosine_sim(bs_f.grad, bs_r.grad)}"
             assert _cosine_sim(x_f.grad, x_r.grad) > 0.99999, f"x grad cos={_cosine_sim(x_f.grad, x_r.grad)}"
     finally:
+        vf._BarDeferGroup.flush = orig_flush
         vf._bar_defer_allow_small = prev_small
         vf.clear_bar_defer_pending()
 
