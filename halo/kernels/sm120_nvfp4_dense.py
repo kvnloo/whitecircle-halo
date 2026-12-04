@@ -14,7 +14,7 @@ import torch
 import triton
 import triton.language as tl
 
-from halo.env import env_int, env_str
+from halo.env import env_int, env_str, lm_head_nvfp4_bwd_min_tokens
 from halo.kernels.jit_cache import cached_free_vram_bytes
 from halo.kernels.sm120_nvfp4_grouped_mm import (
     _device_sm_info,
@@ -1019,6 +1019,9 @@ def get_lm_head_lowp_weight_pair(
     mode = lm_head_lowp_mode()
     if mode == "off":
         return None, base_chunk_rows
+    fwd_fmt, bwd_fmt = _split_mode(mode)
+    if bwd_fmt == "nvfp4" and n_active < lm_head_nvfp4_bwd_min_tokens():
+        mode = "mxfp8" if fwd_fmt == "mxfp8" else f"{fwd_fmt}_fwd_mxfp8_bwd"
     min_tokens = lm_head_lowp_min_tokens()
     if n_active >= min_tokens:
         eff_mode = mode

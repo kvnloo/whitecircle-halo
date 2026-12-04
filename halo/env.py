@@ -201,3 +201,8 @@ def deferred_metric_logging_enabled() -> bool:
 def inkling_router_lora_opt_enabled() -> bool:
     """Zero-cat two-adapter LoRA, exact softcap CE, and fused AdamW with clipping."""
     return env_flag("HALO_INKLING_ROUTER_LORA_OPT", default=True)
+
+
+def lm_head_nvfp4_bwd_min_tokens() -> int:
+    """Keep short frozen LM-head backward on MXFP8; NVFP4 starts at this active-token count."""
+    return env_positive_int("HALO_LM_HEAD_NVFP4_BWD_MIN_TOKENS", 2048)

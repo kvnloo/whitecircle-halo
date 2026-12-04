@@ -186,9 +186,11 @@ def test_padded_out_features_and_lmhead_defaults(monkeypatch):
     monkeypatch.delenv("HALO_DENSE_LOWP_MODE", raising=False)
     monkeypatch.delenv("HALO_LM_HEAD_LOWP_MODE", raising=False)
     monkeypatch.delenv("HALO_LM_HEAD_LOWP_MIN_TOKENS", raising=False)
+    monkeypatch.delenv("HALO_LM_HEAD_NVFP4_BWD_MIN_TOKENS", raising=False)
     assert m.dense_lowp_mode() == "off"
     assert m.lm_head_lowp_mode() == "mxfp8_fwd_nvfp4_bwd"
     assert m.lm_head_lowp_min_tokens() == 1024
+    assert m.lm_head_nvfp4_bwd_min_tokens() == 2048
 
     assert m._padded_out_features(200058, 64) == 200064
     assert m._padded_out_features(200058, 1) is None
@@ -210,13 +212,62 @@ def test_padded_out_features_and_lmhead_defaults(monkeypatch):
     m.get_lm_head_lowp_weight_pair(w_cpu, n_active=511, base_chunk_rows=512)
     assert seen_modes == []
     m.get_lm_head_lowp_weight_pair(w_cpu, n_active=858, base_chunk_rows=512)
-    assert seen_modes == ["bf16_fwd_nvfp4_bwd"]
+    assert seen_modes == ["bf16_fwd_mxfp8_bwd"]
     m.get_lm_head_lowp_weight_pair(w_cpu, n_active=1024, base_chunk_rows=512)
-    assert seen_modes == ["bf16_fwd_nvfp4_bwd", "mxfp8_fwd_nvfp4_bwd"]
+    assert seen_modes == ["bf16_fwd_mxfp8_bwd", "mxfp8"]
     monkeypatch.setenv("HALO_LM_HEAD_LOWP_MIN_TOKENS", "2048")
     seen_modes.clear()
     m.get_lm_head_lowp_weight_pair(w_cpu, n_active=858, base_chunk_rows=512)
     assert seen_modes == []
+
+
+@pytest.mark.parametrize(
+    ("n_active", "expected_mode"),
+    [
+        (1023, "bf16_fwd_mxfp8_bwd"),
+        (1024, "mxfp8"),
+        (2047, "mxfp8"),
+        (2048, "mxfp8_fwd_nvfp4_bwd"),
+        (8192, "mxfp8_fwd_nvfp4_bwd"),
+        (10240, "mxfp8_fwd_nvfp4_bwd"),
+    ],
+)
+def test_lm_head_nvfp4_backward_threshold(monkeypatch, n_active, expected_mode):
+    monkeypatch.delenv("HALO_LM_HEAD_LOWP_MODE", raising=False)
+    monkeypatch.delenv("HALO_LM_HEAD_LOWP_MIN_TOKENS", raising=False)
+    monkeypatch.delenv("HALO_LM_HEAD_NVFP4_BWD_MIN_TOKENS", raising=False)
+    seen_modes = []
+    monkeypatch.setattr(
+        m, "get_dense_lowp_weight_pair", lambda _w, *, mode, **_kwargs: seen_modes.append(mode) or None
+    )
+    m.get_lm_head_lowp_weight_pair(torch.empty((128, 128)), n_active)
+    assert seen_modes == [expected_mode]
+
+
+def test_lm_head_nvfp4_backward_threshold_override(monkeypatch):
+    monkeypatch.delenv("HALO_LM_HEAD_LOWP_MODE", raising=False)
+    monkeypatch.delenv("HALO_LM_HEAD_LOWP_MIN_TOKENS", raising=False)
+    monkeypatch.setenv("HALO_LM_HEAD_NVFP4_BWD_MIN_TOKENS", "4096")
+    assert m.lm_head_nvfp4_bwd_min_tokens() == 4096
+    seen_modes = []
+    monkeypatch.setattr(
+        m, "get_dense_lowp_weight_pair", lambda _w, *, mode, **_kwargs: seen_modes.append(mode) or None
+    )
+    weight = torch.empty((128, 128))
+    for n_active in (2048, 4096):
+        m.get_lm_head_lowp_weight_pair(weight, n_active)
+    assert seen_modes == ["mxfp8", "mxfp8_fwd_nvfp4_bwd"]
+
+
+def test_lm_head_explicit_nvfp4_preserves_forward_below_backward_threshold(monkeypatch):
+    monkeypatch.setenv("HALO_LM_HEAD_LOWP_MODE", "nvfp4")
+    monkeypatch.delenv("HALO_LM_HEAD_NVFP4_BWD_MIN_TOKENS", raising=False)
+    seen_modes = []
+    monkeypatch.setattr(
+        m, "get_dense_lowp_weight_pair", lambda _w, *, mode, **_kwargs: seen_modes.append(mode) or None
+    )
+    m.get_lm_head_lowp_weight_pair(torch.empty((128, 128)), 1024)
+    assert seen_modes == ["nvfp4_fwd_mxfp8_bwd"]
 
 
 def test_env_knobs_and_cpu_fallback(monkeypatch):
