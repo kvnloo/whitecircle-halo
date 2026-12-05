@@ -14,7 +14,7 @@ import torch.nn.functional as F
 import triton
 import triton.language as tl
 
-from halo.env import env_flag, env_int
+from halo.env import env_flag, env_int, router_fwd_opt_enabled
 from halo.hardware import is_sm120_gpu
 
 _SM120_NUM_SMS = 188
@@ -171,6 +171,103 @@ def _fused_router_logits_topk_hist_fwd_kernel(
     tl.store(hist_ptr + tile_id * BLOCK_N + offs_n, counts)
 
 
+@triton.jit
+def _router_logits_acc(
+    x_ptr,
+    w_ptr,
+    offs_n,
+    offs_k_base,
+    stride_xm_i64,
+    stride_we_i64,
+    offs_m,
+    m_mask,
+    n_mask,
+    K: tl.constexpr,
+    EVEN_E: tl.constexpr,
+    EVEN_K: tl.constexpr,
+    BLOCK_M: tl.constexpr,
+    BLOCK_N: tl.constexpr,
+    BLOCK_K: tl.constexpr,
+    INTERPRET_MODE: tl.constexpr,
+):
+    """BF16 tensor-core ``x @ W^T`` over ``K`` in ``BLOCK_K`` slices, one sequential FP32 chain per element."""
+    acc = tl.zeros((BLOCK_M, BLOCK_N), dtype=tl.float32)
+    for k0 in range(0, K, BLOCK_K):
+        offs_k = k0 + offs_k_base
+        if EVEN_K:
+            x_tile = tl.load(
+                x_ptr + offs_m[:, None] * stride_xm_i64 + offs_k[None, :],
+                mask=m_mask[:, None],
+                other=0.0,
+            )
+            if EVEN_E:
+                w_tile = tl.load(w_ptr + offs_n[None, :] * stride_we_i64 + offs_k[:, None])
+            else:
+                w_tile = tl.load(
+                    w_ptr + offs_n[None, :] * stride_we_i64 + offs_k[:, None],
+                    mask=n_mask[None, :],
+                    other=0.0,
+                )
+        else:
+            k_mask = offs_k < K
+            x_tile = tl.load(
+                x_ptr + offs_m[:, None] * stride_xm_i64 + offs_k[None, :],
+                mask=m_mask[:, None] & k_mask[None, :],
+                other=0.0,
+            )
+            if EVEN_E:
+                w_tile = tl.load(
+                    w_ptr + offs_n[None, :] * stride_we_i64 + offs_k[:, None],
+                    mask=k_mask[:, None],
+                    other=0.0,
+                )
+            else:
+                w_tile = tl.load(
+                    w_ptr + offs_n[None, :] * stride_we_i64 + offs_k[:, None],
+                    mask=k_mask[:, None] & n_mask[None, :],
+                    other=0.0,
+                )
+        if INTERPRET_MODE:
+            acc = tl.dot(x_tile.to(tl.float32), w_tile.to(tl.float32), acc, out_dtype=tl.float32)
+        else:
+            acc = tl.dot(x_tile, w_tile, acc, out_dtype=tl.float32)
+    return acc
+
+
+@triton.jit
+def _topk_hist_tail(
+    w_sum,
+    eid_acc,
+    s_acc,
+    denom_ptr,
+    top_idx_ptr,
+    top_w_ptr,
+    s_topk_ptr,
+    hist_ptr,
+    offs_m,
+    m_mask,
+    tile_id,
+    offs_n,
+    scale,
+    BLOCK_M: tl.constexpr,
+    BLOCK_N: tl.constexpr,
+):
+    """Store ``denom``, ``top_idx``, ``s_topk`` and ``top_w`` per row, and the tile's expert histogram."""
+    denom = w_sum + 1e-20
+    tl.store(denom_ptr + offs_m, denom, mask=m_mask)
+    k_cols = tl.arange(0, 8)
+    out_ptrs = offs_m[:, None] * 8 + k_cols[None, :]
+    out_mask = m_mask[:, None]
+    tl.store(top_idx_ptr + out_ptrs, eid_acc, mask=out_mask)
+    tl.store(s_topk_ptr + out_ptrs, s_acc, mask=out_mask)
+    tl.store(top_w_ptr + out_ptrs, (s_acc / denom[:, None]) * scale, mask=out_mask)
+
+    flat_eids = tl.reshape(eid_acc, (BLOCK_M * 8,))
+    flat_mask = tl.reshape(tl.broadcast_to(out_mask, (BLOCK_M, 8)), (BLOCK_M * 8,))
+    counts = tl.histogram(tl.where(flat_mask, flat_eids, 0), BLOCK_N, mask=flat_mask)
+    tl.store(hist_ptr + tile_id * BLOCK_N + offs_n, counts)
+
+
 @triton.jit(do_not_specialize=["N", "n_tiles", "stride_xm", "stride_we"])
 def _fused_router_topk_hist_fwd_kernel(
     x_ptr,
@@ -197,16 +294,16 @@ def _fused_router_topk_hist_fwd_kernel(
     PERSISTENT: tl.constexpr,
     INTERPRET_MODE: tl.constexpr = False,
 ):
-    """Fused BF16->FP32 TC router matmul + sigmoid + bias + top-8 + renorm*scale + block histogram."""
+    """Scalar-load twin of ``_fused_router_topk_hist_fwd_async_kernel``, kept for ``HALO_ROUTER_FWD_OPT=0``."""
     pid_cta = tl.program_id(0).to(tl.int64)
     num_ctas = tl.num_programs(0).to(tl.int64)
     offs_n = tl.arange(0, BLOCK_N).to(tl.int64)
     n_idx = tl.arange(0, BLOCK_N)
     n_mask = n_idx < E
-    offs_k_base = tl.arange(0, BLOCK_K).to(tl.int64)
     neg_inf = -float("inf")
     stride_xm_i64 = tl.multiple_of(stride_xm, 8).to(tl.int64)
     stride_we_i64 = tl.multiple_of(stride_we, 8).to(tl.int64)
+    offs_k_base = tl.arange(0, BLOCK_K).to(tl.int64)
 
     tile_start = pid_cta
     tile_step = num_ctas if PERSISTENT else n_tiles
@@ -214,47 +311,24 @@ def _fused_router_topk_hist_fwd_kernel(
     for tile_id in range(tile_start, n_tiles, tile_step):
         offs_m = tile_id * BLOCK_M + tl.arange(0, BLOCK_M).to(tl.int64)
         m_mask = offs_m < N
-
-        acc = tl.zeros((BLOCK_M, BLOCK_N), dtype=tl.float32)
-        for k0 in range(0, K, BLOCK_K):
-            offs_k = k0 + offs_k_base
-            if EVEN_K:
-                x_tile = tl.load(
-                    x_ptr + offs_m[:, None] * stride_xm_i64 + offs_k[None, :],
-                    mask=m_mask[:, None],
-                    other=0.0,
-                )
-                if EVEN_E:
-                    w_tile = tl.load(w_ptr + offs_n[None, :] * stride_we_i64 + offs_k[:, None])
-                else:
-                    w_tile = tl.load(
-                        w_ptr + offs_n[None, :] * stride_we_i64 + offs_k[:, None],
-                        mask=n_mask[None, :],
-                        other=0.0,
-                    )
-            else:
-                k_mask = offs_k < K
-                x_tile = tl.load(
-                    x_ptr + offs_m[:, None] * stride_xm_i64 + offs_k[None, :],
-                    mask=m_mask[:, None] & k_mask[None, :],
-                    other=0.0,
-                )
-                if EVEN_E:
-                    w_tile = tl.load(
-                        w_ptr + offs_n[None, :] * stride_we_i64 + offs_k[:, None],
-                        mask=k_mask[:, None],
-                        other=0.0,
-                    )
-                else:
-                    w_tile = tl.load(
-                        w_ptr + offs_n[None, :] * stride_we_i64 + offs_k[:, None],
-                        mask=k_mask[:, None] & n_mask[None, :],
-                        other=0.0,
-                    )
-            if INTERPRET_MODE:
-                acc = tl.dot(x_tile.to(tl.float32), w_tile.to(tl.float32), acc, out_dtype=tl.float32)
-            else:
-                acc = tl.dot(x_tile, w_tile, acc, out_dtype=tl.float32)
+        acc = _router_logits_acc(
+            x_ptr,
+            w_ptr,
+            offs_n,
+            offs_k_base,
+            stride_xm_i64,
+            stride_we_i64,
+            offs_m,
+            m_mask,
+            n_mask,
+            K,
+            EVEN_E,
+            EVEN_K,
+            BLOCK_M,
+            BLOCK_N,
+            BLOCK_K,
+            INTERPRET_MODE=INTERPRET_MODE,
+        )
 
         scores = tl.sigmoid(acc)
         if HAS_BIAS:
@@ -283,18 +357,147 @@ def _fused_router_topk_hist_fwd_kernel(
             eid_acc = tl.where(k_eq, idx_k[:, None].to(tl.int32), eid_acc)
             s_acc = tl.where(k_eq, s_k[:, None], s_acc)
 
-        denom = w_sum + 1e-20
-        tl.store(denom_ptr + offs_m, denom, mask=m_mask)
-        out_ptrs = offs_m[:, None] * 8 + k_cols[None, :]
-        out_mask = m_mask[:, None]
-        tl.store(top_idx_ptr + out_ptrs, eid_acc, mask=out_mask)
-        tl.store(s_topk_ptr + out_ptrs, s_acc, mask=out_mask)
-        tl.store(top_w_ptr + out_ptrs, (s_acc / denom[:, None]) * scale, mask=out_mask)
+        _topk_hist_tail(
+            w_sum,
+            eid_acc,
+            s_acc,
+            denom_ptr,
+            top_idx_ptr,
+            top_w_ptr,
+            s_topk_ptr,
+            hist_ptr,
+            offs_m,
+            m_mask,
+            tile_id,
+            offs_n,
+            scale,
+            BLOCK_M,
+            BLOCK_N,
+        )
 
-        flat_eids = tl.reshape(eid_acc, (BLOCK_M * 8,))
-        flat_mask = tl.reshape(tl.broadcast_to(out_mask, (BLOCK_M, 8)), (BLOCK_M * 8,))
-        counts = tl.histogram(tl.where(flat_mask, flat_eids, 0), BLOCK_N, mask=flat_mask)
-        tl.store(hist_ptr + tile_id * BLOCK_N + offs_n, counts)
+
+@triton.jit
+def _key_max_combine(key_a, score_a, key_b, score_b):
+    """Largest key with its score; the key carries the tie-break, so the order of combines is free."""
+    take_b = key_b > key_a
+    return tl.where(take_b, key_b, key_a), tl.where(take_b, score_b, score_a)
+
+
+@triton.jit(do_not_specialize=["N", "n_tiles", "stride_xm", "stride_we"])
+def _fused_router_topk_hist_fwd_async_kernel(
+    x_ptr,
+    w_ptr,
+    bias_ptr,
+    top_idx_ptr,
+    top_w_ptr,
+    s_topk_ptr,
+    denom_ptr,
+    hist_ptr,
+    N,
+    stride_xm,
+    stride_we,
+    scale,
+    n_tiles,
+    E: tl.constexpr,
+    K: tl.constexpr,
+    HAS_BIAS: tl.constexpr,
+    EVEN_E: tl.constexpr,
+    EVEN_K: tl.constexpr,
+    BLOCK_M: tl.constexpr,
+    BLOCK_N: tl.constexpr,
+    BLOCK_K: tl.constexpr,
+    PERSISTENT: tl.constexpr,
+    INTERPRET_MODE: tl.constexpr = False,
+):
+    """Fused BF16->FP32 TC router matmul + sigmoid + bias + packed-key top-8 + renorm*scale + block histogram.
+
+    Each expert's key holds its biased score as an order-preserving integer above its reversed column, so the
+    eight max passes return the experts in ``tl.argmax`` order (largest biased score, lowest column first on a
+    tie) while carrying the unbiased score, with no separate masked-sum reduce per pass.
+    """
+    pid_cta = tl.program_id(0).to(tl.int64)
+    num_ctas = tl.num_programs(0).to(tl.int64)
+    n_idx = tl.arange(0, BLOCK_N)
+    n_mask = n_idx < E
+    neg_inf = -float("inf")
+    column = (BLOCK_N - 1 - n_idx).to(tl.int64)
+    offs_n = tl.arange(0, BLOCK_N).to(tl.int64)
+    # The int64 casts drop contiguity and alignment from the offset analysis. Restate both on the cast results, or
+    # the loads fall back to scalar 16-bit loads and synchronous shared-memory copies.
+    offs_k_base = tl.max_contiguous(tl.multiple_of(tl.arange(0, BLOCK_K).to(tl.int64), BLOCK_K), BLOCK_K)
+    stride_xm_i64 = tl.multiple_of(stride_xm.to(tl.int64), 8)
+    stride_we_i64 = tl.multiple_of(stride_we.to(tl.int64), 8)
+
+    tile_start = pid_cta
+    tile_step = num_ctas if PERSISTENT else n_tiles
+
+    for tile_id in range(tile_start, n_tiles, tile_step):
+        offs_m = tile_id * BLOCK_M + tl.arange(0, BLOCK_M).to(tl.int64)
+        m_mask = offs_m < N
+        acc = _router_logits_acc(
+            x_ptr,
+            w_ptr,
+            offs_n,
+            offs_k_base,
+            stride_xm_i64,
+            stride_we_i64,
+            offs_m,
+            m_mask,
+            n_mask,
+            K,
+            EVEN_E,
+            EVEN_K,
+            BLOCK_M,
+            BLOCK_N,
+            BLOCK_K,
+            INTERPRET_MODE=INTERPRET_MODE,
+        )
+
+        scores = tl.sigmoid(acc)
+        if HAS_BIAS:
+            if EVEN_E:
+                bias = tl.load(bias_ptr + n_idx).to(tl.float32)
+            else:
+                bias = tl.load(bias_ptr + n_idx, mask=n_mask, other=0.0).to(tl.float32)
+            biased = scores + bias[None, :]
+        else:
+            biased = scores
+        if not EVEN_E:
+            biased = tl.where(n_mask[None, :], biased, neg_inf)
+
+        bits = biased.to(tl.int32, bitcast=True)
+        key = ((bits ^ ((bits >> 31) & 0x7FFFFFFF)).to(tl.int64) << 32) | column[None, :]
+        w_sum = tl.zeros((BLOCK_M,), dtype=tl.float32)
+        eid_acc = tl.zeros((BLOCK_M, 8), dtype=tl.int32)
+        s_acc = tl.zeros((BLOCK_M, 8), dtype=tl.float32)
+        k_cols = tl.arange(0, 8)
+
+        for k in tl.static_range(8):
+            top_key, s_k = tl.reduce((key, scores), 1, _key_max_combine)
+            column_k = (top_key & (BLOCK_N - 1)).to(tl.int32)
+            w_sum += s_k
+            key = tl.where(column[None, :] == column_k[:, None], -9223372036854775808, key)
+            k_eq = k_cols[None, :] == k
+            eid_acc = tl.where(k_eq, BLOCK_N - 1 - column_k[:, None], eid_acc)
+            s_acc = tl.where(k_eq, s_k[:, None], s_acc)
+
+        _topk_hist_tail(
+            w_sum,
+            eid_acc,
+            s_acc,
+            denom_ptr,
+            top_idx_ptr,
+            top_w_ptr,
+            s_topk_ptr,
+            hist_ptr,
+            offs_m,
+            m_mask,
+            tile_id,
+            offs_n,
+            scale,
+            BLOCK_M,
+            BLOCK_N,
+        )
 
 
 @triton.jit(do_not_specialize=["n_blocks"])
@@ -487,6 +690,65 @@ def _fused_router_sparse_dlogits_kernel(
     tl.store(d_logits_ptr + row * E + eids, d_logits_8)
 
 
+def _router_fwd_tile(n_rows: int) -> tuple[int, int, int]:
+    """``BLOCK_M``, warps and stages of the fused-logits forward at ``n_rows``, the best of the SM120 sweep."""
+    if n_rows <= 1024:
+        return 16, 8, 2
+    if n_rows < 4096:
+        return 32, 4, 3
+    return 64, 8, 3
+
+
+def _launch_router_fwd_topk_hist(
+    kernel,
+    x_c,
+    w_c,
+    bias_arg,
+    has_bias: bool,
+    top_idx,
+    top_w,
+    s_topk,
+    denom,
+    hist,
+    scale: float,
+    interpret: bool,
+    tile: tuple[int, int, int],
+):
+    """Run ``kernel`` on ``x_c @ w_c.T``: it writes each row's top-8 and the per-tile expert histogram."""
+    n_rows, k_dim = x_c.shape
+    e_dim = w_c.shape[0]
+    e_pad = max(16, triton.next_power_of_2(e_dim))
+    block_m, num_warps, num_stages = tile
+    n_tiles = triton.cdiv(n_rows, block_m)
+    kernel[(n_tiles,)](
+        x_c,
+        w_c,
+        bias_arg,
+        top_idx,
+        top_w,
+        s_topk,
+        denom,
+        hist,
+        n_rows,
+        x_c.stride(0),
+        w_c.stride(0),
+        float(scale),
+        n_tiles,
+        E=e_dim,
+        K=k_dim,
+        HAS_BIAS=has_bias,
+        EVEN_E=(e_dim == e_pad),
+        EVEN_K=(k_dim % 64 == 0),
+        BLOCK_M=block_m,
+        BLOCK_N=e_pad,
+        BLOCK_K=64,
+        PERSISTENT=False,
+        INTERPRET_MODE=interpret,
+        num_warps=num_warps,
+        num_stages=num_stages,
+    )
+
+
 class _FusedSm120RouterSortFn(torch.autograd.Function):
     @staticmethod
     def forward(
@@ -507,13 +769,8 @@ class _FusedSm120RouterSortFn(torch.autograd.Function):
         interpret = (not x_c.is_cuda) or (os.environ.get("TRITON_INTERPRET") == "1")
         use_exact_logits = (n_rows < sm120_fused_router_min_tokens()) if exact_logits is None else exact_logits
 
-        # Best silicon config across SM120 sweep: bm=16 @ N<=1024, bm=32 nw=4 ns=3 @ 1024<N<4096, bm=64 nw=8 ns=3 @ N>=4096.
-        if n_rows <= 1024:
-            bm, nw_fwd, ns_fwd = 16, 8, 2
-        elif n_rows < 4096:
-            bm, nw_fwd, ns_fwd = 32, 4, 3
-        else:
-            bm, nw_fwd, ns_fwd = 64, 8, 3
+        tile = _router_fwd_tile(n_rows)
+        bm = tile[0]
         n_tiles = triton.cdiv(n_rows, bm)
         n_valid = n_rows * 8
 
@@ -555,32 +812,25 @@ class _FusedSm120RouterSortFn(torch.autograd.Function):
             )
             del logits
         else:
-            _fused_router_topk_hist_fwd_kernel[(n_tiles,)](
+            fwd_kernel = (
+                _fused_router_topk_hist_fwd_async_kernel
+                if router_fwd_opt_enabled()
+                else _fused_router_topk_hist_fwd_kernel
+            )
+            _launch_router_fwd_topk_hist(
+                fwd_kernel,
                 x_c,
                 w_c,
                 bias_arg,
+                bias is not None,
                 top_idx,
                 top_w,
                 s_topk,
                 denom,
                 hist,
-                n_rows,
-                x_c.stride(0),
-                w_c.stride(0),
-                float(scale),
-                n_tiles,
-                E=e_dim,
-                K=k_dim,
-                HAS_BIAS=(bias is not None),
-                EVEN_E=(e_dim == e_pad),
-                EVEN_K=(k_dim % 64 == 0),
-                BLOCK_M=bm,
-                BLOCK_N=e_pad,
-                BLOCK_K=64,
-                PERSISTENT=False,
-                INTERPRET_MODE=interpret,
-                num_warps=nw_fwd,
-                num_stages=ns_fwd,
+                scale,
+                interpret,
+                tile,
             )
 
         _fused_scan_kernel[(1,)](

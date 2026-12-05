@@ -230,6 +230,11 @@ def inkling_router_lora_opt_enabled() -> bool:
     return env_flag("HALO_INKLING_ROUTER_LORA_OPT", default=True)
 
 
+def router_fwd_opt_enabled() -> bool:
+    """Async-copy loads and packed-key top-8 in the fused SM120 router forward; off keeps the scalar-load kernel."""
+    return env_flag("HALO_ROUTER_FWD_OPT", default=True)
+
+
 def moe_ragged_tail_tile_enabled(total_m: int) -> bool:
     """Use ragged NVFP4 GEMMs from 2048 Inkling tokens (eight routed rows per token)."""
     if not env_flag("HALO_MOE_RAGGED_TAIL_TILE", default=True):

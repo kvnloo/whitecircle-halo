@@ -137,6 +137,15 @@ def test_dense_mxfp8_floor_defaults_to_2048_and_reads_an_override(monkeypatch):
     assert env_mod.dense_mxfp8_min_tokens() == 4096
 
 
+def test_router_fwd_opt_default_on_and_overrides(monkeypatch):
+    """The async-copy, packed-key router forward is on by default; `0` and `off` keep the scalar-load kernel."""
+    monkeypatch.delenv("HALO_ROUTER_FWD_OPT", raising=False)
+    assert env_mod.router_fwd_opt_enabled() is True
+    for raw, expected in (("1", True), ("on", True), ("0", False), ("off", False), ("false", False)):
+        monkeypatch.setenv("HALO_ROUTER_FWD_OPT", raw)
+        assert env_mod.router_fwd_opt_enabled() is expected
+
+
 def test_inkling_dense_fwd_nvfp4_env_helpers(monkeypatch):
     for var in (
         "HALO_INKLING_DENSE_FWD_NVFP4",

@@ -15,7 +15,7 @@ import torch.distributed as dist
 from accelerate import PartialState
 
 from halo.callbacks.efficiency import EfficiencyCallback
-from halo.hardware import is_blackwell_gpu
+from halo.hardware import is_blackwell_gpu, is_sm120_gpu
 from halo.log import configure_training_logging
 from tests.common.distributed import (
     cleanup_dirs,
@@ -157,6 +157,14 @@ def skip_unless_blackwell(what: str) -> None:
     line as a skip."""
     if not is_blackwell_gpu():
         log(f"SKIP: {what} runs FlashAttention 4, which needs a Blackwell GPU")
+        sys.exit(0)
+
+
+def skip_unless_sm120(what: str) -> None:
+    """Decline to run on a GPU that is not SM120, for a suite of its kernels; the launcher reads exit 0 with a ``SKIP:``
+    line as a skip."""
+    if not is_sm120_gpu():
+        log(f"SKIP: {what} needs an SM120 GPU")
         sys.exit(0)
 
 

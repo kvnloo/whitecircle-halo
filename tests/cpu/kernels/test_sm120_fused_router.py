@@ -262,6 +262,200 @@ def test_fused_sm120_router_kernels_sm120_sass_zero_spill():
         assert len(re.findall(r"\bLDL\b", sass_out)) == 0, name
 
 
+def _router_fwd_cubin(cuobjdump: str, fn, block_m: int, num_warps: int, num_stages: int) -> tuple[str, str]:
+    """Offline SM120 cubin of a fused-logits forward kernel: its resource-usage report and SASS text."""
+    src = ASTSource(
+        fn=fn,
+        signature={
+            "x_ptr": "*bf16",
+            "w_ptr": "*bf16",
+            "bias_ptr": "*bf16",
+            "top_idx_ptr": "*i32",
+            "top_w_ptr": "*fp32",
+            "s_topk_ptr": "*fp32",
+            "denom_ptr": "*fp32",
+            "hist_ptr": "*i32",
+            "N": "i32",
+            "stride_xm": "i32",
+            "stride_we": "i32",
+            "scale": "fp32",
+            "n_tiles": "i32",
+        },
+        attrs={(i,): [["tt.divisibility", 16]] for i in range(8)},
+        constexprs={
+            "E": 128,
+            "K": 2304,
+            "HAS_BIAS": True,
+            "EVEN_E": True,
+            "EVEN_K": True,
+            "BLOCK_M": block_m,
+            "BLOCK_N": 128,
+            "BLOCK_K": 64,
+            "PERSISTENT": False,
+            "INTERPRET_MODE": False,
+        },
+    )
+    compiled = triton.compile(
+        src, target=GPUTarget("cuda", 120, 32), options={"num_warps": num_warps, "num_stages": num_stages}
+    )
+    with tempfile.NamedTemporaryFile(suffix=".cubin", delete=False) as f:
+        f.write(compiled.asm["cubin"])
+        cubin_path = f.name
+    try:
+        res_out = subprocess.check_output([cuobjdump, "--dump-resource-usage", cubin_path], text=True)
+        sass_out = subprocess.check_output([cuobjdump, "--dump-sass", cubin_path], text=True)
+    finally:
+        os.unlink(cubin_path)
+    return res_out, sass_out
+
+
+def _sass_instruction_count(sass: str) -> int:
+    return len(re.findall(r"^\s+/\*[0-9a-f]+\*/\s+(?!NOP\b)\S", sass, flags=re.MULTILINE))
+
+
+def test_fused_router_fwd_async_kernel_interpret_bitwise_parity():
+    """The async router forward equals the scalar-load kernel bit for bit on tied, saturated, adjacent and ragged
+    inputs, picks experts in first-maximum order, and ``HALO_ROUTER_FWD_OPT`` selects the kernel."""
+    snippet = """
+import os
+
+import torch
+import triton
+
+from halo.kernels import sm120_fused_router as fr
+
+LEGACY = fr._fused_router_topk_hist_fwd_kernel
+ASYNC = fr._fused_router_topk_hist_fwd_async_kernel
+
+
+def run(kernel, x, w, bias, scale, block_m):
+    n_rows = x.shape[0]
+    e_pad = max(16, triton.next_power_of_2(w.shape[0]))
+    outs = (
+        torch.empty((n_rows, 8), dtype=torch.int32),
+        torch.empty((n_rows, 8), dtype=torch.float32),
+        torch.empty((n_rows, 8), dtype=torch.float32),
+        torch.empty((n_rows,), dtype=torch.float32),
+        torch.empty((triton.cdiv(n_rows, block_m), e_pad), dtype=torch.int32),
+    )
+    fr._launch_router_fwd_topk_hist(kernel, x, w, bias if bias is not None else x, bias is not None, *outs, scale, True, (block_m, 4, 3))
+    return outs
+
+
+def expected_picks(x, w, bias):
+    # Integer-valued inputs keep every logit exact, so torch's first-maximum argmax is the reference order.
+    biased = torch.sigmoid(x.float() @ w.float().t()) + (bias.float() if bias is not None else 0.0)
+    picks = torch.empty((x.shape[0], 8), dtype=torch.long)
+    for k in range(8):
+        picks[:, k] = torch.argmax(biased, dim=1)
+        biased.scatter_(1, picks[:, k : k + 1], float("-inf"))
+    return picks
+
+
+gen = torch.Generator().manual_seed(7)
+
+
+def integers(rows, experts, width):
+    x = torch.randint(-4, 5, (rows, width), generator=gen).to(torch.bfloat16)
+    return x, torch.randint(-2, 3, (experts, width), generator=gen).to(torch.bfloat16)
+
+
+def bias_of(experts, dtype):
+    return (torch.rand(experts, generator=gen) - 0.5).mul(0.2).to(dtype)
+
+
+cases = []
+x, w = integers(40, 128, 2304)
+cases.append(("random", x, w, bias_of(128, torch.bfloat16), 2.5, 32))
+x, w = integers(40, 128, 2304)
+x[1::5] = 0
+x[2::7] = x[0]
+cases.append(("tied rows", x, w, torch.zeros(128), 0.7, 32))
+x, w = integers(40, 128, 2304)
+cases.append(("saturated", (x * 8).to(torch.bfloat16), (w * 8).to(torch.bfloat16), None, 2.5, 32))
+x, w = integers(9, 128, 64)
+x.zero_()
+adjacent = torch.arange(128, dtype=torch.float32).div(2).floor().mul(2.0**-24)
+cases.append(("adjacent scores", x, w, adjacent, 1.0, 16))
+x, w = integers(19, 48, 64)
+cases.append(("padded experts", x, w, bias_of(48, torch.float32), 0.7, 16))
+x, w = integers(70, 128, 2288)
+cases.append(("ragged K", x, w, bias_of(128, torch.float32), 1.0, 32))
+x, w = integers(64, 128, 2304)
+cases.append(("64-row tiles", x, w, bias_of(128, torch.float32), 8.0, 64))
+
+results = {}
+for name, x, w, bias, scale, block_m in cases:
+    legacy = run(LEGACY, x, w, bias, scale, block_m)
+    fast = run(ASYNC, x, w, bias, scale, block_m)
+    for label, a, b in zip(("top_idx", "top_w", "s_topk", "denom", "hist"), legacy, fast):
+        assert torch.equal(a.view(torch.int32), b.view(torch.int32)), (name, label)
+    picks, hist = fast[0].long(), fast[4]
+    assert torch.equal(picks, expected_picks(x, w, bias)), name
+    tiles = torch.arange(x.shape[0]) // block_m
+    for tile in range(hist.shape[0]):
+        counted = torch.bincount(picks[tiles == tile].flatten(), minlength=hist.shape[1])
+        assert torch.equal(hist[tile].long(), counted), (name, tile)
+    results[name] = picks
+
+tied_rows = cases[1][1].abs().sum(dim=1) == 0
+assert (results["tied rows"][tied_rows] == torch.arange(8)).all(), "a fully tied row must pick experts 0 to 7 in order"
+assert torch.equal(
+    results["adjacent scores"][0], torch.tensor([126, 127, 124, 125, 122, 123, 120, 121])
+), "equal neighbours resolve to the lower expert first"
+
+
+class Spy:
+    def __init__(self, kernel):
+        self.kernel = kernel
+
+    def __getitem__(self, grid):
+        launch = self.kernel[grid]
+
+        def call(*args, **kwargs):
+            launched.append(self.kernel.fn.__name__)
+            return launch(*args, **kwargs)
+
+        return call
+
+
+launched = []
+fr._fused_router_topk_hist_fwd_kernel = Spy(LEGACY)
+fr._fused_router_topk_hist_fwd_async_kernel = Spy(ASYNC)
+name, x, w, bias, scale, block_m = cases[0]
+public = []
+for raw in ("0", "1"):
+    os.environ["HALO_ROUTER_FWD_OPT"] = raw
+    public.append(fr.fused_sm120_router_sort(x, w, bias, scale, out_dtype=torch.bfloat16, exact_logits=False))
+assert launched == ["_fused_router_topk_hist_fwd_kernel", "_fused_router_topk_hist_fwd_async_kernel"], launched
+for slow, fast in zip(*public):
+    same = slow.view(torch.int16) if slow.dtype == torch.bfloat16 else slow
+    other = fast.view(torch.int16) if fast.dtype == torch.bfloat16 else fast
+    assert torch.equal(same, other)
+"""
+    _run_triton_interpret(snippet)
+
+
+def test_fused_router_fwd_async_kernel_sm120_sass_vectorized_and_lean():
+    """The async router forward copies its K-loop tiles with 128-bit LDGSTS rather than scalar loads into shared memory,
+    and runs fewer instructions and barriers than the scalar-load kernel at both launch configs."""
+    cuobjdump = shutil.which("cuobjdump") or "/usr/local/cuda/bin/cuobjdump"
+    if not os.path.exists(cuobjdump):
+        pytest.skip("cuobjdump not available")
+
+    for block_m, num_warps, num_stages in ((32, 4, 3), (64, 8, 3)):
+        _, legacy_sass = _router_fwd_cubin(cuobjdump, fr._fused_router_topk_hist_fwd_kernel, block_m, num_warps, num_stages)
+        async_res, async_sass = _router_fwd_cubin(
+            cuobjdump, fr._fused_router_topk_hist_fwd_async_kernel, block_m, num_warps, num_stages
+        )
+        assert "STACK:0" in async_res and "LOCAL:0" in async_res, (block_m, async_res)
+        assert len(re.findall(r"\bLDG\.E\.U16\b", legacy_sass)) > 32, (block_m, "the scalar-load kernel changed")
+        assert len(re.findall(r"\bLDGSTS\.E(?:\.[A-Z0-9]+)*\.128\b", async_sass)) > 0, block_m
+        leaner = _sass_instruction_count(async_sass) < 0.85 * _sass_instruction_count(legacy_sass)
+        fewer_barriers = len(re.findall(r"\bBAR\.SYNC\b", async_sass)) <= 0.8 * len(re.findall(r"\bBAR\.SYNC\b", legacy_sass))
+        assert leaner and fewer_barriers, block_m
+
+
 def test_ep_inkling2_fused_router_dispatch_and_fallbacks(monkeypatch):
     """Verify EPInkling2MoELayer takes the fused router path when eligible and falls back on every safety guard."""
     class _StubLayer(EPInkling2MoELayer):
