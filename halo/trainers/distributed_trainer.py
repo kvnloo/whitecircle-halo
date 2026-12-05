@@ -24,6 +24,7 @@ from halo.distributed.parallelism_rules import (
     reject_custom_parallelism_under_accelerate,
 )
 from halo.distributed.rank_uniform_env import agree_rank_uniform_env
+from halo.env import host_prologue_overlap_enabled
 from halo.model_loading.liger.dispatch import (
     sanitize_liger_config,
     trl_reapplication_config,
@@ -844,8 +845,11 @@ class DistributedTrainerMixin(
             self._accumulate_attention_flops(inputs)
             metric_inputs = None
         self._warn_once_on_thin_memory_margin()
-        # Flush any already-completed deferred log with zero blocking before launching the next step.
-        self._flush_deferred_logs(ready_only=True)
+        # A finished log's callbacks overlap the GPU behind the queued forward and backward; ahead of them they delay
+        # the next launch.
+        flush_after_step = host_prologue_overlap_enabled()
+        if not flush_after_step:
+            self._flush_deferred_logs(ready_only=True)
         # HF sets sync_gradients before every training_step, so this is the window's last microbatch.
         self._set_window_end(self.accelerator.sync_gradients)
         try:
@@ -864,6 +868,8 @@ class DistributedTrainerMixin(
             except Exception as flush_exc:
                 logger.warning(f"Failed to flush deferred scalar logs after training_step error: {flush_exc}")
             raise
+        if flush_after_step:
+            self._flush_deferred_logs(ready_only=True)
         if defer_token_metrics:
             self._accumulate_unmasked_output_tokens(self._extract_output_token_count(metric_inputs))
             self._accumulate_attention_flops(metric_inputs)

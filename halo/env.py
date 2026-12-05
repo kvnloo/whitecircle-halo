@@ -225,6 +225,12 @@ def deferred_metric_logging_enabled() -> bool:
     return env_flag("HALO_DEFERRED_METRIC_LOGGING", default=True)
 
 
+def host_prologue_overlap_enabled() -> bool:
+    """Single-GPU host prologue overlap: a finished log's callbacks and the next optimizer step's batch draw and
+    device copy run behind the current step's queued kernels, off the GPU's idle time after a step-end sync."""
+    return env_flag("HALO_HOST_PROLOGUE_OVERLAP", default=True)
+
+
 def inkling_router_lora_opt_enabled() -> bool:
     """Zero-cat two-adapter LoRA, exact softcap CE, and fused AdamW with clipping."""
     return env_flag("HALO_INKLING_ROUTER_LORA_OPT", default=True)

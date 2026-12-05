@@ -6,7 +6,7 @@ import logging
 import weakref
 from collections.abc import Mapping
 from functools import cached_property
-from typing import ClassVar
+from typing import ClassVar, NamedTuple
 
 import datasets
 import torch
@@ -19,7 +19,7 @@ from halo.callbacks.gradient_checkpointing_plan import (
     GradientCheckpointingPlanCallback,
 )
 from halo.distributed.context_parallel.sequence_chunks import cp_local_targets, cp_shift_against_full_labels
-from halo.env import env_flag
+from halo.env import env_flag, host_prologue_overlap_enabled
 from halo.kernels.logprobs import (
     LABEL_IGNORE_INDEX,
     register_cpu_mask_all_ones,
@@ -39,6 +39,7 @@ from halo.runtime.ranks import get_global_world_size, is_global_main_process, is
 from halo.trainers.construction.ctor_slots import get_ctor_arg, get_ctor_config, resolve_ctor_positions
 from halo.trainers.construction.trainer_rules import reject_cp_packed_collator, reject_multi_document_collator
 from halo.trainers.distributed_trainer import DistributedTrainerMixin
+from halo.trainers.loop.batch_lookahead import BatchLookahead, supports_batch_lookahead
 from halo.trainers.metrics import world_metrics as _world_metrics_mod
 from halo.trainers.metrics.token_metrics import _CpuBatchMeta, count_attended_tokens
 from halo.trainers.metrics.world_metrics import WorldMetrics
@@ -48,6 +49,15 @@ _ORIG_WORLD_STATES = _world_metrics_mod._world_states
 logger = logging.getLogger(__name__)
 
 _CTOR_POSITIONS = resolve_ctor_positions(SFTTrainer, "model", "args", "data_collator", "train_dataset")
+
+
+class _StagedBatch(NamedTuple):
+    """A host batch copied to the device ahead of the step that trains it, with what ``_prepare_inputs`` installs then."""
+
+    batch: Mapping
+    prepared: Mapping
+    meta: _CpuBatchMeta | None
+    mask_attended: tuple[weakref.ref, int | None] | None
 
 
 def _hand_trl_a_row_stand_in(ctor_args: tuple, kwargs: dict) -> tuple[tuple, dict, torch.utils.data.Dataset | None]:
@@ -222,6 +232,11 @@ class DistributedSFTTrainer(DistributedTrainerMixin, SFTTrainer):
     # False for a subclass whose own loss records none of the loss metrics below: their per-log flush would be a
     # world collective carrying nothing.
     RECORDS_LOSS_METRICS: ClassVar[bool] = True
+    # The running epoch's train loader, the lookahead over its iterator, and the batch staged on the device for the
+    # next optimizer step: all ``None`` outside an epoch or off the single-GPU path.
+    _epoch_loader = None
+    _batch_lookahead: BatchLookahead | None = None
+    _staged_batch: _StagedBatch | None = None
 
     def __init__(self, *args, **kwargs):
         _replace_chunked_nll_loss_type(get_ctor_config(args, kwargs, _CTOR_POSITIONS))
@@ -351,6 +366,71 @@ class DistributedSFTTrainer(DistributedTrainerMixin, SFTTrainer):
             loader.device = None
         return loader
 
+    def _run_epoch(self, model, epoch, train_dataloader, *args, **kwargs):
+        """The epoch's train loader is what the step lookahead draws its count from; it and the lookahead last the epoch."""
+        self._epoch_loader = train_dataloader
+        try:
+            return super()._run_epoch(model, epoch, train_dataloader, *args, **kwargs)
+        finally:
+            self._epoch_loader = None
+            self._batch_lookahead = None
+            self._staged_batch = None
+
+    def time_batch_fetches(self, epoch_iterator):
+        """The epoch iterator, each batch's fetch wait booked to the step that trains it: under the prologue overlap on
+        one GPU a :class:`BatchLookahead` where the epoch's loader allows a draw ahead, else the plain timed iterator."""
+        lookahead = self._batch_lookahead
+        if lookahead is None or lookahead.source is not epoch_iterator:
+            lookahead = self._batch_lookahead = self._build_lookahead(epoch_iterator)
+        return lookahead if lookahead is not None else super().time_batch_fetches(epoch_iterator)
+
+    def _build_lookahead(self, epoch_iterator):
+        """A :class:`BatchLookahead` over ``epoch_iterator`` under the prologue overlap on one GPU, ``None`` without
+        it or for a loader a draw ahead would change."""
+        loader = self._epoch_loader
+        if loader is None or self.parallelism_config.world_size != 1 or not host_prologue_overlap_enabled():
+            return None
+        if not supports_batch_lookahead(loader):
+            return None
+        return BatchLookahead(
+            epoch_iterator,
+            epoch_batches=len(loader),
+            step_batches=self.args.gradient_accumulation_steps,
+            report=self._add_data_wait,
+            stage=self._stage_batch,
+        )
+
+    def training_step(self, model, inputs, num_items_in_batch=None):
+        """The inherited step; behind its queued kernels, a micro-batch that ends an optimizer step draws the next
+        step's batches."""
+        loss = super().training_step(model, inputs, num_items_in_batch)
+        if self.accelerator.sync_gradients:
+            self._draw_next_step()
+        return loss
+
+    def _draw_next_step(self):
+        """Draw and stage the next optimizer step's batches while the GPU still runs this step's. The run's last step
+        draws nothing."""
+        lookahead = self._batch_lookahead
+        if lookahead is not None and self.state.global_step + 1 < self.state.max_steps:
+            lookahead.fill()
+
+    def _stage_batch(self, batch):
+        """Copy ``batch`` to the device for the step that trains it and set aside what ``_prepare_inputs`` installs for
+        that step. Pinned host tensors only: an unpinned copy waits for the queued kernels to finish. A failure is
+        left to the step that trains the batch, which raises it preparing the batch itself."""
+        if not isinstance(batch, Mapping) or not all(
+            tensor.is_cuda or tensor.is_pinned() for tensor in batch.values() if isinstance(tensor, torch.Tensor)
+        ):
+            return
+        installed = getattr(self, "_cpu_batch_meta", None), getattr(self, "_cpu_mask_attended", None)
+        try:
+            prepared = self._prepare_inputs(batch)
+        except Exception:
+            return
+        self._staged_batch = _StagedBatch(batch, prepared, self._cpu_batch_meta, self._cpu_mask_attended)
+        self._cpu_batch_meta, self._cpu_mask_attended = installed
+
     def _prepare_input(self, data):
         """Transfer single-GPU host batch tensors asynchronously via pinned memory when targeting CUDA."""
         if isinstance(data, torch.Tensor):
@@ -396,7 +476,13 @@ class DistributedSFTTrainer(DistributedTrainerMixin, SFTTrainer):
         return super()._get_num_items_in_batch(batch_samples, device)
 
     def _prepare_inputs(self, inputs):
-        """Precompute single-GPU token/attention metadata and label compaction on CPU before H2D transfer."""
+        """Precompute single-GPU token/attention metadata and label compaction on CPU before H2D transfer. A batch
+        staged ahead is served from its device copy and installs what the staging set aside for it."""
+        staged = self._staged_batch
+        if staged is not None and staged.batch is inputs:
+            self._staged_batch = None
+            self._cpu_batch_meta, self._cpu_mask_attended = staged.meta, staged.mask_attended
+            return staged.prepared
         cpu_precompute = (
             getattr(self.model, "training", False)
             and isinstance(inputs, Mapping)

@@ -14,6 +14,7 @@ its concern:
 | `construction/optimizer_selection.py` | `resolve_bf16_optimizer` and `build_optimizer` ([below](#optimizer-construction)) |
 | `construction/training_args_overrides.py` | The TRL/HF `TrainingArguments` fields Halo writes or reads before or around the TRL/HF constructor: `align_save_on_each_node`, `disable_trl_liger`, `keep_all_dataset_columns`, `uses_evaluation` |
 | `construction/ctor_slots.py` | Positional ctor slots of a TRL/HF base, read off its installed signature (`resolve_ctor_positions`, `get_ctor_arg`, `get_ctor_config`, `get_ctor_model_and_config`) |
+| `loop/batch_lookahead.py` | `BatchLookahead`, the epoch iterator drawn one optimizer step ahead of a single-GPU SFT run, and `supports_batch_lookahead`, which says when a draw ahead leaves a loader unchanged ([Step lookahead](#step-lookahead)) |
 | `loop/checkpointing.py` | `CheckpointingMixin`: save / resume over an explicit `CheckpointContext`, the LR-scheduler and router-balancing-bias sidecars and a per-trainer sidecar hook |
 | `loop/dataloaders.py` | `DataParallelLoaderMixin`: the parallelism-aware DP-sharded train / eval / test loaders and the pre-sharded length equalization |
 | `loop/evaluation.py` | `EvaluationMixin`: `evaluate` / `evaluation_loop`, the unequal-batch escape hatch, the DP-scoped evaluation gather and the final round's padding cut (`eval_split_rows`) |
@@ -547,6 +548,30 @@ weighs the chunk's `token_accuracy` by the chunk's own supervised targets. A run
 world sum by the ranks sharing a batch (`non_dp_replication_factor`). A subclass whose own loss records none of
 these declares `RECORDS_LOSS_METRICS = False` and skips the flush (self-distillation, which stores its terms through
 `StoredMetricsMixin`).
+
+## Step lookahead
+
+On one GPU, `DistributedSFTTrainer` runs the host work that follows a step-end device sync behind the step's
+kernels, where the GPU is busy. The step lookahead draws once a micro-batch's forward and backward are queued and
+it ends an optimizer step. A step that is not the run's last draws the next step's batches from the epoch iterator
+and copies the first to the device (`halo/trainers/loop/batch_lookahead.py`). The next step then takes its batches
+from host memory, its inputs from the copy, and the token metadata `_prepare_inputs` computed for it. On every
+trainer, the log the deferred logger still holds is emitted at the same point, so its callbacks run behind the
+queued kernels too. `HALO_HOST_PROLOGUE_OVERLAP` turns both off
+([Environment variables](configuration-reference.md#environment-variables)).
+
+The lookahead trains the same batches in the same order, with the same loss, as a synchronous fetch. Each batch's
+fetch wait is still booked to the step that trains it. A draw that fails raises at the trainer's own `next`.
+Nothing is drawn past the run's last optimizer step or past the epoch's last batch. A run that a callback stops
+early has drawn one more optimizer step's batches than it trains.
+
+The lookahead needs a loader that a draw ahead leaves unchanged:
+
+- a map-style dataset with `dataloader_num_workers > 0`, so no dataset code runs on the main thread
+- a sampler that is sequential or carries its own generator
+- a known batch count, and no stateful dataloader
+
+Any other loader keeps the synchronous fetch.
 
 ## Trainer-specific notes
 

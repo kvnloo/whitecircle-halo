@@ -50,6 +50,9 @@ With `use_liger_kernel: false`, TRL 1.14 resolves an unset `loss_type` to `chunk
 
 Per-family configs live under `examples/sft/`; every field's type and default is in [SFTConfig](../reference/configuration-reference.md#trl-trainer-configs) and [SFTScriptArguments](../reference/configuration-reference.md#sftscriptarguments). The parser turns `use_liger_kernel`, `bf16` and (with pinned batches) `accelerator_config.non_blocking` on and `logging_nan_inf_filter` off; `attn_implementation` auto-selects FA4 on Blackwell, FA3 on Hopper, FA2 on Ampere and Ada, and SDPA on an older GPU. On Blackwell an unpinned run loads FA2 instead for packed or padding-free rows on the head_dim-256 GatedDeltaNet families (Qwen3.5/3.6, Qwen3-Next), and for a softcapped model whose rows reach FA4's varlen call ([Flash Attention](../optimization/flash-attention.md#model-specific-handling)). A pre-processed corpus counts as it was baked.
 
+On one GPU the trainer draws the next optimizer step's batches behind the current step's kernels, off the GPU idle
+time after a step-end sync ([Trainer Architecture → Step lookahead](../reference/trainer-architecture.md#step-lookahead)).
+
 ## Launch
 
 ```bash

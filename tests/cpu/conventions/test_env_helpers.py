@@ -71,6 +71,14 @@ def test_inkling_exact_math_fast_path_defaults_and_overrides(monkeypatch, variab
         assert reader() is expected
 
 
+def test_host_prologue_overlap_default_and_overrides(monkeypatch):
+    monkeypatch.delenv("HALO_HOST_PROLOGUE_OVERLAP", raising=False)
+    assert env_mod.host_prologue_overlap_enabled() is True
+    for raw, expected in (("1", True), ("0", False), ("off", False)):
+        monkeypatch.setenv("HALO_HOST_PROLOGUE_OVERLAP", raw)
+        assert env_mod.host_prologue_overlap_enabled() is expected
+
+
 @pytest.mark.parametrize(("seq_len", "auto_expected"), [(4096, False), (8191, False), (8192, True), (16384, True)])
 def test_inkling_dq_interior_fast_auto_threshold_and_overrides(monkeypatch, seq_len, auto_expected):
     for raw in (None, "auto"):
