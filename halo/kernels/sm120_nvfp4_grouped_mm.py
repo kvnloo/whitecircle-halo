@@ -7908,10 +7908,15 @@ def _glu_interleave_source_row(out_features: int, row: int) -> int:
 def _glu_stage_word(row: int, word: int) -> int:
     """Index of 16-bit ``word`` in ``row`` of the GLU epilogue's 64 x 128 BF16 staging tile.
 
-    The tile XORs the 8-word unit with ``row % 8`` and rotates the word inside the unit by ``row``'s bits 2-4, which
-    puts a warp's MMA-fragment stores and its row-per-thread loads on 32 distinct banks.
+    The tile XORs the 8-word unit with ``row % 4`` and ``row``'s bits 3 and 4, and rotates the word inside the unit by
+    ``row % 4`` and ``row``'s bit 2, which keeps a warp's MMA-fragment stores and the loads of the two or four
+    threads that share a row on 32 distinct banks.
     """
-    return row * 64 + (((word >> 3) ^ (row & 7)) << 3) + ((word & 7) + ((row >> 2) & 1) * 4 + ((row >> 3) & 3) & 7)
+    return (
+        row * 64
+        + (((word >> 3) ^ (row & 3) ^ ((row >> 3) & 3)) << 3)
+        + ((word & 7) + ((row >> 2) & 1) * 4 + (row & 3) & 7)
+    )
 
 
 if _HAS_QUACK_SM120_EPI and _HAS_QUACK_SM120_GLU_EPI:
@@ -8262,12 +8267,46 @@ if _HAS_QUACK_SM120_EPI and _HAS_QUACK_SM120_GLU_EPI:
 
         return q_out_lo, q_out_hi, sc_out_u8, gf0, gf1, gf2, gf3, uf0, uf1, uf2, uf3
 
+    @cute.jit
+    def _cute_glu_stage_block(rG, rU, sStage, row, word_base):
+        """Read one 16-unit block of staged row ``row``: its eight gate words at ``word_base``, then its eight up words."""
+        for j in cutlass.range_constexpr(8):
+            rG[j] = sStage[_glu_stage_word(row, word_base + Int32(j))]
+            rU[j] = sStage[_glu_stage_word(row, Int32(32) + word_base + Int32(j))]
+
+    @cute.jit
+    def _cute_glu_row_max(value: Float32, four_lanes: cutlass.Constexpr) -> Float32:
+        """``max`` over the threads sharing a staged row: the unfused kernel's ``fmax`` butterflies, lane offsets 1 then 2."""
+        value = cute.arch.fmax(value, cute.arch.shuffle_sync_bfly(value, offset=1))
+        if const_expr(four_lanes):
+            value = cute.arch.fmax(value, cute.arch.shuffle_sync_bfly(value, offset=2))
+        return value
+
+    @cute.jit
+    def _cute_glu_row_scale_word(rSc, blocks_per_lane: cutlass.Constexpr, four_lanes: cutlass.Constexpr) -> Uint32:
+        """Lane 0's 4-byte scale word of a staged row from the E4M3 block scales its two or four threads hold.
+
+        A lane's bytes start at byte ``blocks_per_lane`` times its index in the row, and each butterfly folds in the
+        lanes ``2 ** step`` away, the unfused kernel's own pair of ``shfl.bfly`` steps.
+        """
+        word = Uint32(0)
+        for i in cutlass.range_constexpr(blocks_per_lane):
+            word = word | (rSc[i] << Uint32(8 * i))
+        neighbor = cute.arch.shuffle_sync_bfly(word, offset=1)
+        word = word | (neighbor << Uint32(8 * blocks_per_lane))
+        if const_expr(four_lanes):
+            neighbor = cute.arch.shuffle_sync_bfly(word, offset=2)
+            word = word | (neighbor << Uint32(16 * blocks_per_lane))
+        return word
+
     class _GemmGluFwdRaggedTailSm120(_RaggedTailMmaMixin, GemmSm120):
         """NVFP4 ``gate_up`` GEMM whose epilogue runs SoftcappedSwiGLU -> NVFP4 on the tile it just produced.
 
         B loads in the 64-column-interleaved order, so a 128-wide tile holds each GLU unit's gate and up value in
         one thread's registers. The accumulators round to BF16 in registers and meet through a 64 x 128 SMEM tile,
-        where one thread owns a whole row and runs the unfused kernel's arithmetic unchanged.
+        whose rows the epilogue's threads share: each thread takes whole 16-unit blocks and runs the unfused kernel's
+        arithmetic unchanged, and a row's block-64 FP8 maxima and its scale word cross threads by the unfused
+        kernel's own butterflies.
         """
 
         # QuACK's `_setup_attributes` reads `type(self)._epi_ops` with no default. This epilogue composes no QuACK op
@@ -8388,7 +8427,7 @@ if _HAS_QUACK_SM120_EPI and _HAS_QUACK_SM120_GLU_EPI:
             tidx,
             is_tma_warp,
         ):
-            """Round the tile to BF16 through SMEM, then run one row of the GLU forward per thread (``mD=None``)."""
+            """Round the tile to BF16 through SMEM, then every thread of the warp group runs its blocks of the GLU forward."""
             sStage = epi_smem_tensors["sGlu"]
             tile_m, tile_n = self.cta_tile_shape_mnk[0], self.cta_tile_shape_mnk[1]
             batch_idx, coord_m, coord_n = tile_coord_mnkl[3], tile_coord_mnkl[0], tile_coord_mnkl[1]
@@ -8398,6 +8437,12 @@ if _HAS_QUACK_SM120_EPI and _HAS_QUACK_SM120_GLU_EPI:
             tDcD = _quack_partition_for_epilogue(
                 cute.make_identity_tensor((tile_m, tile_n)), epi_tile, tiled_copy_r2s, tidx, True
             )
+
+            # QuACK runs one 128-thread warp group through each tile's epilogue under pingpong, so two threads share
+            # a staged row there and four would without it. Each thread takes whole 16-unit blocks.
+            lanes_per_row = self.num_epi_warps * 32 // (tile_m // 2)
+            blocks_per_lane = (tile_n // 32) // lanes_per_row
+            assert lanes_per_row in (2, 4), f"the GLU epilogue needs 2 or 4 threads per row, got {lanes_per_row}"
 
             pts_a = cute.arch.fmax((params.gate_cap * params.up_cap) * Float32(1.0 / (448.0 * 6.0)), Float32(1e-12))
             if tidx == Int32(0):
@@ -8425,109 +8470,114 @@ if _HAS_QUACK_SM120_EPI and _HAS_QUACK_SM120_GLU_EPI:
                                         params.mGuBf16[m_start + coord_m * tile_m + row, unit >> 1] = rPairs[p]
                 epilogue_barrier.arrive_and_wait()
 
-                if tidx < Int32(64):
-                    m_loc = tidx + Int32(64 * stage_half)
-                    if m_loc < limit_m:
-                        out_row = m_start + coord_m * tile_m + m_loc
-                        g_ratio = params.mGRatio[batch_idx]
-                        pack_valid = Boolean(True)
-                        dst_row = out_row
-                        if const_expr(self.prepack_bwd_map):
-                            dst_i32 = params.mFwdToBwd[out_row]
-                            pack_valid = dst_i32 >= Int32(0)
-                            dst_row = dst_i32 if pack_valid else Int32(0)
+                row = tidx // lanes_per_row
+                lane = tidx % lanes_per_row
+                word_base = lane * Int32(8 * blocks_per_lane)
+                m_loc = row + Int32(64 * stage_half)
+                row_valid = m_loc < limit_m
+                out_row = m_start + coord_m * tile_m + m_loc
+                rk = coord_n
+                rG = cute.make_rmem_tensor((8,), Uint32)
+                rU = cute.make_rmem_tensor((8,), Uint32)
+                gmax = Float32(0.0)
+                umax = Float32(0.0)
+                if const_expr(self.save_fp8_gu):
+                    if row_valid:
+                        for i in cutlass.range_constexpr(blocks_per_lane):
+                            _cute_glu_stage_block(rG, rU, sStage, row, word_base + Int32(8 * i))
+                            gmax = cute.arch.fmax(gmax, _cute_glu_fwd_block_absmax(rG))
+                            umax = cute.arch.fmax(umax, _cute_glu_fwd_block_absmax(rU))
+                    # fmax has no order, so the row's 64-value maxima are the unfused kernel's.
+                    gmax = _cute_glu_row_max(gmax, lanes_per_row == 4)
+                    umax = _cute_glu_row_max(umax, lanes_per_row == 4)
+                rSc = cute.make_rmem_tensor((blocks_per_lane,), Uint32)
+                for i in cutlass.range_constexpr(blocks_per_lane):
+                    rSc[i] = Uint32(0)
+                if row_valid:
+                    g_ratio = params.mGRatio[batch_idx]
+                    pack_valid = Boolean(True)
+                    dst_row = out_row
+                    if const_expr(self.prepack_bwd_map):
+                        dst_i32 = params.mFwdToBwd[out_row]
+                        pack_valid = dst_i32 >= Int32(0)
+                        dst_row = dst_i32 if pack_valid else Int32(0)
 
-                        g_sc_f16 = Float16(0.0)
-                        u_sc_f16 = Float16(0.0)
-                        inv_g_sc = Float32(1.0)
-                        inv_u_sc = Float32(1.0)
-                        rG = cute.make_rmem_tensor((8,), Uint32)
-                        rU = cute.make_rmem_tensor((8,), Uint32)
+                    g_sc_f16 = Float16(0.0)
+                    u_sc_f16 = Float16(0.0)
+                    inv_g_sc = Float32(1.0)
+                    inv_u_sc = Float32(1.0)
+                    if const_expr(self.save_fp8_gu):
+                        g_sc_f16 = Float16(cute.arch.fmax(gmax * Float32(1.0 / 448.0), Float32(6.103515625e-5)))
+                        inv_g_sc = _cute_ptx_rcp_full_f32(Float32(g_sc_f16))
+                        u_sc_f16 = Float16(cute.arch.fmax(umax * Float32(1.0 / 448.0), Float32(6.103515625e-5)))
+                        inv_u_sc = _cute_ptx_rcp_full_f32(Float32(u_sc_f16))
+                        if pack_valid and lane == Int32(0):
+                            params.mGuScF16[dst_row, rk] = g_sc_f16
+                            params.mGuScF16[dst_row, Int32(self.rk) + rk] = u_sc_f16
+
+                    for i in cutlass.range_constexpr(blocks_per_lane):
+                        _cute_glu_stage_block(rG, rU, sStage, row, word_base + Int32(8 * i))
+                        blk = coord_n * Int32(4) + lane * Int32(blocks_per_lane) + Int32(i)
+                        (
+                            q_out_lo,
+                            q_out_hi,
+                            sc_out_u8,
+                            gf0,
+                            gf1,
+                            gf2,
+                            gf3,
+                            uf0,
+                            uf1,
+                            uf2,
+                            uf3,
+                        ) = _cute_glu_fwd_block(
+                            rG,
+                            rU,
+                            inv_pts_a,
+                            inv_gate_cap,
+                            inv_up_cap,
+                            params.gate_cap,
+                            params.up_cap,
+                            g_ratio,
+                            inv_g_sc,
+                            inv_u_sc,
+                            True,
+                            self.use_46,
+                            self.scale_mode,
+                            self.use_hw_tanh,
+                            self.save_fp8_gu,
+                        )
+                        rQOut = cute.make_rmem_tensor((2,), Uint32)
+                        rQOut[0] = q_out_lo
+                        rQOut[1] = q_out_hi
+                        cute.local_tile(params.mQOut[out_row, None], (2,), (blk,)).store(rQOut.load())
+
                         if const_expr(self.save_fp8_gu):
-                            gmax = Float32(0.0)
-                            umax = Float32(0.0)
-                            for b in cutlass.range_constexpr(4):
-                                for j in cutlass.range_constexpr(8):
-                                    rG[j] = sStage[_glu_stage_word(tidx, Int32(8 * b) + j)]
-                                    rU[j] = sStage[_glu_stage_word(tidx, Int32(32 + 8 * b) + j)]
-                                gmax = cute.arch.fmax(gmax, _cute_glu_fwd_block_absmax(rG))
-                                umax = cute.arch.fmax(umax, _cute_glu_fwd_block_absmax(rU))
-                            g_sc_f16 = Float16(cute.arch.fmax(gmax * Float32(1.0 / 448.0), Float32(6.103515625e-5)))
-                            inv_g_sc = _cute_ptx_rcp_full_f32(Float32(g_sc_f16))
-                            u_sc_f16 = Float16(cute.arch.fmax(umax * Float32(1.0 / 448.0), Float32(6.103515625e-5)))
-                            inv_u_sc = _cute_ptx_rcp_full_f32(Float32(u_sc_f16))
-
-                        rSc = cute.make_rmem_tensor((4,), Uint32)
-                        rk = coord_n
-                        for b in cutlass.range_constexpr(4):
-                            for j in cutlass.range_constexpr(8):
-                                rG[j] = sStage[_glu_stage_word(tidx, Int32(8 * b) + j)]
-                                rU[j] = sStage[_glu_stage_word(tidx, Int32(32 + 8 * b) + j)]
-                            blk = coord_n * Int32(4) + Int32(b)
-                            (
-                                q_out_lo,
-                                q_out_hi,
-                                sc_out_u8,
-                                gf0,
-                                gf1,
-                                gf2,
-                                gf3,
-                                uf0,
-                                uf1,
-                                uf2,
-                                uf3,
-                            ) = _cute_glu_fwd_block(
-                                rG,
-                                rU,
-                                inv_pts_a,
-                                inv_gate_cap,
-                                inv_up_cap,
-                                params.gate_cap,
-                                params.up_cap,
-                                g_ratio,
-                                inv_g_sc,
-                                inv_u_sc,
-                                True,
-                                self.use_46,
-                                self.scale_mode,
-                                self.use_hw_tanh,
-                                self.save_fp8_gu,
-                            )
-                            rQOut = cute.make_rmem_tensor((2,), Uint32)
-                            rQOut[0] = q_out_lo
-                            rQOut[1] = q_out_hi
-                            cute.local_tile(params.mQOut[out_row, None], (2,), (blk,)).store(rQOut.load())
-
-                            if const_expr(self.save_fp8_gu):
-                                f8_row_u32 = Int64(dst_row) * Int64(self.k_dim // 2)
-                                if pack_valid:
-                                    _cute_ptx_st_v4_u32_cs(
-                                        params.mGuF8.iterator + f8_row_u32 + Int64(blk * Int32(4)),
-                                        gf0,
-                                        gf1,
-                                        gf2,
-                                        gf3,
-                                    )
-                                    params.mGuScF16[dst_row, rk] = g_sc_f16
-                                if pack_valid:
-                                    _cute_ptx_st_v4_u32_cs(
-                                        params.mGuF8.iterator
-                                        + f8_row_u32
-                                        + Int64((Int32(self.n_blk) + blk) * Int32(4)),
-                                        uf0,
-                                        uf1,
-                                        uf2,
-                                        uf3,
-                                    )
-                                    params.mGuScF16[dst_row, Int32(self.rk) + rk] = u_sc_f16
-                            rSc[b] = sc_out_u8
-
-                        r_local = out_row - m_start
-                        rm_idx = (m_start >> Int32(7)) + batch_idx + (r_local >> Int32(7))
-                        r4 = (r_local >> Int32(5)) & Int32(3)
-                        r32 = r_local & Int32(31)
-                        sf_u32 = rSc[0] | (rSc[1] << Uint32(8)) | (rSc[2] << Uint32(16)) | (rSc[3] << Uint32(24))
-                        params.mSFOut[(rm_idx * Int32(self.rk) + rk) * Int32(128) + r32 * Int32(4) + r4] = sf_u32
+                            f8_row_u32 = Int64(dst_row) * Int64(self.k_dim // 2)
+                            if pack_valid:
+                                _cute_ptx_st_v4_u32_cs(
+                                    params.mGuF8.iterator + f8_row_u32 + Int64(blk * Int32(4)),
+                                    gf0,
+                                    gf1,
+                                    gf2,
+                                    gf3,
+                                )
+                                _cute_ptx_st_v4_u32_cs(
+                                    params.mGuF8.iterator + f8_row_u32 + Int64((Int32(self.n_blk) + blk) * Int32(4)),
+                                    uf0,
+                                    uf1,
+                                    uf2,
+                                    uf3,
+                                )
+                        rSc[i] = sc_out_u8
+                # A row's threads share ``row_valid``, so its lanes hold this row's scales or zeros together.
+                sf_u32 = _cute_glu_row_scale_word(rSc, blocks_per_lane, lanes_per_row == 4)
+                if row_valid and lane == Int32(0):
+                    r_local = out_row - m_start
+                    rm_idx = (m_start >> Int32(7)) + batch_idx + (r_local >> Int32(7))
+                    r4 = (r_local >> Int32(5)) & Int32(3)
+                    r32 = r_local & Int32(31)
+                    params.mSFOut[(rm_idx * Int32(self.rk) + rk) * Int32(128) + r32 * Int32(4) + r4] = sf_u32
                 if const_expr(stage_half == 0):
                     epilogue_barrier.arrive_and_wait()
 

@@ -4,7 +4,9 @@ from __future__ import annotations
 import __future__
 
 import ast
+import functools
 import logging
+from collections.abc import Iterator
 from itertools import product
 from pathlib import Path
 from types import SimpleNamespace
@@ -21,6 +23,106 @@ SOURCE = Path(__file__).parents[3] / "halo/kernels/sm120_nvfp4_grouped_mm.py"
 STAGE_ROWS = 64
 STAGE_COLS = 128
 TILE_ROWS = 128
+
+# QuACK 0.6.4's `GemmSm120` runs a tile's epilogue on one 4-warp warp group under pingpong and on both without it.
+EPI_WARP_COUNTS = (4, 8)
+
+
+def _kernel_class(tree: ast.Module, name: str) -> ast.ClassDef:
+    return next(node for node in ast.walk(tree) if isinstance(node, ast.ClassDef) and node.name == name)
+
+
+def _method(node: ast.AST, name: str) -> ast.FunctionDef:
+    """The method ``name`` in the body of a class or kernel object."""
+    return next(item for item in node.body if isinstance(item, ast.FunctionDef) and item.name == name)
+
+
+def _function(tree: ast.Module, name: str) -> ast.FunctionDef:
+    """The module's one function called ``name``."""
+    found = [node for node in ast.walk(tree) if isinstance(node, ast.FunctionDef) and node.name == name]
+    assert len(found) == 1, name
+    return found[0]
+
+
+def _assigned(node: ast.AST, name: str) -> ast.expr:
+    """The value of the one assignment to ``name`` below ``node``."""
+    found = [
+        stmt.value
+        for stmt in ast.walk(node)
+        if isinstance(stmt, ast.Assign) and any(isinstance(t, ast.Name) and t.id == name for t in stmt.targets)
+    ]
+    assert len(found) == 1, name
+    return found[0]
+
+
+def _evaluate(expression: ast.expr, **names: object) -> object:
+    """Evaluate an expression of the kernel's source, with ``Int32`` as ``int`` and the module's own index math."""
+    namespace = {"Int32": int, "_glu_stage_word": gmm._glu_stage_word, **names}
+    return eval(compile(ast.Expression(expression), "<epilogue>", "eval"), namespace)
+
+
+@functools.cache
+def _glu_epilogue() -> ast.FunctionDef:
+    return _method(_kernel_class(ast.parse(SOURCE.read_text()), "_GemmGluFwdRaggedTailSm120"), "epilogue")
+
+
+@functools.cache
+def _epilogue_threads(num_epi_warps: int) -> SimpleNamespace:
+    """The epilogue's thread-to-block mapping for ``num_epi_warps`` epilogue warps, evaluated from its source."""
+    epilogue = _glu_epilogue()
+    lanes_per_row = _evaluate(
+        _assigned(epilogue, "lanes_per_row"), self=SimpleNamespace(num_epi_warps=num_epi_warps), tile_m=TILE_ROWS
+    )
+    blocks_per_lane = _evaluate(_assigned(epilogue, "blocks_per_lane"), lanes_per_row=lanes_per_row, tile_n=STAGE_COLS)
+    row_of, lane_of, block_of = (_assigned(epilogue, name) for name in ("row", "lane", "blk"))
+    threads = []
+    for tidx in range(STAGE_ROWS * lanes_per_row):
+        row = _evaluate(row_of, tidx=tidx, lanes_per_row=lanes_per_row)
+        lane = _evaluate(lane_of, tidx=tidx, lanes_per_row=lanes_per_row)
+        blocks = [
+            _evaluate(block_of, coord_n=0, lane=lane, blocks_per_lane=blocks_per_lane, i=i)
+            for i in range(blocks_per_lane)
+        ]
+        threads.append(SimpleNamespace(tidx=tidx, row=row, lane=lane, blocks=blocks))
+    return SimpleNamespace(lanes_per_row=lanes_per_row, blocks_per_lane=blocks_per_lane, threads=threads)
+
+
+@functools.cache
+def _stage_access() -> SimpleNamespace:
+    """The epilogue's staging-store index, and the call argument and load indexes of its block-read helper."""
+    epilogue = _glu_epilogue()
+    loads = {
+        stmt.targets[0].value.id: stmt.value.slice
+        for stmt in ast.walk(_function(ast.parse(SOURCE.read_text()), "_cute_glu_stage_block"))
+        if isinstance(stmt, ast.Assign) and isinstance(stmt.value, ast.Subscript)
+    }
+    calls = [
+        node
+        for node in ast.walk(epilogue)
+        if isinstance(node, ast.Call) and ast.unparse(node.func) == "_cute_glu_stage_block"
+    ]
+    store = next(
+        stmt
+        for stmt in ast.walk(epilogue)
+        if isinstance(stmt, ast.Assign)
+        and isinstance(stmt.targets[0], ast.Subscript)
+        and ast.unparse(stmt.targets[0].value) == "sStage"
+    )
+    assert len({ast.dump(call.args[4]) for call in calls}) == 1
+    return SimpleNamespace(
+        store_index=store.targets[0].slice,
+        lane_base=_assigned(epilogue, "word_base"),
+        block_base=calls[0].args[4],
+        gate_index=loads["rG"],
+        up_index=loads["rU"],
+    )
+
+
+def _thread_word_base(thread: SimpleNamespace, blocks_per_lane: int, i: int) -> int:
+    """The ``word_base`` the epilogue passes to read block ``i`` of ``thread``'s blocks, evaluated from its source."""
+    access = _stage_access()
+    lane_base = _evaluate(access.lane_base, lane=thread.lane, blocks_per_lane=blocks_per_lane)
+    return _evaluate(access.block_base, word_base=lane_base, i=i)
 
 
 def _glu_interleave_rows(out_features: int) -> list[int]:
@@ -96,13 +198,36 @@ def _mma_fragment_stores(epi_m: int, epi_n: int) -> list[list[int]]:
 
 
 @pytest.mark.parametrize(("epi_m", "epi_n"), list(product(range(2), range(4))))
-def test_glu_stage_tile_keeps_mma_fragment_stores_and_row_reads_on_distinct_banks(epi_m: int, epi_n: int) -> None:
+def test_glu_stage_tile_keeps_mma_fragment_stores_on_distinct_banks(epi_m: int, epi_n: int) -> None:
     for lanes in _mma_fragment_stores(epi_m, epi_n):
         assert len({index % 32 for index in lanes}) == 32
-    for unit, word in product(range(8), range(8)):
-        for warp in range(2):
-            lanes = [gmm._glu_stage_word(32 * warp + lane, 8 * unit + word) for lane in range(32)]
-            assert len({index % 32 for index in lanes}) == 32
+
+
+def _stage_reads(num_epi_warps: int) -> list[list[int]]:
+    """Word indexes one warp's 32 lanes read per load when ``lanes_per_row`` threads share each of its rows."""
+    mapping = _epilogue_threads(num_epi_warps)
+    access = _stage_access()
+    reads = []
+    for warp in range(len(mapping.threads) // 32):
+        threads = mapping.threads[32 * warp : 32 * warp + 32]
+        for i in range(mapping.blocks_per_lane):
+            bases = [_thread_word_base(thread, mapping.blocks_per_lane, i) for thread in threads]
+            for word in range(8):
+                for index_of in (access.gate_index, access.up_index):
+                    reads.append(
+                        [
+                            _evaluate(index_of, row=thread.row, word_base=base, j=word)
+                            for thread, base in zip(threads, bases, strict=True)
+                        ]
+                    )
+    return reads
+
+
+@pytest.mark.parametrize("num_epi_warps", EPI_WARP_COUNTS)
+def test_glu_stage_tile_keeps_the_lane_reads_of_a_row_on_distinct_banks(num_epi_warps: int) -> None:
+    """A warp's load stays on 32 banks whether two threads share each of its rows or four do."""
+    for lanes in _stage_reads(num_epi_warps):
+        assert len({index % 32 for index in lanes}) == 32
 
 
 def test_glu_stage_word_covers_the_tile_once() -> None:
@@ -110,21 +235,218 @@ def test_glu_stage_word_covers_the_tile_once() -> None:
     assert sorted(seen) == list(range(gmm._GLU_EPI_STAGE_WORDS))
 
 
-def test_glu_stage_reads_return_each_rows_gate_and_up_words() -> None:
+@pytest.mark.parametrize("num_epi_warps", EPI_WARP_COUNTS)
+def test_glu_stage_reads_return_each_blocks_gate_and_up_words(num_epi_warps: int) -> None:
+    mapping = _epilogue_threads(num_epi_warps)
+    access = _stage_access()
     for stage_half in range(2):
-        stage = [None] * (gmm._GLU_EPI_STAGE_WORDS)
+        stage = [None] * gmm._GLU_EPI_STAGE_WORDS
         for row, col in product(range(TILE_ROWS), range(0, STAGE_COLS, 2)):
             if row >> 6 == stage_half:
-                stage[gmm._glu_stage_word(row - 64 * stage_half, col >> 1)] = (row, col)
-        for thread in range(STAGE_ROWS):
-            row = 64 * stage_half + thread
-            for block in range(4):
+                stage[_evaluate(access.store_index, row=row, stage_half=stage_half, col=col)] = (row, col)
+        for thread in mapping.threads:
+            for i, blk in enumerate(thread.blocks):
+                base = _thread_word_base(thread, mapping.blocks_per_lane, i)
                 for word in range(8):
-                    assert stage[gmm._glu_stage_word(thread, 8 * block + word)] == (row, 16 * block + 2 * word)
-                    assert stage[gmm._glu_stage_word(thread, 32 + 8 * block + word)] == (
-                        row,
-                        64 + 16 * block + 2 * word,
+                    tile_row = 64 * stage_half + thread.row
+                    assert stage[_evaluate(access.gate_index, row=thread.row, word_base=base, j=word)] == (
+                        tile_row,
+                        16 * blk + 2 * word,
                     )
+                    assert stage[_evaluate(access.up_index, row=thread.row, word_base=base, j=word)] == (
+                        tile_row,
+                        64 + 16 * blk + 2 * word,
+                    )
+
+
+@pytest.mark.parametrize(("num_epi_warps", "lanes_per_row"), [(4, 2), (8, 4)])
+def test_glu_epilogue_gives_every_thread_of_the_warp_group_whole_blocks(
+    num_epi_warps: int, lanes_per_row: int
+) -> None:
+    """QuACK runs the epilogue on four warps under pingpong, so two threads share a row there and four without it."""
+    mapping = _epilogue_threads(num_epi_warps)
+    assert mapping.lanes_per_row == lanes_per_row
+    owners = sorted((thread.row, blk) for thread in mapping.threads for blk in thread.blocks)
+    assert owners == [(row, blk) for row in range(STAGE_ROWS) for blk in range(4)]
+    # A row's threads are consecutive lanes of one warp, which is where its butterflies exchange.
+    for row in range(STAGE_ROWS):
+        tidx = [thread.tidx for thread in mapping.threads if thread.row == row]
+        assert tidx == list(range(row * lanes_per_row, (row + 1) * lanes_per_row))
+        assert len({thread // 32 for thread in tidx}) == 1
+
+
+class _Lanes:
+    """One value per thread of a simulated warp, which the DSL's ``|``, ``<<`` and ``fmax`` act on thread by thread."""
+
+    def __init__(self, values) -> None:
+        self.values = list(values)
+
+    def __or__(self, other: _Lanes | int) -> _Lanes:
+        # The word starts as a plain zero, so the right operand may be a scalar.
+        values = other.values if isinstance(other, _Lanes) else [other] * len(self.values)
+        return _Lanes(a | b for a, b in zip(self.values, values, strict=True))
+
+    __ror__ = __or__
+
+    def __lshift__(self, bits: int) -> _Lanes:
+        return _Lanes(a << bits for a in self.values)
+
+
+def _lane_namespace() -> dict:
+    """The names a CuTe kernel body needs to run on the 32 threads of a simulated warp at once."""
+
+    def shuffle_sync_bfly(value: _Lanes, offset: int) -> _Lanes:
+        return _Lanes(value.values[thread ^ offset] for thread in range(32))
+
+    def fmax(a: _Lanes, b: _Lanes) -> _Lanes:
+        return _Lanes(max(x, y) for x, y in zip(a.values, b.values, strict=True))
+
+    return {
+        "cute": SimpleNamespace(arch=SimpleNamespace(fmax=fmax, shuffle_sync_bfly=shuffle_sync_bfly)),
+        "cutlass": SimpleNamespace(range_constexpr=range),
+        "Uint32": lambda value: value,
+    }
+
+
+def _run(statements: list[ast.stmt], namespace: dict) -> None:
+    """Evaluate a CuTe kernel body's assignments, ``range_constexpr`` loops, ``const_expr`` branches and return."""
+    for stmt in statements:
+        if isinstance(stmt, ast.Assign):
+            value = eval(compile(ast.Expression(stmt.value), "<kernel>", "eval"), namespace)
+            for target in stmt.targets:
+                assert isinstance(target, ast.Name)
+                namespace[target.id] = value
+        elif isinstance(stmt, ast.For):
+            for item in eval(compile(ast.Expression(stmt.iter), "<kernel>", "eval"), namespace):
+                namespace[stmt.target.id] = item
+                _run(stmt.body, namespace)
+        elif isinstance(stmt, ast.Return):
+            namespace["return"] = eval(compile(ast.Expression(stmt.value), "<kernel>", "eval"), namespace)
+        elif isinstance(stmt, ast.If):
+            assert ast.unparse(stmt.test.func) == "const_expr", ast.unparse(stmt)
+            taken = eval(compile(ast.Expression(stmt.test.args[0]), "<kernel>", "eval"), namespace)
+            _run(stmt.body if taken else stmt.orelse, namespace)
+        else:  # the body's docstring
+            assert isinstance(stmt, ast.Expr) and isinstance(stmt.value, ast.Constant), ast.unparse(stmt)
+
+
+def _preorder(node: ast.AST) -> Iterator[ast.AST]:
+    """The node and its descendants in source order."""
+    yield node
+    for child in ast.iter_child_nodes(node):
+        yield from _preorder(child)
+
+
+def _scale_word_of(scale_bytes: torch.Tensor, row: int) -> int:
+    return sum(int(scale_bytes[row, blk]) << (8 * blk) for blk in range(4))
+
+
+@pytest.mark.parametrize("num_epi_warps", EPI_WARP_COUNTS)
+def test_glu_epilogue_lane_butterflies_return_the_unfused_kernels_row_max_and_scale_word(num_epi_warps: int) -> None:
+    """The epilogue's butterflies and the unfused kernel's own run on simulated warps and give a row the same values."""
+    mapping = _epilogue_threads(num_epi_warps)
+    generator = torch.Generator().manual_seed(num_epi_warps)
+    gate_max = torch.rand((STAGE_ROWS, 4), generator=generator) * 100
+    up_max = torch.rand((STAGE_ROWS, 4), generator=generator) * 100
+    scale_bytes = torch.randint(1, 255, (STAGE_ROWS, 4), generator=generator)
+    unfused = _method(_kernel_class(ast.parse(SOURCE.read_text()), "_FusedSoftcappedGluFwdSm120"), "kernel")
+    exchanged = {"gmax", "umax", "s_x1", "pair_u16", "p_x2", "sf_u32"}
+    butterflies = [
+        stmt
+        for stmt in _preorder(unfused)
+        if isinstance(stmt, ast.Assign)
+        and isinstance(stmt.targets[0], ast.Name)
+        and stmt.targets[0].id in exchanged
+        and ("shuffle_sync_bfly" in ast.dump(stmt) or any(name in ast.dump(stmt) for name in ("s_x1", "p_x2")))
+    ]
+    assert [stmt.targets[0].id for stmt in butterflies] == [
+        "gmax",
+        "gmax",
+        "umax",
+        "umax",
+        "s_x1",
+        "pair_u16",
+        "p_x2",
+        "sf_u32",
+    ]
+    row_max = _function(ast.parse(SOURCE.read_text()), "_cute_glu_row_max")
+    scale_word = _function(ast.parse(SOURCE.read_text()), "_cute_glu_row_scale_word")
+
+    def epilogue_values(threads: list[SimpleNamespace]) -> tuple[_Lanes, _Lanes, _Lanes]:
+        """The gate and up maxima and the scale word the epilogue's helpers give one warp of its own layout."""
+        namespace = {**_lane_namespace(), "four_lanes": mapping.lanes_per_row == 4}
+        namespace["value"] = _Lanes(
+            max(float(gate_max[thread.row, blk]) for blk in thread.blocks) for thread in threads
+        )
+        _run(row_max.body, namespace)
+        gate = namespace["return"]
+        namespace["value"] = _Lanes(max(float(up_max[thread.row, blk]) for blk in thread.blocks) for thread in threads)
+        _run(row_max.body, namespace)
+        up = namespace["return"]
+        namespace["rSc"] = [
+            _Lanes(int(scale_bytes[thread.row, thread.blocks[i]]) for thread in threads)
+            for i in range(mapping.blocks_per_lane)
+        ]
+        namespace["blocks_per_lane"] = mapping.blocks_per_lane
+        _run(scale_word.body, namespace)
+        return gate, up, namespace["return"]
+
+    for warp in range(STAGE_ROWS * 4 // 32):
+        # The unfused kernel: four threads per row, one block each.
+        layout = [(thread // 4, thread % 4) for thread in range(32 * warp, 32 * warp + 32)]
+        reference = _lane_namespace()
+        reference["gmax"] = _Lanes(float(gate_max[row, blk]) for row, blk in layout)
+        reference["umax"] = _Lanes(float(up_max[row, blk]) for row, blk in layout)
+        reference["sc_out_u8"] = _Lanes(int(scale_bytes[row, blk]) for row, blk in layout)
+        _run(butterflies, reference)
+        for lane, (row, blk) in enumerate(layout):
+            assert reference["gmax"].values[lane] == float(gate_max[row].max())
+            assert reference["umax"].values[lane] == float(up_max[row].max())
+            if blk == 0:
+                assert reference["sf_u32"].values[lane] == _scale_word_of(scale_bytes, row)
+        if mapping.lanes_per_row == 4:  # the same threads and blocks: every lane's values are the unfused kernel's
+            gate, up, word = epilogue_values(mapping.threads[32 * warp : 32 * warp + 32])
+            assert gate.values == reference["gmax"].values
+            assert up.values == reference["umax"].values
+            assert word.values == reference["sf_u32"].values
+
+    for start in range(0, len(mapping.threads), 32):
+        threads = mapping.threads[start : start + 32]
+        gate, up, word = epilogue_values(threads)
+        for lane, thread in enumerate(threads):
+            assert gate.values[lane] == float(gate_max[thread.row].max())
+            assert up.values[lane] == float(up_max[thread.row].max())
+            if thread.lane == 0:
+                assert word.values[lane] == _scale_word_of(scale_bytes, thread.row)
+
+
+def _guarded(node: ast.AST, guards: tuple[ast.expr, ...] = ()) -> Iterator[tuple[ast.AST, tuple[ast.expr, ...]]]:
+    """Every node below ``node`` with the dynamic ``if`` tests that enclose it."""
+    yield node, guards
+    if isinstance(node, ast.If) and not (
+        isinstance(node.test, ast.Call) and ast.unparse(node.test.func) == "const_expr"
+    ):
+        guards = (*guards, node.test)
+    for child in ast.iter_child_nodes(node):
+        yield from _guarded(child, guards)
+
+
+def test_glu_epilogue_keeps_its_butterflies_and_barriers_out_of_the_row_guards() -> None:
+    """``shfl.sync`` and the warp group's barrier need every lane of a warp, whatever its row's validity."""
+    collectives = {"_cute_glu_row_max", "_cute_glu_row_scale_word", "epilogue_barrier.arrive_and_wait"}
+
+    def is_collective(node: ast.AST) -> bool:
+        return isinstance(node, ast.Call) and ast.unparse(node.func) in collectives
+
+    epilogue = [(node, guards) for node, guards in _guarded(_glu_epilogue()) if is_collective(node)]
+    assert {ast.unparse(node.func) for node, _ in epilogue} == collectives
+    assert not any(guards for _, guards in epilogue)
+    helpers = [
+        guards
+        for name in ("_cute_glu_row_max", "_cute_glu_row_scale_word")
+        for _, guards in _guarded(_function(ast.parse(SOURCE.read_text()), name))
+    ]
+    assert not any(helpers)
 
 
 class _SelfAttributesAsNames(ast.NodeTransformer):
@@ -522,24 +844,19 @@ def test_gemm_glu_runner_feeds_the_down_gemm_with_the_quantized_activation(
     assert scatter_calls[0]["token_idx"] is scatter_tok_idx and scatter_calls[0]["n_tokens"] == 16
 
 
-def _bf16_gate_up_store(tree: ast.Module) -> tuple[list[ast.For], list[ast.expr], ast.Assign, ast.FunctionDef]:
-    """The loops and `if` tests on the path from the epilogue body to the BF16 ``gate_up`` store."""
-    kernel = next(
-        node for node in ast.walk(tree) if isinstance(node, ast.ClassDef) and node.name == "_GemmGluFwdRaggedTailSm120"
-    )
-    epilogue = next(node for node in kernel.body if isinstance(node, ast.FunctionDef) and node.name == "epilogue")
-    found: list[tuple[list[ast.For], list[ast.expr], ast.Assign]] = []
+def _store_paths(epilogue: ast.FunctionDef, tensor: str) -> list[tuple[list[ast.For], list[ast.expr], ast.stmt]]:
+    """The loops and `if` tests on the path from the epilogue body to each store into ``params.<tensor>``."""
+    found: list[tuple[list[ast.For], list[ast.expr], ast.stmt]] = []
     loops: list[ast.For] = []
     guards: list[ast.expr] = []
 
     def visit(node: ast.AST) -> None:
-        if (
-            isinstance(node, ast.Assign)
-            and isinstance(node.targets[0], ast.Subscript)
-            and ast.unparse(node.targets[0].value) == "params.mGuBf16"
+        if isinstance(node, ast.Assign | ast.Expr) and any(
+            isinstance(part, ast.Subscript) and ast.unparse(part.value) == f"params.{tensor}"
+            for part in ast.walk(node)
         ):
             found.append((list(loops), list(guards), node))
-        if isinstance(node, ast.If):
+        elif isinstance(node, ast.If):
             guards.append(node.test)
             for stmt in node.body:
                 visit(stmt)
@@ -556,14 +873,12 @@ def _bf16_gate_up_store(tree: ast.Module) -> tuple[list[ast.For], list[ast.expr]
                 visit(child)
 
     visit(ast.Module(body=epilogue.body, type_ignores=[]))
-    assert len(found) == 1
-    loops, guards, store = found[0]
-    return loops, guards, store, epilogue
+    return found
 
 
 def test_glu_epilogue_saves_every_valid_gate_up_row_of_both_tile_halves_exactly_once() -> None:
-    tree = ast.parse(SOURCE.read_text())
-    loops, guards, store, epilogue = _bf16_gate_up_store(tree)
+    epilogue = _glu_epilogue()
+    ((loops, guards, store),) = _store_paths(epilogue, "mGuBf16")
     # The store sits under the two half passes and the full subtile nest, so each pass visits every row.
     assert [loop.target.id for loop in loops] == ["stage_half", "epi_m", "epi_n", "p"]
     assert ast.unparse(loops[0].iter) == "cutlass.range_constexpr(2)"
@@ -601,8 +916,44 @@ def test_glu_epilogue_saves_every_valid_gate_up_row_of_both_tile_halves_exactly_
         ]
 
 
-def _kernel_class(tree: ast.Module, name: str) -> ast.ClassDef:
-    return next(node for node in ast.walk(tree) if isinstance(node, ast.ClassDef) and node.name == name)
+@pytest.mark.parametrize("num_epi_warps", EPI_WARP_COUNTS)
+def test_glu_epilogue_writes_every_valid_row_and_block_of_both_tile_halves_once(num_epi_warps: int) -> None:
+    """A tile row past the expert's length is skipped, and no valid row or block is written twice."""
+    mapping = _epilogue_threads(num_epi_warps)
+    (quantized,) = _store_paths(_glu_epilogue(), "mQOut")
+    (scale_word,) = _store_paths(_glu_epilogue(), "mSFOut")
+    assert [loop.target.id for loop in quantized[0]] == ["stage_half", "i"]
+    assert [loop.target.id for loop in scale_word[0]] == ["stage_half"]
+    m_loc_of, valid_of, row_of, block_of = (
+        _assigned(_glu_epilogue(), name) for name in ("m_loc", "row_valid", "out_row", "blk")
+    )
+    for limit_m in (1, 63, 64, 65, 127, 128):
+        quantized_rows, scale_rows = [], []
+        for stage_half in range(2):
+            for thread in mapping.threads:
+                names = {
+                    "tidx": thread.tidx,
+                    "row": thread.row,
+                    "lane": thread.lane,
+                    "stage_half": stage_half,
+                    "limit_m": limit_m,
+                    "m_start": 1000,
+                    "coord_m": 3,
+                    "coord_n": 0,
+                    "tile_m": TILE_ROWS,
+                    "blocks_per_lane": mapping.blocks_per_lane,
+                }
+                names["m_loc"] = _evaluate(m_loc_of, **names)
+                names["row_valid"] = _evaluate(valid_of, **names)
+                names["out_row"] = _evaluate(row_of, **names)
+                for i in range(mapping.blocks_per_lane):
+                    names["i"] = i
+                    if all(_evaluate(guard, **names) for guard in quantized[1]):
+                        quantized_rows.append((names["out_row"], _evaluate(block_of, **names)))
+                if all(_evaluate(guard, **names) for guard in scale_word[1]):
+                    scale_rows.append(names["out_row"])
+        assert sorted(quantized_rows) == [(1384 + row, blk) for row in range(limit_m) for blk in range(4)]
+        assert sorted(scale_rows) == [1384 + row for row in range(limit_m)]
 
 
 def _own_names(node: ast.ClassDef) -> set[str]:
