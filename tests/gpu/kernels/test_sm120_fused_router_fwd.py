@@ -19,9 +19,12 @@ EXPERTS, HIDDEN = 128, 2304
 TIMED_CALLS = 30
 # Twice an RTX PRO 6000's L2 cache, written before each cold launch.
 FLUSH_BYTES = 256 << 20
-# Async-kernel tiles besides the one ``_router_fwd_tile`` picks, timed so that a slower default shows.
+# Async-kernel tiles timed at every token count, the ones ``_router_fwd_tile`` picks included, so that a faster
+# tile shows.
 SWEEP = ((16, 8, 3), (32, 4, 3), (32, 4, 4), (32, 8, 3), (64, 8, 3), (64, 8, 4))
 OUTPUTS = ("top_idx", "top_w", "s_topk", "denom", "hist")
+# About 2 ms of GPU time, longer than the host-side work of one launch.
+_SPIN_CYCLES = 5_000_000
 
 
 def _inputs(n_rows: int, generator, bias: bool, hidden: int = HIDDEN):
@@ -50,14 +53,19 @@ def _run(kernel, x, w, bias, scale: float, tile: tuple[int, int, int]):
 
 def _same_inputs(n_rows: int, generator, bias: bool, hidden: int = HIDDEN) -> None:
     x, w, b = _inputs(n_rows, generator, bias, hidden)
-    tile = fr._router_fwd_tile(n_rows)
-    legacy = _run(fr._fused_router_topk_hist_fwd_kernel, x, w, b, 2.5, tile)
-    fast = _run(fr._fused_router_topk_hist_fwd_async_kernel, x, w, b, 2.5, tile)
-    for label, a, c in zip(OUTPUTS, legacy, fast, strict=True):
-        assert torch.equal(a.view(torch.int32), c.view(torch.int32)), (n_rows, hidden, bias, label)
-    if not bias:
-        tied = fast[0][x.abs().sum(dim=1) == 0]
-        assert (tied == torch.arange(8, device="cuda")).all(), (n_rows, "a tied row must pick experts 0 to 7 in order")
+    # The histogram is per tile, so both kernels run on each one's own launch tile.
+    tiles = dict.fromkeys((fr._router_fwd_tile(n_rows, False), fr._router_fwd_tile(n_rows, True)))
+    for tile in tiles:
+        legacy = _run(fr._fused_router_topk_hist_fwd_kernel, x, w, b, 2.5, tile)
+        fast = _run(fr._fused_router_topk_hist_fwd_async_kernel, x, w, b, 2.5, tile)
+        for label, a, c in zip(OUTPUTS, legacy, fast, strict=True):
+            assert torch.equal(a.view(torch.int32), c.view(torch.int32)), (n_rows, hidden, bias, tile, label)
+        if not bias:
+            tied = fast[0][x.abs().sum(dim=1) == 0]
+            assert (tied == torch.arange(8, device="cuda")).all(), (
+                n_rows,
+                "a tied row must pick experts 0 to 7 in order",
+            )
     log(f"  {n_rows} rows, hidden {hidden}, {'fp32' if bias else 'no'} bias: bit-identical to the scalar-load kernel")
 
 
@@ -70,7 +78,11 @@ def check_bitwise_parity() -> None:
 
 
 def _microseconds(launch) -> dict[str, float]:
-    """Cold-L2 median and minimum and warm median of one launch, in microseconds."""
+    """Cold-L2 median and minimum and warm median of one launch, in microseconds.
+
+    A spin kernel holds the GPU while Python prepares each launch, so the start event fires just before the router
+    kernel and not before the host-side launch work.
+    """
     flush = torch.empty(FLUSH_BYTES, dtype=torch.int8, device="cuda")
     start, end = torch.cuda.Event(enable_timing=True), torch.cuda.Event(enable_timing=True)
 
@@ -79,6 +91,7 @@ def _microseconds(launch) -> dict[str, float]:
         for _ in range(TIMED_CALLS):
             if cold:
                 flush.fill_(1)
+            torch.cuda._sleep(_SPIN_CYCLES)
             start.record()
             launch()
             end.record()
@@ -95,15 +108,16 @@ def _microseconds(launch) -> dict[str, float]:
 def check_speed(metrics: dict[str, float]) -> None:
     generator = torch.Generator(device="cuda").manual_seed(1)
     for n_rows in TOKEN_COUNTS:
-        tile = fr._router_fwd_tile(n_rows)
+        legacy_tile = fr._router_fwd_tile(n_rows, False)
+        async_tile = fr._router_fwd_tile(n_rows, True)
         x, w, bias = _inputs(n_rows, generator, bias=True)
-        arms = [("scalar-load", fr._fused_router_topk_hist_fwd_kernel, tile)]
+        arms = [("scalar-load", fr._fused_router_topk_hist_fwd_kernel, legacy_tile)]
         arms += [("async", fr._fused_router_topk_hist_fwd_async_kernel, config) for config in SWEEP]
         default: dict[str, float] = {}
         for name, kernel, config in arms:
             times = _microseconds(lambda: _run(kernel, x, w, bias, 2.5, config))
             metrics[f"{n_rows}_rows_{name}_bm{config[0]}_w{config[1]}_s{config[2]}_cold_us"] = times["cold"]
-            if config == tile:
+            if config == (async_tile if name == "async" else legacy_tile):
                 default[name] = times["cold"]
             log(
                 f"  {n_rows} rows {name} tile={config}: cold {times['cold']:.1f} us (min {times['cold_min']:.1f}), "

@@ -690,13 +690,17 @@ def _fused_router_sparse_dlogits_kernel(
     tl.store(d_logits_ptr + row * E + eids, d_logits_8)
 
 
-def _router_fwd_tile(n_rows: int) -> tuple[int, int, int]:
-    """``BLOCK_M``, warps and stages of the fused-logits forward at ``n_rows``, the best of the SM120 sweep."""
+def _router_fwd_tile(n_rows: int, async_copies: bool) -> tuple[int, int, int]:
+    """``BLOCK_M``, warps and stages of the fused-logits forward at ``n_rows``, the best of the SM120 sweeps.
+
+    ``BLOCK_M`` also sizes the histogram tiles of the scan and place kernels, so both kernels take the same rows
+    and warp count. From 2048 rows up the async-copy kernel buffers one stage more than the scalar-load kernel.
+    """
     if n_rows <= 1024:
         return 16, 8, 2
     if n_rows < 4096:
-        return 32, 4, 3
-    return 64, 8, 3
+        return 32, 4, 4 if async_copies else 3
+    return 64, 8, 4 if async_copies else 3
 
 
 def _launch_router_fwd_topk_hist(
@@ -769,7 +773,8 @@ class _FusedSm120RouterSortFn(torch.autograd.Function):
         interpret = (not x_c.is_cuda) or (os.environ.get("TRITON_INTERPRET") == "1")
         use_exact_logits = (n_rows < sm120_fused_router_min_tokens()) if exact_logits is None else exact_logits
 
-        tile = _router_fwd_tile(n_rows)
+        async_copies = router_fwd_opt_enabled()
+        tile = _router_fwd_tile(n_rows, async_copies)
         bm = tile[0]
         n_tiles = triton.cdiv(n_rows, bm)
         n_valid = n_rows * 8
@@ -813,9 +818,7 @@ class _FusedSm120RouterSortFn(torch.autograd.Function):
             del logits
         else:
             fwd_kernel = (
-                _fused_router_topk_hist_fwd_async_kernel
-                if router_fwd_opt_enabled()
-                else _fused_router_topk_hist_fwd_kernel
+                _fused_router_topk_hist_fwd_async_kernel if async_copies else _fused_router_topk_hist_fwd_kernel
             )
             _launch_router_fwd_topk_hist(
                 fwd_kernel,

@@ -24,6 +24,8 @@ from halo.distributed.expert_parallel.families.inkling2 import EPInkling2MoELaye
 from halo.kernels import sm120_fused_router as fr
 
 _REPO_ROOT = Path(__file__).resolve().parents[3]
+# Shared memory one SM120 block can opt into: 99 KB.
+_SM120_BLOCK_SHARED_BYTES = 99 * 1024
 
 
 def _run_triton_interpret(snippet: str) -> None:
@@ -262,8 +264,11 @@ def test_fused_sm120_router_kernels_sm120_sass_zero_spill():
         assert len(re.findall(r"\bLDL\b", sass_out)) == 0, name
 
 
-def _router_fwd_cubin(cuobjdump: str, fn, block_m: int, num_warps: int, num_stages: int) -> tuple[str, str]:
-    """Offline SM120 cubin of a fused-logits forward kernel: its resource-usage report and SASS text."""
+def _router_fwd_cubin(
+    cuobjdump: str, fn, block_m: int, num_warps: int, num_stages: int
+) -> tuple[str, str, int]:
+    """Offline SM120 cubin of a fused-logits forward kernel: its resource-usage report, SASS text and dynamic shared
+    memory in bytes."""
     src = ASTSource(
         fn=fn,
         signature={
@@ -306,7 +311,7 @@ def _router_fwd_cubin(cuobjdump: str, fn, block_m: int, num_warps: int, num_stag
         sass_out = subprocess.check_output([cuobjdump, "--dump-sass", cubin_path], text=True)
     finally:
         os.unlink(cubin_path)
-    return res_out, sass_out
+    return res_out, sass_out, compiled.metadata.shared
 
 
 def _sass_instruction_count(sass: str) -> int:
@@ -438,22 +443,35 @@ for slow, fast in zip(*public):
 
 def test_fused_router_fwd_async_kernel_sm120_sass_vectorized_and_lean():
     """The async router forward copies its K-loop tiles with 128-bit LDGSTS rather than scalar loads into shared memory,
-    and runs fewer instructions and barriers than the scalar-load kernel at both launch configs."""
+    stays inside the shared memory of one block, and runs fewer instructions and barriers than the scalar-load kernel
+    on the tile each launches with from 2048 rows up."""
     cuobjdump = shutil.which("cuobjdump") or "/usr/local/cuda/bin/cuobjdump"
     if not os.path.exists(cuobjdump):
         pytest.skip("cuobjdump not available")
 
-    for block_m, num_warps, num_stages in ((32, 4, 3), (64, 8, 3)):
-        _, legacy_sass = _router_fwd_cubin(cuobjdump, fr._fused_router_topk_hist_fwd_kernel, block_m, num_warps, num_stages)
-        async_res, async_sass = _router_fwd_cubin(
-            cuobjdump, fr._fused_router_topk_hist_fwd_async_kernel, block_m, num_warps, num_stages
+    for n_rows in (2048, 8192):
+        legacy_tile = fr._router_fwd_tile(n_rows, False)
+        async_tile = fr._router_fwd_tile(n_rows, True)
+        _, legacy_sass, _ = _router_fwd_cubin(cuobjdump, fr._fused_router_topk_hist_fwd_kernel, *legacy_tile)
+        async_res, async_sass, async_shared = _router_fwd_cubin(
+            cuobjdump, fr._fused_router_topk_hist_fwd_async_kernel, *async_tile
         )
-        assert "STACK:0" in async_res and "LOCAL:0" in async_res, (block_m, async_res)
-        assert len(re.findall(r"\bLDG\.E\.U16\b", legacy_sass)) > 32, (block_m, "the scalar-load kernel changed")
-        assert len(re.findall(r"\bLDGSTS\.E(?:\.[A-Z0-9]+)*\.128\b", async_sass)) > 0, block_m
+        assert "STACK:0" in async_res and "LOCAL:0" in async_res, (n_rows, async_res)
+        assert async_shared <= _SM120_BLOCK_SHARED_BYTES, (n_rows, async_shared)
+        assert len(re.findall(r"\bLDG\.E\.U16\b", legacy_sass)) > 32, (n_rows, "the scalar-load kernel changed")
+        assert len(re.findall(r"\bLDGSTS\.E(?:\.[A-Z0-9]+)*\.128\b", async_sass)) > 0, n_rows
         leaner = _sass_instruction_count(async_sass) < 0.85 * _sass_instruction_count(legacy_sass)
         fewer_barriers = len(re.findall(r"\bBAR\.SYNC\b", async_sass)) <= 0.8 * len(re.findall(r"\bBAR\.SYNC\b", legacy_sass))
-        assert leaner and fewer_barriers, block_m
+        assert leaner and fewer_barriers, n_rows
+
+
+def test_router_fwd_tile_gives_both_forward_kernels_the_same_block_rows():
+    """The scan and place kernels tile by the forward's ``BLOCK_M``, so the kernel flag must not move it: the two
+    forward kernels differ in stages only, and the async-copy kernel never buffers fewer."""
+    for n_rows in (1, 16, 1024, 1025, 2048, 4095, 4096, 4097, 8192, 10240, 30000):
+        legacy = fr._router_fwd_tile(n_rows, False)
+        fast = fr._router_fwd_tile(n_rows, True)
+        assert legacy[:2] == fast[:2] and fast[2] >= legacy[2], n_rows
 
 
 def test_ep_inkling2_fused_router_dispatch_and_fallbacks(monkeypatch):
