@@ -442,8 +442,20 @@ def test_nvfp4_blocked_sm120_cuobjdump_vectorized_ldg128_stg64():
 
     target = GPUTarget("cuda", 120, 32)
     sig_fwd = {
-        "x_ptr": "*bf16", "amax_i32_ptr": "*i32", "pts_out_ptr": "*fp32", "q_ptr": "*u8", "sf_ptr": "*fp8e4nv",
-        "M": "i32", "K": "i32", "K_HALF_PAD": "i32", "RM": "i32", "RK": "i32", "stride_xm": "i32", "stride_xk": "i32",
+        "x_ptr": "*bf16",
+        "g_ptr": "*bf16",
+        "amax_i32_ptr": "*i32",
+        "pts_out_ptr": "*fp32",
+        "q_ptr": "*u8",
+        "sf_ptr": "*fp8e4nv",
+        "M": "i32",
+        "K": "i32",
+        "K_HALF_PAD": "i32",
+        "RM": "i32",
+        "RK": "i32",
+        "stride_xm": "i32",
+        "stride_xk": "i32",
+        "stride_gm": "i32",
     }
     sig_bwd = {
         "x_ptr": "*bf16", "amax_i32_ptr": "*i32", "pts_out_ptr": "*fp32", "sr_seed_ptr": "*i32",
@@ -452,13 +464,16 @@ def test_nvfp4_blocked_sm120_cuobjdump_vectorized_ldg128_stg64():
     }
     cases = (
         ("nvfp4_fwd_46_l2", m._quantize_2d_nvfp4_fwd_blocked_kernel, sig_fwd,
-         {"SCALE_MODE": 1, "USE_PTX": True, "CONTIG_K": True, "ALIGNED_XM": True, "ALIGNED_K8": True, "RK_PER_CTA": 1}),
+         {"SCALE_MODE": 1, "USE_PTX": True, "CONTIG_K": True, "GATED": False, "USE_RHT": False, "ALIGNED_XM": True,
+          "ALIGNED_K8": True, "RK_PER_CTA": 1}),
         ("nvfp4_bwd_ceil", m._quantize_2d_nvfp4_bwd_sr_blocked_kernel, sig_bwd,
          {"USE_E4M3_CEIL": True, "USE_PTX": True, "CONTIG_K": True, "ALIGNED_XM": True, "ALIGNED_K8": True, "RK_PER_CTA": 1}),
         ("nvfp4_bwd_sr", m._quantize_2d_nvfp4_bwd_sr_blocked_kernel, sig_bwd,
          {"USE_E4M3_CEIL": False, "USE_PTX": True, "CONTIG_K": True, "ALIGNED_XM": True, "ALIGNED_K8": True, "RK_PER_CTA": 1}),
     )
     for name, fn, sig, consts in cases:
+        # Triton types each parameter from the signature or the constants, and fails on one that is in neither.
+        assert set(sig) | set(consts) == set(fn.arg_names), f"{name} leaves a parameter untyped"
         attrs = {(i,): [["tt.divisibility", 16]] for i, (_, v) in enumerate(sig.items()) if v.startswith("*")}
         comp = triton.compile(ASTSource(fn, sig, consts, attrs), target=target, options={"num_warps": 4, "num_stages": 2})
         with tempfile.NamedTemporaryFile(suffix=".cubin") as f:
@@ -1156,49 +1171,90 @@ def test_fused_nvfp4_quant_keeps_no_scratch_past_its_return(monkeypatch):
         assert launches["_fused_dense_nvfp4_amax_lora_kernel"].calls[-1]["M_DIV_32"] is full_tiles
 
 
+def _gated_input(x: torch.Tensor, gate: torch.Tensor) -> torch.Tensor:
+    """``x * sigmoid(gate)`` as the model's gate kernel rounds it to BF16, the input the fused path has to quantize."""
+    from halo.models.families import inkling2 as ink2  # noqa: PLC0415
+
+    out = torch.empty_like(x)
+    ink2._launch_sigmoid_gate_fwd(x, gate, out)
+    return out
+
+
+def _quantize_under_amax(x: torch.Tensor, gate: torch.Tensor | None, amax_i32: torch.Tensor, *, use_rht: bool):
+    """``quantize_2d_nvfp4_fwd_blocked`` on a gated input, under a caller's global amax in place of the tensor's own."""
+    m_rows, k_cols = x.shape
+    rm = (m_rows + 127) // 128
+    rk = (k_cols + 63) // 64
+    q = torch.empty((m_rows, rk * 32), dtype=torch.uint8)
+    sf = torch.empty((rm, rk, 32, 4, 4), dtype=torch.float8_e4m3fn)
+    pts = torch.empty((1,), dtype=torch.float32)
+    g = gate if gate is not None else x
+    m._quantize_2d_nvfp4_fwd_blocked_kernel[(rm * 4, rk)](
+        x,
+        g,
+        amax_i32,
+        pts,
+        q,
+        sf,
+        m_rows,
+        k_cols,
+        rk * 32,
+        rm,
+        rk,
+        x.stride(0),
+        x.stride(1),
+        g.stride(0),
+        SCALE_MODE=1,
+        USE_PTX=False,
+        CONTIG_K=True,
+        GATED=gate is not None,
+        USE_RHT=use_rht,
+        ALIGNED_XM=(x.data_ptr() % 16 == 0 and x.stride(0) % 8 == 0),
+        ALIGNED_K8=(k_cols % 8) == 0,
+        RK_PER_CTA=1,
+        num_warps=4,
+        num_stages=2,
+    )
+    return SimpleNamespace(qdata=q.view(m._QUACK_NVFP4.qdata_dtype), scale=sf, per_tensor_scale=pts)
+
+
 def _check_rht16_nvfp4_fwd_and_fused_lora(gated: bool, use_rht: bool, amax_mode: str, n_lora: int) -> None:
+    from tests.cpu.kernels.test_lorafusion_attn import _patch_interpreter_bf16_dot  # noqa: PLC0415
+
+    _patch_interpreter_bf16_dot()
     x = _make_realistic_bf16(35, 192, seed=179)
     w = _make_realistic_bf16(128, 192, seed=180)
     gate = _make_realistic_bf16(35, 192, seed=181) if gated else None
     a_list = [_make_realistic_bf16(16, 192, seed=182 + i) for i in range(n_lora)]
     a_cat = torch.cat(a_list, dim=0)
+    x_eff = _gated_input(x, gate) if gate is not None else x
 
-    x_eff = (x.float() * torch.sigmoid(gate.float())).to(x.dtype) if gate is not None else x
     if use_rht:
         # The kernels rotate in fp32 and scale before any rounding, so the reference rotates fp32 operands too.
-        xr = m.apply_rht16(x_eff.float())
-        wr = m.apply_rht16(w.float())
-        mm_orig = x_eff.float() @ w.float().t()
-        mm_rot = xr @ wr.t()
-        assert torch.allclose(mm_rot, mm_orig, atol=1e-3, rtol=1e-3)
+        x_f32, w_f32 = x_eff.float(), w.float()
+        assert torch.allclose(m.apply_rht16(x_f32) @ m.apply_rht16(w_f32).t(), x_f32 @ w_f32.t(), atol=1e-3, rtol=1e-3)
 
-    op_ref = m.quantize_2d_nvfp4_fwd_blocked(x_eff, use_rht=use_rht)
-    if n_lora > 1 and not gated:
-        op_fused, h_fused = m.fused_dense_nvfp4_quant_and_lora_a_ptrs(
-            x, a_list, cache_weight=w, amax_mode=amax_mode, use_rht=use_rht
-        )
-    else:
-        op_fused, h_fused = m.fused_dense_nvfp4_quant_and_lora_a(
-            x, a_cat, gate=gate, cache_weight=w, amax_mode=amax_mode, use_rht=use_rht
-        )
-    if amax_mode == "exact":
-        assert torch.equal(op_fused.qdata, op_ref.qdata)
-        assert torch.equal(op_fused.scale, op_ref.scale)
-        assert torch.equal(op_fused.per_tensor_scale, op_ref.per_tensor_scale)
-    else:
-        # Second call exercises single-read delayed path.
+    def fused() -> tuple[object, torch.Tensor]:
         if n_lora > 1 and not gated:
-            op_fused, h_fused = m.fused_dense_nvfp4_quant_and_lora_a_ptrs(
+            return m.fused_dense_nvfp4_quant_and_lora_a_ptrs(
                 x, a_list, cache_weight=w, amax_mode=amax_mode, use_rht=use_rht
             )
-        else:
-            op_fused, h_fused = m.fused_dense_nvfp4_quant_and_lora_a(
-                x, a_cat, gate=gate, cache_weight=w, amax_mode=amax_mode, use_rht=use_rht
-            )
-        dq_ref = _dequant_nvfp4_op(op_ref, 192)
-        dq_del = _dequant_nvfp4_op(op_fused, 192)
-        cos_dq = float(F.cosine_similarity(dq_ref.flatten(), dq_del.flatten(), dim=0).item())
-        assert cos_dq > 0.99
+        return m.fused_dense_nvfp4_quant_and_lora_a(
+            x, a_cat, gate=gate, cache_weight=w, amax_mode=amax_mode, use_rht=use_rht
+        )
+
+    op_fused, h_fused = fused()
+    if amax_mode == "exact":
+        op_ref = m.quantize_2d_nvfp4_fwd_blocked(x_eff, use_rht=use_rht)
+    else:
+        # The delayed second call quantizes under the first call's amax with 1.25x headroom.
+        launch_amax = m._launch_dense_rht16_absmax_i32 if use_rht else m._launch_dense_absmax_i32
+        snapshot = (launch_amax(x_eff, num_sms=1).view(torch.float32) * 1.25).view(torch.int32)
+        op_fused, h_fused = fused()
+        op_ref = _quantize_under_amax(x, gate, snapshot, use_rht=use_rht)
+    assert torch.equal(op_fused.qdata.view(torch.uint8), op_ref.qdata.view(torch.uint8))
+    assert torch.equal(op_fused.scale.view(torch.uint8), op_ref.scale.view(torch.uint8))
+    assert torch.equal(op_fused.per_tensor_scale, op_ref.per_tensor_scale)
 
     h_ref = x_eff.float() @ a_cat.float().t()
     assert torch.allclose(h_fused.float(), h_ref, atol=2e-2, rtol=1e-2)
@@ -1216,6 +1272,8 @@ def _check_rht16_nvfp4_fwd_and_fused_lora(gated: bool, use_rht: bool, amax_mode:
     ],
 )
 def test_rht16_nvfp4_fwd_and_fused_lora(gated, use_rht, amax_mode, n_lora):
+    """The fused RHT16 NVFP4 quantization is bit-exact to the plain quantizer, under the exact amax and under the
+    delayed snapshot, and its LoRA-A matches a matmul."""
     _run_in_triton_interpret("_check_rht16_nvfp4_fwd_and_fused_lora", gated, use_rht, amax_mode, n_lora)
 
 
