@@ -244,6 +244,11 @@ def moe_fused_glu_fwd_epilogue_enabled() -> bool:
     return env_flag("HALO_MOE_FUSED_GLU_FWD_EPILOGUE", default=False)
 
 
+def moe_fused_glu_fwd_allow_bf16() -> bool:
+    """Let the fused SM120 MoE gate/up GLU epilogue also run where the forward does not save FP8 ``gate_up``."""
+    return env_flag("HALO_MOE_FUSED_GLU_FWD_ALLOW_BF16", default=False)
+
+
 def lm_head_nvfp4_bwd_min_tokens() -> int:
     """Keep short frozen LM-head backward on MXFP8; NVFP4 starts at this active-token count."""
     return env_positive_int("HALO_LM_HEAD_NVFP4_BWD_MIN_TOKENS", 2048)

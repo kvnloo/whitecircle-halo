@@ -15,6 +15,7 @@ import torch
 import torch.nn as nn
 from torch.autograd import Function
 
+from halo.env import moe_fused_glu_fwd_allow_bf16
 from halo.kernels.fused_glu import GluCombine, softcapped_glu_bwd_fp8, softcapped_glu_bwd_packed
 from halo.kernels.grouped_mm import grouped_mm_forward, grouped_mm_grads
 from halo.kernels.lowp.dequant_triton import FUSED_DEQUANT_BLOCK, dequantize_bank_triton, supports_fused_dequant
@@ -425,7 +426,11 @@ class _FrozenBankSonicMoEFFN(Function):
 
         with torch.no_grad():
             total_m = sorted_token_idx_c.shape[0]
-            use_gemm_glu = not use_expert_replay and supports_sm120_moe_gemm_glu_fwd(
+            min_m = sonicmoe_fp8_gu_min_m()
+            fp8_rows = not use_expert_replay and need_tokens_grad and min_m > 0 and total_m >= min_m
+            # The fused epilogue pays where the forward saves FP8 ``gate_up``; the other save modes take it on request.
+            saves_fp8 = fp8_rows and not discarded_ckpt_pass1
+            use_gemm_glu = (saves_fp8 or moe_fused_glu_fwd_allow_bf16()) and supports_sm120_moe_gemm_glu_fwd(
                 tokens, sorted_token_idx_c, offs_i32, gate_up_bank, down_bank
             )
             gate_up: torch.Tensor | None = (
@@ -441,14 +446,7 @@ class _FrozenBankSonicMoEFFN(Function):
                     )
                 )
             )
-            min_m = sonicmoe_fp8_gu_min_m()
-            want_fp8 = (
-                not use_expert_replay
-                and use_sonicmoe_glu_down
-                and need_tokens_grad
-                and min_m > 0
-                and total_m >= min_m
-            )
+            want_fp8 = fp8_rows and use_sonicmoe_glu_down
 
             use_algebraic_dw = (
                 need_tokens_grad
@@ -462,6 +460,7 @@ class _FrozenBankSonicMoEFFN(Function):
             saved_fp8 = False
             expert_out: torch.Tensor | None = None
             out: torch.Tensor | None = None
+            down_proj_done = False
             if use_sonicmoe_glu_down:
                 actual_save_fp8 = want_fp8 and not discarded_ckpt_pass1
                 use_scatter_fwd = (
@@ -486,9 +485,11 @@ class _FrozenBankSonicMoEFFN(Function):
                     )
                     if res_g is not None:
                         gate_up, out, expert_out, gu_f8, gu_sc = res_g
-                if use_gemm_glu and out is None and expert_out is None:
+                        # A ``down_proj`` lands in ``out`` for a scatter and in ``expert_out`` otherwise.
+                        down_proj_done = out is not None or expert_out is not None
+                if use_gemm_glu and not down_proj_done:
                     gate_up = _run_gate_up_fwd(tokens, sorted_token_idx_c, offs_i32, gate_up_bank)
-                if use_scatter_fwd and out is None and expert_out is None:
+                if use_scatter_fwd and not down_proj_done:
                     res_s = sm120_sonicmoe_glu_down_scatter_fwd(
                         gate_up,
                         down_bank.data,
@@ -505,7 +506,8 @@ class _FrozenBankSonicMoEFFN(Function):
                     )
                     if res_s is not None:
                         out, gu_f8, gu_sc = res_s
-                if out is None:
+                        down_proj_done = True
+                if not down_proj_done:
                     res = sm120_sonicmoe_glu_down_fwd(
                         gate_up,
                         down_bank.data,

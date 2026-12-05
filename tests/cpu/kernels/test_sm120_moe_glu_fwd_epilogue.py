@@ -6,7 +6,7 @@ import __future__
 import ast
 import functools
 import logging
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator
 from itertools import product
 from pathlib import Path
 from types import SimpleNamespace
@@ -16,7 +16,10 @@ import torch
 
 import halo.kernels.sm120_nvfp4_grouped_mm as gmm
 from halo.env import moe_fused_glu_fwd_epilogue_enabled
-from halo.kernels.lowp.frozen_bank import FrozenExpertBank
+from halo.kernels.lowp import frozen_bank as fb
+from halo.kernels.lowp.frozen_bank import FrozenExpertBank, frozen_bank_sonicmoe_ffn
+from halo.kernels.moe_permute import gather_reduce_rows
+from halo.kernels.moe_route_sort import sort_routing_by_expert
 
 SOURCE = Path(__file__).parents[3] / "halo/kernels/sm120_nvfp4_grouped_mm.py"
 
@@ -1083,6 +1086,195 @@ def test_cute_structs_outside_traced_bodies_do_not_annotate_their_fields() -> No
         ]
         assert not annotated, f"{struct_class.name}: an annotated field stays a string under the future import"
         assert any(declared), f"{struct_class.name}: set __annotations__ instead"
+
+
+def _rows(value: float, rows: int, cols: int) -> torch.Tensor:
+    """BF16 ``[rows, cols]`` whose row ``r`` holds ``value + r``, so a result's origin shows."""
+    return (
+        (value + torch.arange(rows, dtype=torch.float32)[:, None]).to(torch.bfloat16).expand(rows, cols).contiguous()
+    )
+
+
+def _fp8_tape(value: float, rows: int, in_features: int) -> tuple[torch.Tensor, torch.Tensor]:
+    return (
+        torch.full((rows, 2 * in_features), value).to(torch.float8_e4m3fn),
+        torch.full((rows, 2 * (in_features // 64)), value, dtype=torch.float16),
+    )
+
+
+def _frozen_bank_forward(
+    monkeypatch: pytest.MonkeyPatch,
+    fused: Callable[[int, int, int], tuple | None],
+    *,
+    fp8_min_m: int = 1,
+    allow_unsaved: bool = False,
+    recompute_scope: SimpleNamespace | None = None,
+) -> SimpleNamespace:
+    """One training forward of ``frozen_bank_sonicmoe_ffn`` with every SM120 kernel replaced by a recorder.
+
+    ``fused(total_m, hidden, intermediate)`` stands in for ``sm120_sonicmoe_gemm_glu_down_fwd``. Each other kernel
+    records its call and returns a sentinel, so the output shows which kernel produced it.
+    """
+    tokens_n, top_k, experts, hidden, inter = 16, 2, 4, 32, 64
+    total_m = tokens_n * top_k
+    monkeypatch.setenv("HALO_SONICMOE_FP8_GU_MIN_M", str(fp8_min_m))
+    if allow_unsaved:
+        monkeypatch.setenv("HALO_MOE_FUSED_GLU_FWD_ALLOW_BF16", "1")
+    else:
+        monkeypatch.delenv("HALO_MOE_FUSED_GLU_FWD_ALLOW_BF16", raising=False)
+    gate_up_bank = FrozenExpertBank(
+        "nvfp4",
+        torch.zeros((experts, 2 * inter, hidden // 2), dtype=torch.uint8),
+        torch.ones((experts, 2 * inter, hidden // 16), dtype=torch.float8_e4m3fn),
+        torch.ones((experts,)),
+    )
+    down_bank = FrozenExpertBank(
+        "nvfp4",
+        torch.zeros((experts, hidden, inter // 2), dtype=torch.uint8),
+        torch.ones((experts, hidden, inter // 16), dtype=torch.float8_e4m3fn),
+        torch.ones((experts,)),
+    )
+    generator = torch.Generator().manual_seed(7)
+    routed = torch.stack([torch.randperm(experts, generator=generator)[:top_k] for _ in range(tokens_n)])
+    weights = torch.rand((tokens_n, top_k), generator=generator)
+    sorted_token_idx, sorted_weights, _, offs, inv_map = sort_routing_by_expert(routed, weights, experts, None)
+    tokens = torch.randn((tokens_n, hidden), generator=generator).to(torch.bfloat16).requires_grad_(True)
+    sorted_weights = sorted_weights.to(torch.bfloat16).requires_grad_(True)
+
+    results = {
+        "gate_up": torch.full((total_m, 2 * inter), 0.5, dtype=torch.bfloat16),
+        "unfused": (_rows(11.0, total_m, hidden), *_fp8_tape(1.0, total_m, inter)),
+    }
+    calls: dict[str, list[tuple[tuple, dict]]] = {}
+
+    def recorder(name: str, result):
+        def record(*args, **kwargs):
+            calls.setdefault(name, []).append((args, kwargs))
+            return result(*args, **kwargs) if callable(result) else result
+
+        return record
+
+    def unfused_glu_down(gate_up, *args, **kwargs):
+        assert gate_up is not None, "the unfused GLU kernel was launched with gate_up=None"
+        return results["unfused"]
+
+    for name, value in {
+        "supports_sm120_sonicmoe_glu_down_fwd": True,
+        "can_use_sm120_algebraic_dw": False,
+        "moe_scatter_epilogue_fwd_enabled": False,
+        "resolve_ht_vjp_config": None,
+        "active_ht_recompute_scope": recompute_scope,
+    }.items():
+        monkeypatch.setattr(fb, name, lambda *args, value=value, **kwargs: value)
+    consulted: list[int] = []
+
+    def supports_gemm_glu(*args, **kwargs) -> bool:
+        consulted.append(1)
+        return True
+
+    monkeypatch.setattr(fb, "supports_sm120_moe_gemm_glu_fwd", supports_gemm_glu)
+    for name, result in {
+        "sm120_sonicmoe_gemm_glu_down_fwd": lambda *args, **kwargs: fused(total_m, hidden, inter),
+        "sm120_sonicmoe_glu_down_scatter_fwd": None,
+        "sm120_sonicmoe_glu_down_fwd": unfused_glu_down,
+        "_run_gate_up_fwd": results["gate_up"],
+        "_run_glu_down_fwd_fallback": _rows(23.0, total_m, hidden),
+    }.items():
+        monkeypatch.setattr(fb, name, recorder(name, result))
+    out = frozen_bank_sonicmoe_ffn(
+        tokens,
+        sorted_weights,
+        sorted_token_idx,
+        inv_map,
+        offs,
+        gate_up_bank,
+        down_bank,
+        gate_cap=4.0,
+        up_cap=25.0,
+    )
+    return SimpleNamespace(
+        out=out.detach(),
+        consulted=len(consulted),
+        calls=calls,
+        results=results,
+        saved=list(out.grad_fn.saved_tensors),
+        expected=lambda expert_out: gather_reduce_rows(
+            expert_out.to(torch.bfloat16).contiguous(), inv_map, sorted_weights.detach()
+        ),
+    )
+
+
+def test_frozen_bank_keeps_the_fused_down_proj_when_gate_up_is_not_saved(monkeypatch: pytest.MonkeyPatch) -> None:
+    """An FP8-save fused result carries no ``gate_up`` and holds its ``down_proj`` in ``expert_out``."""
+    expert_out, tape = _rows(3.0, 32, 32), _fp8_tape(5.0, 32, 64)
+
+    def fused(total_m: int, hidden: int, inter: int) -> tuple:
+        return None, None, expert_out, *tape
+
+    run = _frozen_bank_forward(monkeypatch, fused)
+    assert list(run.calls) == ["sm120_sonicmoe_gemm_glu_down_fwd"]
+    ((args, kwargs),) = run.calls["sm120_sonicmoe_gemm_glu_down_fwd"]
+    assert kwargs["save_fp8_gu"] is True and kwargs["save_bf16_gu"] is False
+    assert torch.equal(run.out, run.expected(expert_out))
+    assert run.saved[0] is tape[0] and run.saved[1] is tape[1]  # backward reads the fused FP8 tape
+
+
+def test_every_moe_layer_keeps_its_own_fused_down_proj(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Inkling-2-Mini has 44 MoE layers: each forward uses its fused ``down_proj`` and no unfused kernel."""
+    for layer in range(44):
+        expert_out, tape = _rows(layer + 0.5, 32, 32), _fp8_tape(layer + 0.25, 32, 64)
+        run = _frozen_bank_forward(monkeypatch, lambda total_m, hidden, inter: (None, None, expert_out, *tape))
+        assert list(run.calls) == ["sm120_sonicmoe_gemm_glu_down_fwd"], layer
+        assert torch.equal(run.out, run.expected(expert_out)), layer
+
+
+def test_frozen_bank_recovers_gate_up_when_the_fused_kernel_cannot_run(monkeypatch: pytest.MonkeyPatch) -> None:
+    """A cold cache under stream capture makes the fused helper return ``None``: the forward then runs the unfused
+    gate/up GEMM and GLU kernel on a real ``gate_up``."""
+    run = _frozen_bank_forward(monkeypatch, lambda total_m, hidden, inter: None)
+    assert list(run.calls) == ["sm120_sonicmoe_gemm_glu_down_fwd", "_run_gate_up_fwd", "sm120_sonicmoe_glu_down_fwd"]
+    ((args, kwargs),) = run.calls["sm120_sonicmoe_glu_down_fwd"]
+    assert args[0] is run.results["gate_up"]
+    unfused_out, gu_f8, gu_sc = run.results["unfused"]
+    assert run.saved[0] is gu_f8 and run.saved[1] is gu_sc
+    assert torch.equal(run.out, run.expected(unfused_out))
+
+
+def test_fused_epilogue_waits_for_the_fp8_save_rows_unless_asked(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Below the FP8 rows, and on a checkpoint pass that saves nothing, the unfused GEMM and GLU kernel run. The
+    fused epilogue takes those forwards only with ``HALO_MOE_FUSED_GLU_FWD_ALLOW_BF16``."""
+    unfused = {"_run_gate_up_fwd", "sm120_sonicmoe_glu_down_fwd"}
+    run = _frozen_bank_forward(monkeypatch, lambda total_m, hidden, inter: None, fp8_min_m=64)
+    assert set(run.calls) == unfused
+    assert run.consulted == 0
+    assert run.saved[0] is run.results["gate_up"]
+
+    gate_up = torch.full((32, 128), 0.25, dtype=torch.bfloat16)
+    run = _frozen_bank_forward(
+        monkeypatch,
+        lambda total_m, hidden, inter: (gate_up, None, _rows(3.0, total_m, hidden), None, None),
+        fp8_min_m=64,
+        allow_unsaved=True,
+    )
+    ((args, kwargs),) = run.calls["sm120_sonicmoe_gemm_glu_down_fwd"]
+    assert list(run.calls) == ["sm120_sonicmoe_gemm_glu_down_fwd"]
+    assert run.consulted == 1
+    assert kwargs["save_fp8_gu"] is False and kwargs["save_bf16_gu"] is True
+    assert run.saved[0] is gate_up
+
+    run = _frozen_bank_forward(
+        monkeypatch, lambda total_m, hidden, inter: None, recompute_scope=SimpleNamespace(is_recompute=False)
+    )
+    assert set(run.calls) == unfused
+    assert run.consulted == 0
+    assert run.saved[0].shape == (32, 128) and run.saved[0].stride() == (0, 0)  # the 1-byte expanded stubs
+    run = _frozen_bank_forward(
+        monkeypatch,
+        lambda total_m, hidden, inter: (None, None, _rows(3.0, total_m, hidden), *_fp8_tape(5.0, total_m, inter)),
+        recompute_scope=SimpleNamespace(is_recompute=True),
+    )
+    assert list(run.calls) == ["sm120_sonicmoe_gemm_glu_down_fwd"]
+    assert run.consulted == 1
 
 
 if __name__ == "__main__":
