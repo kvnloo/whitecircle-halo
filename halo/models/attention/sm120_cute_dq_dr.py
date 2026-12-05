@@ -2510,8 +2510,9 @@ def can_use_sm120_warpspec_factored_dq_dr(
     valid: torch.Tensor | None,
     *,
     window_fits_extent: bool,
+    auto_min_seq: int = WARPSPEC_DQDR_AUTO_MIN_SEQ,
 ) -> bool:
-    """Return True iff SM120 warp-specialized factored ``bwd_dq + dR`` should execute."""
+    """Return True iff the warp-specialized factored ``bwd_dq + dR`` should execute; ``auto`` needs ``S >= auto_min_seq``."""
     mode = _warpspec_dqdr_mode()
     if mode == "off":
         return False
@@ -2549,7 +2550,7 @@ def can_use_sm120_warpspec_factored_dq_dr(
     D_REL, E = proj.shape
     if B <= 0 or H <= 0 or H_KV <= 0 or S <= 0 or H % H_KV != 0:
         return False
-    if mode == "auto" and S < WARPSPEC_DQDR_AUTO_MIN_SEQ:
+    if mode == "auto" and auto_min_seq > S:
         return False
     if D not in _SUPPORTED_HEAD_DIMS or D_REL not in _SUPPORTED_D_RELS:
         return False

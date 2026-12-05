@@ -3,11 +3,13 @@
 from __future__ import annotations
 
 import glob
+import os
 import re
 import shutil
 import subprocess
 import tempfile
 from pathlib import Path
+from types import SimpleNamespace
 from unittest import mock
 
 import pytest
@@ -164,7 +166,7 @@ def test_cute_dq_dr_offline_sm120_sass_zero_spill() -> None:
 def test_warpspec_factored_dqdr_guards(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.delenv("HALO_INKLING2_WARPSPEC_DQDR", raising=False)
 
-    def _can_use(*, B=1, S):
+    def _can_use(*, B=1, S, **kwargs):
         H, H_KV, D, D_REL, E = 1, 1, 128, 16, 64
         dtype = torch.bfloat16
         q = torch.empty((B, H, S, D), dtype=dtype)
@@ -180,7 +182,7 @@ def test_warpspec_factored_dqdr_guards(monkeypatch: pytest.MonkeyPatch) -> None:
         fk = torch.zeros((B, S), dtype=torch.int32)
         valid = torch.ones((B, S), dtype=torch.int8)
         return dqdr.can_use_sm120_warpspec_factored_dq_dr(
-            q, k, v, rel, proj, do, lse, delta, dq, dr, fk, valid, window_fits_extent=False
+            q, k, v, rel, proj, do, lse, delta, dq, dr, fk, valid, window_fits_extent=False, **kwargs
         )
 
     assert _can_use(S=8192) is False
@@ -198,12 +200,17 @@ def test_warpspec_factored_dqdr_guards(monkeypatch: pytest.MonkeyPatch) -> None:
             assert _can_use(S=4096) is False
             assert _can_use(S=8191) is False
             assert _can_use(B=8, S=1024) is False
+            assert _can_use(S=4096, auto_min_seq=2048) is True
+            assert _can_use(S=2048, auto_min_seq=2048) is True
+            assert _can_use(S=2047, auto_min_seq=2048) is False
             assert _can_use(S=8192) is True
             assert _can_use(S=16384) is True
         monkeypatch.setenv("HALO_INKLING2_WARPSPEC_DQDR", "on")
         assert _can_use(S=1024) is True
+        assert _can_use(S=1024, auto_min_seq=8192) is True
         monkeypatch.setenv("HALO_INKLING2_WARPSPEC_DQDR", "off")
         assert _can_use(S=8192) is False
+        assert _can_use(S=8192, auto_min_seq=1) is False
 
 
 def test_warpspec_factored_dqdr_warmup_covers_sliding_full_and_valid_mask_variants(
@@ -242,21 +249,10 @@ def test_warpspec_factored_dqdr_warmup_covers_sliding_full_and_valid_mask_varian
             assert compiled == _expected(interior_fast)
 
 
-@pytest.mark.parametrize(
-    ("mode", "seq_len", "use_ds_reuse"),
-    [("on", 1024, False), ("auto", 4096, True), ("auto", 8191, True), ("auto", 8192, False)],
-)
-def test_warpspec_dqdr_dispatch_respects_mode_and_sequence_threshold(monkeypatch, mode, seq_len, use_ds_reuse):
-    pytest.importorskip("triton")
-    from types import SimpleNamespace  # noqa: PLC0415
-
-    from halo.models.attention import inkling2_relative_triton as irt  # noqa: PLC0415
-
-    monkeypatch.setenv("HALO_INKLING2_WARPSPEC_DQDR", mode)
-    monkeypatch.delenv("HALO_INKLING2_REUSE_DS", raising=False)
-    monkeypatch.delenv("HALO_INKLING_CUTE_FULL_DQ", raising=False)
-    monkeypatch.delenv("HALO_INKLING2_RING_BIAS", raising=False)
-
+def _factored_backward_context(
+    seq_len: int, *, window_fits_extent: bool, ring_mode: str
+) -> tuple[SimpleNamespace, torch.Tensor]:
+    """A saved factored-attention backward on CPU whose every input needs a gradient: its context and ``grad_out``."""
     B, H, H_KV, S, D, D_REL, E = 1, 2, 1, seq_len, 128, 16, 1024
     dtype = torch.bfloat16
     query = torch.empty((B, H, S, D), dtype=dtype)
@@ -270,7 +266,6 @@ def test_warpspec_dqdr_dispatch_respects_mode_and_sequence_threshold(monkeypatch
     first_k = torch.zeros((B, S), dtype=torch.int32)
     last_q = torch.full((B, S), S - 1, dtype=torch.int32)
     grad_out = torch.empty((B, S, H, D), dtype=dtype)
-
     ctx = SimpleNamespace(
         saved_tensors=(
             query,
@@ -289,11 +284,151 @@ def test_warpspec_dqdr_dispatch_respects_mode_and_sequence_threshold(monkeypatch
         has_valid=False,
         has_saved_bias=False,
         used_nvfp4_warpspec=False,
-        ring_mode="slot",
+        ring_mode=ring_mode,
         scaling=D**-0.5,
-        window_fits_extent=True,
-        needs_input_grad=(True, True, True, True, False, False, False, False, False, False, False, False, False, False),
+        window_fits_extent=window_fits_extent,
+        needs_input_grad=(
+            True,
+            True,
+            True,
+            True,
+            False,
+            False,
+            False,
+            False,
+            False,
+            False,
+            False,
+            False,
+            False,
+            False,
+        ),
     )
+    return ctx, grad_out
+
+
+class _RecordingKernel:
+    """A stand-in for a Triton kernel that records the keyword arguments of each launch and launches nothing."""
+
+    def __init__(self, name: str, events: list[tuple[str, dict]]) -> None:
+        self._name = name
+        self._events = events
+
+    def __getitem__(self, _grid):
+        return lambda *args, **kwargs: self._events.append((self._name, kwargs))
+
+
+def test_resolve_warpspec_dqdr_min_seq_lowers_the_floor_for_full_attention_only(monkeypatch):
+    pytest.importorskip("triton")
+
+    from halo.models.attention import inkling2_relative_triton as irt  # noqa: PLC0415
+
+    monkeypatch.delenv("HALO_ATTN_FULL_DQDR_MIN_SEQ", raising=False)
+    assert irt.resolve_warpspec_dqdr_min_seq(window_fits_extent=False) == 2048
+    assert irt.resolve_warpspec_dqdr_min_seq(window_fits_extent=True) == 8192
+    for raw, expected in (("4096", 4096), ("8192", 8192), ("16384", 8192)):
+        monkeypatch.setenv("HALO_ATTN_FULL_DQDR_MIN_SEQ", raw)
+        assert irt.resolve_warpspec_dqdr_min_seq(window_fits_extent=False) == expected
+        assert irt.resolve_warpspec_dqdr_min_seq(window_fits_extent=True) == 8192
+
+
+@pytest.mark.parametrize(
+    ("seq_len", "window_fits_extent", "ring_mode", "full_min_seq", "dq_interior_fast", "expected"),
+    [
+        (2048, False, "slot", None, None, "warp"),
+        (4096, False, "slot", None, None, "warp"),
+        (2048, False, "slot", None, "0", "warp"),
+        (2048, False, "slot", "8192", None, "triton"),
+        (4096, False, "slot", "8192", None, "triton"),
+        (2048, False, "slot", "16384", None, "triton"),
+        (2048, True, "slot", None, None, "ds_reuse"),
+        (1024, True, "off", None, None, "ds_reuse"),
+    ],
+)
+def test_full_attention_dqdr_floor_dispatch(
+    monkeypatch, seq_len, window_fits_extent, ring_mode, full_min_seq, dq_interior_fast, expected
+):
+    """From its floor a full-attention row runs the warp-spec `dQ + dR` and skips `bias_prod`; a sliding row, a
+    1024-token row and `HALO_ATTN_FULL_DQDR_MIN_SEQ=8192` keep the dispatch they had."""
+    pytest.importorskip("triton")
+    from halo.env import inkling_attn_dq_interior_fast_enabled  # noqa: PLC0415
+    from halo.models.attention import inkling2_relative_triton as irt  # noqa: PLC0415
+
+    monkeypatch.setenv("HALO_INKLING2_WARPSPEC_DQDR", "auto")
+    monkeypatch.delenv("HALO_INKLING2_REUSE_DS", raising=False)
+    monkeypatch.delenv("HALO_INKLING_CUTE_FULL_DQ", raising=False)
+    monkeypatch.delenv("HALO_INKLING2_RING_BIAS", raising=False)
+    monkeypatch.delenv("HALO_ATTN_FULL_DQDR_MIN_SEQ", raising=False)
+    monkeypatch.delenv("HALO_INKLING_ATTN_DQ_INTERIOR_FAST", raising=False)
+    if full_min_seq is not None:
+        monkeypatch.setenv("HALO_ATTN_FULL_DQDR_MIN_SEQ", full_min_seq)
+    if dq_interior_fast is not None:
+        monkeypatch.setenv("HALO_INKLING_ATTN_DQ_INTERIOR_FAST", dq_interior_fast)
+    ctx, grad_out = _factored_backward_context(seq_len, window_fits_extent=window_fits_extent, ring_mode=ring_mode)
+    events: list[tuple[str, dict]] = []
+    interior_fast_seen: list[bool] = []
+    auto_min_seen: list[int] = []
+
+    def _dqdr_eligible(query, *args, **kwargs):
+        interior_fast_seen.append(inkling_attn_dq_interior_fast_enabled(query.shape[-2]))
+        auto_min_seen.append(kwargs["auto_min_seq"])
+        return query.shape[-2] >= kwargs["auto_min_seq"]
+
+    def _record(name, knob_reads=None):
+        def _launch(query, *args, **kwargs):
+            if knob_reads is not None:
+                knob_reads.append(inkling_attn_dq_interior_fast_enabled(query.shape[-2]))
+            events.append((name, kwargs))
+
+        return mock.MagicMock(side_effect=_launch)
+
+    knob = "HALO_INKLING_ATTN_DQ_INTERIOR_FAST"
+    knob_before = os.environ.get(knob)
+    with (
+        mock.patch.object(irt, "_inkling2_attn_bwd_preprocess_kernel", _RecordingKernel("preprocess", [])),
+        mock.patch.object(irt, "_inkling2_attn_bwd_dq_kernel", _RecordingKernel("bwd_dq", events)),
+        mock.patch.object(irt, "can_use_sm120_warpspec_factored_dq_dr", side_effect=_dqdr_eligible),
+        mock.patch.object(irt, "can_use_sm120_warpspec_factored_dkdv", return_value=True),
+        mock.patch.object(irt, "can_use_sm120_cute_dq_dr", return_value=True),
+        mock.patch.object(irt, "launch_sm120_warpspec_factored_dkdv", _record("dkdv")),
+        mock.patch.object(irt, "launch_sm120_warpspec_factored_dq_dr", _record("dqdr", interior_fast_seen)),
+        mock.patch.object(irt, "launch_sm120_cute_dq_dr", _record("cute_dq_dr")),
+        mock.patch.object(irt, "_launch_causal_panel_bias_prod", _record("bias_prod")),
+        mock.patch.object(irt, "_launch_causal_panel_dr_contract", _record("dr_contract")),
+    ):
+        grads = irt._Inkling2RelativeTritonFactoredFn.backward(ctx, grad_out)
+    assert os.environ.get(knob) == knob_before, "the interior-fast pin must not outlive its launch"
+
+    dkdv = ("dkdv", {"window_fits_extent": window_fits_extent, "write_ds": expected == "ds_reuse"})
+    if expected == "ds_reuse":
+        assert events == [dkdv, ("cute_dq_dr", {})]
+        assert auto_min_seen == []
+    elif expected == "warp":
+        assert events == [dkdv, ("dqdr", {"window_fits_extent": False})]
+        assert auto_min_seen == [2048]
+        assert interior_fast_seen == [dq_interior_fast != "0"] * 2
+    else:
+        assert [name for name, _ in events] == ["bias_prod", "dkdv", "bwd_dq", "dr_contract"]
+        assert events[1] == dkdv
+        assert events[2][1]["INTERIOR_FAST"] is False
+        assert auto_min_seen == [8192], "8192 and any larger floor keep the 8192 gate"
+    assert grads[0] is not None and grads[1] is not None and grads[2] is not None and grads[3] is not None
+
+
+@pytest.mark.parametrize(
+    ("mode", "seq_len", "use_ds_reuse"),
+    [("on", 1024, False), ("auto", 4096, True), ("auto", 8191, True), ("auto", 8192, False)],
+)
+def test_warpspec_dqdr_dispatch_respects_mode_and_sequence_threshold(monkeypatch, mode, seq_len, use_ds_reuse):
+    pytest.importorskip("triton")
+    from halo.models.attention import inkling2_relative_triton as irt  # noqa: PLC0415
+
+    monkeypatch.setenv("HALO_INKLING2_WARPSPEC_DQDR", mode)
+    monkeypatch.delenv("HALO_INKLING2_REUSE_DS", raising=False)
+    monkeypatch.delenv("HALO_INKLING_CUTE_FULL_DQ", raising=False)
+    monkeypatch.delenv("HALO_INKLING2_RING_BIAS", raising=False)
+
+    ctx, grad_out = _factored_backward_context(seq_len, window_fits_extent=True, ring_mode="slot")
 
     events: list[tuple[str, dict]] = []
 

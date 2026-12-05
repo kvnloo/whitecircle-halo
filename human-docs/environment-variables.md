@@ -87,7 +87,8 @@ the default.
   or `HALO_INKLING_DKDV_INTERIOR_FAST=0` to restore checks on whole backward key tiles.
   Set `HALO_INKLING_ATTN_DQ_INTERIOR_FAST=1` to skip per-element checks on whole
   in-band backward query tiles at any length, or `0` to keep those checks. `auto`
-  skips them only at sequence lengths of at least 8,192 tokens
+  skips them from 8,192 tokens, and on a full-attention row from the length at
+  which `HALO_ATTN_FULL_DQDR_MIN_SEQ` runs it on the warp-spec `dQ + dR` kernel
   ([Configuration Reference](../agent-docs/reference/configuration-reference.md#environment-variables)).
 - **A fused kernel fails on your GPU:** turn off the one that fails
   ([Turning off a fused kernel](../agent-docs/reference/troubleshooting.md#turning-off-a-fused-kernel) ↗).

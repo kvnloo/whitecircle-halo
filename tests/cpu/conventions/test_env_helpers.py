@@ -92,6 +92,17 @@ def test_inkling_dq_interior_fast_auto_threshold_and_overrides(monkeypatch, seq_
         assert env_mod.inkling_attn_dq_interior_fast_enabled(seq_len) is expected
 
 
+def test_inkling_attn_full_dqdr_floor_defaults_to_2048_and_reads_an_override(monkeypatch):
+    """The full-attention floor is 2048 unset, reads another value, and falls back on `0`, a negative or a non-integer."""
+    monkeypatch.delenv("HALO_ATTN_FULL_DQDR_MIN_SEQ", raising=False)
+    assert env_mod.inkling_attn_full_dqdr_min_seq() == 2048
+    monkeypatch.setenv("HALO_ATTN_FULL_DQDR_MIN_SEQ", "8192")
+    assert env_mod.inkling_attn_full_dqdr_min_seq() == 8192
+    for raw in ("0", "-1", "not-an-int"):
+        monkeypatch.setenv("HALO_ATTN_FULL_DQDR_MIN_SEQ", raw)
+        assert env_mod.inkling_attn_full_dqdr_min_seq() == 2048
+
+
 @pytest.mark.parametrize(
     ("variable", "reader", "default"),
     [

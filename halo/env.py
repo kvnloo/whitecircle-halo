@@ -280,6 +280,12 @@ def inkling_nvfp4_attn_min_seq() -> int:
     return env_positive_int("HALO_INKLING_NVFP4_ATTN_MIN_SEQ", 8192)
 
 
+def inkling_attn_full_dqdr_min_seq() -> int:
+    """Per-row sequence length from which ``HALO_INKLING2_WARPSPEC_DQDR=auto`` routes a full-attention Inkling layer
+    to the warp-spec factored ``dQ + dR``; a sliding layer keeps 8192."""
+    return env_positive_int("HALO_ATTN_FULL_DQDR_MIN_SEQ", 2048)
+
+
 def inkling_nvfp4_attn_reuse_max_seq() -> int:
     """Longest sequence that retains NVFP4 forward quantization for backward; zero recomputes."""
     return env_non_negative_int("HALO_INKLING_NVFP4_ATTN_REUSE_MAX_SEQ", 8192)

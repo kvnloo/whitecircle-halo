@@ -8,6 +8,8 @@ from __future__ import annotations
 import contextlib
 import logging
 import weakref
+from collections.abc import Iterator
+from contextlib import contextmanager
 from typing import NamedTuple
 
 import torch
@@ -15,9 +17,12 @@ import triton
 import triton.language as tl
 
 from halo.env import (
+    INKLING_DQ_INTERIOR_FAST_AUTO_MIN_SEQ,
     env_flag,
+    env_pinned,
     env_str,
     inkling_attn_dq_interior_fast_enabled,
+    inkling_attn_full_dqdr_min_seq,
     inkling_attn_fwd_interior_fast_enabled,
     inkling_nvfp4_attn_layer_policy,
 )
@@ -2448,6 +2453,30 @@ def _nvfp4_layer_allowed(layer_idx: int | None, window_fits_extent: bool) -> boo
     )
 
 
+def resolve_warpspec_dqdr_min_seq(window_fits_extent: bool) -> int:
+    """Per-row sequence length from which ``HALO_INKLING2_WARPSPEC_DQDR=auto`` routes a layer to the warp-spec factored
+    ``dQ + dR``: ``8192``, or on a full-attention layer ``HALO_ATTN_FULL_DQDR_MIN_SEQ``, never above ``8192``.
+    """
+    if not window_fits_extent:
+        return min(inkling_attn_full_dqdr_min_seq(), WARPSPEC_DQDR_AUTO_MIN_SEQ)
+    return WARPSPEC_DQDR_AUTO_MIN_SEQ
+
+
+@contextmanager
+def _warpspec_dqdr_interior_fast(window_fits_extent: bool, seq_len: int) -> Iterator[None]:
+    """Scope of one warp-spec ``dQ + dR`` eligibility check or launch on a full-attention row that its floor routes
+    below ``INKLING_DQ_INTERIOR_FAST_AUTO_MIN_SEQ``: ``HALO_INKLING_ATTN_DQ_INTERIOR_FAST`` reads as it does from that
+    length, because the launch and its capture-time cache key read the knob on each call. An explicit ``off`` keeps
+    every check.
+    """
+    routed_early = resolve_warpspec_dqdr_min_seq(window_fits_extent) <= seq_len < INKLING_DQ_INTERIOR_FAST_AUTO_MIN_SEQ
+    if not routed_early or not inkling_attn_dq_interior_fast_enabled(INKLING_DQ_INTERIOR_FAST_AUTO_MIN_SEQ):
+        yield
+        return
+    with env_pinned("HALO_INKLING_ATTN_DQ_INTERIOR_FAST", "1"):
+        yield
+
+
 class _Inkling2RelativeTritonFactoredFn(torch.autograd.Function):
     @staticmethod
     def forward(
@@ -2951,21 +2980,23 @@ class _Inkling2RelativeTritonFactoredFn(torch.autograd.Function):
             if (not use_warpspec_full_dq) and (not use_ds_reuse) and (needs_dq or needs_dr) and warpspec_dqdr_m != "off":
                 grad_q = torch.empty((B, H, S, D), device=query.device, dtype=query.dtype)
                 grad_r = torch.empty((B, S, H, D_REL), device=query.device, dtype=rel_states.dtype)
-                use_factored_dqdr = can_use_sm120_warpspec_factored_dq_dr(
-                    query,
-                    key,
-                    value,
-                    rel_c_ws,
-                    proj_c,
-                    grad_out,
-                    lse,
-                    delta,
-                    grad_q,
-                    grad_r,
-                    first_k,
-                    valid_opt,
-                    window_fits_extent=ctx.window_fits_extent,
-                )
+                with _warpspec_dqdr_interior_fast(ctx.window_fits_extent, S):
+                    use_factored_dqdr = can_use_sm120_warpspec_factored_dq_dr(
+                        query,
+                        key,
+                        value,
+                        rel_c_ws,
+                        proj_c,
+                        grad_out,
+                        lse,
+                        delta,
+                        grad_q,
+                        grad_r,
+                        first_k,
+                        valid_opt,
+                        window_fits_extent=ctx.window_fits_extent,
+                        auto_min_seq=resolve_warpspec_dqdr_min_seq(ctx.window_fits_extent),
+                    )
                 if not use_factored_dqdr:
                     grad_q = None
                     grad_r = None
@@ -3188,22 +3219,23 @@ class _Inkling2RelativeTritonFactoredFn(torch.autograd.Function):
                         )
                 elif use_factored_dqdr:
                     assert grad_q is not None and grad_r is not None
-                    launch_sm120_warpspec_factored_dq_dr(
-                        query,
-                        key,
-                        value,
-                        rel_c_ws,
-                        proj_c,
-                        grad_out,
-                        lse,
-                        delta,
-                        grad_q,
-                        grad_r,
-                        first_k,
-                        valid_opt,
-                        ctx.scaling,
-                        window_fits_extent=ctx.window_fits_extent,
-                    )
+                    with _warpspec_dqdr_interior_fast(ctx.window_fits_extent, S):
+                        launch_sm120_warpspec_factored_dq_dr(
+                            query,
+                            key,
+                            value,
+                            rel_c_ws,
+                            proj_c,
+                            grad_out,
+                            lse,
+                            delta,
+                            grad_q,
+                            grad_r,
+                            first_k,
+                            valid_opt,
+                            ctx.scaling,
+                            window_fits_extent=ctx.window_fits_extent,
+                        )
                 else:
                     grad_q = torch.empty((B, H, S, D), device=query.device, dtype=query.dtype)
                     bm, bn, nw, ns = _resolve_sm120_dq_cfg(
