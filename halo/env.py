@@ -241,7 +241,7 @@ def moe_ragged_tail_tile_enabled(total_m: int) -> bool:
 
 def moe_fused_glu_fwd_epilogue_enabled() -> bool:
     """Fold the forward SoftcappedSwiGLU and NVFP4 quantization into the SM120 MoE gate/up GEMM epilogue."""
-    return env_flag("HALO_MOE_FUSED_GLU_FWD_EPILOGUE", default=False)
+    return env_flag("HALO_MOE_FUSED_GLU_FWD_EPILOGUE", default=True)
 
 
 def moe_fused_glu_fwd_allow_bf16() -> bool:

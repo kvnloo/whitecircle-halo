@@ -1,4 +1,4 @@
-"""CPU index math, AST mirrors and switches of the opt-in SM120 MoE gate/up GEMM GLU-forward epilogue."""
+"""CPU index math, AST mirrors and switches of the default-on SM120 MoE gate/up GEMM GLU-forward epilogue."""
 
 from __future__ import annotations
 import __future__
@@ -15,7 +15,6 @@ import pytest
 import torch
 
 import halo.kernels.sm120_nvfp4_grouped_mm as gmm
-from halo.env import moe_fused_glu_fwd_epilogue_enabled
 from halo.kernels.lowp import frozen_bank as fb
 from halo.kernels.lowp.frozen_bank import FrozenExpertBank, frozen_bank_sonicmoe_ffn
 from halo.kernels.moe_permute import gather_reduce_rows
@@ -639,16 +638,10 @@ def test_glu_epilogue_argument_fields_match_call_sites() -> None:
         assert {keyword.arg for keyword in call.keywords} == fields
 
 
-def test_moe_fused_glu_fwd_epilogue_is_off_by_default(monkeypatch: pytest.MonkeyPatch) -> None:
-    monkeypatch.delenv("HALO_MOE_FUSED_GLU_FWD_EPILOGUE", raising=False)
-    assert moe_fused_glu_fwd_epilogue_enabled() is False
-    monkeypatch.setenv("HALO_MOE_FUSED_GLU_FWD_EPILOGUE", "1")
-    assert moe_fused_glu_fwd_epilogue_enabled() is True
-    monkeypatch.setenv("HALO_MOE_FUSED_GLU_FWD_EPILOGUE", "0")
-    assert moe_fused_glu_fwd_epilogue_enabled() is False
-
-
-def test_moe_gemm_glu_fwd_stays_ineligible_without_the_flag(monkeypatch: pytest.MonkeyPatch) -> None:
+def test_moe_gemm_glu_fwd_takes_an_eligible_bank_unless_the_switch_turns_it_off(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The epilogue is on by default: a bank every other gate accepts is taken unless the variable says off."""
     experts, out_features, in_features = 2, 256, 128
     bank = FrozenExpertBank(
         "nvfp4",
@@ -665,10 +658,24 @@ def test_moe_gemm_glu_fwd_stays_ineligible_without_the_flag(monkeypatch: pytest.
     tokens = torch.zeros((2048, in_features), dtype=torch.bfloat16)
     a_idx = torch.zeros((16384,), dtype=torch.long)
     offs = torch.zeros((experts,), dtype=torch.int32)
+    # QuACK and the kernel gates this host cannot run, so every other condition of the epilogue holds.
+    monkeypatch.setattr(gmm, "_HAS_QUACK_SM120_EPI", True)
+    monkeypatch.setattr(gmm, "_HAS_QUACK_SM120_GLU_EPI", True)
+    monkeypatch.setattr(gmm, "supports_sm120_nvfp4_to_w8a8_fwd", lambda *args, **kwargs: False)
+    monkeypatch.setattr(gmm, "supports_sm120_w4a4_fwd", lambda *args, **kwargs: True)
+    monkeypatch.setattr(gmm, "supports_sm120_sonicmoe_glu_down_fwd", lambda *args, **kwargs: True)
+
+    def eligible() -> bool:
+        return gmm.supports_sm120_moe_gemm_glu_fwd(tokens, a_idx, offs, bank, down)
+
     monkeypatch.delenv("HALO_MOE_FUSED_GLU_FWD_EPILOGUE", raising=False)
-    assert gmm.supports_sm120_moe_gemm_glu_fwd(tokens, a_idx, offs, bank, down) is False
-    monkeypatch.setenv("HALO_MOE_FUSED_GLU_FWD_EPILOGUE", "1")
-    assert gmm.supports_sm120_moe_gemm_glu_fwd(tokens, a_idx, offs, bank, down) is False
+    assert eligible() is True
+    for raw in ("1", "on"):
+        monkeypatch.setenv("HALO_MOE_FUSED_GLU_FWD_EPILOGUE", raw)
+        assert eligible() is True
+    for raw in ("0", "off", "false"):
+        monkeypatch.setenv("HALO_MOE_FUSED_GLU_FWD_EPILOGUE", raw)
+        assert eligible() is False
 
 
 def _op_return_names(tree: ast.Module) -> list[str]:

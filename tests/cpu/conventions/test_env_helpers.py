@@ -84,6 +84,21 @@ def test_inkling_dq_interior_fast_auto_threshold_and_overrides(monkeypatch, seq_
         assert env_mod.inkling_attn_dq_interior_fast_enabled(seq_len) is expected
 
 
+@pytest.mark.parametrize(
+    ("variable", "reader", "default"),
+    [
+        ("HALO_MOE_FUSED_GLU_FWD_EPILOGUE", env_mod.moe_fused_glu_fwd_epilogue_enabled, True),
+        ("HALO_MOE_FUSED_GLU_FWD_ALLOW_BF16", env_mod.moe_fused_glu_fwd_allow_bf16, False),
+    ],
+)
+def test_moe_fused_glu_fwd_epilogue_defaults_and_overrides(monkeypatch, variable, reader, default):
+    """The epilogue is on by default, the BF16-save opt-in stays off, and `0`/`off` turns either one off."""
+    monkeypatch.delenv(variable, raising=False)
+    assert reader() is default
+    for raw, expected in (("1", True), ("on", True), ("0", False), ("off", False), ("false", False)):
+        monkeypatch.setenv(variable, raw)
+        assert reader() is expected
+
 
 def test_inkling_dense_fwd_nvfp4_env_helpers(monkeypatch):
     for var in (

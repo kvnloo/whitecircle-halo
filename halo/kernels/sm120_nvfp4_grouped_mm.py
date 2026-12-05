@@ -8719,7 +8719,7 @@ def _get_or_compile_glu_fwd_ragged_tail_nvfp4_sm120(
             logger,
             _glu_epi_compile_failures,
             key,
-            "HALO_MOE_FUSED_GLU_FWD_EPILOGUE is on but the fused GLU epilogue GEMM did not compile "
+            "HALO_MOE_FUSED_GLU_FWD_EPILOGUE is on (the default) but the fused GLU epilogue GEMM did not compile "
             "(%s: %s); the unfused gate/up GEMM and GLU kernel run instead.",
             type(exc).__name__,
             exc,
