@@ -26,6 +26,7 @@ from halo.env import (
     fused_qkv_post_min_tokens,
     inkling_dense_fwd_nvfp4_mode,
     inkling_router_lora_opt_enabled,
+    softcap_ce_amax_opt_enabled,
 )
 from halo.kernels.inkling2_qkv_post_fuse import (
     fused_dyn_short_conv_norm_bwd,
@@ -3291,6 +3292,18 @@ def _softcap_ce_to_mxfp8_opt_kernel(
         tl.store(sf_u32_ptr + (rm_idx * rk_tot + rk_base) * 128 + sf_row_u32, sf_u32, mask=rk_mask)
 
 
+@triton.jit
+def _sum_max_combine(a_sum, a_max, b_sum, b_max):
+    """Chunk partials of a sum and a max, joined so one reduction pass carries both."""
+    return a_sum + b_sum, tl.maximum(a_max, b_max)
+
+
+@triton.jit
+def _sum_max_min_combine(a_sum, a_max, a_min, b_sum, b_max, b_min):
+    """Chunk partials of a sum, a max and a lowest column, joined so one reduction pass carries all three."""
+    return a_sum + b_sum, tl.maximum(a_max, b_max), tl.minimum(a_min, b_min)
+
+
 @triton.jit(do_not_specialize=["n_rows", "n_cols", "n_cols_load"])
 def _softcap_ce_lse_amax_kernel(
     x_ptr,
@@ -3309,6 +3322,8 @@ def _softcap_ce_lse_amax_kernel(
     HAS_SOFTCAP: tl.constexpr,
     RETURN_HITS: tl.constexpr,
     BLOCK_SIZE: tl.constexpr,
+    FOLD_REDUCES: tl.constexpr = False,
+    PREFETCH_CHUNK: tl.constexpr = True,
 ):
     """Pass 1 of fused Softcap CE -> NVFP4: compute ``lse``, ``loss``, ``hit``, exact chunk ``amax(|dx|)``, and bump seed."""
     row = tl.program_id(0).to(tl.int64)
@@ -3333,12 +3348,28 @@ def _softcap_ce_lse_amax_kernel(
     d = 0.0
     best_non_target = 0.0
     argmax_idx = tl.zeros((), dtype=tl.int64)
+    if FOLD_REDUCES and PREFETCH_CHUNK:
+        offs = tl.max_contiguous(tl.multiple_of(offs_blk.to(tl.int64), 16), BLOCK_SIZE)
+        x_chunk = tl.load(row_ptr + offs, mask=offs < v_load, other=0.0)
     for col0 in range(0, v_load, BLOCK_SIZE):
         col0_a = tl.multiple_of(col0 + tl.zeros((), dtype=tl.int64), 16)
         offs = col0_a + offs_blk.to(tl.int64)
+        if FOLD_REDUCES:
+            # Hints on the cast keep the row loads 128-bit with one base pointer.
+            offs = tl.max_contiguous(tl.multiple_of(offs, 16), BLOCK_SIZE)
         load_col = offs < v_load
         valid_col = offs < n_cols
-        x = tl.load((row_ptr + col0_a) + offs_blk, mask=load_col, other=0.0).to(tl.float32)
+        if FOLD_REDUCES:
+            if PREFETCH_CHUNK:
+                # The next chunk's load is issued here and first read next iteration, under this chunk's reductions.
+                offs_next = tl.max_contiguous(tl.multiple_of(offs + BLOCK_SIZE, 16), BLOCK_SIZE)
+                x_next = tl.load(row_ptr + offs_next, mask=offs_next < v_load, other=0.0)
+                x = x_chunk.to(tl.float32)
+                x_chunk = x_next
+            else:
+                x = tl.load(row_ptr + offs, mask=load_col, other=0.0).to(tl.float32)
+        else:
+            x = tl.load((row_ptr + col0_a) + offs_blk, mask=load_col, other=0.0).to(tl.float32)
         if HAS_SOFTCAP:
             t = _pure_tanh(x / softcap)
             x = softcap * t
@@ -3347,18 +3378,36 @@ def _softcap_ce_lse_amax_kernel(
             deriv_cap = 1.0
         x = tl.where(valid_col, x, float("-inf"))
         block_max = tl.max(x, axis=0)
-        if RETURN_HITS:
-            is_max = x == block_max
-            first_idx = tl.min(tl.where(is_max, offs, n_cols), axis=0).to(tl.int64)
-            argmax_idx = tl.where(block_max > m, first_idx, argmax_idx)
-        m_new = tl.maximum(m, block_max)
-        scale_old = tl.where(m == float("-inf"), 0.0, tl.exp(m - m_new))
-        exp_x = tl.exp(x - m_new)
-        d = d * scale_old + tl.sum(exp_x, axis=0)
-        non_target = valid_col & (offs.to(tl.int64) != y)
-        cand = tl.where(non_target, exp_x * deriv_cap, 0.0)
-        best_non_target = tl.maximum(best_non_target * scale_old, tl.max(cand, axis=0))
-        m = m_new
+        if FOLD_REDUCES:
+            m_new = tl.maximum(m, block_max)
+            scale_old = tl.where(m == float("-inf"), 0.0, tl.exp(m - m_new))
+            exp_x = tl.exp(x - m_new)
+            cand = tl.where(valid_col & (offs.to(tl.int64) != y), exp_x * deriv_cap, 0.0)
+            if RETURN_HITS:
+                # One cross-warp pass for the sum, the max and the argmax column; the sum keeps its own order.
+                d_blk, best_blk, first_idx = tl.reduce(
+                    (exp_x, cand, tl.where(x == block_max, offs.to(tl.int32), n_cols)), 0, _sum_max_min_combine
+                )
+            else:
+                d_blk, best_blk = tl.reduce((exp_x, cand), 0, _sum_max_combine)
+            if RETURN_HITS:
+                argmax_idx = tl.where(block_max > m, first_idx.to(tl.int64), argmax_idx)
+            d = d * scale_old + d_blk
+            best_non_target = tl.maximum(best_non_target * scale_old, best_blk)
+            m = m_new
+        else:
+            if RETURN_HITS:
+                is_max = x == block_max
+                first_idx = tl.min(tl.where(is_max, offs, n_cols), axis=0).to(tl.int64)
+                argmax_idx = tl.where(block_max > m, first_idx, argmax_idx)
+            m_new = tl.maximum(m, block_max)
+            scale_old = tl.where(m == float("-inf"), 0.0, tl.exp(m - m_new))
+            exp_x = tl.exp(x - m_new)
+            d = d * scale_old + tl.sum(exp_x, axis=0)
+            non_target = valid_col & (offs.to(tl.int64) != y)
+            cand = tl.where(non_target, exp_x * deriv_cap, 0.0)
+            best_non_target = tl.maximum(best_non_target * scale_old, tl.max(cand, axis=0))
+            m = m_new
 
     lse = m + tl.log(d)
     tl.store(lse_ptr + row, lse)
@@ -3560,6 +3609,7 @@ class _CompactedChunkedSoftcapCE(torch.autograd.Function):
         block_size_fp4 = min(2048, max(128, triton.next_power_of_2(vocab_size)))
         num_warps_fp4 = 8 if block_size_fp4 >= 1024 else 4
         opt_ce = can_fuse_ce_mxfp8 and inkling_router_lora_opt_enabled() and active_hidden.is_cuda
+        fold_lse_reduces = softcap_ce_amax_opt_enabled()
         inv_softcap_f = (1.0 / softcap_f) if has_softcap else 0.0
         if opt_ce and n_active > 4096:
             sm_count = int(torch.cuda.get_device_properties(device).multi_processor_count)
@@ -3641,6 +3691,8 @@ class _CompactedChunkedSoftcapCE(torch.autograd.Function):
                     HAS_SOFTCAP=has_softcap,
                     RETURN_HITS=return_token_accuracy,
                     BLOCK_SIZE=block_size,
+                    FOLD_REDUCES=fold_lse_reduces,
+                    PREFETCH_CHUNK=fold_lse_reduces,
                     num_warps=num_warps,
                     num_stages=1,
                 )

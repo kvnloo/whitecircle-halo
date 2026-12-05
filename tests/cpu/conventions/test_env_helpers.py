@@ -61,6 +61,7 @@ def test_env_flag_default_when_absent():
         ("HALO_INKLING_DKDV_LPT", env_mod.inkling_dkdv_lpt_enabled, True),
         ("HALO_INKLING_DKDV_INTERIOR_FAST", env_mod.inkling_dkdv_interior_fast_enabled, True),
         ("HALO_INKLING_ATTN_FWD_INTERIOR_FAST", env_mod.inkling_attn_fwd_interior_fast_enabled, True),
+        ("HALO_SOFTCAP_CE_AMAX_OPT", env_mod.softcap_ce_amax_opt_enabled, True),
     ],
 )
 def test_inkling_exact_math_fast_path_defaults_and_overrides(monkeypatch, variable, reader, default):

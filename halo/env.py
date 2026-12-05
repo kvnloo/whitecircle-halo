@@ -241,6 +241,11 @@ def router_fwd_opt_enabled() -> bool:
     return env_flag("HALO_ROUTER_FWD_OPT", default=True)
 
 
+def softcap_ce_amax_opt_enabled() -> bool:
+    """Run the Softcap cross-entropy first pass with one fused chunk reduction and a prefetched next chunk."""
+    return env_flag("HALO_SOFTCAP_CE_AMAX_OPT", default=True)
+
+
 def moe_ragged_tail_tile_enabled(total_m: int) -> bool:
     """Use ragged NVFP4 GEMMs from 2048 Inkling tokens (eight routed rows per token)."""
     if not env_flag("HALO_MOE_RAGGED_TAIL_TILE", default=True):

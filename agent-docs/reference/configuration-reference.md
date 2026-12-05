@@ -268,6 +268,7 @@ Read from the environment (not the YAML); set in the launch command / `.env`. To
 | `HALO_SM120_GROUPED_MM` | on | `0` disables persistent SM120 `quack` BF16 grouped GEMMs (`halo/kernels/sm120_grouped_mm.py`) and falls back to `F.grouped_mm`. |
 | `HALO_SM120_NVFP4_DYNAMIC_PERSISTENT` | on | `0` switches SM120 `quack` varlen blockscaled MoE GEMMs from CLC dynamic persistent to static 188-CTA persistent (`halo/kernels/sm120_nvfp4_grouped_mm.py`). |
 | `HALO_SM120_NVFP4_SWIZZLE` | `1` | L2 CTA swizzle size (`1`, `2`, `4`, or `8`) for SM120 `quack` varlen blockscaled MoE GEMMs (`halo/kernels/sm120_nvfp4_grouped_mm.py`). |
+| `HALO_SOFTCAP_CE_AMAX_OPT` | on | `0` runs the first pass of the fused Softcap cross-entropy with one reduction per statistic and no prefetch. On, the chunk sum, the non-target maximum and the argmax column share one reduction and the next chunk's load is issued one iteration early, with the same `lse`, `loss`, `hit` and `amax` bits (`halo/models/families/inkling2.py`). |
 | `HALO_SONICMOE_EPILOGUE` | on | `0` disables the SonicMoE fused SoftcappedSwiGLU-to-NVFP4 epilogue feeding `down_proj` W4A4 (`halo/kernels/sm120_nvfp4_grouped_mm.py`). |
 | `HALO_SONICMOE_FP8_GU_MIN_M` | `49152` | Routed-row threshold `M` at or above which SonicMoE saves block-64 FP8 `gate_up` activations instead of BF16 (`0` disables FP8 save). |
 | `HALO_W8A8_MAX_TOKENS` | `32768` | Maximum routed-row count for native MXFP8 W8A8 grouped GEMMs before falling back to W8A16. |

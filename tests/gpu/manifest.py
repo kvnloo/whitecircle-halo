@@ -567,6 +567,7 @@ MANIFEST: dict[str, TestSpec] = {
         args_matrix=("--family gemma2", "--family gemma2_hd128", "--family gemma3_text"),
         timeout=600,
     ),
+    "kernels/test_softcap_ce_lse_amax.py": TestSpec(nproc=1, markers=("gpu", "core", "1gpu", "inkling2"), timeout=900),
     # 900s: every warmed geometry JITs its FA4 forward and backward and its FlexAttention graphs once.
     "kernels/test_attention_warmup_per_layer_heads.py": TestSpec(
         nproc=1, markers=("gpu", "core", "1gpu", "moe", "step3p7", "laguna"), timeout=900

@@ -1428,8 +1428,107 @@ def test_softcap_ce_to_nvfp4_sr_parity():
     _run_in_triton_interpret("_check_softcap_ce_to_nvfp4_sr_parity")
 
 
+def _check_softcap_ce_lse_amax_folded_bitwise() -> None:
+    """Verify the folded, prefetching first pass returns the unfolded kernel's bits of lse, loss, hit and amax."""
+    import triton.runtime.interpreter as interpreter  # noqa: PLC0415
+    from triton.language import standard  # noqa: PLC0415
+
+    # The interpreter sums tl.sum in numpy's pairwise order and a custom combine in index order; both take index order.
+    unfolded_apply = interpreter.ReduceOps.apply_impl
+
+    def apply_impl(self, inputs):
+        if self.combine_fn == standard._sum_combine:
+            return self.generic_reduce(inputs)
+        return unfolded_apply(self, inputs)
+
+    interpreter.ReduceOps.apply_impl = apply_impl
+
+    from halo.models.families.inkling2 import _softcap_ce_lse_amax_kernel  # noqa: PLC0415
+
+    torch.manual_seed(131)
+    # (rows, vocab, row stride, softcap or None, hits, block): a tail chunk, two exact chunks and one short row.
+    cases = [
+        (5, 5000, 5056, 30.0, True, 4096),
+        (5, 5000, 5056, None, True, 4096),
+        (4, 8192, 8192, 30.0, False, 4096),
+        (6, 300, 320, 30.0, True, 256),
+        (3, 8292, 8304, None, False, 4096),
+    ]
+    for m_rows, vocab_size, stride, softcap, return_hits, block_size in cases:
+        for ties in (False, True):
+            logits = torch.randn((m_rows, stride), dtype=torch.float32) * 6.0
+            if ties:
+                logits.zero_()
+                logits[0, 5] = 3.25
+                logits[0, min(4000, vocab_size - 2)] = 3.25  # the row maximum repeats inside one chunk
+                logits[1, :vocab_size] = 1.5  # every column ties
+                logits[2, 1] = 2.0
+                logits[2, min(block_size + 3, vocab_size - 2)] = 2.0  # the maximum repeats across two chunks
+                logits[m_rows - 1, 2] = -0.0
+                logits[m_rows - 1, vocab_size - 1] = 0.0  # the maximum is zero with both signs present
+            logits[:, vocab_size:] = 77.0  # past the vocabulary, where the kernel masks
+            raw = logits.to(torch.bfloat16)
+            labels = torch.randint(0, vocab_size, (m_rows,), dtype=torch.long)
+            labels[0] = 5  # the first of the tied maxima, so hit is 1 only on a first-index tie-break
+            outputs = {}
+            for name, fold, prefetch in (
+                ("unfolded", False, False),
+                ("folded", True, False),
+                ("prefetch", True, True),
+            ):
+                loss = torch.empty((m_rows,), dtype=torch.float32)
+                hit = torch.zeros((m_rows,), dtype=torch.float32)
+                lse = torch.empty((m_rows,), dtype=torch.float32)
+                amax = torch.zeros((1,), dtype=torch.int32)
+                seed = torch.tensor([1], dtype=torch.int32)
+                _softcap_ce_lse_amax_kernel[(m_rows,)](
+                    raw,
+                    labels,
+                    loss,
+                    hit,
+                    lse,
+                    amax,
+                    seed,
+                    stride,
+                    m_rows,
+                    vocab_size,
+                    stride,
+                    1.0 / m_rows,
+                    softcap or 0.0,
+                    HAS_SOFTCAP=softcap is not None,
+                    RETURN_HITS=return_hits,
+                    BLOCK_SIZE=block_size,
+                    FOLD_REDUCES=fold,
+                    PREFETCH_CHUNK=prefetch,
+                    num_warps=4,
+                    num_stages=1,
+                )
+                outputs[name] = (loss, hit, lse, amax, seed)
+            case = (m_rows, vocab_size, softcap, return_hits, "ties" if ties else "random")
+            for name in ("folded", "prefetch"):
+                for got, want in zip(outputs[name], outputs["unfolded"], strict=True):
+                    assert torch.equal(got, want), f"{case}: {name} changed a bit"
+            # The unfolded kernel holds a float64 softmax, so the bits compared above are the right ones.
+            capped = raw[:, :vocab_size].double()
+            capped = softcap * torch.tanh(capped / softcap) if softcap else capped
+            reference = outputs["unfolded"]
+            lse = torch.logsumexp(capped, dim=1)
+            assert torch.allclose(reference[2].double(), lse, rtol=1e-5, atol=1e-5), (
+                f"{case}: lse left the float64 ref"
+            )
+            assert torch.allclose(
+                reference[0].double(), lse - capped[torch.arange(m_rows), labels], rtol=1e-5, atol=1e-5
+            )
+            if return_hits:
+                assert torch.equal(reference[1], (capped.argmax(dim=1) == labels).float()), f"{case}: hit"
+
+
+def test_softcap_ce_lse_amax_folded_bitwise():
+    _run_in_triton_interpret("_check_softcap_ce_lse_amax_folded_bitwise")
+
+
 def test_softcap_ce_nvfp4_sm120_cuobjdump_zero_spill():
-    """Compile _softcap_ce_lse_amax_kernel and _softcap_ce_to_nvfp4_sr_kernel offline to sm_120 and assert STACK:0."""
+    """Offline sm_120: both first-pass kernels and the folded lse/amax keep STACK:0, and the folded one syncs less."""
     import re  # noqa: PLC0415
     import shutil  # noqa: PLC0415
     import tempfile  # noqa: PLC0415
@@ -1459,9 +1558,27 @@ def test_softcap_ce_nvfp4_sm120_cuobjdump_zero_spill():
         "stride_x_row": "i32", "n_rows": "i32", "n_cols": "i32", "n_cols_load": "i32",
         "n_cols_pad": "i32", "rk_total": "i32", "inv_denom": "fp32", "softcap": "fp32",
     }
+    lse_amax = {"HAS_SOFTCAP": True, "RETURN_HITS": True, "BLOCK_SIZE": 4096}
+    bars = {}
     for name, fn, sig, consts in (
-        ("ce_lse_amax", _softcap_ce_lse_amax_kernel, sig1, {"HAS_SOFTCAP": True, "RETURN_HITS": True, "BLOCK_SIZE": 4096}),
-        ("ce_to_nvfp4_sr", _softcap_ce_to_nvfp4_sr_kernel, sig2, {"HAS_SOFTCAP": True, "USE_PTX": True, "BLOCK_SIZE": 2048}),
+        (
+            "ce_lse_amax",
+            _softcap_ce_lse_amax_kernel,
+            sig1,
+            {**lse_amax, "FOLD_REDUCES": False, "PREFETCH_CHUNK": False},
+        ),
+        (
+            "ce_lse_amax_folded",
+            _softcap_ce_lse_amax_kernel,
+            sig1,
+            {**lse_amax, "FOLD_REDUCES": True, "PREFETCH_CHUNK": True},
+        ),
+        (
+            "ce_to_nvfp4_sr",
+            _softcap_ce_to_nvfp4_sr_kernel,
+            sig2,
+            {"HAS_SOFTCAP": True, "USE_PTX": True, "BLOCK_SIZE": 2048},
+        ),
     ):
         attrs = {(i,): [["tt.divisibility", 16]] for i, (_, v) in enumerate(sig.items()) if v.startswith("*")}
         comp = triton.compile(ASTSource(fn, sig, consts, attrs), target=target, options={"num_warps": 8, "num_stages": 1})
@@ -1472,6 +1589,9 @@ def test_softcap_ce_nvfp4_sm120_cuobjdump_zero_spill():
             sass = subprocess.check_output(["cuobjdump", "--dump-sass", f.name], text=True)
         assert "STACK:0" in res and "LOCAL:0" in res, f"{name} spilled:\n{res}"
         assert len(re.findall(r"LDG\.E(?:\.[A-Z0-9]+)*\.128", sass)) >= 1, f"{name} missing LDG.E.128"
+        bars[name] = len(re.findall(r"\bBAR\.SYNC\b", sass))
+    # Two chunk reductions instead of four: each cross-warp reduction costs a barrier.
+    assert bars["ce_lse_amax_folded"] < bars["ce_lse_amax"], bars
 
 
 def test_unaligned_k_interior_tiles_emit_ldg128_zero_spill():
