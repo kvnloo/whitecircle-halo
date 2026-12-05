@@ -732,14 +732,19 @@ print("LOOP_LORA_PARITY_OK")
     assert "LOOP_LORA_PARITY_OK" in res.stdout
 
 
-def test_fused_qkv_post_token_threshold_gate() -> None:
-    """Fused post-QKV activates at >= 2048 tokens (2k..32k) and skips 1024x1 to preserve exact F.rms_norm margin."""
-    assert not ink2._should_use_fused_qkv_post(1024)
-    assert not ink2._should_use_fused_qkv_post(2047)
+def test_fused_qkv_post_token_threshold_gate(monkeypatch) -> None:
+    """Fused post-QKV runs from 1024 tokens (1k..32k); `HALO_FUSED_QKV_POST_MIN_TOKENS` raises the floor to 2048."""
+    monkeypatch.delenv("HALO_FUSED_QKV_POST_MIN_TOKENS", raising=False)
+    assert not ink2._should_use_fused_qkv_post(1023)
+    assert ink2._should_use_fused_qkv_post(1024)
+    assert ink2._should_use_fused_qkv_post(2047)
     assert ink2._should_use_fused_qkv_post(2048)
     assert ink2._should_use_fused_qkv_post(4096)
     assert ink2._should_use_fused_qkv_post(1024 * 8)
     assert ink2._should_use_fused_qkv_post(2048 * 5)
+    monkeypatch.setenv("HALO_FUSED_QKV_POST_MIN_TOKENS", "2048")
+    assert not ink2._should_use_fused_qkv_post(1024)
+    assert ink2._should_use_fused_qkv_post(2048)
 
 
 if __name__ == "__main__":

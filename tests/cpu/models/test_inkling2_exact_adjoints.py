@@ -731,6 +731,22 @@ def test_frozen_short_conv_fused_residual_add_parity():
     """)
 
 
+def test_short_conv_v2_runs_from_1024_tokens_by_default(monkeypatch):
+    """The sliding-window short convolution runs from 1024 tokens (1k..32k); `HALO_INKLING_SHORT_CONV_V2_MIN_TOKENS`
+    raises the floor, and another kernel size or an empty input never takes it."""
+    monkeypatch.delenv("HALO_INKLING_SHORT_CONV_V2_MIN_TOKENS", raising=False)
+    assert not ea._use_short_conv_v2(4, 1, 1023, 64)
+    assert ea._use_short_conv_v2(4, 1, 1024, 64)
+    assert ea._use_short_conv_v2(4, 1, 2047, 64)
+    assert ea._use_short_conv_v2(4, 1, 2048, 64)
+    assert ea._use_short_conv_v2(4, 2, 512, 64)
+    assert not ea._use_short_conv_v2(3, 1, 4096, 64)
+    assert not ea._use_short_conv_v2(4, 1, 1024, 0)
+    monkeypatch.setenv("HALO_INKLING_SHORT_CONV_V2_MIN_TOKENS", "2048")
+    assert not ea._use_short_conv_v2(4, 1, 1024, 64)
+    assert ea._use_short_conv_v2(4, 1, 2048, 64)
+
+
 def test_mixed_dtype_rms_norm_coat_noncontig_does_not_pin_base():
     """Non-contiguous unbind(-2) slices (e.g. attention_input) must save contiguous copies so COAT never pins 3x base."""
     _run_triton_interpret("""

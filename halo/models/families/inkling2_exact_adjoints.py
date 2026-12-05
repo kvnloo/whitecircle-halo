@@ -12,6 +12,7 @@ import torch
 import triton
 import triton.language as tl
 
+from halo.env import inkling_short_conv_v2_min_tokens
 from halo.kernels.inkling2_qkv_post_fuse import _exact_tree_sum_last_dim, _scaled_stride
 from halo.models.activation_compression import register_static_tensor
 
@@ -603,6 +604,12 @@ def _frozen_short_conv_bwd_v2_kernel(
             seq_2 = seq_3
 
 
+def _use_short_conv_v2(k_size: int, b_size: int, s_len: int, h_dim: int) -> bool:
+    """The sliding-window short-convolution kernel runs from ``HALO_INKLING_SHORT_CONV_V2_MIN_TOKENS`` tokens on;
+    fewer tokens take the tiled one."""
+    return k_size == 4 and (b_size * s_len) >= inkling_short_conv_v2_min_tokens() and s_len > 0 and h_dim > 0
+
+
 def _short_conv_v2_launch_cfg(b_size: int, s_len: int, h_dim: int) -> tuple[int, int, int]:
     """Choose ``(chunk_s, block_h, num_warps)`` for zero-spill high-occupancy SM120 sliding-window ShortConv."""
     n_tok = b_size * s_len
@@ -663,8 +670,7 @@ class _ZeroSaveFrozenShortConvFn(torch.autograd.Function):
                 or (res_c.data_ptr() % 16 == 0 and res_c.stride(0) % 8 == 0 and res_c.stride(1) % 8 == 0)
             )
         )
-        # Strict B*S >= 2048 gate preserves 0-ULP parity on 1024x1 (128b VEC8 v1) and >=2048 (128b sliding-window v2).
-        if k_size == 4 and (b_size * s_len) >= 2048 and s_len > 0 and h_dim > 0:
+        if _use_short_conv_v2(k_size, b_size, s_len, h_dim):
             chunk_s, block_h_v2, nw_v2 = _short_conv_v2_launch_cfg(b_size, s_len, h_dim)
             grid = (b_size, triton.cdiv(s_len, chunk_s), triton.cdiv(h_dim, block_h_v2))
             _frozen_short_conv_fwd_v2_kernel[grid](
@@ -800,7 +806,7 @@ class _ZeroSaveFrozenShortConvFn(torch.autograd.Function):
                 or (dres_arg.data_ptr() % 16 == 0 and dres_arg.stride(0) % 8 == 0 and dres_arg.stride(1) % 8 == 0)
             )
         )
-        if k_size == 4 and (b_size * s_len) >= 2048 and s_len > 0 and h_dim > 0:
+        if _use_short_conv_v2(k_size, b_size, s_len, h_dim):
             chunk_s, block_h_v2, nw_v2 = _short_conv_v2_launch_cfg(b_size, s_len, h_dim)
             grid = (b_size, triton.cdiv(s_len, chunk_s), triton.cdiv(h_dim, block_h_v2))
             _frozen_short_conv_bwd_v2_kernel[grid](

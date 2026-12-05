@@ -111,6 +111,24 @@ def test_fused_msg_gate_floor_defaults_to_1024_and_reads_an_override(monkeypatch
         assert env_mod.fused_msg_gate_min_tokens() == 1024
 
 
+@pytest.mark.parametrize(
+    ("variable", "reader"),
+    [
+        ("HALO_FUSED_QKV_POST_MIN_TOKENS", env_mod.fused_qkv_post_min_tokens),
+        ("HALO_INKLING_SHORT_CONV_V2_MIN_TOKENS", env_mod.inkling_short_conv_v2_min_tokens),
+    ],
+)
+def test_fused_qkv_post_and_short_conv_floors_default_to_1024_and_read_an_override(monkeypatch, variable, reader):
+    """Each floor is 1024 unset, reads another value, and falls back on `0`, a negative or a non-integer."""
+    monkeypatch.delenv(variable, raising=False)
+    assert reader() == 1024
+    monkeypatch.setenv(variable, "2048")
+    assert reader() == 2048
+    for raw in ("0", "-1", "not-an-int"):
+        monkeypatch.setenv(variable, raw)
+        assert reader() == 1024
+
+
 def test_dense_mxfp8_floor_defaults_to_2048_and_reads_an_override(monkeypatch):
     """The MXFP8 dense floor is 2048 unset and reads another value."""
     monkeypatch.delenv("HALO_DENSE_MXFP8_MIN_TOKENS", raising=False)

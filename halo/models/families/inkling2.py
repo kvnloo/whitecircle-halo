@@ -20,7 +20,13 @@ import transformers.models.inkling2_loop.modeling_inkling2_loop as inkling2_loop
 import triton
 import triton.language as tl
 
-from halo.env import env_flag, fused_msg_gate_min_tokens, inkling_dense_fwd_nvfp4_mode, inkling_router_lora_opt_enabled
+from halo.env import (
+    env_flag,
+    fused_msg_gate_min_tokens,
+    fused_qkv_post_min_tokens,
+    inkling_dense_fwd_nvfp4_mode,
+    inkling_router_lora_opt_enabled,
+)
 from halo.kernels.inkling2_qkv_post_fuse import (
     fused_dyn_short_conv_norm_bwd,
     fused_dyn_short_conv_norm_fwd,
@@ -4852,8 +4858,8 @@ def _apply_packed_base_and_lora(
 
 
 def _should_use_fused_qkv_post(n_tokens: int) -> bool:
-    """Gate fused post-QKV on >= 2048 tokens (matches block-res; preserves exact 1024x1 F.rms_norm step-1 margin)."""
-    return _FUSED_L2_CLIP_ENABLED and n_tokens >= _FUSED_BLOCK_RES_MIN_TOKENS
+    """Fuse the post-QKV clip, norm and short convolution from ``HALO_FUSED_QKV_POST_MIN_TOKENS`` tokens on."""
+    return _FUSED_L2_CLIP_ENABLED and n_tokens >= fused_qkv_post_min_tokens()
 
 
 def _resolve_dense_fwd_call_site(attention, cache_offset: int) -> DenseFwdCallSite:

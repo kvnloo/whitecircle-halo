@@ -344,3 +344,13 @@ def inkling_dense_fwd_nvfp4_amax_mode() -> str:
 def fused_msg_gate_min_tokens() -> int:
     """Token count from which a Simplex message gate and its RMSNorm run as one kernel (default ``1024``)."""
     return env_positive_int("HALO_FUSED_MSG_GATE_MIN_TOKENS", 1024)
+
+
+def fused_qkv_post_min_tokens() -> int:
+    """Token count from which Inkling fuses the post-QKV clip, norm and short convolution (default ``1024``)."""
+    return env_positive_int("HALO_FUSED_QKV_POST_MIN_TOKENS", 1024)
+
+
+def inkling_short_conv_v2_min_tokens() -> int:
+    """Token count from which the Inkling short convolution takes its sliding-window kernel (default ``1024``)."""
+    return env_positive_int("HALO_INKLING_SHORT_CONV_V2_MIN_TOKENS", 1024)
