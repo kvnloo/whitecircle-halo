@@ -8324,7 +8324,6 @@ if _HAS_QUACK_SM120_EPI and _HAS_QUACK_SM120_GLU_EPI:
             use_46: bool,
             scale_mode: int,
             save_fp8_gu: bool,
-            prepack_bwd_map: bool,
             use_hw_tanh: bool,
             save_bf16_gu: bool,
             **kwargs,
@@ -8341,7 +8340,6 @@ if _HAS_QUACK_SM120_EPI and _HAS_QUACK_SM120_GLU_EPI:
             self.use_46 = use_46
             self.scale_mode = scale_mode
             self.save_fp8_gu = save_fp8_gu
-            self.prepack_bwd_map = prepack_bwd_map
             self.use_hw_tanh = use_hw_tanh
             self.save_bf16_gu = save_bf16_gu
 
@@ -8356,7 +8354,6 @@ if _HAS_QUACK_SM120_EPI and _HAS_QUACK_SM120_GLU_EPI:
             mSFOut: cute.Tensor | None = None
             mGuF8: cute.Tensor | None = None
             mGuScF16: cute.Tensor | None = None
-            mFwdToBwd: cute.Tensor | None = None
             mGuBf16: cute.Tensor | None = None
 
         def epi_to_underlying_arguments(self, args, *, loc=None, ip=None):
@@ -8520,13 +8517,6 @@ if _HAS_QUACK_SM120_EPI and _HAS_QUACK_SM120_GLU_EPI:
                     rSc[i] = Uint32(0)
                 if row_valid:
                     g_ratio = params.mGRatio[batch_idx]
-                    pack_valid = Boolean(True)
-                    dst_row = out_row
-                    if const_expr(self.prepack_bwd_map):
-                        dst_i32 = params.mFwdToBwd[out_row]
-                        pack_valid = dst_i32 >= Int32(0)
-                        dst_row = dst_i32 if pack_valid else Int32(0)
-
                     g_sc_f16 = Float16(0.0)
                     u_sc_f16 = Float16(0.0)
                     inv_g_sc = Float32(1.0)
@@ -8536,9 +8526,9 @@ if _HAS_QUACK_SM120_EPI and _HAS_QUACK_SM120_GLU_EPI:
                         inv_g_sc = _cute_ptx_rcp_full_f32(Float32(g_sc_f16))
                         u_sc_f16 = Float16(cute.arch.fmax(umax * Float32(1.0 / 448.0), Float32(6.103515625e-5)))
                         inv_u_sc = _cute_ptx_rcp_full_f32(Float32(u_sc_f16))
-                        if pack_valid and lane == Int32(0):
-                            params.mGuScF16[dst_row, rk] = g_sc_f16
-                            params.mGuScF16[dst_row, Int32(self.rk) + rk] = u_sc_f16
+                        if lane == Int32(0):
+                            params.mGuScF16[out_row, rk] = g_sc_f16
+                            params.mGuScF16[out_row, Int32(self.rk) + rk] = u_sc_f16
 
                     for i in cutlass.range_constexpr(blocks_per_lane):
                         _cute_glu_stage_block(rG, rU, sStage, row, word_base + Int32(8 * i))
@@ -8578,22 +8568,21 @@ if _HAS_QUACK_SM120_EPI and _HAS_QUACK_SM120_GLU_EPI:
                         cute.local_tile(params.mQOut[out_row, None], (2,), (blk,)).store(rQOut.load())
 
                         if const_expr(self.save_fp8_gu):
-                            f8_row_u32 = Int64(dst_row) * Int64(self.k_dim // 2)
-                            if pack_valid:
-                                _cute_ptx_st_v4_u32_cs(
-                                    params.mGuF8.iterator + f8_row_u32 + Int64(blk * Int32(4)),
-                                    gf0,
-                                    gf1,
-                                    gf2,
-                                    gf3,
-                                )
-                                _cute_ptx_st_v4_u32_cs(
-                                    params.mGuF8.iterator + f8_row_u32 + Int64((Int32(self.n_blk) + blk) * Int32(4)),
-                                    uf0,
-                                    uf1,
-                                    uf2,
-                                    uf3,
-                                )
+                            f8_row_u32 = Int64(out_row) * Int64(self.k_dim // 2)
+                            _cute_ptx_st_v4_u32_cs(
+                                params.mGuF8.iterator + f8_row_u32 + Int64(blk * Int32(4)),
+                                gf0,
+                                gf1,
+                                gf2,
+                                gf3,
+                            )
+                            _cute_ptx_st_v4_u32_cs(
+                                params.mGuF8.iterator + f8_row_u32 + Int64((Int32(self.n_blk) + blk) * Int32(4)),
+                                uf0,
+                                uf1,
+                                uf2,
+                                uf3,
+                            )
                         rSc[i] = sc_out_u8
                 # A row's threads share ``row_valid``, so its lanes hold this row's scales or zeros together.
                 sf_u32 = _cute_glu_row_scale_word(rSc, blocks_per_lane, lanes_per_row == 4)
@@ -8644,7 +8633,6 @@ def _get_or_compile_glu_fwd_ragged_tail_nvfp4_sm120(
     use_46: bool,
     scale_mode: int,
     save_fp8_gu: bool,
-    prepack_bwd_map: bool,
     use_hw_tanh: bool,
     save_bf16_gu: bool,
     is_dynamic_persistent: bool,
@@ -8652,7 +8640,7 @@ def _get_or_compile_glu_fwd_ragged_tail_nvfp4_sm120(
     """Compile and cache ``_GemmGluFwdRaggedTailSm120`` once (safe against stream capture), or ``None``."""
     if not _HAS_QUACK_SM120_EPI or not _HAS_QUACK_SM120_GLU_EPI:
         return None
-    key = (k_dim, use_46, scale_mode, save_fp8_gu, prepack_bwd_map, use_hw_tanh, save_bf16_gu, is_dynamic_persistent)
+    key = (k_dim, use_46, scale_mode, save_fp8_gu, use_hw_tanh, save_bf16_gu, is_dynamic_persistent)
     cached = _w4a4_glu_fwd_ragged_cache.get(key)
     if cached is not None:
         return cached if cached is not False else None
@@ -8686,7 +8674,6 @@ def _get_or_compile_glu_fwd_ragged_tail_nvfp4_sm120(
             mSFOut=_quack_fake_tensor(Uint32, (cute.sym_int(),), 4),
             mGuF8=_quack_fake_tensor(Uint32, (rows_sym, k_dim // 2), 4, leading_dim=1) if save_fp8_gu else None,
             mGuScF16=_quack_fake_tensor(Float16, (rows_sym, k_dim // 32), 2, leading_dim=1) if save_fp8_gu else None,
-            mFwdToBwd=_quack_fake_tensor(Int32, (m,), 1) if prepack_bwd_map else None,
             mGuBf16=_quack_fake_tensor(Uint32, (m, k_dim), 4, leading_dim=1) if save_bf16_gu else None,
         )
         sched_args = _quack_make_fake_scheduler_args(False, False, l_dim, has_ag=False)
@@ -8700,7 +8687,6 @@ def _get_or_compile_glu_fwd_ragged_tail_nvfp4_sm120(
                 use_46=use_46,
                 scale_mode=scale_mode,
                 save_fp8_gu=save_fp8_gu,
-                prepack_bwd_map=prepack_bwd_map,
                 use_hw_tanh=use_hw_tanh,
                 save_bf16_gu=save_bf16_gu,
             ),
@@ -8784,8 +8770,6 @@ def _sm120_w4a4_gemm_glu_fwd_op(
     gate_cap: float,
     up_cap: float,
     save_mode: int,
-    fwd_to_bwd_row: torch.Tensor | None,
-    m_bwd: int,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
     assert _quack_gemm is not None and _QUACK_NVFP4 is not None
     NVFP4 = _QUACK_NVFP4
@@ -8795,14 +8779,12 @@ def _sm120_w4a4_gemm_glu_fwd_op(
     k_dim = out_features // 2
     total_m = a_idx.shape[0]
     save_fp8 = save_mode == _GLU_SAVE_FP8
-    prepack = save_fp8 and fwd_to_bwd_row is not None
-    gu_rows = int(m_bwd) if prepack else total_m
     device = mat_a.device
     gate_up = torch.empty(
         (total_m if save_mode == _GLU_SAVE_BF16 else 0, out_features), dtype=torch.bfloat16, device=device
     )
-    gu_f8 = torch.empty((gu_rows if save_fp8 else 0, out_features), dtype=torch.float8_e4m3fn, device=device)
-    gu_sc = torch.empty((gu_rows if save_fp8 else 0, k_dim // 32), dtype=torch.float16, device=device)
+    gu_f8 = torch.empty((total_m if save_fp8 else 0, out_features), dtype=torch.float8_e4m3fn, device=device)
+    gu_sc = torch.empty((total_m if save_fp8 else 0, k_dim // 32), dtype=torch.float16, device=device)
     qa_u8 = torch.empty((total_m, k_dim // 2), dtype=torch.uint8, device=device)
     pts_a = torch.empty((1,), dtype=torch.float32, device=device)
     sfa_blocked = torch.zeros(
@@ -8894,7 +8876,6 @@ def _sm120_w4a4_gemm_glu_fwd_op(
         use_46,
         scale_mode,
         save_fp8,
-        prepack,
         total_m >= _GLU_FWD_HW_TANH_MIN_M,
         save_mode == _GLU_SAVE_BF16,
         is_dynamic,
@@ -8913,7 +8894,6 @@ def _sm120_w4a4_gemm_glu_fwd_op(
         mSFOut=sfa_blocked.view(torch.uint8).view(torch.uint32).reshape(-1),
         mGuF8=gu_f8.view(torch.uint8).view(torch.uint32) if save_fp8 else None,
         mGuScF16=gu_sc if save_fp8 else None,
-        mFwdToBwd=fwd_to_bwd_row.to(torch.int32).contiguous() if prepack else None,
         mGuBf16=gate_up.view(torch.uint32) if save_mode == _GLU_SAVE_BF16 else None,
     )
     compiled(
@@ -8943,13 +8923,10 @@ def _sm120_w4a4_gemm_glu_fwd_fake(
     gate_cap: float,
     up_cap: float,
     save_mode: int,
-    fwd_to_bwd_row: torch.Tensor | None,
-    m_bwd: int,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
     num_experts, out_features, half_k = w_data.shape
     total_m = a_idx.shape[0]
     k_dim = out_features // 2
-    gu_rows = int(m_bwd) if (save_mode == _GLU_SAVE_FP8 and fwd_to_bwd_row is not None) else total_m
     padded_rm = (total_m + num_experts * 128) // 128
     device = mat_a.device
     return (
@@ -8960,9 +8937,9 @@ def _sm120_w4a4_gemm_glu_fwd_fake(
             (total_m if save_mode == _GLU_SAVE_BF16 else 0, out_features), dtype=torch.bfloat16, device=device
         ),
         torch.empty(
-            (gu_rows if save_mode == _GLU_SAVE_FP8 else 0, out_features), dtype=torch.float8_e4m3fn, device=device
+            (total_m if save_mode == _GLU_SAVE_FP8 else 0, out_features), dtype=torch.float8_e4m3fn, device=device
         ),
-        torch.empty((gu_rows if save_mode == _GLU_SAVE_FP8 else 0, k_dim // 32), dtype=torch.float16, device=device),
+        torch.empty((total_m if save_mode == _GLU_SAVE_FP8 else 0, k_dim // 32), dtype=torch.float16, device=device),
     )
 
 
@@ -9007,8 +8984,6 @@ def sm120_sonicmoe_gemm_glu_down_fwd(
     *,
     save_fp8_gu: bool,
     save_bf16_gu: bool,
-    m_bwd: int = 0,
-    fwd_to_bwd_row: torch.Tensor | None = None,
     scatter_tok_idx: torch.Tensor | None = None,
     scatter_row_weights: torch.Tensor | None = None,
     scatter_n_tokens: int = 0,
@@ -9028,7 +9003,6 @@ def sm120_sonicmoe_gemm_glu_down_fwd(
     total_m = a_idx.shape[0]
     save_mode = _GLU_SAVE_FP8 if save_fp8_gu else _GLU_SAVE_BF16 if save_bf16_gu else _GLU_SAVE_NONE
     save_fp8 = save_fp8_gu
-    prepack = save_fp8 and fwd_to_bwd_row is not None
     cached_gu = get_or_build_w4a4_glu_interleaved_fwd_cache(gate_up_bank)
     cached_down = get_or_build_w4a4_fwd_cache(down_bank.data, down_bank.scales, down_bank.global_scale)
     if cached_gu is None or cached_down is None:
@@ -9043,7 +9017,6 @@ def sm120_sonicmoe_gemm_glu_down_fwd(
             use_46,
             scale_mode,
             save_fp8,
-            prepack,
             total_m >= _GLU_FWD_HW_TANH_MIN_M,
             save_mode == _GLU_SAVE_BF16,
             is_dynamic,
@@ -9066,8 +9039,6 @@ def sm120_sonicmoe_gemm_glu_down_fwd(
         float(gate_cap),
         float(up_cap),
         save_mode,
-        fwd_to_bwd_row,
-        int(m_bwd),
     )
     cu_seqlens_m = F.pad(offs.to(torch.int32).contiguous(), (1, 0))
     alpha_t = (pts_a * g_max_down).reshape(1)

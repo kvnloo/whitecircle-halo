@@ -623,7 +623,6 @@ def test_glu_epilogue_argument_fields_match_call_sites() -> None:
         "mSFOut",
         "mGuF8",
         "mGuScF16",
-        "mFwdToBwd",
         "mGuBf16",
     }
     calls = [
@@ -696,7 +695,24 @@ def test_gemm_glu_op_outputs_are_consumed_in_the_order_the_op_returns_them() -> 
     ]
     assert unpacks == [tuple(returned)]
     meta = torch.empty
-    shapes_by_name = {
+
+    def shapes(save_mode: int) -> dict[str, tuple[int, ...]]:
+        out = gmm._sm120_w4a4_gemm_glu_fwd_fake(
+            meta((16, 128), dtype=torch.bfloat16, device="meta"),
+            meta((16,), dtype=torch.int64, device="meta"),
+            meta((2, 256, 64), device="meta"),
+            meta((2, 256, 128), dtype=torch.float8_e4m3fn, device="meta"),
+            meta((2,), dtype=torch.float32, device="meta"),
+            meta((2,), dtype=torch.float32, device="meta"),
+            meta((2,), dtype=torch.float32, device="meta"),
+            meta((2,), dtype=torch.int32, device="meta"),
+            4.0,
+            25.0,
+            save_mode,
+        )
+        return {name: tuple(tensor.shape) for name, tensor in zip(returned, out, strict=True)}
+
+    assert shapes(gmm._GLU_SAVE_BF16) == {
         "qa_u8": (16, 64),
         "sfa_blocked": (1, 2, 2, 32, 4, 4),
         "pts_a": (1,),
@@ -704,22 +720,15 @@ def test_gemm_glu_op_outputs_are_consumed_in_the_order_the_op_returns_them() -> 
         "gu_f8": (0, 256),
         "gu_sc": (0, 4),
     }
-    out = gmm._sm120_w4a4_gemm_glu_fwd_fake(
-        meta((16, 128), dtype=torch.bfloat16, device="meta"),
-        meta((16,), dtype=torch.int64, device="meta"),
-        meta((2, 256, 64), device="meta"),
-        meta((2, 256, 128), dtype=torch.float8_e4m3fn, device="meta"),
-        meta((2,), dtype=torch.float32, device="meta"),
-        meta((2,), dtype=torch.float32, device="meta"),
-        meta((2,), dtype=torch.float32, device="meta"),
-        meta((2,), dtype=torch.int32, device="meta"),
-        4.0,
-        25.0,
-        gmm._GLU_SAVE_BF16,
-        None,
-        0,
-    )
-    assert {name: tuple(tensor.shape) for name, tensor in zip(returned, out, strict=True)} == shapes_by_name
+    # The FP8 tape holds one row per sorted row, which is the shape backward reads it in.
+    assert shapes(gmm._GLU_SAVE_FP8) == {
+        "qa_u8": (16, 64),
+        "sfa_blocked": (1, 2, 2, 32, 4, 4),
+        "pts_a": (1,),
+        "gate_up": (0, 256),
+        "gu_f8": (16, 256),
+        "gu_sc": (16, 4),
+    }
 
 
 def test_gemm_glu_runner_feeds_the_down_gemm_with_the_quantized_activation(
@@ -787,8 +796,8 @@ def test_gemm_glu_runner_feeds_the_down_gemm_with_the_quantized_activation(
         tokens, a_idx, offs, bank, down, 4.0, 25.0, save_fp8_gu=False, save_bf16_gu=True
     )
     assert op_calls[0][6] is g_ratio_down
-    assert compile_keys[0][:5] == (in_features, gmm._four_over_six_enabled(), gmm._fwd_scale_mode(), False, False)
-    assert compile_keys[0][6] is True
+    assert compile_keys[0][:4] == (in_features, gmm._four_over_six_enabled(), gmm._fwd_scale_mode(), False)
+    assert compile_keys[0][5] is True
     assert len(down_calls) == 1
     same_bits(down_calls[0]["a"], sentinels["qa_u8"])
     same_bits(down_calls[0]["sfa"], sentinels["sfa_blocked"])
@@ -797,7 +806,6 @@ def test_gemm_glu_runner_feeds_the_down_gemm_with_the_quantized_activation(
     assert gate_up is sentinels["gate_up"]
     assert out is None and returned_expert_out is expert_out and gu_f8 is None and gu_sc is None
 
-    fwd_to_bwd_row = torch.zeros((10,), dtype=torch.int32)
     gate_up, out, returned_expert_out, gu_f8, gu_sc = gmm.sm120_sonicmoe_gemm_glu_down_fwd(
         tokens,
         a_idx,
@@ -808,12 +816,9 @@ def test_gemm_glu_runner_feeds_the_down_gemm_with_the_quantized_activation(
         25.0,
         save_fp8_gu=True,
         save_bf16_gu=False,
-        m_bwd=10,
-        fwd_to_bwd_row=fwd_to_bwd_row,
     )
-    assert compile_keys[1][3:5] == (True, True)
-    assert compile_keys[1][6] is False
-    assert op_calls[1][11] is fwd_to_bwd_row and op_calls[1][12] == 10
+    assert compile_keys[1][3:6] == (True, False, False)
+    assert compile_keys[1][6] is True
     assert gate_up is None and out is None and returned_expert_out is expert_out
     assert gu_f8 is sentinels["gu_f8"] and gu_sc is sentinels["gu_sc"]
     same_bits(down_calls[1]["a"], sentinels["qa_u8"])
@@ -1048,7 +1053,7 @@ def test_glu_epilogue_compile_failure_is_logged_once_with_its_traceback(
         raise AttributeError("type object '_GemmGluFwdRaggedTailSm120' has no attribute '_epi_ops'")
 
     monkeypatch.setattr(gmm, "load_or_compile_cute_dsl", fail_to_compile)
-    key = (1152, False, 1, True, False, False, False, True)
+    key = (1152, False, 1, True, False, False, True)
     logger = "halo.kernels.sm120_nvfp4_grouped_mm"
     with caplog.at_level(logging.WARNING, logger=logger):
         assert gmm._get_or_compile_glu_fwd_ragged_tail_nvfp4_sm120(*key) is None
@@ -1200,8 +1205,7 @@ def _frozen_bank_forward(
         "supports_sm120_sonicmoe_glu_down_fwd": True,
         "can_use_sm120_algebraic_dw": False,
         "moe_scatter_epilogue_fwd_enabled": False,
-        "resolve_ht_vjp_config": None,
-        "active_ht_recompute_scope": recompute_scope,
+        "active_moe_recompute_scope": recompute_scope,
     }.items():
         monkeypatch.setattr(fb, name, lambda *args, value=value, **kwargs: value)
     consulted: list[int] = []
