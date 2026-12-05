@@ -21,7 +21,7 @@ try:
 except Exception:
     _flash_attn_func = None
 
-from halo.env import env_flag, env_int, env_str
+from halo.env import dense_mxfp8_min_tokens, env_flag, env_str
 from halo.hardware import is_sm120_gpu
 from halo.kernels.jit_cache import cached_free_vram_bytes
 from halo.kernels.lorafusion_attn import (
@@ -151,7 +151,7 @@ def _resolve_adapter_pair_mode(m_rows: int, n_out: int, k_in: int, *, exact_fwd:
     fwd_min = dense_nvfp4_min_tokens()
     bwd_min = min(fwd_min, dense_nvfp4_bwd_min_tokens())
     mxfp8_on = env_flag("HALO_DENSE_MXFP8", True)
-    mxfp8_min = env_int("HALO_DENSE_MXFP8_MIN_TOKENS", 4096)
+    mxfp8_min = dense_mxfp8_min_tokens()
 
     if exact_fwd:
         if proj_mode != "off" and m_rows >= bwd_min:

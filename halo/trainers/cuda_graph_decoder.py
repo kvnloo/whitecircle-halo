@@ -22,6 +22,7 @@ import triton.language as tl
 from transformers.modeling_outputs import BaseModelOutputWithPast, MoeModelOutputWithPast
 
 from halo.env import (
+    dense_mxfp8_min_tokens,
     env_flag,
     env_int,
     inkling_dense_fwd_nvfp4_amax_mode,
@@ -135,7 +136,7 @@ def _in_graph_dual_stream_scope(enabled: bool):
 
 
 # ---------------------------------------------------------------------------
-# 0. Wave 2 Triton Kernels: MXFP8 Dense Base (M>=4096), Small-M Mix & TF32 Router
+# 0. Wave 2 Triton Kernels: MXFP8 Dense Base (M>=2048), Small-M Mix & TF32 Router
 # ---------------------------------------------------------------------------
 
 
@@ -219,10 +220,6 @@ def _quantize_2d_mxfp8_blocked_kernel(
 
 
 _dense_mxfp8_cache: dict[int, tuple[tuple, Any, Any]] = {}
-
-
-def _dense_mxfp8_min_tokens() -> int:
-    return env_int("HALO_DENSE_MXFP8_MIN_TOKENS", 4096)
 
 
 def _dense_mxfp8_enabled() -> bool:
@@ -345,7 +342,7 @@ def _dense_base_fwd_and_lora_a(
         proj_role,
         m_rows,
         mxfp8_enabled=_dense_mxfp8_enabled(),
-        mxfp8_min_tokens=_dense_mxfp8_min_tokens(),
+        mxfp8_min_tokens=dense_mxfp8_min_tokens(),
         n_out=n_out,
         k_in=k_in,
         site=ink2.resolve_dense_fwd_call_site(is_interior),
@@ -417,7 +414,7 @@ def _dense_base_fwd_and_lora_a(
             bwd_spec: object | None = pair if (pair.bwd_fmt != "bf16" and pair.op_wt_bwd is not None) else None
             return base_out, h, bwd_spec
 
-    mx_ops = _get_dense_mxfp8_weight_ops(base_w) if m_rows >= _dense_mxfp8_min_tokens() else None
+    mx_ops = _get_dense_mxfp8_weight_ops(base_w) if m_rows >= dense_mxfp8_min_tokens() else None
     if mx_ops is not None:
         if use_ptrs and m_rows >= _FUSED_MXFP8_LORA_A_MIN_TOKENS:
             op_x, h = fused_mxfp8_quant_and_lora_a_ptrs(x_2d, lora_a_weights, return_operand=True)
@@ -879,7 +876,7 @@ def _clear_capture_batch_caches() -> None:
 class _FusedLoraLinearFn(torch.autograd.Function):
     """Exact fused cuBLAS ``addmm`` epilogue for frozen-base, bias-free, zero-dropout PEFT LoRA,
     automatically upgrading the frozen base GEMM to native ``sm_120`` ``quack`` MXFP8 when
-    ``M >= HALO_DENSE_MXFP8_MIN_TOKENS`` (4096 default; keeps BF16 at 1k/2k where BF16 wins):
+    ``M >= HALO_DENSE_MXFP8_MIN_TOKENS`` (2048 default; keeps BF16 at 1k):
       - Forward:  ``out = addmm(base_mm(x, W_base), x @ A^T, B^T, beta=1, alpha=scaling)``
       - Backward: ``dB = addmm(0, dY^T, h, beta=0, alpha=scaling)``,
                   ``dA = addmm(0, dH^T, x, beta=0, alpha=scaling)``,
@@ -989,7 +986,7 @@ def _sigmoid_gate_lora_mxfp8_fwd_raw(
         "o_proj",
         m_rows,
         mxfp8_enabled=_dense_mxfp8_enabled(),
-        mxfp8_min_tokens=_dense_mxfp8_min_tokens(),
+        mxfp8_min_tokens=dense_mxfp8_min_tokens(),
         n_out=n_out,
         k_in=k_in,
         site=ink2.resolve_dense_fwd_call_site(),
@@ -1038,7 +1035,7 @@ def _sigmoid_gate_lora_mxfp8_fwd_raw(
             out, h, _ = ink2._sigmoid_gate_lora_fwd_raw_bf16(o_2d, g_2d, base_w, lora_a_w, lora_b_w, scaling)
             return out, h, bwd_spec
 
-    mx_ops = _get_dense_mxfp8_weight_ops(base_w) if m_rows >= _dense_mxfp8_min_tokens() else None
+    mx_ops = _get_dense_mxfp8_weight_ops(base_w) if m_rows >= dense_mxfp8_min_tokens() else None
     if mx_ops is not None and lora_a_w.dtype == o_2d.dtype:
         op_x, h = fused_sigmoid_mxfp8_quant_and_lora_a(o_2d, g_2d, lora_a_w, return_operand=True)
         base_out = _dense_mxfp8_mm_from_operand(op_x, mx_ops[0])
@@ -1219,8 +1216,8 @@ def _packed_base_and_lora_mxfp8_bwd_from_dy(
 
 class _FusedPackedBaseAndLoraMXFP8Fn(torch.autograd.Function):
     """Drop-in replacement for ``inkling2._FusedPackedBaseAndLoraFn`` that upgrades the fat 4/6-way frozen base
-    GEMM to native ``sm_120`` ``quack`` MXFP8 when ``M >= HALO_DENSE_MXFP8_MIN_TOKENS`` (4096 default), keeping
-    BF16 at 1k/2k and using LoRAFusion single-read Triton kernels for packed LoRA backward + MXFP8 forward."""
+    GEMM to native ``sm_120`` ``quack`` MXFP8 when ``M >= HALO_DENSE_MXFP8_MIN_TOKENS`` (2048 default), keeping
+    BF16 at 1k and using LoRAFusion single-read Triton kernels for packed LoRA backward + MXFP8 forward."""
 
     @staticmethod
     def forward(

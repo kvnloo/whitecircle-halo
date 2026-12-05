@@ -944,6 +944,36 @@ def test_dense_base_fwd_and_lora_a_dispatch_under_the_default_forward_mode(monke
     assert _dispatch(rows[4096], "qkv") == mxfp8
 
 
+def test_dense_base_fwd_consults_mxfp8_weight_ops_from_2048_rows(monkeypatch):
+    """With no ``HALO_DENSE_MXFP8_MIN_TOKENS`` variable set, a projection without a pair asks for MXFP8 weight ops
+    from 2048 rows, and the variable moves that floor."""
+    from halo.trainers import cuda_graph_decoder as cgd  # noqa: PLC0415
+
+    monkeypatch.delenv("HALO_DENSE_MXFP8_MIN_TOKENS", raising=False)
+    monkeypatch.setattr(cgd, "get_dense_lowp_weight_pair", lambda w, *, mode, min_free_vram_bytes: None)
+
+    lookups: list[int] = []
+
+    def _no_ops(w):
+        lookups.append(w.shape[0])
+        return None
+
+    monkeypatch.setattr(cgd, "_get_dense_mxfp8_weight_ops", _no_ops)
+    base_w = torch.zeros((2048, 2048), dtype=torch.bfloat16)
+    rows = {n_rows: torch.zeros((n_rows, 2048), dtype=torch.bfloat16) for n_rows in (2047, 2048)}
+
+    def _consulted(x: torch.Tensor) -> bool:
+        lookups.clear()
+        out, h, bwd_spec = cgd._dense_base_fwd_and_lora_a(x, base_w, None, proj_role="other")
+        assert out.shape == (x.shape[0], base_w.shape[0]) and h is None and bwd_spec is None
+        return bool(lookups)
+
+    assert _consulted(rows[2048]) is True
+    assert _consulted(rows[2047]) is False
+    monkeypatch.setenv("HALO_DENSE_MXFP8_MIN_TOKENS", "4096")
+    assert _consulted(rows[2048]) is False
+
+
 def _wide_pair_mode(role: str, site: m.DenseFwdCallSite | None = None, m_rows: int = 8192) -> str | None:
     """The pair mode of a wide projection on the baseline policy: MXFP8 forward and NVFP4 backward at 8192 rows."""
     n_out, k_in = (6552, 2304) if role == "qkv" else (2304, 3072)

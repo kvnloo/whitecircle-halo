@@ -111,6 +111,14 @@ def test_fused_msg_gate_floor_defaults_to_1024_and_reads_an_override(monkeypatch
         assert env_mod.fused_msg_gate_min_tokens() == 1024
 
 
+def test_dense_mxfp8_floor_defaults_to_2048_and_reads_an_override(monkeypatch):
+    """The MXFP8 dense floor is 2048 unset and reads another value."""
+    monkeypatch.delenv("HALO_DENSE_MXFP8_MIN_TOKENS", raising=False)
+    assert env_mod.dense_mxfp8_min_tokens() == 2048
+    monkeypatch.setenv("HALO_DENSE_MXFP8_MIN_TOKENS", "4096")
+    assert env_mod.dense_mxfp8_min_tokens() == 4096
+
+
 def test_inkling_dense_fwd_nvfp4_env_helpers(monkeypatch):
     for var in (
         "HALO_INKLING_DENSE_FWD_NVFP4",

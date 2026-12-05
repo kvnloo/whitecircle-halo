@@ -611,8 +611,9 @@ def test_sm120_dense_adapter_mxfp8_mode_fallback_and_no_quack_overlap(monkeypatc
 
     assert sda._resolve_adapter_pair_mode(4096, 4096, 4096, exact_fwd=True) == "bf16_fwd_nvfp4_bwd"
     assert sda._resolve_adapter_pair_mode(4096, 4096, 4096, exact_fwd=False) == "mxfp8_fwd_nvfp4_bwd"
-    monkeypatch.setenv("HALO_DENSE_MXFP8_MIN_TOKENS", "2048")
     assert sda._resolve_adapter_pair_mode(2048, 4096, 4096, exact_fwd=False) == "mxfp8_fwd_nvfp4_bwd"
+    monkeypatch.setenv("HALO_DENSE_MXFP8_MIN_TOKENS", "4096")
+    assert sda._resolve_adapter_pair_mode(2048, 4096, 4096, exact_fwd=False) == "bf16_fwd_nvfp4_bwd"
 
     # When HALO_DENSE_OFFLOAD_FROZEN_BF16=0 and mxfp8_fwd_nvfp4_bwd exceeds MXFP8 headroom, fall back to bf16_fwd_nvfp4_bwd.
     calls: list[tuple[str, int]] = []

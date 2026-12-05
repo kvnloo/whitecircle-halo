@@ -323,6 +323,11 @@ def inkling_dense_fwd_nvfp4_scope() -> str:
     )
 
 
+def dense_mxfp8_min_tokens() -> int:
+    """Minimum token count ``M`` at which native SM120 MXFP8 dense-base GEMMs activate (default ``2048``)."""
+    return env_int("HALO_DENSE_MXFP8_MIN_TOKENS", 2048)
+
+
 def inkling_dense_fwd_nvfp4_min_tokens() -> int:
     """Minimum token count ``M`` at which Inkling dense forward NVFP4 activates (default ``4096``)."""
     return env_positive_int("HALO_INKLING_DENSE_FWD_NVFP4_MIN_TOKENS", 4096)
