@@ -1,14 +1,17 @@
 """The trainer spine every distributed trainer composes before its TRL/HF base; each concern lives in a sibling
 module."""
 
+import inspect
 import logging
 import math
 import sys
 from collections.abc import Mapping
+from pathlib import Path
 from typing import Any, ClassVar, Literal
 
 import torch
 import torch.nn as nn
+from transformers.trainer_callback import TrainerCallback
 
 from halo.checkpoint.parallel.ep import reject_unmergeable_ep_sharded_save
 from halo.configs.script_arguments import DEFAULT_MAX_CONSECUTIVE_NONFINITE_STEPS
@@ -119,6 +122,11 @@ logger = logging.getLogger(__name__)
 # Peak-allocated device fraction: a rank this close to full after the first optimizer step OOMs on a later backward.
 MEMORY_MARGIN_WARN_RATIO = 0.92
 
+# Where a callback's ``on_log`` is written for it to run behind a queued step: transformers, this package, or a
+# script of this repository, the reference recorder's.
+_SHIPPED_ON_LOG = ("transformers.", "halo.")
+_SHIPPED_SCRIPTS = Path(__file__).resolve().parents[2] / "scripts"
+
 
 def thin_memory_margin_message(peak_bytes: int, total_bytes: int, rank: int) -> str | None:
     if total_bytes <= 0 or peak_bytes < MEMORY_MARGIN_WARN_RATIO * total_bytes:
@@ -165,6 +173,20 @@ def verify_no_meta_tensors(model: nn.Module) -> None:
             f"do not recompute — extend the _ROTARY_FIXERS / _NON_PERSISTENT_FIXERS chains that "
             f"finalize_loaded_model runs."
         )
+
+
+def _logs_safely_behind_step(callbacks) -> bool:
+    """Whether every callback's ``on_log`` reads nothing a queued step changes. One that ships with transformers, with
+    ``halo/`` or with this repository's scripts does; any other may read a live gradient, which the queued backward
+    fills ahead of the optimizer step that drops it."""
+    for callback in callbacks:
+        on_log = type(callback).on_log
+        if on_log is TrainerCallback.on_log or on_log.__module__.startswith(_SHIPPED_ON_LOG):
+            continue
+        source = inspect.getsourcefile(on_log)
+        if source is None or not Path(source).resolve().is_relative_to(_SHIPPED_SCRIPTS):
+            return False
+    return True
 
 
 def _parallelism_log_fields(config, ep_config, has_ep_layers: bool) -> dict[str, float]:
@@ -847,7 +869,8 @@ class DistributedTrainerMixin(
         self._warn_once_on_thin_memory_margin()
         # A finished log's callbacks overlap the GPU behind the queued forward and backward; ahead of them they delay
         # the next launch.
-        flush_after_step = host_prologue_overlap_enabled()
+        callbacks = self.callback_handler.callbacks
+        flush_after_step = host_prologue_overlap_enabled() and _logs_safely_behind_step(callbacks)
         if not flush_after_step:
             self._flush_deferred_logs(ready_only=True)
         # HF sets sync_gradients before every training_step, so this is the window's last microbatch.

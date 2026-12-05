@@ -12,13 +12,15 @@ import pytest
 import torch
 import torch.utils.data as torch_data
 from datasets import Dataset
-from transformers import Qwen3Config, Qwen3ForCausalLM
+from transformers import PrinterCallback, Qwen3Config, Qwen3ForCausalLM, TrainerCallback
 from trl import SFTConfig
 
+from halo.callbacks.parameter_stats import ParameterStatsCallback
 from halo.trainers import sft as sft_module
 from halo.trainers.distributed_trainer import DistributedTrainerMixin
 from halo.trainers.loop.batch_lookahead import BatchLookahead, supports_batch_lookahead
 from halo.trainers.sft import DistributedSFTTrainer
+from scripts.benchmarks.reference import recording
 from tests.common.offline_grpo import make_offline_tokenizer
 from tests.common.parallelism import make_parallelism_config
 
@@ -70,10 +72,21 @@ def test_the_lookahead_serves_the_epoch_in_order_and_draws_what_the_trainer_take
     assert staged == [0, 4, 8], "the first batch of each optimizer step is staged once"
 
 
+def test_the_epoch_s_last_batch_is_left_to_the_step_that_trains_it():
+    """Three batches by two: the first step draws its two ahead, the last batch waits for its own step."""
+    source = _Source(3)
+    lookahead = _lookahead(source, epoch_batches=3, step_batches=2, waits=[], staged=[])
+    lookahead.fill()
+    assert [next(lookahead), next(lookahead)] == [0, 1] and source.pulls == 2
+    lookahead.fill()
+    assert source.pulls == 2, "the last batch is drawn by the step that trains it"
+    assert next(lookahead) == 2 and source.pulls == 3
+
+
 def test_a_draw_books_its_fetch_wait_to_the_step_that_trains_the_batch():
     """The slow second batch is drawn during step 1; its wait lands in step 2's window, not step 1's."""
     waits, staged = [], []
-    lookahead = _lookahead(_Source(2), epoch_batches=2, step_batches=1, waits=waits, staged=staged)
+    lookahead = _lookahead(_Source(3), epoch_batches=3, step_batches=1, waits=waits, staged=staged)
     lookahead.fill()
     assert waits == [], "a fill books no wait: the batches it drew belong to a later step"
     next(lookahead)
@@ -161,8 +174,9 @@ def test_a_map_style_loader_behind_workers_with_a_sequential_or_seeded_sampler_s
         lambda: torch_data.DataLoader(_Rows(), batch_size=2, num_workers=1, sampler=_Unmeasured()),
         lambda: torch_data.DataLoader(_Stream(), batch_size=2, num_workers=1),
         _StatefulLoader,
+        lambda: torch_data.DataLoader(_Rows(), batch_size=2, num_workers=1, in_order=False),
     ],
-    ids=["no-workers", "global-rng-sampler", "no-length", "iterable", "stateful"],
+    ids=["no-workers", "global-rng-sampler", "no-length", "iterable", "stateful", "out-of-order"],
 )
 def test_a_loader_a_draw_ahead_would_change_is_refused(build):
     assert not supports_batch_lookahead(build())
@@ -266,6 +280,30 @@ def test_a_failing_step_flushes_its_pending_logs_once(monkeypatch, overlap):
     assert events.count({"all_pending": True}) == 1 and events[-1] == {"all_pending": True}
 
 
+class _OwnLog(TrainerCallback):
+    """A callback with an ``on_log`` of its own: whether that reads a live gradient cannot be known."""
+
+    def on_log(self, args, state, control, logs=None, **kwargs):
+        pass
+
+
+def _flush_events(monkeypatch, callbacks):
+    """The spine's events for one step under the overlap, with ``callbacks`` registered."""
+    host, events = _spine_step(monkeypatch, overlap=True)
+    host.callback_handler.callbacks = callbacks
+    host.training_step(None, {"x": torch.tensor(1.0)})
+    return events
+
+
+def test_shipped_callbacks_log_behind_the_step_and_a_callback_with_its_own_on_log_logs_ahead_of_it(monkeypatch):
+    """The reference recorder runs as a script, so its ``on_log`` is known by its file rather than its module."""
+    shipped = [PrinterCallback(), ParameterStatsCallback()]
+    shipped.append(recording.RecordingCallback(recording.BatchRecorder(), "script", "config", 0.0))
+    behind, ahead = ["step", {"ready_only": True}], [{"ready_only": True}, "step"]
+    assert _flush_events(monkeypatch, shipped) == behind
+    assert _flush_events(monkeypatch, [*shipped, _OwnLog()]) == ahead
+
+
 _draws = []
 # Bound once: a second run of a test would else wrap the first run's recorder again.
 _inherited_step = DistributedTrainerMixin.training_step
@@ -279,6 +317,16 @@ class _SpyLookahead(BatchLookahead):
         batch, wait = super()._draw()
         _draws.append(batch)
         return batch, wait
+
+
+class _DrawCount(TrainerCallback):
+    """Counts the batches the lookahead has drawn by each optimizer step's end."""
+
+    def __init__(self):
+        self.at_step_end = []
+
+    def on_step_end(self, args, state, control, **kwargs):
+        self.at_step_end.append(len(_draws))
 
 
 def _row(index):
@@ -302,9 +350,10 @@ def _digest(batch):
 
 def _train(tmp_path, monkeypatch, *, overlap, grad_accum, workers=1, **schedule):
     """One flag setting of a run: each micro-batch's first token, digest and loss, the digests of the batches the
-    lookahead drew, how many batches were staged and served from the staging, and the optimizer steps taken."""
+    lookahead drew, how many batches were staged and served from the staging, the optimizer steps taken, and the
+    batches drawn by each step's end."""
     _draws.clear()
-    counts, trained = {"staged": 0, "served": 0}, []
+    counts, trained, draw_count = {"staged": 0, "served": 0}, [], _DrawCount()
     monkeypatch.setenv("HALO_HOST_PROLOGUE_OVERLAP", "1" if overlap else "0")
     monkeypatch.setattr(sft_module, "BatchLookahead", _SpyLookahead)
     inherited = _inherited_step
@@ -363,10 +412,11 @@ def _train(tmp_path, monkeypatch, *, overlap, grad_accum, workers=1, **schedule)
         train_dataset=Dataset.from_dict({"input_ids": [_row(index) for index in range(ROWS)]}),
         processing_class=make_offline_tokenizer(),
         parallelism_config=make_parallelism_config(world_size=1, gpus_per_node=1),
+        callbacks=[draw_count],
     )
     trainer.train()
     assert trainer._batch_lookahead is None and trainer._staged_batch is None, "released with the epoch"
-    return trained, [_digest(batch) for batch in _draws], counts, trainer.state.global_step
+    return trained, [_digest(batch) for batch in _draws], counts, trainer.state.global_step, draw_count.at_step_end
 
 
 def _tokens(trained):
@@ -394,7 +444,10 @@ def test_a_max_steps_run_trains_the_same_batches_and_draws_nothing_past_its_last
     undrawn = _train(tmp_path / "off", monkeypatch, overlap=False, grad_accum=grad_accum, **schedule)
     drawn = _train(tmp_path / "on", monkeypatch, overlap=True, grad_accum=grad_accum, **schedule)
     _same_training(drawn, undrawn)
-    assert drawn[1] == _digests(drawn[0]), "each batch was drawn ahead of the step that trained it, none later"
+    assert drawn[1] == _digests(drawn[0]), "the drawn batches are those the run trained, in order"
+    drawn_by_step_end = {1: [2, 3, 4, 4], 3: [6, 9, 9, 10]}[grad_accum]
+    assert drawn[4] == drawn_by_step_end, "the epoch's last batch is drawn by the step that trains it"
+    assert undrawn[4] == [0, 0, 0, 0]
 
 
 def test_an_epoch_run_draws_to_the_epoch_s_end_and_no_further(tmp_path, monkeypatch):
@@ -404,6 +457,7 @@ def test_an_epoch_run_draws_to_the_epoch_s_end_and_no_further(tmp_path, monkeypa
     drawn = _train(tmp_path / "on", monkeypatch, overlap=True, grad_accum=4, **schedule)
     _same_training(drawn, undrawn)
     assert drawn[1] == _digests(drawn[0]) and drawn[3] == 3
+    assert drawn[4] == [8, 9, 10], "the last batch waits for its own step; no pull on the exhausted iterator"
 
 
 def test_a_shuffled_order_is_unchanged(tmp_path, monkeypatch):
@@ -433,6 +487,15 @@ def test_a_loader_without_workers_keeps_the_synchronous_fetch(tmp_path, monkeypa
     schedule = {**SEQUENTIAL, "max_steps": 3}
     undrawn = _train(tmp_path / "off", monkeypatch, overlap=False, grad_accum=1, workers=0, **schedule)
     drawn = _train(tmp_path / "on", monkeypatch, overlap=True, grad_accum=1, workers=0, **schedule)
+    _same_training(drawn, undrawn)
+    assert drawn[1] == [] and drawn[2] == {"staged": 0, "served": 0}, "the flag on draws nothing ahead either"
+
+
+def test_a_loader_that_delivers_out_of_order_keeps_the_synchronous_fetch(tmp_path, monkeypatch):
+    """A draw ahead of out-of-order workers would pick the next batch by completion time, so the flag draws nothing."""
+    schedule = {**SEQUENTIAL, "max_steps": 3, "dataloader_in_order": False}
+    undrawn = _train(tmp_path / "off", monkeypatch, overlap=False, grad_accum=1, **schedule)
+    drawn = _train(tmp_path / "on", monkeypatch, overlap=True, grad_accum=1, **schedule)
     _same_training(drawn, undrawn)
     assert drawn[1] == [] and drawn[2] == {"staged": 0, "served": 0}, "the flag on draws nothing ahead either"
 

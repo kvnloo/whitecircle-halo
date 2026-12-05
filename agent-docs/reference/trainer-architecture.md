@@ -555,19 +555,24 @@ On one GPU, `DistributedSFTTrainer` runs the host work that follows a step-end d
 kernels, where the GPU is busy. The step lookahead draws once a micro-batch's forward and backward are queued and
 it ends an optimizer step. A step that is not the run's last draws the next step's batches from the epoch iterator
 and copies the first to the device (`halo/trainers/loop/batch_lookahead.py`). The next step then takes its batches
-from host memory, its inputs from the copy, and the token metadata `_prepare_inputs` computed for it. On every
-trainer, the log the deferred logger still holds is emitted at the same point, so its callbacks run behind the
-queued kernels too. `HALO_HOST_PROLOGUE_OVERLAP` turns both off
+from host memory, its inputs from the copy, and the token metadata `_prepare_inputs` computed for it.
+
+On every trainer, the log the deferred logger still holds is emitted at the same point, so its callbacks run behind
+the queued kernels too. That late flush needs every registered callback's `on_log` to be one that ships with
+transformers, with Halo or with the repository's scripts. A callback with an `on_log` of its own may read the
+gradient the queued backward fills, so there the flush stays ahead of the forward. `HALO_HOST_PROLOGUE_OVERLAP`
+turns the lookahead and the late flush off
 ([Environment variables](configuration-reference.md#environment-variables)).
 
 The lookahead trains the same batches in the same order, with the same loss, as a synchronous fetch. Each batch's
 fetch wait is still booked to the step that trains it. A draw that fails raises at the trainer's own `next`.
-Nothing is drawn past the run's last optimizer step or past the epoch's last batch. A run that a callback stops
-early has drawn one more optimizer step's batches than it trains.
+Nothing is drawn past the run's last optimizer step, and the epoch's last batch is drawn by the step that trains
+it. A run that a callback stops early has drawn one more optimizer step's batches than it trains.
 
 The lookahead needs a loader that a draw ahead leaves unchanged:
 
 - a map-style dataset with `dataloader_num_workers > 0`, so no dataset code runs on the main thread
+- in-order batch delivery (`dataloader_in_order` on), so the moment of a draw never picks the next batch
 - a sampler that is sequential or carries its own generator
 - a known batch count, and no stateful dataloader
 

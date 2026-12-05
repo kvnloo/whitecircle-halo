@@ -24,10 +24,13 @@ def _index_source(loader):
 
 def supports_batch_lookahead(loader) -> bool:
     """Whether drawing one of ``loader``'s batches ahead of the trainer changes nothing. A main-thread ``next`` then
-    runs no dataset code (a map-style dataset behind worker processes) and reads no global RNG (a sequential sampler,
-    or one with its own generator); the batch count is known and the loader keeps no resumable state a draw would
-    move."""
+    runs no dataset code (a map-style dataset behind worker processes), reads no global RNG (a sequential sampler, or
+    one with its own generator) and takes its batches in dispatch order; the batch count is known and the loader keeps
+    no resumable state a draw would move."""
     if loader.num_workers <= 0 or isinstance(loader.dataset, IterableDataset):
+        return False
+    # Out-of-order workers hand back whichever batch finished first, so the moment of a draw picks the next batch.
+    if not getattr(loader, "in_order", True):
         return False
     if hasattr(getattr(loader, "base_dataloader", loader), "state_dict"):
         return False
@@ -42,10 +45,10 @@ def supports_batch_lookahead(loader) -> bool:
 class BatchLookahead:
     """An epoch iterator drawn one optimizer step ahead of the trainer that consumes it.
 
-    ``fill`` pulls as many batches as the trainer's next request takes and stages the first for the device; ``next``
-    serves the drawn batches in order, and each one's fetch wait is booked to the step that trains it, as with an
-    undrawn iterator. A pull that fails keeps its error for the trainer's own ``next``, which raises it where a run
-    without the lookahead would have."""
+    ``fill`` pulls the next optimizer step's batches up to the epoch's last and stages the first for the device;
+    ``next`` serves the drawn batches in order, and each one's fetch wait is booked to the step that trains it, as
+    with an undrawn iterator. A pull that fails keeps its error for the trainer's own ``next``, which raises it where
+    a run without the lookahead would have."""
 
     def __init__(
         self,
@@ -85,8 +88,12 @@ class BatchLookahead:
         return batch
 
     def fill(self) -> None:
-        """Draw the next optimizer step's batches, no further than the epoch holds, and stage the first of them."""
-        while len(self._buffer) < min(self._step_batches, self._left) and self._failure is None:
+        """Draw the next optimizer step's batches, short of the epoch's last, and stage the first of them. The last
+        batch is left to the step that trains it: accelerate's loader marks the end of the epoch as it hands that batch
+        out, and a step that finds the mark early trims its gathers."""
+        # A draw moves one batch from the count left into the buffer, so this bound holds for the whole fill.
+        wanted = min(self._step_batches, self._left + len(self._buffer) - 1)
+        while len(self._buffer) < wanted and self._failure is None:
             try:
                 batch, wait = self._draw()
             except Exception as error:
