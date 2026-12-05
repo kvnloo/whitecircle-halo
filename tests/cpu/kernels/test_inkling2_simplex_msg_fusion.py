@@ -360,8 +360,8 @@ print("INTERPRET_PARITY_OK")
     assert "INTERPRET_PARITY_OK" in proc.stdout
 
 
-def test_frozen_rms_weight_guards_and_token_threshold() -> None:
-    """Guard duck-typed Liger/stock RMSNorm extraction (incl. hooks & _backward_pre_hooks) and >=2048 token gate."""
+def test_frozen_rms_weight_guards_and_token_threshold(monkeypatch) -> None:
+    """Guard duck-typed Liger/stock RMSNorm extraction (incl. hooks & _backward_pre_hooks) and the token floor gate."""
     h_dim = 64
     dev = torch.device("cpu")
 
@@ -398,12 +398,16 @@ def test_frozen_rms_weight_guards_and_token_threshold() -> None:
     m_dt.weight._local_tensor = m_dt.weight.data
     assert sm._extract_frozen_rms_weight(m_dt, h_dim, dev) is None
 
-    # Token threshold gate (>= 2048 tokens on CUDA preserves 1024x1 s1 margin)
+    # Token floor gate: on CUDA the fused gate waits for `HALO_FUSED_MSG_GATE_MIN_TOKENS` (1024) tokens.
     w_rms = torch.ones(h_dim)
-    assert not ink._should_fuse_simplex_rmsnorm(1024, True, w_rms)
-    assert ink._should_fuse_simplex_rmsnorm(2048, True, w_rms)
+    monkeypatch.delenv("HALO_FUSED_MSG_GATE_MIN_TOKENS", raising=False)
+    assert not ink._should_fuse_simplex_rmsnorm(1023, True, w_rms)
+    assert ink._should_fuse_simplex_rmsnorm(1024, True, w_rms)
     assert ink._should_fuse_simplex_rmsnorm(8192, True, w_rms)
     assert not ink._should_fuse_simplex_rmsnorm(8192, True, None)
+    monkeypatch.setenv("HALO_FUSED_MSG_GATE_MIN_TOKENS", "2048")
+    assert not ink._should_fuse_simplex_rmsnorm(1024, True, w_rms)
+    assert ink._should_fuse_simplex_rmsnorm(2048, True, w_rms)
 
 
 def test_sm120_sass_simplex_prep_zero_copy() -> None:

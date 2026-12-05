@@ -199,6 +199,7 @@ Read from the environment (not the YAML); set in the launch command / `.env`. To
 | `HALO_FUSED_L2_CLIP` | on | `0` disables the fused Triton L2-norm clip kernel on Inkling2 (`halo/models/families/inkling2.py`). |
 | `HALO_FUSED_LORA_ADDMM` | on | `0` disables fused `addmm` PEFT LoRA linear wrappers installed by `halo/trainers/cuda_graph_decoder.py`. |
 | `HALO_FUSED_MSG_GATE` | on | `0` disables the fused Triton message-gate kernel on Inkling2 (`halo/models/families/inkling2.py`). |
+| `HALO_FUSED_MSG_GATE_MIN_TOKENS` | `1024` | Minimum token count at which a Simplex message gate and its RMSNorm run as one kernel on Inkling2; below it the gates and the norm run as separate kernels (`halo/models/families/inkling2.py`). |
 | `HALO_FUSED_MSG_MIX` | on | `0` disables the tiled exact-FP32 small-K batch-mix kernel replacing SIMT SGEMMs on Inkling2 message attention residuals (`halo/trainers/cuda_graph_decoder.py`). |
 | `HALO_FUSED_SIGMOID_GATE` | on | `0` disables the fused Triton sigmoid-gate kernel on Inkling2 (`halo/models/families/inkling2.py`). |
 | `HALO_FUSED_TF32_ROUTER` | on | `0` disables the fused TF32 Tensor-Core MoE router linear kernel for large token counts (`halo/trainers/cuda_graph_decoder.py`). |

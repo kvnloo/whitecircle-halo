@@ -100,6 +100,17 @@ def test_moe_fused_glu_fwd_epilogue_defaults_and_overrides(monkeypatch, variable
         assert reader() is expected
 
 
+def test_fused_msg_gate_floor_defaults_to_1024_and_reads_an_override(monkeypatch):
+    """The message-gate floor is 1024 unset, reads another value, and falls back on `0`, a negative or a non-integer."""
+    monkeypatch.delenv("HALO_FUSED_MSG_GATE_MIN_TOKENS", raising=False)
+    assert env_mod.fused_msg_gate_min_tokens() == 1024
+    monkeypatch.setenv("HALO_FUSED_MSG_GATE_MIN_TOKENS", "2048")
+    assert env_mod.fused_msg_gate_min_tokens() == 2048
+    for raw in ("0", "-1", "not-an-int"):
+        monkeypatch.setenv("HALO_FUSED_MSG_GATE_MIN_TOKENS", raw)
+        assert env_mod.fused_msg_gate_min_tokens() == 1024
+
+
 def test_inkling_dense_fwd_nvfp4_env_helpers(monkeypatch):
     for var in (
         "HALO_INKLING_DENSE_FWD_NVFP4",

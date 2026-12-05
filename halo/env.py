@@ -334,3 +334,8 @@ def inkling_dense_fwd_nvfp4_amax_mode() -> str:
     if raw not in ("exact", "delayed"):
         raise ValueError(f"HALO_INKLING_DENSE_FWD_NVFP4_AMAX must be exact or delayed, got {raw!r}")
     return raw
+
+
+def fused_msg_gate_min_tokens() -> int:
+    """Token count from which a Simplex message gate and its RMSNorm run as one kernel (default ``1024``)."""
+    return env_positive_int("HALO_FUSED_MSG_GATE_MIN_TOKENS", 1024)

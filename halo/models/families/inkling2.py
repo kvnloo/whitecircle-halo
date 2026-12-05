@@ -20,7 +20,7 @@ import transformers.models.inkling2_loop.modeling_inkling2_loop as inkling2_loop
 import triton
 import triton.language as tl
 
-from halo.env import env_flag, inkling_dense_fwd_nvfp4_mode, inkling_router_lora_opt_enabled
+from halo.env import env_flag, fused_msg_gate_min_tokens, inkling_dense_fwd_nvfp4_mode, inkling_router_lora_opt_enabled
 from halo.kernels.inkling2_qkv_post_fuse import (
     fused_dyn_short_conv_norm_bwd,
     fused_dyn_short_conv_norm_fwd,
@@ -2217,12 +2217,12 @@ def _run_full_loop_layer_fused(
 
 
 def _should_fuse_simplex_rmsnorm(n_tokens: int, is_cuda: bool, w_rms: torch.Tensor | None) -> bool:
-    """Gate fused simplex MessageGate+RMSNorm on frozen weights and >= 2048 tokens (preserves 1024x1 s1 margin)."""
+    """Fuse the simplex MessageGate and RMSNorm on frozen weights from ``HALO_FUSED_MSG_GATE_MIN_TOKENS`` tokens on."""
     return (
         w_rms is not None
         and _FUSED_L2_CLIP_ENABLED
         and (is_cuda or _simplex_allow_cpu)
-        and (n_tokens >= _FUSED_BLOCK_RES_MIN_TOKENS or _simplex_allow_cpu)
+        and (n_tokens >= fused_msg_gate_min_tokens() or _simplex_allow_cpu)
         and not torch.compiler.is_compiling()
     )
 
