@@ -2511,8 +2511,11 @@ def can_use_sm120_warpspec_factored_dq_dr(
     *,
     window_fits_extent: bool,
     auto_min_seq: int = WARPSPEC_DQDR_AUTO_MIN_SEQ,
+    interior_fast: bool,
 ) -> bool:
-    """Return True iff the warp-specialized factored ``bwd_dq + dR`` should execute; ``auto`` needs ``S >= auto_min_seq``."""
+    """Return True iff the warp-specialized factored ``bwd_dq + dR`` should execute: ``auto`` needs
+    ``S >= auto_min_seq`` and a capture needs the ``interior_fast`` variant compiled already.
+    """
     mode = _warpspec_dqdr_mode()
     if mode == "off":
         return False
@@ -2589,7 +2592,7 @@ def can_use_sm120_warpspec_factored_dq_dr(
                 H // H_KV,
                 window_fits_extent,
                 valid is not None,
-                inkling_attn_dq_interior_fast_enabled(S),
+                interior_fast,
             )
             if cache_key not in _warpspec_dqdr_compile_cache:
                 return False
@@ -2612,6 +2615,7 @@ def launch_sm120_warpspec_factored_dq_dr(
     scaling: float,
     *,
     window_fits_extent: bool,
+    interior_fast: bool,
 ) -> None:
     """Launch compiled SM120 warp-specialized factored ``bwd_dq + dR`` kernel."""
     _, H, _, D = query.shape
@@ -2626,7 +2630,7 @@ def launch_sm120_warpspec_factored_dq_dr(
             gqa_groups=H // H_KV,
             window_fits_extent=window_fits_extent,
             has_valid_mask=valid is not None,
-            interior_fast=inkling_attn_dq_interior_fast_enabled(query.shape[-2]),
+            interior_fast=interior_fast,
         )
         compiled(
             query,
