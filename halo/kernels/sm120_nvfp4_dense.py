@@ -1204,7 +1204,8 @@ def _fused_dense_nvfp4_quant_and_lora_a_impl(
         DIRECT_H=direct_h,
         ALIGNED_8=aligned_8,
         K_DIV_64=(k_cols % 64 == 0),
-        M_DIV_32=(m_rows % 32 == 0),
+        # Four 32-row programs fill one 128-row scale tile, so only a full tile count launches no padded program.
+        M_DIV_32=(m_rows % 128 == 0),
         USE_PTX=x_c.is_cuda,
         num_warps=4 if (r_pad <= 32 and n_lora <= 2) else 8,
         num_stages=1,

@@ -1078,14 +1078,15 @@ def test_scope_all_leaves_no_wide_weight_on_an_mxfp8_forward_pair(monkeypatch):
 
 
 class _RecordingLaunch:
-    """A Triton kernel's ``kernel[grid](*args)`` launch that records ``grid`` and launches nothing."""
+    """A Triton kernel's ``kernel[grid](*args)`` launch that records its grid and keywords and launches nothing."""
 
     def __init__(self):
         self.grids: list[tuple] = []
+        self.calls: list[dict] = []
 
     def __getitem__(self, grid):
         self.grids.append(grid)
-        return lambda *_args, **_kwargs: None
+        return lambda *_args, **kwargs: self.calls.append(kwargs)
 
 
 class _Operand:
@@ -1148,6 +1149,11 @@ def test_fused_nvfp4_quant_keeps_no_scratch_past_its_return(monkeypatch):
                 partials = 4 * 4 * m_rows * adapter.shape[0]
                 assert sorted(fp32) == [4, partials], "the per-tensor scale, then the fp32 split-K partials"
                 assert len(splits) == 1
+    # Four 32-row programs fill one 128-row scale tile, so 4128 rows launch padded programs that keep the mask.
+    for m_rows, full_tiles in ((4096, True), (4128, False), (4131, False)):
+        x = torch.zeros((m_rows, 2304), dtype=torch.bfloat16)
+        m.fused_dense_nvfp4_quant_and_lora_a_ptrs(x, (adapter,), cache_weight=weight, use_rht=True)
+        assert launches["_fused_dense_nvfp4_amax_lora_kernel"].calls[-1]["M_DIV_32"] is full_tiles
 
 
 def _check_rht16_nvfp4_fwd_and_fused_lora(gated: bool, use_rht: bool, amax_mode: str, n_lora: int) -> None:

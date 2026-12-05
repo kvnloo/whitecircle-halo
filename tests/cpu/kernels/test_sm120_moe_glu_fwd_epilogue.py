@@ -703,11 +703,11 @@ def test_gemm_glu_op_outputs_are_consumed_in_the_order_the_op_returns_them() -> 
     assert unpacks == [tuple(returned)]
     meta = torch.empty
 
-    def shapes(save_mode: int) -> dict[str, tuple[int, ...]]:
+    def shapes(save_mode: int, out_features: int = 256) -> dict[str, tuple[int, ...]]:
         out = gmm._sm120_w4a4_gemm_glu_fwd_fake(
             meta((16, 128), dtype=torch.bfloat16, device="meta"),
             meta((16,), dtype=torch.int64, device="meta"),
-            meta((2, 256, 64), device="meta"),
+            meta((2, out_features, 64), device="meta"),
             meta((2, 256, 128), dtype=torch.float8_e4m3fn, device="meta"),
             meta((2,), dtype=torch.float32, device="meta"),
             meta((2,), dtype=torch.float32, device="meta"),
@@ -736,6 +736,9 @@ def test_gemm_glu_op_outputs_are_consumed_in_the_order_the_op_returns_them() -> 
         "gu_f8": (16, 256),
         "gu_sc": (16, 4),
     }
+
+    # The packed activation is half the GLU width, not half the bank's input width.
+    assert shapes(gmm._GLU_SAVE_FP8, out_features=512)["qa_u8"] == (16, 128)
 
 
 def test_gemm_glu_runner_feeds_the_down_gemm_with_the_quantized_activation(
@@ -1007,6 +1010,25 @@ def test_glu_epilogue_writes_every_valid_row_and_block_of_both_tile_halves_once(
                     scale_rows.append(names["out_row"])
         assert sorted(quantized_rows) == [(1384 + row, blk) for row in range(limit_m) for blk in range(4)]
         assert sorted(scale_rows) == [1384 + row for row in range(limit_m)]
+
+
+def test_glu_epilogue_one_thread_writes_the_per_tensor_scale_whatever_the_expert_rows() -> None:
+    """The tile that holds output row 0 writes ``mPtsOut`` from its first thread only, and that tile exists even when
+    expert 0 has no rows."""
+    ((_, guards, _),) = _store_paths(_glu_epilogue(), "mPtsOut")
+    assert [ast.unparse(guard) for guard in guards] == [
+        "tile_row0 == Int32(0) and coord_n == Int32(0)",
+        "tidx == Int32(0)",
+    ]
+    rows = (0, 0, 96, 300)
+    writers = [
+        (expert, coord_m, coord_n)
+        for expert, n_rows in enumerate(rows)
+        for coord_m in range(-(-n_rows // 128))
+        for coord_n in range(3)
+        if _evaluate(guards[0], Int32=int, coord_n=coord_n, tile_row0=sum(rows[:expert]) + 128 * coord_m)
+    ]
+    assert writers == [(2, 0, 0)]
 
 
 def _own_names(node: ast.ClassDef) -> set[str]:

@@ -8441,9 +8441,12 @@ if _HAS_QUACK_SM120_EPI and _HAS_QUACK_SM120_GLU_EPI:
             blocks_per_lane = (tile_n // 32) // lanes_per_row
             assert lanes_per_row in (2, 4), f"the GLU epilogue needs 2 or 4 threads per row, got {lanes_per_row}"
 
+            tile_row0 = m_start + coord_m * tile_m
             pts_a = cute.arch.fmax((params.gate_cap * params.up_cap) * Float32(1.0 / (448.0 * 6.0)), Float32(1e-12))
-            if tidx == Int32(0):
-                params.mPtsOut[0] = pts_a
+            # The tile that holds output row 0 writes the scale once, whichever expert owns that row.
+            if tile_row0 == Int32(0) and coord_n == Int32(0):  # noqa: SIM102
+                if tidx == Int32(0):
+                    params.mPtsOut[0] = pts_a
             inv_pts_a = _cute_ptx_rcp_full_f32(pts_a)
             inv_gate_cap = _cute_ptx_rcp_full_f32(params.gate_cap)
             inv_up_cap = _cute_ptx_rcp_full_f32(params.up_cap)
@@ -8454,7 +8457,6 @@ if _HAS_QUACK_SM120_EPI and _HAS_QUACK_SM120_GLU_EPI:
             assert cute.size(tDcD, mode=[3]) == 2, "the GLU epilogue stages a 128-row tile as two 64-row subtiles"
             pair_count = cute.size(tRS_rD) // 2
             rLate = cute.make_rmem_tensor((cute.size(tDcD, mode=[4]) * pair_count,), Uint32)
-            tile_row0 = m_start + coord_m * tile_m
             for stage_half in cutlass.range_constexpr(2):
                 for epi_n in cutlass.range_constexpr(cute.size(tDcD, mode=[4])):
                     if const_expr(stage_half == 0):
@@ -8924,13 +8926,13 @@ def _sm120_w4a4_gemm_glu_fwd_fake(
     up_cap: float,
     save_mode: int,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
-    num_experts, out_features, half_k = w_data.shape
+    num_experts, out_features, _ = w_data.shape
     total_m = a_idx.shape[0]
     k_dim = out_features // 2
     padded_rm = (total_m + num_experts * 128) // 128
     device = mat_a.device
     return (
-        torch.empty((total_m, half_k), dtype=torch.uint8, device=device),
+        torch.empty((total_m, k_dim // 2), dtype=torch.uint8, device=device),
         torch.empty((1, padded_rm, k_dim // 64, 32, 4, 4), dtype=torch.float8_e4m3fn, device=device),
         torch.empty((1,), dtype=torch.float32, device=device),
         torch.empty(
