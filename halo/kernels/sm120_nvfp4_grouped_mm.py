@@ -8451,23 +8451,48 @@ if _HAS_QUACK_SM120_EPI and _HAS_QUACK_SM120_GLU_EPI:
             inv_gate_cap = _cute_ptx_rcp_full_f32(params.gate_cap)
             inv_up_cap = _cute_ptx_rcp_full_f32(params.up_cap)
 
+            # An accumulator subtile covers 64 rows, one staged half. Both halves round before any GLU work runs: the
+            # lower half goes to the staging tile and the upper half waits as BF16 pairs, so no accumulator is live
+            # behind that arithmetic.
+            assert cute.size(tDcD, mode=[3]) == 2, "the GLU epilogue stages a 128-row tile as two 64-row subtiles"
+            pair_count = cute.size(tRS_rD) // 2
+            rLate = cute.make_rmem_tensor((cute.size(tDcD, mode=[4]) * pair_count,), Uint32)
+            tile_row0 = m_start + coord_m * tile_m
             for stage_half in cutlass.range_constexpr(2):
-                for epi_m in cutlass.range_constexpr(cute.size(tDcD, mode=[3])):
-                    for epi_n in cutlass.range_constexpr(cute.size(tDcD, mode=[4])):
-                        load_acc_subtile(tRS_rD, (epi_m, epi_n))
+                for epi_n in cutlass.range_constexpr(cute.size(tDcD, mode=[4])):
+                    if const_expr(stage_half == 0):
+                        load_acc_subtile(tRS_rD, (0, epi_n))
                         tRS_rD.store(tRS_rD.load() * alpha)
-                        rPairs = cute.recast_tensor(tRS_rD.to(BFloat16), Uint32)
-                        tDcD_cur = tDcD[None, None, None, epi_m, epi_n]
-                        for p in cutlass.range_constexpr(cute.size(rPairs)):
-                            coord = tDcD_cur[2 * p]
-                            row, col = coord[0], coord[1]
-                            if (row >> 6) == Int32(stage_half):
-                                sStage[_glu_stage_word(row - Int32(64 * stage_half), col >> 1)] = rPairs[p]
-                                # Each pass stores its own 64 rows; ``unit`` maps them back to the gate/up layout.
-                                if const_expr(self.save_bf16_gu):
-                                    unit = coord_n * 64 + (col & 63) + (col >> 6) * self.k_dim
-                                    if row < limit_m:
-                                        params.mGuBf16[m_start + coord_m * tile_m + row, unit >> 1] = rPairs[p]
+                        self._stage_rows(
+                            params,
+                            sStage,
+                            tDcD[None, None, None, 0, epi_n],
+                            cute.recast_tensor(tRS_rD.to(BFloat16), Uint32),
+                            0,
+                            pair_count,
+                            tile_row0,
+                            limit_m,
+                            coord_n,
+                            0,
+                        )
+                        load_acc_subtile(tRS_rD, (1, epi_n))
+                        tRS_rD.store(tRS_rD.load() * alpha)
+                        rLatePairs = cute.recast_tensor(tRS_rD.to(BFloat16), Uint32)
+                        for p in cutlass.range_constexpr(pair_count):
+                            rLate[epi_n * pair_count + p] = rLatePairs[p]
+                    else:
+                        self._stage_rows(
+                            params,
+                            sStage,
+                            tDcD[None, None, None, 1, epi_n],
+                            rLate,
+                            epi_n * pair_count,
+                            pair_count,
+                            tile_row0,
+                            limit_m,
+                            coord_n,
+                            1,
+                        )
                 epilogue_barrier.arrive_and_wait()
 
                 row = tidx // lanes_per_row
@@ -8584,6 +8609,34 @@ if _HAS_QUACK_SM120_EPI and _HAS_QUACK_SM120_GLU_EPI:
             # The next tile's first pass overwrites the staging tile, so every thread stops reading it first.
             epilogue_barrier.arrive_and_wait()
             return epi_read_state, epi_producer_state
+
+        @cute.jit
+        def _stage_rows(
+            self,
+            params,
+            sStage,
+            tDcD_cur,
+            pairs,
+            first: cutlass.Constexpr,
+            count: cutlass.Constexpr,
+            tile_row0,
+            limit_m,
+            coord_n,
+            stage_half: cutlass.Constexpr,
+        ):
+            """Stage one 64-row accumulator subtile from BF16 ``pairs`` (word ``first`` onward) and save it as BF16 ``gate_up``.
+
+            ``stage_half`` is the half of the tile the subtile holds, so ``row`` less ``64 * stage_half`` is its staged row.
+            """
+            for p in cutlass.range_constexpr(count):
+                coord = tDcD_cur[2 * p]
+                row, col = coord[0], coord[1]
+                sStage[_glu_stage_word(row - Int32(64 * stage_half), col >> 1)] = pairs[first + p]
+                # ``unit`` maps a staged column back to the gate/up layout.
+                if const_expr(self.save_bf16_gu):
+                    unit = coord_n * 64 + (col & 63) + (col >> 6) * self.k_dim
+                    if row < limit_m:
+                        params.mGuBf16[tile_row0 + row, unit >> 1] = pairs[first + p]
 
 
 def _get_or_compile_glu_fwd_ragged_tail_nvfp4_sm120(

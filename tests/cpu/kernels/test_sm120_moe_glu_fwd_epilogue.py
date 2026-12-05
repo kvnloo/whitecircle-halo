@@ -92,7 +92,7 @@ def _epilogue_threads(num_epi_warps: int) -> SimpleNamespace:
 
 @functools.cache
 def _stage_access() -> SimpleNamespace:
-    """The epilogue's staging-store index, and the call argument and load indexes of its block-read helper."""
+    """The row-staging method's staging-store index, and the call argument and load indexes of the block-read helper."""
     epilogue = _glu_epilogue()
     loads = {
         stmt.targets[0].value.id: stmt.value.slice
@@ -106,7 +106,9 @@ def _stage_access() -> SimpleNamespace:
     ]
     store = next(
         stmt
-        for stmt in ast.walk(epilogue)
+        for stmt in ast.walk(
+            _method(_kernel_class(ast.parse(SOURCE.read_text()), "_GemmGluFwdRaggedTailSm120"), "_stage_rows")
+        )
         if isinstance(stmt, ast.Assign)
         and isinstance(stmt.targets[0], ast.Subscript)
         and ast.unparse(stmt.targets[0].value) == "sStage"
@@ -879,44 +881,80 @@ def _store_paths(epilogue: ast.FunctionDef, tensor: str) -> list[tuple[list[ast.
     return found
 
 
-def test_glu_epilogue_saves_every_valid_gate_up_row_of_both_tile_halves_exactly_once() -> None:
+def test_glu_epilogue_rounds_both_halves_first_and_saves_each_valid_row_once() -> None:
+    """Each staged half comes from its own 64-row accumulator subtile, both are read before any GLU work, and the
+    BF16 ``gate_up`` save takes each valid tile row once."""
+    kernel = _kernel_class(ast.parse(SOURCE.read_text()), "_GemmGluFwdRaggedTailSm120")
     epilogue = _glu_epilogue()
-    ((loops, guards, store),) = _store_paths(epilogue, "mGuBf16")
-    # The store sits under the two half passes and the full subtile nest, so each pass visits every row.
-    assert [loop.target.id for loop in loops] == ["stage_half", "epi_m", "epi_n", "p"]
-    assert ast.unparse(loops[0].iter) == "cutlass.range_constexpr(2)"
-    kernel = SimpleNamespace(save_bf16_gu=True, k_dim=1152)
+    stage_rows = _method(kernel, "_stage_rows")
+    ((loops, guards, store),) = _store_paths(stage_rows, "mGuBf16")
+    assert [loop.target.id for loop in loops] == ["p"]
+
+    def is_load(node: ast.AST) -> bool:
+        return isinstance(node, ast.Call) and ast.unparse(node.func) == "load_acc_subtile"
 
     def evaluate(expression: ast.expr, **names: object) -> object:
-        namespace = {"Int32": int, "const_expr": lambda value: value, "self": kernel, **names}
-        return eval(compile(ast.Expression(expression), "<guard>", "eval"), namespace)
+        namespace = {"Int32": int, "self": SimpleNamespace(k_dim=1152), **names}
+        return eval(compile(ast.Expression(expression), "<staging>", "eval"), namespace)
 
-    def rows_written(stage_half: int, limit_m: int) -> set[int]:
-        return {
-            row
-            for row in range(TILE_ROWS)
-            if all(evaluate(guard, row=row, stage_half=stage_half, limit_m=limit_m) for guard in guards)
-        }
-
+    # A subtile holds tile rows ``64 * stage_half .. +63``, and the valid ones are saved once, in that pass.
+    assert [ast.unparse(guard) for guard in guards] == ["const_expr(self.save_bf16_gu)", "row < limit_m"]
+    guard = guards[-1]
     for limit_m in (1, 63, 64, 65, 127, 128):
-        first, second = rows_written(0, limit_m), rows_written(1, limit_m)
-        assert first | second == set(range(limit_m))
-        assert not first & second
+        saved = [
+            row
+            for stage_half in range(2)
+            for row in range(STAGE_ROWS * stage_half, STAGE_ROWS * (stage_half + 1))
+            if evaluate(guard, row=row, limit_m=limit_m)
+        ]
+        assert saved == list(range(limit_m))
     # The stored row is the tile row itself: a half offset on top would write rows 64..127 past the expert.
     stored_row = store.targets[0].slice.elts[0]
-    for row, stage_half in product(range(TILE_ROWS), range(2)):
-        assert evaluate(stored_row, m_start=1000, coord_m=3, tile_m=128, row=row, stage_half=stage_half) == 1384 + row
+    assert evaluate(_assigned(epilogue, "tile_row0"), m_start=1000, coord_m=3, tile_m=TILE_ROWS) == 1384
+    for row in range(TILE_ROWS):
+        assert evaluate(stored_row, tile_row0=1384, row=row) == 1384 + row
     # Its column follows the shared gate/up interleaving: unit i sits at gate column 64*t + i%64 or up column 64*t + 64 + i%64.
-    units = [
-        node.value
-        for node in ast.walk(epilogue)
-        if isinstance(node, ast.Assign) and isinstance(node.targets[0], ast.Name) and node.targets[0].id == "unit"
-    ]
-    assert len(units) == 1
+    unit = _assigned(stage_rows, "unit")
     for tile in (0, 3, 17):
-        assert [evaluate(units[0], coord_n=tile, col=col) for col in range(STAGE_COLS)] == [
+        assert [evaluate(unit, coord_n=tile, col=col) for col in range(STAGE_COLS)] == [
             gmm._glu_interleave_source_row(2304, 128 * tile + col) for col in range(STAGE_COLS)
         ]
+
+    # Pass 0 stages the lower subtile from the rounded accumulator; pass 1 stages the upper one from the pairs that
+    # waited in registers.
+    calls = [
+        node
+        for node in ast.walk(epilogue)
+        if isinstance(node, ast.Call) and ast.unparse(node.func) == "self._stage_rows"
+    ]
+    assert [ast.unparse(call.args[2]) for call in calls] == [
+        "tDcD[None, None, None, 0, epi_n]",
+        "tDcD[None, None, None, 1, epi_n]",
+    ]
+    assert [ast.unparse(call.args[9]) for call in calls] == ["0", "1"]
+    assert ast.unparse(calls[0].args[3]) == "cute.recast_tensor(tRS_rD.to(BFloat16), Uint32)"
+    assert ast.unparse(calls[0].args[4]) == "0"
+    (late_store,) = [
+        node
+        for node in ast.walk(epilogue)
+        if isinstance(node, ast.Assign) and ast.unparse(node.targets[0]) == "rLate[epi_n * pair_count + p]"
+    ]
+    assert ast.unparse(late_store.value) == "rLatePairs[p]"
+    assert ast.unparse(calls[1].args[3]) == "rLate" and ast.unparse(calls[1].args[4]) == "epi_n * pair_count"
+    # Both accumulator subtiles are read in pass 0 and never again, so none is live behind the GLU work.
+    loads = [node for node in ast.walk(epilogue) if is_load(node)]
+    pass_zero_bodies = [
+        stmt
+        for node in ast.walk(epilogue)
+        if isinstance(node, ast.If) and ast.unparse(node.test) == "const_expr(stage_half == 0)"
+        for stmt in node.body
+    ]
+    assert [ast.unparse(node.args[1]) for node in loads] == ["(0, epi_n)", "(1, epi_n)"]
+    assert all(any(isinstance(stmt, ast.Expr) and stmt.value is node for stmt in pass_zero_bodies) for node in loads)
+    # The epilogue refuses an accumulator layout whose subtile is not one 64-row half.
+    assert "cute.size(tDcD, mode=[3]) == 2" in [
+        ast.unparse(node.test) for node in epilogue.body if isinstance(node, ast.Assert)
+    ]
 
 
 @pytest.mark.parametrize("num_epi_warps", EPI_WARP_COUNTS)
