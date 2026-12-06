@@ -291,3 +291,7 @@ print("WS68_FINITE_PADDING_OK")
     )
     assert result.returncode == 0, result.stdout + result.stderr
     assert "WS68_FINITE_PADDING_OK" in result.stdout
+
+
+if __name__ == "__main__":
+    raise SystemExit(pytest.main([__file__, "-v"]))

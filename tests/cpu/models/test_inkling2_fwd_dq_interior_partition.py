@@ -137,3 +137,7 @@ def test_interior_tiles_cover_exact_attention(filename, kernel, tile_m, tile_n, 
             k_end = min(k_start + tile_n, length)
             if any(first[q] < k_end and q >= k_start for q in (q_start, q_end - 1)):
                 assert (m, n) in visited, (filename, kernel, length, window, m, n)
+
+
+if __name__ == "__main__":
+    raise SystemExit(pytest.main([__file__, "-v"]))

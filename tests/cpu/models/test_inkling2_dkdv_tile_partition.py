@@ -173,3 +173,7 @@ def test_key_first_grid_is_bijective_and_nonpersistent(length: int, window_fits_
         last_q = min(length - 1, min(length, ks + tile_n) - 1 + (1023 if window_fits_extent else length - 1))
         costs.append((last_q + 64) // 64 - ks // 64)
     assert costs == sorted(costs, reverse=True)
+
+
+if __name__ == "__main__":
+    raise SystemExit(pytest.main([__file__, "-v"]))

@@ -201,3 +201,7 @@ def test_nvfp4_forward_releases_quantization_above_reuse_limit(monkeypatch: pyte
             )
             saved = ctx.save_for_backward.call_args.args
             assert len(saved) == (12 + len(prep) if retained else 12)
+
+
+if __name__ == "__main__":
+    raise SystemExit(pytest.main([__file__, "-v"]))
