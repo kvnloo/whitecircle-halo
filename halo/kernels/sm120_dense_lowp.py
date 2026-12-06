@@ -115,11 +115,20 @@ class _CachedDenseWeight:
     fingerprint: tuple
     fwd: _QuantizedMatrix | None
     bwd_t: _QuantizedMatrix
+    alt_bwd_t: _QuantizedMatrix | None = None
 
     @property
     def nbytes(self) -> int:
         fwd_bytes = 0 if self.fwd is None else self.fwd.nbytes
-        return fwd_bytes + self.bwd_t.nbytes
+        alt_bytes = 0 if self.alt_bwd_t is None else self.alt_bwd_t.nbytes
+        return fwd_bytes + self.bwd_t.nbytes + alt_bytes
+
+    def bwd_for(self, quant_format: str) -> _QuantizedMatrix | None:
+        if self.bwd_t.quant_format == quant_format:
+            return self.bwd_t
+        if self.alt_bwd_t is not None and self.alt_bwd_t.quant_format == quant_format:
+            return self.alt_bwd_t
+        return None
 
 
 @dataclass(frozen=True)
@@ -1412,7 +1421,7 @@ def _rekey_cached_weight_entry(owner_weight: torch.Tensor) -> None:
     new_fp = _weight_fingerprint(owner_weight, fwd_fmt, bwd_fmt, four_six, exclude_fwd=exclude_fwd)
     _dense_weight_cache[key] = (
         new_fp,
-        _CachedDenseWeight(fingerprint=new_fp, fwd=entry.fwd, bwd_t=entry.bwd_t),
+        _CachedDenseWeight(fingerprint=new_fp, fwd=entry.fwd, bwd_t=entry.bwd_t, alt_bwd_t=entry.alt_bwd_t),
     )
 
 
@@ -1617,31 +1626,40 @@ def get_or_build_sm120_dense_weight_cache(
     return entry
 
 
-def _swap_cached_bwd_format(
+def _get_or_build_cached_bwd_pack(
     weight: torch.Tensor,
     cached: _CachedDenseWeight,
     target_bwd_fmt: str,
-) -> _CachedDenseWeight | None:
-    """Replace ``cached.bwd_t`` with ``target_bwd_fmt`` while preserving ``cached.fwd`` and any CPU BF16 offload.
+) -> _QuantizedMatrix | None:
+    """Return a cached backward pack matching ``target_bwd_fmt``, retaining existing packs for live CUDA graphs.
 
-    Runs once on eager warmup when ``M`` crosses ``HALO_SM120_DENSE_NVFP4_BWD_MAX_TOKENS``; raises loudly during
-    CUDA Graph capture so callers never silently allocate or change precision inside a captured graph.
+    Checks VRAM headroom for the new pack plus peak BF16 transpose staging before allocating; returns ``None`` when
+    headroom is tight so callers fall back without OOM, and raises loudly during CUDA Graph capture.
     """
-    if cached.bwd_t.quant_format == target_bwd_fmt:
-        return cached
+    existing = cached.bwd_for(target_bwd_fmt)
+    if existing is not None:
+        return existing
     if torch.cuda.is_current_stream_capturing():
         raise RuntimeError(
             "Cannot switch SM120 dense backward weight cache format during CUDA Graph capture; "
             "run at least one eager warmup step at the capture shape before capturing."
         )
+    offloaded = _resolve_offloaded_owner(weight) if weight.untyped_storage().nbytes() == 0 else None
+    if weight.untyped_storage().nbytes() == 0 and offloaded is None:
+        return None
+    pack_bytes = _estimated_cache_bytes(weight.shape[0], weight.shape[1], "bf16", target_bwd_fmt, exclude_fwd=True)
+    staging_bytes = weight.numel() * weight.element_size()
+    needed = pack_bytes + staging_bytes
+    min_free = int(sm120_dense_lowp_min_free_gb() * _DECIMAL_GB)
+    driver_free, _ = torch.cuda.mem_get_info(weight.device)
+    allocator_free = max(0, torch.cuda.memory_reserved(weight.device) - torch.cuda.memory_allocated(weight.device))
+    if driver_free + allocator_free - needed < min_free:
+        return None
     four_six = sm120_dense_lowp_four_six()
     with torch.no_grad():
-        if weight.untyped_storage().nbytes() == 0:
-            resolved = _resolve_offloaded_owner(weight)
-            if resolved is None:
-                return None
-            _, cpu_backup, row_start, row_end = resolved
-            wt_bf16 = cpu_backup[row_start:row_end].to(device=weight.device, non_blocking=False).t().contiguous()
+        if offloaded is not None:
+            _, cpu_backup, row_start, row_end = offloaded
+            wt_bf16 = cpu_backup[row_start:row_end].t().contiguous().to(device=weight.device, non_blocking=False)
         else:
             wt_bf16 = weight.detach().t().contiguous()
         if target_bwd_fmt == "mxfp8" and (wt_bf16.shape[1] % _MXFP8_K_ALIGN) != 0:
@@ -1649,9 +1667,14 @@ def _swap_cached_bwd_format(
             wt_bf16 = F.pad(wt_bf16, (0, v_pad - wt_bf16.shape[1]))
         new_bwd_t = _quantize_2d_cuda(wt_bf16, target_bwd_fmt, use_sr=False, use_four_six=four_six)
         del wt_bf16
-    updated = _CachedDenseWeight(fingerprint=cached.fingerprint, fwd=cached.fwd, bwd_t=new_bwd_t)
+    updated = _CachedDenseWeight(
+        fingerprint=cached.fingerprint,
+        fwd=cached.fwd,
+        bwd_t=cached.bwd_t,
+        alt_bwd_t=new_bwd_t,
+    )
     _dense_weight_cache[id(weight)] = (cached.fingerprint, updated)
-    return updated
+    return new_bwd_t
 
 
 def supports_sm120_mxfp8_lm_head(x_2d: torch.Tensor, weight: torch.Tensor) -> bool:
@@ -1809,18 +1832,24 @@ def sm120_dense_linear_bwd_dx(
         target_bwd_fmt = resolve_sm120_dense_bwd_format(grad_out_2d.shape[0])
         cached = get_or_build_sm120_dense_weight_cache(weight, bwd_fmt_override=target_bwd_fmt)
         if cached is not None and target_bwd_fmt is not None:
-            if cached.bwd_t.quant_format != target_bwd_fmt:
-                cached = _swap_cached_bwd_format(weight, cached, target_bwd_fmt)
-            if cached is not None:
-                use_sr = cached.bwd_t.quant_format == "nvfp4" and sm120_dense_lowp_bwd_sr()
+            bwd_pack = _get_or_build_cached_bwd_pack(weight, cached, target_bwd_fmt)
+            if bwd_pack is not None:
+                use_sr = bwd_pack.quant_format == "nvfp4" and sm120_dense_lowp_bwd_sr()
                 dy_q = _quantize_2d_cuda(
                     grad_out_2d,
-                    cached.bwd_t.quant_format,
+                    bwd_pack.quant_format,
                     use_sr=use_sr,
                     use_four_six=(not use_sr and sm120_dense_lowp_four_six()),
-                    amax_partials=amax_partials if cached.bwd_t.quant_format == "nvfp4" else None,
+                    amax_partials=amax_partials if bwd_pack.quant_format == "nvfp4" else None,
                 )
-                return _quack_blockscaled_mm(dy_q, cached.bwd_t, out_dtype=grad_out_2d.dtype)
+                return _quack_blockscaled_mm(dy_q, bwd_pack, out_dtype=grad_out_2d.dtype)
+            if weight.untyped_storage().nbytes() == 0:
+                offloaded = _resolve_offloaded_owner(weight)
+                if offloaded is not None:
+                    _, cpu_backup, row_start, row_end = offloaded
+                    w_tmp = cpu_backup[row_start:row_end].to(device=weight.device, non_blocking=False)
+                    return torch.mm(grad_out_2d, w_tmp)
+            return torch.mm(grad_out_2d, weight)
     if weight.untyped_storage().nbytes() == 0:
         restore_offloaded_sm120_weight(weight)
     return torch.mm(grad_out_2d, weight)
