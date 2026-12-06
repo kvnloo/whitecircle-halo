@@ -152,31 +152,43 @@ def build_chat_row_processor(
     return process_row
 
 
-def build_text_row_processor(
+def build_text_batch_processor(
     tokenizer: PreTrainedTokenizer,
     max_length: int,
     text_field: str = "text",
     append_eos: bool = True,
     truncate: bool = True,
-) -> Callable[[dict[str, Any]], dict[str, Any]]:
-    """Row map for raw-text (pretraining) documents: a trailing EOS per document so packing keeps boundaries, the typed
-    rejection row for empty text. ``truncate=False`` when packing leaves the overflow to the strategy (``bfd_split``
-    keeps it, ``bfd`` drops it)."""
+    emit_mask: bool = True,
+) -> Callable[[dict[str, list]], dict[str, list]]:
+    """Batched raw-text document map: one tokenizer call per batch, empty and zero-token documents dropped in the
+    batch rather than through a second filter pass. ``truncate=False`` when packing leaves the overflow to the
+    strategy (``bfd_split`` keeps it, ``bfd`` drops it). ``emit_mask=False`` for a packed bake, whose packer drops
+    the all-ones mask before packing."""
     eos_id = tokenizer.eos_token_id
+    add_eos = append_eos and eos_id is not None
+    # Reserve the last slot for EOS before appending, so an at/over-max_length doc keeps its EOS.
+    cap = max_length - 1 if add_eos else max_length
 
-    def process_row(row: dict[str, Any]) -> dict[str, Any]:
-        text = row.get(text_field)
-        if not isinstance(text, str) or not text:
-            return build_rejection_row()
-        ids = tokenizer(text, add_special_tokens=False, truncation=False)["input_ids"]
-        add_eos = append_eos and eos_id is not None
-        # Reserve the last slot for EOS before appending, so an at/over-max_length doc keeps its EOS.
-        if truncate:
-            cap = max_length - 1 if add_eos else max_length
-            if len(ids) > cap:
-                ids = ids[:cap]
-        if add_eos:
-            ids = ids + [eos_id]
-        return {"input_ids": ids, "attention_mask": [1] * len(ids)}
+    def process_batch(batch: dict[str, list]) -> dict[str, list]:
+        ids_out: list[list[int]] = []
+        mask_out: list[list[int]] = []
+        # A missing field reads as every row rejected, so the bake fails its no-rows-left raise with the field hint.
+        valid = [text for text in batch.get(text_field, []) if isinstance(text, str) and text]
+        if valid:
+            for ids in tokenizer(valid, add_special_tokens=False, truncation=False)["input_ids"]:
+                if truncate and len(ids) > cap:
+                    ids = ids[:cap]
+                if add_eos:
+                    ids = list(ids)
+                    ids.append(eos_id)
+                if not ids:
+                    continue
+                ids_out.append(ids)
+                if emit_mask:
+                    mask_out.append([1] * len(ids))
+        columns = {"input_ids": ids_out}
+        if emit_mask:
+            columns["attention_mask"] = mask_out
+        return columns
 
-    return process_row
+    return process_batch

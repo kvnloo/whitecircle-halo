@@ -5,6 +5,7 @@ import os
 import pickle
 from collections.abc import Mapping
 
+import pyarrow.parquet as pq
 from datasets import Dataset, DatasetDict, concatenate_datasets, load_dataset, load_from_disk
 
 from halo.data.pipeline.coordinated_map import datasets_cache_dir, run_load_rank_first
@@ -34,6 +35,7 @@ from halo.data.sources.paths import (
 from halo.data.sources.replica_identity import reject_divergent_replicas
 from halo.data.sources.s3_dataset_store import load_dataset_from_s3_uri, share_control_files
 from halo.data.sources.sharded_dataset import ShardedDatasetLoader
+from halo.hardware import available_host_ram_bytes
 from halo.log import info_logger
 from halo.runtime.collectives import combine_across_ranks
 from halo.runtime.consensus import (
@@ -56,6 +58,20 @@ _DEFAULT_DATA_SEED = 42
 
 # Separates the ``conversation`` fallback from a declared column, the only one worth failing on.
 _UNDECLARED = object()
+
+# Upper bound for direct in-memory Parquet reads; larger files stream through datasets' cache builder.
+_FAST_PARQUET_MAX_BYTES = 1 << 30
+
+
+def _can_fast_read_parquet(path: str) -> bool:
+    """True for a single local Parquet file small enough to read directly with PyArrow's threaded reader."""
+    if not os.path.isfile(path):
+        return False
+    size = os.path.getsize(path)
+    if size > _FAST_PARQUET_MAX_BYTES:
+        return False
+    ram = available_host_ram_bytes()
+    return ram is None or size * 8 <= ram
 
 
 def load_dataset_from_source(path: str) -> Dataset | DatasetDict:
@@ -91,6 +107,8 @@ def load_dataset_from_source(path: str) -> Dataset | DatasetDict:
             logger.info(f"Loading dataset from local {'file' if builder else 'path'}: {key}")
         try:
             if builder is not None:
+                if builder == "parquet" and _can_fast_read_parquet(key):
+                    return DatasetDict({"train": Dataset(pq.read_table(key, use_threads=True))})
                 return load_dataset(builder, data_files=key, keep_in_memory=False)
             return load_from_disk(key, keep_in_memory=False)
         except (FileNotFoundError, OSError, ValueError) as e:
