@@ -30,9 +30,21 @@ def _make_tensors(
     with_valid: bool = False,
     with_ds: bool = True,
 ):
-    q = torch.empty((B, S, H, D), dtype=dtype).transpose(1, 2) if transposed_qkv else torch.empty((B, H, S, D), dtype=dtype)
-    k = torch.empty((B, S, H_KV, D), dtype=dtype).transpose(1, 2) if transposed_qkv else torch.empty((B, H_KV, S, D), dtype=dtype)
-    v = torch.empty((B, S, H_KV, D), dtype=dtype).transpose(1, 2) if transposed_qkv else torch.empty((B, H_KV, S, D), dtype=dtype)
+    q = (
+        torch.empty((B, S, H, D), dtype=dtype).transpose(1, 2)
+        if transposed_qkv
+        else torch.empty((B, H, S, D), dtype=dtype)
+    )
+    k = (
+        torch.empty((B, S, H_KV, D), dtype=dtype).transpose(1, 2)
+        if transposed_qkv
+        else torch.empty((B, H_KV, S, D), dtype=dtype)
+    )
+    v = (
+        torch.empty((B, S, H_KV, D), dtype=dtype).transpose(1, 2)
+        if transposed_qkv
+        else torch.empty((B, H_KV, S, D), dtype=dtype)
+    )
     rel = torch.empty((B, S, H, D_REL), dtype=dtype)
     proj = torch.empty((D_REL, E), dtype=dtype)
     do = torch.empty((B, S, H, D), dtype=dtype)
@@ -90,9 +102,7 @@ def test_warpspec_dkdv_guards_threshold_layouts_and_capture(monkeypatch: pytest.
         t_win = _make_tensors(B=8, S=1024, E=64, transposed_qkv=True, with_valid=True, with_ds=True)
         t_full = _make_tensors(B=1, S=2048, E=64, transposed_qkv=False, with_valid=False, with_ds=False)
         assert (
-            wsdkdv.can_use_sm120_warpspec_factored_dkdv(
-                *t_win, use_ring=True, window_fits_extent=True, write_ds=True
-            )
+            wsdkdv.can_use_sm120_warpspec_factored_dkdv(*t_win, use_ring=True, window_fits_extent=True, write_ds=True)
             is True
         )
         assert (
@@ -103,15 +113,11 @@ def test_warpspec_dkdv_guards_threshold_layouts_and_capture(monkeypatch: pytest.
         )
         # write_ds requires use_ring + window_fits_extent + ds_bsh
         assert (
-            wsdkdv.can_use_sm120_warpspec_factored_dkdv(
-                *t_win, use_ring=False, window_fits_extent=True, write_ds=True
-            )
+            wsdkdv.can_use_sm120_warpspec_factored_dkdv(*t_win, use_ring=False, window_fits_extent=True, write_ds=True)
             is False
         )
         assert (
-            wsdkdv.can_use_sm120_warpspec_factored_dkdv(
-                *t_full, use_ring=True, window_fits_extent=True, write_ds=True
-            )
+            wsdkdv.can_use_sm120_warpspec_factored_dkdv(*t_full, use_ring=True, window_fits_extent=True, write_ds=True)
             is False
         )
 
@@ -125,9 +131,7 @@ def test_warpspec_dkdv_guards_threshold_layouts_and_capture(monkeypatch: pytest.
         )
         monkeypatch.setenv("HALO_INKLING2_WARPSPEC_DKDV", "off")
         assert (
-            wsdkdv.can_use_sm120_warpspec_factored_dkdv(
-                *t_win, use_ring=True, window_fits_extent=True, write_ds=True
-            )
+            wsdkdv.can_use_sm120_warpspec_factored_dkdv(*t_win, use_ring=True, window_fits_extent=True, write_ds=True)
             is False
         )
         monkeypatch.delenv("HALO_INKLING2_WARPSPEC_DKDV")

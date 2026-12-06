@@ -720,7 +720,9 @@ class DistributedTrainerMixin(
             self._window_loss_scale = 1.0
             self._window_steps_skipped = 0
 
-    def _flush_deferred_logs(self, *, ready_only: bool = False, if_full: bool = False, all_pending: bool = False) -> int:
+    def _flush_deferred_logs(
+        self, *, ready_only: bool = False, if_full: bool = False, all_pending: bool = False
+    ) -> int:
         deferred = getattr(self, "_deferred_scalar_logger", None)
         if deferred is None or deferred.pending_count == 0:
             return 0

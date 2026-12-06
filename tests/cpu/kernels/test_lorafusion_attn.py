@@ -63,8 +63,16 @@ def _patch_interpreter_bf16_dot() -> None:
 
     def _patched_create_dot(self, a, b, d, input_precision, max_num_imprecise_acc):
         if a.dtype.scalar == tl.bfloat16 or b.dtype.scalar == tl.bfloat16:
-            a_f32 = ti._convert_float(a.data, tl.bfloat16, tl.float32, None).view(np.float32) if a.dtype.scalar == tl.bfloat16 else a.data
-            b_f32 = ti._convert_float(b.data, tl.bfloat16, tl.float32, None).view(np.float32) if b.dtype.scalar == tl.bfloat16 else b.data
+            a_f32 = (
+                ti._convert_float(a.data, tl.bfloat16, tl.float32, None).view(np.float32)
+                if a.dtype.scalar == tl.bfloat16
+                else a.data
+            )
+            b_f32 = (
+                ti._convert_float(b.data, tl.bfloat16, tl.float32, None).view(np.float32)
+                if b.dtype.scalar == tl.bfloat16
+                else b.data
+            )
             return ti.TensorHandle(np.matmul(a_f32, b_f32, dtype=d.data.dtype) + d.data, d.dtype.scalar)
         return orig(self, a, b, d, input_precision, max_num_imprecise_acc)
 
@@ -86,7 +94,9 @@ def _run_in_interpreter(func_name: str) -> None:
         f"{func_name}; _patch_interpreter_bf16_dot(); {func_name}()"
     )
     proc = subprocess.run([sys.executable, "-c", code], env=env, capture_output=True, text=True, check=False)
-    assert proc.returncode == 0, f"{func_name} failed under TRITON_INTERPRET=1:\nSTDOUT:\n{proc.stdout}\nSTDERR:\n{proc.stderr}"
+    assert proc.returncode == 0, (
+        f"{func_name} failed under TRITON_INTERPRET=1:\nSTDOUT:\n{proc.stdout}\nSTDERR:\n{proc.stderr}"
+    )
 
 
 # ---------------------------------------------------------------------------
@@ -1056,7 +1066,9 @@ def test_sigmoid_gate_m1a_nvfp4_bwd_stacking(monkeypatch):
     out, h, bwd_spec = cgd._sigmoid_gate_lora_mxfp8_fwd_raw(o_4k, g_4k, base_w, lora_a, lora_b, 2.0)
     assert out.shape == (4096, 2048) and h.shape == (4096, 16)
     assert bwd_spec is fake_pair
-    dx_base = cgd._sigmoid_gate_lora_mxfp8_bwd_dx_base(torch.zeros((4096, 2048), dtype=torch.bfloat16), base_w, bwd_spec)
+    dx_base = cgd._sigmoid_gate_lora_mxfp8_bwd_dx_base(
+        torch.zeros((4096, 2048), dtype=torch.bfloat16), base_w, bwd_spec
+    )
     assert dx_base.shape == (4096, 3072)
     assert calls == [
         "get_pair:mxfp8_fwd_nvfp4_bwd",
@@ -1072,7 +1084,11 @@ def test_sigmoid_gate_m1a_nvfp4_bwd_stacking(monkeypatch):
         "_sigmoid_gate_lora_fwd_raw_bf16",
         lambda o_2d, g_2d, bw, la, lb, sc: (
             calls.append(f"bf16_fwd:{o_2d.shape[0]}")
-            or (torch.zeros((o_2d.shape[0], bw.shape[0]), dtype=o_2d.dtype), torch.zeros((o_2d.shape[0], la.shape[0]), dtype=o_2d.dtype), None)
+            or (
+                torch.zeros((o_2d.shape[0], bw.shape[0]), dtype=o_2d.dtype),
+                torch.zeros((o_2d.shape[0], la.shape[0]), dtype=o_2d.dtype),
+                None,
+            )
         ),
     )
     out_1k, h_1k, bwd_1k = cgd._sigmoid_gate_lora_mxfp8_fwd_raw(
@@ -1105,10 +1121,21 @@ def _body_fused_lora_fwd_b_add_inplace_packed() -> None:
     ]
     for ci, (m_rows, splits, lora_indices, ranks, scaling) in enumerate(cases):
         w_tot = sum(splits)
-        base_orig = _realistic_bf16((m_rows, w_tot), seed=610 + ci) if m_rows > 0 else torch.empty((0, w_tot), dtype=torch.bfloat16)
+        base_orig = (
+            _realistic_bf16((m_rows, w_tot), seed=610 + ci)
+            if m_rows > 0
+            else torch.empty((0, w_tot), dtype=torch.bfloat16)
+        )
         r_tot = sum(ranks)
-        h_all = _realistic_bf16((m_rows, r_tot), seed=620 + ci) if m_rows > 0 else torch.empty((0, r_tot), dtype=torch.bfloat16)
-        b_ws = [_realistic_bf16((splits[idx], rk), seed=630 + ci * 10 + k, std=0.25) for k, (idx, rk) in enumerate(zip(lora_indices, ranks, strict=True))]
+        h_all = (
+            _realistic_bf16((m_rows, r_tot), seed=620 + ci)
+            if m_rows > 0
+            else torch.empty((0, r_tot), dtype=torch.bfloat16)
+        )
+        b_ws = [
+            _realistic_bf16((splits[idx], rk), seed=630 + ci * 10 + k, std=0.25)
+            for k, (idx, rk) in enumerate(zip(lora_indices, ranks, strict=True))
+        ]
 
         # Reference FP64 and out-of-place BF16.
         ref_outs_f64 = [t.double() for t in base_orig.split(splits, dim=-1)]
@@ -1483,7 +1510,9 @@ def test_sm120_offline_zero_scalar_u16_quant_and_moe_unpermute_bwd():
             for idx, (k, v) in enumerate(sig.items())
             if k not in dns and (v.startswith("*") or k in div16_keys)
         }
-        compiled = triton.compile(ASTSource(fn=fn, signature=sig, constexprs=consts, attrs=attrs), target=target, options=opts)
+        compiled = triton.compile(
+            ASTSource(fn=fn, signature=sig, constexprs=consts, attrs=attrs), target=target, options=opts
+        )
         with tempfile.NamedTemporaryFile(suffix=".cubin") as f:
             f.write(compiled.asm["cubin"])
             f.flush()
@@ -1575,7 +1604,13 @@ def test_sm120_offline_w14c_sig_bwd_and_moe_cute_invmap(tmp_path):
         (
             "build_inv_map_scatter",
             mp._build_inv_map_scatter_kernel,
-            {"sorted_tok_ptr": "*i64", "counts_ptr": "*i32", "inv_map_ptr": "*i64", "n_sorted": "i32", "recv_N": "i32"},
+            {
+                "sorted_tok_ptr": "*i64",
+                "counts_ptr": "*i32",
+                "inv_map_ptr": "*i64",
+                "n_sorted": "i32",
+                "recv_N": "i32",
+            },
             {"WIDTH": 8, "BLOCK": 256},
         ),
         (

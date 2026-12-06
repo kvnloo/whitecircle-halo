@@ -53,8 +53,14 @@ def test_inkling_ragged_tail_threshold_and_off_switches(monkeypatch: pytest.Monk
     monkeypatch.delenv("HALO_MOE_RAGGED_TAIL_TILE", raising=False)
     monkeypatch.delenv("HALO_MOE_RAGGED_TAIL_MIN_TOKENS", raising=False)
     for seq, batch, enabled in (
-        (1024, 1, False), (1024, 8, True), (2048, 1, True), (2048, 5, True),
-        (4096, 1, True), (4096, 2, True), (8192, 1, True), (16384, 1, True),
+        (1024, 1, False),
+        (1024, 8, True),
+        (2048, 1, True),
+        (2048, 5, True),
+        (4096, 1, True),
+        (4096, 2, True),
+        (8192, 1, True),
+        (16384, 1, True),
     ):
         assert moe_ragged_tail_tile_enabled(seq * batch * 8) is enabled
     monkeypatch.setenv("HALO_MOE_RAGGED_TAIL_MIN_TOKENS", "4096")
@@ -98,7 +104,9 @@ def test_ragged_epilogue_argument_fields_match_call_sites() -> None:
         assert epilogue_fields(ragged) == epilogue_fields(baseline)
     scatter = classes["_GemmScatterAddBf16RaggedTailSm120"]
     assert [base.id for base in scatter.bases] == ["_RaggedTailMmaMixin", "_GemmScatterAddBf16Sm120"]
-    assert len(scatter.body) == 1 and isinstance(scatter.body[0], ast.Pass), "scatter must inherit the baseline epilogue"
+    assert len(scatter.body) == 1 and isinstance(scatter.body[0], ast.Pass), (
+        "scatter must inherit the baseline epilogue"
+    )
 
     call_classes = {
         "_GemmRaggedTailSm120": ("pointer", "none"),
@@ -140,13 +148,16 @@ def test_ragged_epilogue_argument_fields_match_call_sites() -> None:
 def test_ragged_mma_preserves_rank_and_uses_only_finite_scales() -> None:
     source = Path(__file__).parents[3] / "halo/kernels/sm120_nvfp4_grouped_mm.py"
     tree = ast.parse(source.read_text())
-    mixin = next(node for node in ast.walk(tree) if isinstance(node, ast.ClassDef) and node.name == "_RaggedTailMmaMixin")
+    mixin = next(
+        node for node in ast.walk(tree) if isinstance(node, ast.ClassDef) and node.name == "_RaggedTailMmaMixin"
+    )
     methods = {node.name: node for node in mixin.body if isinstance(node, ast.FunctionDef)}
     helper = methods["_ragged_gemm_kblock"]
     tensors = {"acc", "tCrA", "tCrSFA", "tCrB", "tCrSFB"}
     subscripts = [
-        node for node in ast.walk(helper) if isinstance(node, ast.Subscript)
-        and isinstance(node.value, ast.Name) and node.value.id in tensors
+        node
+        for node in ast.walk(helper)
+        if isinstance(node, ast.Subscript) and isinstance(node.value, ast.Name) and node.value.id in tensors
     ]
     assert {node.value.id for node in subscripts} == tensors
     expected_indices = {
@@ -169,10 +180,13 @@ def test_ragged_mma_preserves_rank_and_uses_only_finite_scales() -> None:
     assert not any(isinstance(node, ast.Slice) for node in ast.walk(helper)), "CuTe forbids partial slices"
 
     calls = [
-        node for node in ast.walk(helper) if isinstance(node, ast.Call)
+        node
+        for node in ast.walk(helper)
+        if isinstance(node, ast.Call)
         and isinstance(node.func, ast.Attribute)
         and isinstance(node.func.value, ast.Name)
-        and node.func.value.id == "cute" and node.func.attr == "gemm"
+        and node.func.value.id == "cute"
+        and node.func.attr == "gemm"
     ]
     assert len(calls) == 1
     gemm = calls[0]
@@ -183,12 +197,14 @@ def test_ragged_mma_preserves_rank_and_uses_only_finite_scales() -> None:
         assert isinstance(operand, ast.List) and len(operand.elts) == 2
         assert [node.value.id for node in operand.elts] == [name, scale]
     assert any(
-        isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute)
-        and node.func.attr == "vote_all_sync" for node in ast.walk(helper)
+        isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute) and node.func.attr == "vote_all_sync"
+        for node in ast.walk(helper)
     )
     assert any(
-        isinstance(node, ast.Compare) and isinstance(node.ops[0], ast.Eq)
-        and isinstance(node.comparators[0], ast.Constant) and node.comparators[0].value == 0
+        isinstance(node, ast.Compare)
+        and isinstance(node.ops[0], ast.Eq)
+        and isinstance(node.comparators[0], ast.Constant)
+        and node.comparators[0].value == 0
         for node in ast.walk(helper)
     )
 
@@ -198,22 +214,24 @@ def test_ragged_mma_preserves_rank_and_uses_only_finite_scales() -> None:
     assert isinstance(zero_acc.value.func.value, ast.Name) and zero_acc.value.func.value.id == "acc"
     assert isinstance(zero_acc.value.args[0], ast.Constant) and zero_acc.value.args[0].value == 0.0
     assert not any(
-        isinstance(node, ast.Constant) and node.value in (255, 4294967295, -1)
-        for node in ast.walk(mixin)
+        isinstance(node, ast.Constant) and node.value in (255, 4294967295, -1) for node in ast.walk(mixin)
     ), "MMA must never consume a NaN scale marker"
 
     pad_calls = [node for node in ast.walk(tree) if isinstance(node, ast.keyword) and node.arg == "SF_PAD"]
     assert pad_calls and all(isinstance(node.value, ast.Constant) and node.value.value == 0 for node in pad_calls)
     sfa_allocations = [
-        node.value for node in ast.walk(tree)
+        node.value
+        for node in ast.walk(tree)
         if isinstance(node, ast.Assign)
         and any(isinstance(target, ast.Name) and target.id == "sfa_blocked" for target in node.targets)
     ]
     assert len(sfa_allocations) == 10
     assert all(
-        isinstance(call, ast.Call) and isinstance(call.func, ast.Attribute)
+        isinstance(call, ast.Call)
+        and isinstance(call.func, ast.Attribute)
         and isinstance(call.func.value, ast.Name)
-        and call.func.value.id == "torch" and call.func.attr == "zeros"
+        and call.func.value.id == "torch"
+        and call.func.attr == "zeros"
         for call in sfa_allocations
     ), "activation-scale padding must be initialized to finite zero"
     assert not any(

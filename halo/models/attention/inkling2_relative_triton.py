@@ -239,6 +239,7 @@ def get_valid_mask(attention_mask: torch.Tensor | None) -> torch.Tensor | None:
     cache[key] = (weakref.ref(attention_mask), valid)
     return valid
 
+
 # Zero-spill SM120 (99 KiB SMEM, 188 SMs) tile configs: (BLOCK_M, BLOCK_N, num_warps, num_stages)
 DEFAULT_SM120_FWD_CFG = (64, 32, 8, 2)
 # 1.5x occupancy (12 warps/SM, REG<=156, STACK:0, bit-exact) on non-ring sliding layers (D<=128).
@@ -438,18 +439,47 @@ def get_key_query_bounds(
 
 @triton.jit
 def _inkling2_attn_fwd_kernel(
-    Q, K, V, Bias, Sinks, Out, LSE,
-    FirstK, Valid,
-    stride_qb, stride_qh, stride_qm, stride_qd,
-    stride_kb, stride_kh, stride_kn, stride_kd,
-    stride_vb, stride_vh, stride_vn, stride_vd,
-    stride_bb, stride_bh, stride_bm, stride_be,
-    stride_sb, stride_sh, stride_sm,
-    stride_ob, stride_om, stride_oh, stride_od,
-    stride_lb, stride_lh, stride_lm,
-    stride_fb, stride_fm,
-    stride_mb, stride_mn,
-    S, EXTENT,
+    Q,
+    K,
+    V,
+    Bias,
+    Sinks,
+    Out,
+    LSE,
+    FirstK,
+    Valid,
+    stride_qb,
+    stride_qh,
+    stride_qm,
+    stride_qd,
+    stride_kb,
+    stride_kh,
+    stride_kn,
+    stride_kd,
+    stride_vb,
+    stride_vh,
+    stride_vn,
+    stride_vd,
+    stride_bb,
+    stride_bh,
+    stride_bm,
+    stride_be,
+    stride_sb,
+    stride_sh,
+    stride_sm,
+    stride_ob,
+    stride_om,
+    stride_oh,
+    stride_od,
+    stride_lb,
+    stride_lh,
+    stride_lm,
+    stride_fb,
+    stride_fm,
+    stride_mb,
+    stride_mn,
+    S,
+    EXTENT,
     SM_SCALE,
     H: tl.constexpr,
     GQA_GROUPS: tl.constexpr,
@@ -507,7 +537,9 @@ def _inkling2_attn_fwd_kernel(
         offs_n = start_n + tl.arange(0, BLOCK_N)
         mask_n = offs_n < S
 
-        k = tl.load(k_base + offs_n[:, None] * stride_kn + offs_d[None, :] * stride_kd, mask=mask_n[:, None], other=0.0)
+        k = tl.load(
+            k_base + offs_n[:, None] * stride_kn + offs_d[None, :] * stride_kd, mask=mask_n[:, None], other=0.0
+        )
         qk = tl.dot(q, tl.trans(k), out_dtype=tl.float32) * qk_scale
 
         dist = (offs_m[:, None] - offs_n[None, :]).to(tl.int32)
@@ -574,7 +606,9 @@ def _inkling2_attn_fwd_kernel(
         l_i = l_i * alpha + tl.sum(p, axis=1)
         acc = acc * alpha[:, None]
 
-        v = tl.load(v_base + offs_n[:, None] * stride_vn + offs_d[None, :] * stride_vd, mask=mask_n[:, None], other=0.0)
+        v = tl.load(
+            v_base + offs_n[:, None] * stride_vn + offs_d[None, :] * stride_vd, mask=mask_n[:, None], other=0.0
+        )
         acc = tl.dot(p.to(v.dtype), v, acc, out_dtype=tl.float32)
         m_i = m_ij
 
@@ -591,13 +625,32 @@ def _inkling2_attn_fwd_kernel(
 
 @triton.jit
 def _inkling2_attn_bwd_preprocess_kernel(
-    Out, dO, Sinks, LSE, Delta, dSinks,
-    stride_ob, stride_om, stride_oh, stride_od,
-    stride_dob, stride_dom, stride_doh, stride_dod,
-    stride_sb, stride_sh, stride_sm,
-    stride_lb, stride_lh, stride_lm,
-    stride_db, stride_dh, stride_dm,
-    stride_dsb, stride_dsh, stride_dsm,
+    Out,
+    dO,
+    Sinks,
+    LSE,
+    Delta,
+    dSinks,
+    stride_ob,
+    stride_om,
+    stride_oh,
+    stride_od,
+    stride_dob,
+    stride_dom,
+    stride_doh,
+    stride_dod,
+    stride_sb,
+    stride_sh,
+    stride_sm,
+    stride_lb,
+    stride_lh,
+    stride_lm,
+    stride_db,
+    stride_dh,
+    stride_dm,
+    stride_dsb,
+    stride_dsh,
+    stride_dsm,
     S,
     H: tl.constexpr,
     HEAD_DIM: tl.constexpr,
@@ -628,7 +681,9 @@ def _inkling2_attn_bwd_preprocess_kernel(
 
     if COMPUTE_DSINKS:
         LOG2E: tl.constexpr = 1.4426950408889634
-        sink = tl.load(Sinks + b * stride_sb + h * stride_sh + offs_m * stride_sm, mask=mask_m, other=0.0).to(tl.float32)
+        sink = tl.load(Sinks + b * stride_sb + h * stride_sh + offs_m * stride_sm, mask=mask_m, other=0.0).to(
+            tl.float32
+        )
         lse2 = tl.load(LSE + b * stride_lb + h * stride_lh + offs_m * stride_lm, mask=mask_m, other=0.0).to(tl.float32)
         p_sink = tl.math.exp2(sink * LOG2E - lse2)
         dsink = (-p_sink * delta).to(dSinks.dtype.element_ty)
@@ -637,20 +692,57 @@ def _inkling2_attn_bwd_preprocess_kernel(
 
 @triton.jit
 def _inkling2_attn_bwd_dq_kernel(
-    Q, K, V, Bias, dO, LSE, Delta, dQ, dBias,
-    FirstK, Valid,
-    stride_qb, stride_qh, stride_qm, stride_qd,
-    stride_kb, stride_kh, stride_kn, stride_kd,
-    stride_vb, stride_vh, stride_vn, stride_vd,
-    stride_bb, stride_bh, stride_bm, stride_be,
-    stride_dob, stride_dom, stride_doh, stride_dod,
-    stride_lb, stride_lh, stride_lm,
-    stride_delb, stride_delh, stride_delm,
-    stride_dqb, stride_dqh, stride_dqm, stride_dqd,
-    stride_dbb, stride_dbh, stride_dbm, stride_dbe,
-    stride_fb, stride_fm,
-    stride_mb, stride_mn,
-    S, EXTENT,
+    Q,
+    K,
+    V,
+    Bias,
+    dO,
+    LSE,
+    Delta,
+    dQ,
+    dBias,
+    FirstK,
+    Valid,
+    stride_qb,
+    stride_qh,
+    stride_qm,
+    stride_qd,
+    stride_kb,
+    stride_kh,
+    stride_kn,
+    stride_kd,
+    stride_vb,
+    stride_vh,
+    stride_vn,
+    stride_vd,
+    stride_bb,
+    stride_bh,
+    stride_bm,
+    stride_be,
+    stride_dob,
+    stride_dom,
+    stride_doh,
+    stride_dod,
+    stride_lb,
+    stride_lh,
+    stride_lm,
+    stride_delb,
+    stride_delh,
+    stride_delm,
+    stride_dqb,
+    stride_dqh,
+    stride_dqm,
+    stride_dqd,
+    stride_dbb,
+    stride_dbh,
+    stride_dbm,
+    stride_dbe,
+    stride_fb,
+    stride_fm,
+    stride_mb,
+    stride_mn,
+    S,
+    EXTENT,
     SM_SCALE,
     H: tl.constexpr,
     GQA_GROUPS: tl.constexpr,
@@ -716,8 +808,12 @@ def _inkling2_attn_bwd_dq_kernel(
         offs_n = start_n + tl.arange(0, BLOCK_N)
         mask_n = offs_n < S
 
-        k = tl.load(k_base + offs_n[:, None] * stride_kn + offs_d[None, :] * stride_kd, mask=mask_n[:, None], other=0.0)
-        v = tl.load(v_base + offs_n[:, None] * stride_vn + offs_d[None, :] * stride_vd, mask=mask_n[:, None], other=0.0)
+        k = tl.load(
+            k_base + offs_n[:, None] * stride_kn + offs_d[None, :] * stride_kd, mask=mask_n[:, None], other=0.0
+        )
+        v = tl.load(
+            v_base + offs_n[:, None] * stride_vn + offs_d[None, :] * stride_vd, mask=mask_n[:, None], other=0.0
+        )
 
         qk = tl.dot(q, tl.trans(k), out_dtype=tl.float32) * qk_scale
 
@@ -758,7 +854,9 @@ def _inkling2_attn_bwd_dq_kernel(
             else:
                 safe_dist = tl.where(bias_mask, dist, 0)
                 if BIAS_CONTIG_E:
-                    rel = tl.load(bias_base + bias_row_off[:, None] + safe_dist, mask=bias_mask, other=0.0).to(tl.float32)
+                    rel = tl.load(bias_base + bias_row_off[:, None] + safe_dist, mask=bias_mask, other=0.0).to(
+                        tl.float32
+                    )
                 else:
                     rel = tl.load(
                         bias_base + bias_row_off[:, None] + safe_dist * stride_be,
@@ -778,9 +876,9 @@ def _inkling2_attn_bwd_dq_kernel(
             else:
                 safe_dist_ext = tl.where(bias_mask_ext, dist, 0)
                 if BIAS_CONTIG_E:
-                    rel = tl.load(
-                        bias_base + bias_row_off[:, None] + safe_dist_ext, mask=bias_mask_ext, other=0.0
-                    ).to(tl.float32)
+                    rel = tl.load(bias_base + bias_row_off[:, None] + safe_dist_ext, mask=bias_mask_ext, other=0.0).to(
+                        tl.float32
+                    )
                 else:
                     rel = tl.load(
                         bias_base + bias_row_off[:, None] + safe_dist_ext * stride_be,
@@ -788,10 +886,7 @@ def _inkling2_attn_bwd_dq_kernel(
                         other=0.0,
                     ).to(tl.float32)
                 qk = qk + rel * LOG2E
-        p = (
-            tl.math.exp2(qk - lse2[:, None])
-            if interior else tl.where(valid_qk, tl.math.exp2(qk - lse2[:, None]), 0.0)
-        )
+        p = tl.math.exp2(qk - lse2[:, None]) if interior else tl.where(valid_qk, tl.math.exp2(qk - lse2[:, None]), 0.0)
 
         dp = tl.dot(do, tl.trans(v), out_dtype=tl.float32)
         ds = p * (dp - Di[:, None])
@@ -921,21 +1016,60 @@ def _inkling2_attn_bwd_dq_kernel(
 
 @triton.jit
 def _inkling2_attn_bwd_dkdv_kernel(
-    Q, K, V, Bias, dO, LSE, Delta, dK, dV,
-    FirstK, LastQ, Valid,
-    stride_qb, stride_qh, stride_qm, stride_qd,
-    stride_kb, stride_kh, stride_kn, stride_kd,
-    stride_vb, stride_vh, stride_vn, stride_vd,
-    stride_bb, stride_bh, stride_bm, stride_be,
-    stride_dob, stride_dom, stride_doh, stride_dod,
-    stride_lb, stride_lh, stride_lm,
-    stride_delb, stride_delh, stride_delm,
-    stride_dkb, stride_dkh, stride_dkn, stride_dkd,
-    stride_dvb, stride_dvh, stride_dvn, stride_dvd,
-    stride_fb, stride_fm,
-    stride_lqb, stride_lqn,
-    stride_mb, stride_mn,
-    S, EXTENT,
+    Q,
+    K,
+    V,
+    Bias,
+    dO,
+    LSE,
+    Delta,
+    dK,
+    dV,
+    FirstK,
+    LastQ,
+    Valid,
+    stride_qb,
+    stride_qh,
+    stride_qm,
+    stride_qd,
+    stride_kb,
+    stride_kh,
+    stride_kn,
+    stride_kd,
+    stride_vb,
+    stride_vh,
+    stride_vn,
+    stride_vd,
+    stride_bb,
+    stride_bh,
+    stride_bm,
+    stride_be,
+    stride_dob,
+    stride_dom,
+    stride_doh,
+    stride_dod,
+    stride_lb,
+    stride_lh,
+    stride_lm,
+    stride_delb,
+    stride_delh,
+    stride_delm,
+    stride_dkb,
+    stride_dkh,
+    stride_dkn,
+    stride_dkd,
+    stride_dvb,
+    stride_dvh,
+    stride_dvn,
+    stride_dvd,
+    stride_fb,
+    stride_fm,
+    stride_lqb,
+    stride_lqn,
+    stride_mb,
+    stride_mn,
+    S,
+    EXTENT,
     SM_SCALE,
     H_KV: tl.constexpr,
     GQA_GROUPS: tl.constexpr,
@@ -1003,7 +1137,9 @@ def _inkling2_attn_bwd_dkdv_kernel(
             mask_m = offs_m < S
 
             # Register recycling: load Q/lse2/first_k first, defer dO/Di until after QK^T/bias/exp2 die (STACK:0).
-            q = tl.load(q_base + offs_m[:, None] * stride_qm + offs_d[None, :] * stride_qd, mask=mask_m[:, None], other=0.0)
+            q = tl.load(
+                q_base + offs_m[:, None] * stride_qm + offs_d[None, :] * stride_qd, mask=mask_m[:, None], other=0.0
+            )
             lse2 = tl.load(lse_base + offs_m * stride_lm, mask=mask_m, other=0.0)
             first_k = tl.load(fk_base + offs_m * stride_fm, mask=mask_m, other=S)
 
@@ -1030,7 +1166,12 @@ def _inkling2_attn_bwd_dkdv_kernel(
                 qkT = tl.dot(k, tl.trans(q), out_dtype=tl.float32) * qk_scale
 
                 distT = (offs_m[None, :] - offs_n[:, None]).to(tl.int32)
-                valid_kq = (offs_n[:, None] <= offs_m[None, :]) & (offs_n[:, None] >= first_k[None, :]) & mask_m[None, :] & v_mask[:, None]
+                valid_kq = (
+                    (offs_n[:, None] <= offs_m[None, :])
+                    & (offs_n[:, None] >= first_k[None, :])
+                    & mask_m[None, :]
+                    & v_mask[:, None]
+                )
                 if WINDOW_FITS_EXTENT:
                     bias_col_off = offs_m * stride_bm
                     if RING_BIAS:
@@ -1044,9 +1185,9 @@ def _inkling2_attn_bwd_dkdv_kernel(
                         bias_mask = valid_kq & mask_n[:, None]
                         safe_distT = tl.where(bias_mask, distT, 0)
                         if BIAS_CONTIG_E:
-                            relT = tl.load(bias_base + bias_col_off[None, :] + safe_distT, mask=bias_mask, other=0.0).to(
-                                tl.float32
-                            )
+                            relT = tl.load(
+                                bias_base + bias_col_off[None, :] + safe_distT, mask=bias_mask, other=0.0
+                            ).to(tl.float32)
                         else:
                             relT = tl.load(
                                 bias_base + bias_col_off[None, :] + safe_distT * stride_be,
@@ -1067,9 +1208,9 @@ def _inkling2_attn_bwd_dkdv_kernel(
                     else:
                         safe_distT = tl.where(bias_mask, distT, 0)
                         if BIAS_CONTIG_E:
-                            relT = tl.load(bias_base + bias_col_off[None, :] + safe_distT, mask=bias_mask, other=0.0).to(
-                                tl.float32
-                            )
+                            relT = tl.load(
+                                bias_base + bias_col_off[None, :] + safe_distT, mask=bias_mask, other=0.0
+                            ).to(tl.float32)
                         else:
                             relT = tl.load(
                                 bias_base + bias_col_off[None, :] + safe_distT * stride_be,
@@ -1079,7 +1220,9 @@ def _inkling2_attn_bwd_dkdv_kernel(
                     qkT = qkT + relT * LOG2E
             pT = tl.where(valid_kq, tl.math.exp2(qkT - lse2[None, :]), 0.0)
 
-            do = tl.load(do_base + offs_m[:, None] * stride_dom + offs_d[None, :] * stride_dod, mask=mask_m[:, None], other=0.0)
+            do = tl.load(
+                do_base + offs_m[:, None] * stride_dom + offs_d[None, :] * stride_dod, mask=mask_m[:, None], other=0.0
+            )
             Di = tl.load(del_base + offs_m * stride_delm, mask=mask_m, other=0.0)
 
             dv = tl.dot(pT.to(do.dtype), do, dv, out_dtype=tl.float32)
@@ -1129,12 +1272,26 @@ def _inkling2_attn_bwd_dkdv_kernel(
 
 @triton.jit
 def _inkling2_attn_bwd_dq_from_ds_kernel(
-    dS, K, dQ, FirstK,
-    stride_dsb, stride_dsh, stride_dsm, stride_dse,
-    stride_kb, stride_kh, stride_kn, stride_kd,
-    stride_dqb, stride_dqh, stride_dqm, stride_dqd,
-    stride_fb, stride_fm,
-    S, EXTENT,
+    dS,
+    K,
+    dQ,
+    FirstK,
+    stride_dsb,
+    stride_dsh,
+    stride_dsm,
+    stride_dse,
+    stride_kb,
+    stride_kh,
+    stride_kn,
+    stride_kd,
+    stride_dqb,
+    stride_dqh,
+    stride_dqm,
+    stride_dqd,
+    stride_fb,
+    stride_fm,
+    S,
+    EXTENT,
     SM_SCALE,
     H: tl.constexpr,
     GQA_GROUPS: tl.constexpr,
@@ -1173,7 +1330,9 @@ def _inkling2_attn_bwd_dq_from_ds_kernel(
         slot_start = tl.multiple_of(start_n & (EXTENT - 1), BLOCK_N)
         offs_slot = slot_start + tl.arange(0, BLOCK_N)
 
-        k = tl.load(k_base + offs_n[:, None] * stride_kn + offs_d[None, :] * stride_kd, mask=mask_n[:, None], other=0.0)
+        k = tl.load(
+            k_base + offs_n[:, None] * stride_kn + offs_d[None, :] * stride_kd, mask=mask_n[:, None], other=0.0
+        )
         ds = tl.load(ds_base + ds_row_off[:, None] + offs_slot[None, :], mask=mask_m[:, None], other=0.0)
         load_mask = (
             (offs_n[None, :] <= offs_m[:, None])
@@ -1235,18 +1394,47 @@ class _Inkling2RelativeTritonFn(torch.autograd.Function):
         fwd_extra = {"maxnreg": 168} if (bm, bn, nw, ns) == DEFAULT_SM120_FWD_SLIDING_CFG else {}
         grid = (triton.cdiv(S, bm), B * H)
         _inkling2_attn_fwd_kernel[grid](
-            query, key, value, position_bias, sinks_3d, out, lse,
-            first_k, valid_buf,
-            query.stride(0), query.stride(1), query.stride(2), query.stride(3),
-            key.stride(0), key.stride(1), key.stride(2), key.stride(3),
-            value.stride(0), value.stride(1), value.stride(2), value.stride(3),
-            position_bias.stride(0), position_bias.stride(1), position_bias.stride(2), position_bias.stride(3),
-            sinks_3d.stride(0), sinks_3d.stride(1), sinks_3d.stride(2),
-            out.stride(0), out.stride(1), out.stride(2), out.stride(3),
-            lse.stride(0), lse.stride(1), lse.stride(2),
-            first_k.stride(0), first_k.stride(1),
-            valid_buf.stride(0), valid_buf.stride(1),
-            S, E,
+            query,
+            key,
+            value,
+            position_bias,
+            sinks_3d,
+            out,
+            lse,
+            first_k,
+            valid_buf,
+            query.stride(0),
+            query.stride(1),
+            query.stride(2),
+            query.stride(3),
+            key.stride(0),
+            key.stride(1),
+            key.stride(2),
+            key.stride(3),
+            value.stride(0),
+            value.stride(1),
+            value.stride(2),
+            value.stride(3),
+            position_bias.stride(0),
+            position_bias.stride(1),
+            position_bias.stride(2),
+            position_bias.stride(3),
+            sinks_3d.stride(0),
+            sinks_3d.stride(1),
+            sinks_3d.stride(2),
+            out.stride(0),
+            out.stride(1),
+            out.stride(2),
+            out.stride(3),
+            lse.stride(0),
+            lse.stride(1),
+            lse.stride(2),
+            first_k.stride(0),
+            first_k.stride(1),
+            valid_buf.stride(0),
+            valid_buf.stride(1),
+            S,
+            E,
             scaling,
             H=H,
             GQA_GROUPS=gqa_groups,
@@ -1292,13 +1480,32 @@ class _Inkling2RelativeTritonFn(torch.autograd.Function):
 
         pre_bm = 64
         _inkling2_attn_bwd_preprocess_kernel[(triton.cdiv(S, pre_bm), B * H)](
-            out, grad_out, sinks_3d, lse, delta, grad_sinks_3d,
-            out.stride(0), out.stride(1), out.stride(2), out.stride(3),
-            grad_out.stride(0), grad_out.stride(1), grad_out.stride(2), grad_out.stride(3),
-            sinks_3d.stride(0), sinks_3d.stride(1), sinks_3d.stride(2),
-            lse.stride(0), lse.stride(1), lse.stride(2),
-            delta.stride(0), delta.stride(1), delta.stride(2),
-            grad_sinks_3d.stride(0), grad_sinks_3d.stride(1), grad_sinks_3d.stride(2),
+            out,
+            grad_out,
+            sinks_3d,
+            lse,
+            delta,
+            grad_sinks_3d,
+            out.stride(0),
+            out.stride(1),
+            out.stride(2),
+            out.stride(3),
+            grad_out.stride(0),
+            grad_out.stride(1),
+            grad_out.stride(2),
+            grad_out.stride(3),
+            sinks_3d.stride(0),
+            sinks_3d.stride(1),
+            sinks_3d.stride(2),
+            lse.stride(0),
+            lse.stride(1),
+            lse.stride(2),
+            delta.stride(0),
+            delta.stride(1),
+            delta.stride(2),
+            grad_sinks_3d.stride(0),
+            grad_sinks_3d.stride(1),
+            grad_sinks_3d.stride(2),
             S,
             H=H,
             HEAD_DIM=D,
@@ -1319,20 +1526,57 @@ class _Inkling2RelativeTritonFn(torch.autograd.Function):
                 grad_bias = position_bias
             bm, bn, nw, ns = ctx.bwd_dq_cfg
             _inkling2_attn_bwd_dq_kernel[(triton.cdiv(S, bm), B * H)](
-                query, key, value, position_bias, grad_out, lse, delta, grad_q, grad_bias,
-                first_k, valid_buf,
-                query.stride(0), query.stride(1), query.stride(2), query.stride(3),
-                key.stride(0), key.stride(1), key.stride(2), key.stride(3),
-                value.stride(0), value.stride(1), value.stride(2), value.stride(3),
-                position_bias.stride(0), position_bias.stride(1), position_bias.stride(2), position_bias.stride(3),
-                grad_out.stride(0), grad_out.stride(1), grad_out.stride(2), grad_out.stride(3),
-                lse.stride(0), lse.stride(1), lse.stride(2),
-                delta.stride(0), delta.stride(1), delta.stride(2),
-                grad_q.stride(0), grad_q.stride(1), grad_q.stride(2), grad_q.stride(3),
-                grad_bias.stride(0), grad_bias.stride(1), grad_bias.stride(2), grad_bias.stride(3),
-                first_k.stride(0), first_k.stride(1),
-                valid_buf.stride(0), valid_buf.stride(1),
-                S, E,
+                query,
+                key,
+                value,
+                position_bias,
+                grad_out,
+                lse,
+                delta,
+                grad_q,
+                grad_bias,
+                first_k,
+                valid_buf,
+                query.stride(0),
+                query.stride(1),
+                query.stride(2),
+                query.stride(3),
+                key.stride(0),
+                key.stride(1),
+                key.stride(2),
+                key.stride(3),
+                value.stride(0),
+                value.stride(1),
+                value.stride(2),
+                value.stride(3),
+                position_bias.stride(0),
+                position_bias.stride(1),
+                position_bias.stride(2),
+                position_bias.stride(3),
+                grad_out.stride(0),
+                grad_out.stride(1),
+                grad_out.stride(2),
+                grad_out.stride(3),
+                lse.stride(0),
+                lse.stride(1),
+                lse.stride(2),
+                delta.stride(0),
+                delta.stride(1),
+                delta.stride(2),
+                grad_q.stride(0),
+                grad_q.stride(1),
+                grad_q.stride(2),
+                grad_q.stride(3),
+                grad_bias.stride(0),
+                grad_bias.stride(1),
+                grad_bias.stride(2),
+                grad_bias.stride(3),
+                first_k.stride(0),
+                first_k.stride(1),
+                valid_buf.stride(0),
+                valid_buf.stride(1),
+                S,
+                E,
                 ctx.scaling,
                 H=H,
                 GQA_GROUPS=gqa_groups,
@@ -1360,21 +1604,60 @@ class _Inkling2RelativeTritonFn(torch.autograd.Function):
             bm, bn, nw, ns = _resolve_sm120_dkdv_cfg(ctx.bwd_dkdv_cfg, B, H_KV, S, D)
             dkdv_extra = {"maxnreg": 168} if (bm, bn, nw, ns) == DEFAULT_SM120_BWD_DKDV_SMALL_GRID_CFG else {}
             _inkling2_attn_bwd_dkdv_kernel[(triton.cdiv(S, bn), B * H_KV)](
-                query, key, value, position_bias, grad_out, lse, delta, grad_k, grad_v,
-                first_k, last_q, valid_buf,
-                query.stride(0), query.stride(1), query.stride(2), query.stride(3),
-                key.stride(0), key.stride(1), key.stride(2), key.stride(3),
-                value.stride(0), value.stride(1), value.stride(2), value.stride(3),
-                position_bias.stride(0), position_bias.stride(1), position_bias.stride(2), position_bias.stride(3),
-                grad_out.stride(0), grad_out.stride(1), grad_out.stride(2), grad_out.stride(3),
-                lse.stride(0), lse.stride(1), lse.stride(2),
-                delta.stride(0), delta.stride(1), delta.stride(2),
-                grad_k.stride(0), grad_k.stride(1), grad_k.stride(2), grad_k.stride(3),
-                grad_v.stride(0), grad_v.stride(1), grad_v.stride(2), grad_v.stride(3),
-                first_k.stride(0), first_k.stride(1),
-                last_q.stride(0), last_q.stride(1),
-                valid_buf.stride(0), valid_buf.stride(1),
-                S, E,
+                query,
+                key,
+                value,
+                position_bias,
+                grad_out,
+                lse,
+                delta,
+                grad_k,
+                grad_v,
+                first_k,
+                last_q,
+                valid_buf,
+                query.stride(0),
+                query.stride(1),
+                query.stride(2),
+                query.stride(3),
+                key.stride(0),
+                key.stride(1),
+                key.stride(2),
+                key.stride(3),
+                value.stride(0),
+                value.stride(1),
+                value.stride(2),
+                value.stride(3),
+                position_bias.stride(0),
+                position_bias.stride(1),
+                position_bias.stride(2),
+                position_bias.stride(3),
+                grad_out.stride(0),
+                grad_out.stride(1),
+                grad_out.stride(2),
+                grad_out.stride(3),
+                lse.stride(0),
+                lse.stride(1),
+                lse.stride(2),
+                delta.stride(0),
+                delta.stride(1),
+                delta.stride(2),
+                grad_k.stride(0),
+                grad_k.stride(1),
+                grad_k.stride(2),
+                grad_k.stride(3),
+                grad_v.stride(0),
+                grad_v.stride(1),
+                grad_v.stride(2),
+                grad_v.stride(3),
+                first_k.stride(0),
+                first_k.stride(1),
+                last_q.stride(0),
+                last_q.stride(1),
+                valid_buf.stride(0),
+                valid_buf.stride(1),
+                S,
+                E,
                 ctx.scaling,
                 H_KV=H_KV,
                 GQA_GROUPS=gqa_groups,
@@ -1447,12 +1730,38 @@ def warm_inkling2_relative_triton_kernels(calls, *, dtype: torch.dtype, device: 
     for call in sorted(calls, key=str):
         if call.head_dim not in _SUPPORTED_HEAD_DIMS or call.heads % call.kv_heads != 0:
             continue
-        q = torch.zeros((1, seq, call.heads, call.head_dim), device=device, dtype=dtype).transpose(1, 2).detach().requires_grad_()
-        k = torch.zeros((1, seq, call.kv_heads, call.head_dim), device=device, dtype=dtype).transpose(1, 2).detach().requires_grad_()
-        v = torch.zeros((1, seq, call.kv_heads, call.head_dim), device=device, dtype=dtype).transpose(1, 2).detach().requires_grad_()
-        sinks = torch.zeros((1, seq, call.heads), device=device, dtype=dtype).transpose(1, 2).unsqueeze(-1).detach().requires_grad_()
+        q = (
+            torch.zeros((1, seq, call.heads, call.head_dim), device=device, dtype=dtype)
+            .transpose(1, 2)
+            .detach()
+            .requires_grad_()
+        )
+        k = (
+            torch.zeros((1, seq, call.kv_heads, call.head_dim), device=device, dtype=dtype)
+            .transpose(1, 2)
+            .detach()
+            .requires_grad_()
+        )
+        v = (
+            torch.zeros((1, seq, call.kv_heads, call.head_dim), device=device, dtype=dtype)
+            .transpose(1, 2)
+            .detach()
+            .requires_grad_()
+        )
+        sinks = (
+            torch.zeros((1, seq, call.heads), device=device, dtype=dtype)
+            .transpose(1, 2)
+            .unsqueeze(-1)
+            .detach()
+            .requires_grad_()
+        )
         if warm_standard:
-            bias = torch.zeros((1, seq, call.heads, call.extent), device=device, dtype=dtype).transpose(1, 2).detach().requires_grad_()
+            bias = (
+                torch.zeros((1, seq, call.heads, call.extent), device=device, dtype=dtype)
+                .transpose(1, 2)
+                .detach()
+                .requires_grad_()
+            )
             out = inkling2_relative_triton_attention(
                 q, k, v, bias, sinks, call.scaling, sliding_window=call.extent, position_ids=position_ids
             )
@@ -1520,7 +1829,9 @@ def warm_inkling2_relative_triton_kernels(calls, *, dtype: torch.dtype, device: 
                         gqa_groups=call.heads // call.kv_heads,
                         device=device,
                     )
-    logger.info(f"Compiled SM120 Triton kernels for {len(calls)} inkling2_relative_flex signature(s) (factored_mode={mode})")
+    logger.info(
+        f"Compiled SM120 Triton kernels for {len(calls)} inkling2_relative_flex signature(s) (factored_mode={mode})"
+    )
 
 
 # ---------------------------------------------------------------------------
@@ -1534,19 +1845,50 @@ DEFAULT_SM120_FACTORED_BWD_DKDV_CFG = (32, 32, 8, 2)
 
 @triton.jit
 def _inkling2_attn_factored_fwd_kernel(
-    Q, K, V, R, P, Sinks, Out, LSE,
-    FirstK, Valid,
-    stride_qb, stride_qh, stride_qm, stride_qd,
-    stride_kb, stride_kh, stride_kn, stride_kd,
-    stride_vb, stride_vh, stride_vn, stride_vd,
-    stride_rb, stride_rm, stride_rh, stride_rr,
-    stride_pr, stride_pe,
-    stride_sb, stride_sh, stride_sm,
-    stride_ob, stride_om, stride_oh, stride_od,
-    stride_lb, stride_lh, stride_lm,
-    stride_fb, stride_fm,
-    stride_mb, stride_mn,
-    S, EXTENT,
+    Q,
+    K,
+    V,
+    R,
+    P,
+    Sinks,
+    Out,
+    LSE,
+    FirstK,
+    Valid,
+    stride_qb,
+    stride_qh,
+    stride_qm,
+    stride_qd,
+    stride_kb,
+    stride_kh,
+    stride_kn,
+    stride_kd,
+    stride_vb,
+    stride_vh,
+    stride_vn,
+    stride_vd,
+    stride_rb,
+    stride_rm,
+    stride_rh,
+    stride_rr,
+    stride_pr,
+    stride_pe,
+    stride_sb,
+    stride_sh,
+    stride_sm,
+    stride_ob,
+    stride_om,
+    stride_oh,
+    stride_od,
+    stride_lb,
+    stride_lh,
+    stride_lm,
+    stride_fb,
+    stride_fm,
+    stride_mb,
+    stride_mn,
+    S,
+    EXTENT,
     SM_SCALE,
     H: tl.constexpr,
     GQA_GROUPS: tl.constexpr,
@@ -1572,11 +1914,21 @@ def _inkling2_attn_factored_fwd_kernel(
     local_n = tl.arange(0, BLOCK_N)
     mask_m = offs_m < S
 
-    q = tl.load(Q + b * stride_qb + h * stride_qh + offs_m[:, None] * stride_qm + offs_d[None, :] * stride_qd, mask=mask_m[:, None], other=0.0)
-    r_tile = tl.load(R + b * stride_rb + h * stride_rh + offs_m[:, None] * stride_rm + offs_r[None, :] * stride_rr, mask=mask_m[:, None], other=0.0)
+    q = tl.load(
+        Q + b * stride_qb + h * stride_qh + offs_m[:, None] * stride_qm + offs_d[None, :] * stride_qd,
+        mask=mask_m[:, None],
+        other=0.0,
+    )
+    r_tile = tl.load(
+        R + b * stride_rb + h * stride_rh + offs_m[:, None] * stride_rm + offs_r[None, :] * stride_rr,
+        mask=mask_m[:, None],
+        other=0.0,
+    )
     gather_idx = local_m[:, None] + (BLOCK_N - 1) - local_n[None, :]
 
-    sink_val = tl.load(Sinks + b * stride_sb + h * stride_sh + offs_m * stride_sm, mask=mask_m, other=0.0).to(tl.float32)
+    sink_val = tl.load(Sinks + b * stride_sb + h * stride_sh + offs_m * stride_sm, mask=mask_m, other=0.0).to(
+        tl.float32
+    )
     first_k = tl.load(FirstK + b * stride_fb + offs_m * stride_fm, mask=mask_m, other=S)
     min_k = tl.min(first_k, axis=0)
     max_k_excl = tl.minimum(q_start + BLOCK_M, S)
@@ -1594,18 +1946,27 @@ def _inkling2_attn_factored_fwd_kernel(
     for start_n in range(k_start, max_k_excl, BLOCK_N):
         offs_n = start_n + local_n
         mask_n = offs_n < S
-        k = tl.load(k_base + offs_n[:, None] * stride_kn + offs_d[None, :] * stride_kd, mask=mask_n[:, None], other=0.0)
+        k = tl.load(
+            k_base + offs_n[:, None] * stride_kn + offs_d[None, :] * stride_kd, mask=mask_n[:, None], other=0.0
+        )
         qk = tl.dot(q, tl.trans(k)) * qk_scale_log2
 
         d_base = q_start - (start_n + BLOCK_N - 1)
         d_offs = d_base + offs_s
         d_mask = (d_offs >= 0) & (d_offs < EXTENT)
-        p_slice = tl.load(P + offs_r[:, None] * stride_pr + d_offs[None, :] * stride_pe, mask=d_mask[None, :], other=0.0)
+        p_slice = tl.load(
+            P + offs_r[:, None] * stride_pr + d_offs[None, :] * stride_pe, mask=d_mask[None, :], other=0.0
+        )
         b_toep = tl.dot(r_tile, p_slice)
         bias = tl.gather(b_toep, gather_idx, axis=1)
         qk = qk + bias * LOG2E
 
-        valid = (offs_n[None, :] <= offs_m[:, None]) & (offs_n[None, :] >= first_k[:, None]) & mask_n[None, :] & mask_m[:, None]
+        valid = (
+            (offs_n[None, :] <= offs_m[:, None])
+            & (offs_n[None, :] >= first_k[:, None])
+            & mask_n[None, :]
+            & mask_m[:, None]
+        )
         if HAS_VALID_MASK:
             valid_k = tl.load(Valid + b * stride_mb + offs_n * stride_mn, mask=mask_n, other=0) != 0
             valid = valid & valid_k[None, :]
@@ -1617,34 +1978,79 @@ def _inkling2_attn_factored_fwd_kernel(
         l_i = l_i * alpha + tl.sum(p_w, axis=1)
         acc = acc * alpha[:, None]
 
-        v = tl.load(v_base + offs_n[:, None] * stride_vn + offs_d[None, :] * stride_vd, mask=mask_n[:, None], other=0.0)
+        v = tl.load(
+            v_base + offs_n[:, None] * stride_vn + offs_d[None, :] * stride_vd, mask=mask_n[:, None], other=0.0
+        )
         acc = tl.dot(p_w.to(v.dtype), v, acc)
         m_i = m_ij
 
     inv_l = 1.0 / l_i
     out = (acc * inv_l[:, None]).to(Out.dtype.element_ty)
     lse = m_i + tl.math.log2(l_i)
-    tl.store(Out + b * stride_ob + offs_m[:, None] * stride_om + h * stride_oh + offs_d[None, :] * stride_od, out, mask=mask_m[:, None])
+    tl.store(
+        Out + b * stride_ob + offs_m[:, None] * stride_om + h * stride_oh + offs_d[None, :] * stride_od,
+        out,
+        mask=mask_m[:, None],
+    )
     tl.store(LSE + b * stride_lb + h * stride_lh + offs_m * stride_lm, lse, mask=mask_m)
 
 
 @triton.jit
 def _inkling2_attn_factored_bwd_dq_dr_kernel(
-    Q, K, V, R, P, DO, LSE, Delta, DQ, DR,
-    FirstK, Valid,
-    stride_qb, stride_qh, stride_qm, stride_qd,
-    stride_kb, stride_kh, stride_kn, stride_kd,
-    stride_vb, stride_vh, stride_vn, stride_vd,
-    stride_rb, stride_rm, stride_rh, stride_rr,
-    stride_pr, stride_pe,
-    stride_dob, stride_dom, stride_doh, stride_dod,
-    stride_lb, stride_lh, stride_lm,
-    stride_delb, stride_delh, stride_delm,
-    stride_dqb, stride_dqh, stride_dqm, stride_dqd,
-    stride_drb, stride_drm, stride_drh, stride_drr,
-    stride_fb, stride_fm,
-    stride_mb, stride_mn,
-    S, EXTENT,
+    Q,
+    K,
+    V,
+    R,
+    P,
+    DO,
+    LSE,
+    Delta,
+    DQ,
+    DR,
+    FirstK,
+    Valid,
+    stride_qb,
+    stride_qh,
+    stride_qm,
+    stride_qd,
+    stride_kb,
+    stride_kh,
+    stride_kn,
+    stride_kd,
+    stride_vb,
+    stride_vh,
+    stride_vn,
+    stride_vd,
+    stride_rb,
+    stride_rm,
+    stride_rh,
+    stride_rr,
+    stride_pr,
+    stride_pe,
+    stride_dob,
+    stride_dom,
+    stride_doh,
+    stride_dod,
+    stride_lb,
+    stride_lh,
+    stride_lm,
+    stride_delb,
+    stride_delh,
+    stride_delm,
+    stride_dqb,
+    stride_dqh,
+    stride_dqm,
+    stride_dqd,
+    stride_drb,
+    stride_drm,
+    stride_drh,
+    stride_drr,
+    stride_fb,
+    stride_fm,
+    stride_mb,
+    stride_mn,
+    S,
+    EXTENT,
     SM_SCALE,
     H: tl.constexpr,
     GQA_GROUPS: tl.constexpr,
@@ -1671,9 +2077,21 @@ def _inkling2_attn_factored_bwd_dq_dr_kernel(
     local_n = tl.arange(0, BLOCK_N)
     mask_m = offs_m < S
 
-    q = tl.load(Q + b * stride_qb + h * stride_qh + offs_m[:, None] * stride_qm + offs_d[None, :] * stride_qd, mask=mask_m[:, None], other=0.0)
-    r_tile = tl.load(R + b * stride_rb + h * stride_rh + offs_m[:, None] * stride_rm + offs_r[None, :] * stride_rr, mask=mask_m[:, None], other=0.0)
-    do = tl.load(DO + b * stride_dob + offs_m[:, None] * stride_dom + h * stride_doh + offs_d[None, :] * stride_dod, mask=mask_m[:, None], other=0.0)
+    q = tl.load(
+        Q + b * stride_qb + h * stride_qh + offs_m[:, None] * stride_qm + offs_d[None, :] * stride_qd,
+        mask=mask_m[:, None],
+        other=0.0,
+    )
+    r_tile = tl.load(
+        R + b * stride_rb + h * stride_rh + offs_m[:, None] * stride_rm + offs_r[None, :] * stride_rr,
+        mask=mask_m[:, None],
+        other=0.0,
+    )
+    do = tl.load(
+        DO + b * stride_dob + offs_m[:, None] * stride_dom + h * stride_doh + offs_d[None, :] * stride_dod,
+        mask=mask_m[:, None],
+        other=0.0,
+    )
     lse = tl.load(LSE + b * stride_lb + h * stride_lh + offs_m * stride_lm, mask=mask_m, other=0.0)
     delta = tl.load(Delta + b * stride_delb + h * stride_delh + offs_m * stride_delm, mask=mask_m, other=0.0)
     first_k = tl.load(FirstK + b * stride_fb + offs_m * stride_fm, mask=mask_m, other=S)
@@ -1694,19 +2112,30 @@ def _inkling2_attn_factored_bwd_dq_dr_kernel(
     for start_n in range(k_start, max_k_excl, BLOCK_N):
         offs_n = start_n + local_n
         mask_n = offs_n < S
-        k = tl.load(k_base + offs_n[:, None] * stride_kn + offs_d[None, :] * stride_kd, mask=mask_n[:, None], other=0.0)
-        v = tl.load(v_base + offs_n[:, None] * stride_vn + offs_d[None, :] * stride_vd, mask=mask_n[:, None], other=0.0)
+        k = tl.load(
+            k_base + offs_n[:, None] * stride_kn + offs_d[None, :] * stride_kd, mask=mask_n[:, None], other=0.0
+        )
+        v = tl.load(
+            v_base + offs_n[:, None] * stride_vn + offs_d[None, :] * stride_vd, mask=mask_n[:, None], other=0.0
+        )
 
         qk = tl.dot(q, tl.trans(k)) * qk_scale_log2
         d_base = q_start - (start_n + BLOCK_N - 1)
         d_offs = d_base + offs_s
         d_mask = (d_offs >= 0) & (d_offs < EXTENT)
-        p_slice = tl.load(P + offs_r[:, None] * stride_pr + d_offs[None, :] * stride_pe, mask=d_mask[None, :], other=0.0)
+        p_slice = tl.load(
+            P + offs_r[:, None] * stride_pr + d_offs[None, :] * stride_pe, mask=d_mask[None, :], other=0.0
+        )
         b_toep = tl.dot(r_tile, p_slice)
         bias = tl.gather(b_toep, local_m[:, None] + (BLOCK_N - 1) - local_n[None, :], axis=1)
         qk = qk + bias * LOG2E
 
-        valid = (offs_n[None, :] <= offs_m[:, None]) & (offs_n[None, :] >= first_k[:, None]) & mask_n[None, :] & mask_m[:, None]
+        valid = (
+            (offs_n[None, :] <= offs_m[:, None])
+            & (offs_n[None, :] >= first_k[:, None])
+            & mask_n[None, :]
+            & mask_m[:, None]
+        )
         if HAS_VALID_MASK:
             valid_k = tl.load(Valid + b * stride_mb + offs_n * stride_mn, mask=mask_n, other=0) != 0
             valid = valid & valid_k[None, :]
@@ -1722,29 +2151,78 @@ def _inkling2_attn_factored_bwd_dq_dr_kernel(
             dr = tl.dot(ds_shifted.to(p_slice.dtype), tl.trans(p_slice), dr)
 
     dq = (dq * SM_SCALE).to(DQ.dtype.element_ty)
-    tl.store(DQ + b * stride_dqb + h * stride_dqh + offs_m[:, None] * stride_dqm + offs_d[None, :] * stride_dqd, dq, mask=mask_m[:, None])
+    tl.store(
+        DQ + b * stride_dqb + h * stride_dqh + offs_m[:, None] * stride_dqm + offs_d[None, :] * stride_dqd,
+        dq,
+        mask=mask_m[:, None],
+    )
     if WRITE_DR:
-        tl.store(DR + b * stride_drb + offs_m[:, None] * stride_drm + h * stride_drh + offs_r[None, :] * stride_drr, dr.to(DR.dtype.element_ty), mask=mask_m[:, None])
+        tl.store(
+            DR + b * stride_drb + offs_m[:, None] * stride_drm + h * stride_drh + offs_r[None, :] * stride_drr,
+            dr.to(DR.dtype.element_ty),
+            mask=mask_m[:, None],
+        )
 
 
 @triton.jit
 def _inkling2_attn_factored_bwd_dkdv_kernel(
-    Q, K, V, R, P, DO, LSE, Delta, DK, DV,
-    FirstK, LastQ, Valid,
-    stride_qb, stride_qh, stride_qm, stride_qd,
-    stride_kb, stride_kh, stride_kn, stride_kd,
-    stride_vb, stride_vh, stride_vn, stride_vd,
-    stride_rb, stride_rm, stride_rh, stride_rr,
-    stride_pr, stride_pe,
-    stride_dob, stride_dom, stride_doh, stride_dod,
-    stride_lb, stride_lh, stride_lm,
-    stride_delb, stride_delh, stride_delm,
-    stride_dkb, stride_dkh, stride_dkn, stride_dkd,
-    stride_dvb, stride_dvh, stride_dvn, stride_dvd,
-    stride_fb, stride_fm,
-    stride_lqb, stride_lqm,
-    stride_mb, stride_mn,
-    S, EXTENT,
+    Q,
+    K,
+    V,
+    R,
+    P,
+    DO,
+    LSE,
+    Delta,
+    DK,
+    DV,
+    FirstK,
+    LastQ,
+    Valid,
+    stride_qb,
+    stride_qh,
+    stride_qm,
+    stride_qd,
+    stride_kb,
+    stride_kh,
+    stride_kn,
+    stride_kd,
+    stride_vb,
+    stride_vh,
+    stride_vn,
+    stride_vd,
+    stride_rb,
+    stride_rm,
+    stride_rh,
+    stride_rr,
+    stride_pr,
+    stride_pe,
+    stride_dob,
+    stride_dom,
+    stride_doh,
+    stride_dod,
+    stride_lb,
+    stride_lh,
+    stride_lm,
+    stride_delb,
+    stride_delh,
+    stride_delm,
+    stride_dkb,
+    stride_dkh,
+    stride_dkn,
+    stride_dkd,
+    stride_dvb,
+    stride_dvh,
+    stride_dvn,
+    stride_dvd,
+    stride_fb,
+    stride_fm,
+    stride_lqb,
+    stride_lqm,
+    stride_mb,
+    stride_mn,
+    S,
+    EXTENT,
     SM_SCALE,
     H_KV: tl.constexpr,
     GQA_GROUPS: tl.constexpr,
@@ -1769,8 +2247,16 @@ def _inkling2_attn_factored_bwd_dkdv_kernel(
     offs_s = tl.arange(0, SLICE)
     mask_n = offs_n < S
 
-    k = tl.load(K + b * stride_kb + h_kv * stride_kh + offs_n[:, None] * stride_kn + offs_d[None, :] * stride_kd, mask=mask_n[:, None], other=0.0)
-    v = tl.load(V + b * stride_vb + h_kv * stride_vh + offs_n[:, None] * stride_vn + offs_d[None, :] * stride_vd, mask=mask_n[:, None], other=0.0)
+    k = tl.load(
+        K + b * stride_kb + h_kv * stride_kh + offs_n[:, None] * stride_kn + offs_d[None, :] * stride_kd,
+        mask=mask_n[:, None],
+        other=0.0,
+    )
+    v = tl.load(
+        V + b * stride_vb + h_kv * stride_vh + offs_n[:, None] * stride_vn + offs_d[None, :] * stride_vd,
+        mask=mask_n[:, None],
+        other=0.0,
+    )
     last_q = tl.load(LastQ + b * stride_lqb + offs_n * stride_lqm, mask=mask_n, other=-1)
     max_q_excl = tl.minimum(tl.max(last_q, axis=0) + 1, S)
     if HAS_VALID_MASK:
@@ -1795,9 +2281,15 @@ def _inkling2_attn_factored_bwd_dkdv_kernel(
         for start_m in range(q_start_init, max_q_excl, BLOCK_M):
             offs_m = start_m + local_m
             mask_m = offs_m < S
-            q = tl.load(q_base + offs_m[:, None] * stride_qm + offs_d[None, :] * stride_qd, mask=mask_m[:, None], other=0.0)
-            r_tile = tl.load(r_base + offs_m[:, None] * stride_rm + offs_r[None, :] * stride_rr, mask=mask_m[:, None], other=0.0)
-            do = tl.load(do_base + offs_m[:, None] * stride_dom + offs_d[None, :] * stride_dod, mask=mask_m[:, None], other=0.0)
+            q = tl.load(
+                q_base + offs_m[:, None] * stride_qm + offs_d[None, :] * stride_qd, mask=mask_m[:, None], other=0.0
+            )
+            r_tile = tl.load(
+                r_base + offs_m[:, None] * stride_rm + offs_r[None, :] * stride_rr, mask=mask_m[:, None], other=0.0
+            )
+            do = tl.load(
+                do_base + offs_m[:, None] * stride_dom + offs_d[None, :] * stride_dod, mask=mask_m[:, None], other=0.0
+            )
             lse = tl.load(lse_base + offs_m * stride_lm, mask=mask_m, other=0.0)
             delta = tl.load(delta_base + offs_m * stride_delm, mask=mask_m, other=0.0)
             first_k = tl.load(FirstK + b * stride_fb + offs_m * stride_fm, mask=mask_m, other=S)
@@ -1806,12 +2298,19 @@ def _inkling2_attn_factored_bwd_dkdv_kernel(
             d_base = start_m - (k_start + BLOCK_N - 1)
             d_offs = d_base + offs_s
             d_mask = (d_offs >= 0) & (d_offs < EXTENT)
-            p_slice = tl.load(P + offs_r[:, None] * stride_pr + d_offs[None, :] * stride_pe, mask=d_mask[None, :], other=0.0)
+            p_slice = tl.load(
+                P + offs_r[:, None] * stride_pr + d_offs[None, :] * stride_pe, mask=d_mask[None, :], other=0.0
+            )
             b_toep = tl.dot(r_tile, p_slice)
             bias = tl.gather(b_toep, gather_idx, axis=1)
             qk = qk + bias * LOG2E
 
-            valid = (offs_n[None, :] <= offs_m[:, None]) & (offs_n[None, :] >= first_k[:, None]) & mask_n[None, :] & mask_m[:, None]
+            valid = (
+                (offs_n[None, :] <= offs_m[:, None])
+                & (offs_n[None, :] >= first_k[:, None])
+                & mask_n[None, :]
+                & mask_m[:, None]
+            )
             if HAS_VALID_MASK:
                 valid = valid & valid_k[None, :]
             p_w = tl.where(valid, tl.math.exp2(qk - lse[:, None]), 0.0)
@@ -1821,27 +2320,69 @@ def _inkling2_attn_factored_bwd_dkdv_kernel(
             dk = tl.dot(tl.trans(ds.to(q.dtype)), q, dk)
 
     dk = (dk * SM_SCALE).to(DK.dtype.element_ty)
-    tl.store(DK + b * stride_dkb + h_kv * stride_dkh + offs_n[:, None] * stride_dkn + offs_d[None, :] * stride_dkd, dk, mask=mask_n[:, None])
-    tl.store(DV + b * stride_dvb + h_kv * stride_dvh + offs_n[:, None] * stride_dvn + offs_d[None, :] * stride_dvd, dv.to(DV.dtype.element_ty), mask=mask_n[:, None])
+    tl.store(
+        DK + b * stride_dkb + h_kv * stride_dkh + offs_n[:, None] * stride_dkn + offs_d[None, :] * stride_dkd,
+        dk,
+        mask=mask_n[:, None],
+    )
+    tl.store(
+        DV + b * stride_dvb + h_kv * stride_dvh + offs_n[:, None] * stride_dvn + offs_d[None, :] * stride_dvd,
+        dv.to(DV.dtype.element_ty),
+        mask=mask_n[:, None],
+    )
 
 
 @triton.jit
 def _inkling2_attn_factored_bwd_dkdv_write_ds_kernel(
-    Q, K, V, R, P, dO, LSE, Delta, dK, dV, dS,
-    FirstK, LastQ, Valid,
-    stride_qb, stride_qh, stride_qm,
-    stride_kb, stride_kh, stride_kn,
-    stride_vb, stride_vh, stride_vn,
-    stride_rb, stride_rm, stride_rh,
+    Q,
+    K,
+    V,
+    R,
+    P,
+    dO,
+    LSE,
+    Delta,
+    dK,
+    dV,
+    dS,
+    FirstK,
+    LastQ,
+    Valid,
+    stride_qb,
+    stride_qh,
+    stride_qm,
+    stride_kb,
+    stride_kh,
+    stride_kn,
+    stride_vb,
+    stride_vh,
+    stride_vn,
+    stride_rb,
+    stride_rm,
+    stride_rh,
     stride_pr,
-    stride_dob, stride_dom, stride_doh,
-    stride_lb, stride_lh,
-    stride_delb, stride_delh,
-    stride_dkb, stride_dkh, stride_dkn,
-    stride_dvb, stride_dvh, stride_dvn,
-    stride_dsb, stride_dsh, stride_dsm,
-    stride_fb, stride_lqb, stride_mb,
-    S, EXTENT, SM_SCALE,
+    stride_dob,
+    stride_dom,
+    stride_doh,
+    stride_lb,
+    stride_lh,
+    stride_delb,
+    stride_delh,
+    stride_dkb,
+    stride_dkh,
+    stride_dkn,
+    stride_dvb,
+    stride_dvh,
+    stride_dvn,
+    stride_dsb,
+    stride_dsh,
+    stride_dsm,
+    stride_fb,
+    stride_lqb,
+    stride_mb,
+    S,
+    EXTENT,
+    SM_SCALE,
     H_KV: tl.constexpr,
     GQA_GROUPS: tl.constexpr,
     HEAD_DIM: tl.constexpr,
@@ -2012,12 +2553,22 @@ def _inkling2_attn_factored_bwd_dkdv_write_ds_kernel(
 
 @triton.jit
 def _causal_panel_bias_prod_kernel(
-    R, P, Bias, FirstK,
-    stride_rb, stride_rh, stride_rr,
-    stride_pr, stride_pe,
-    stride_bb, stride_bh, stride_be,
-    stride_fb, stride_fm,
-    S, E,
+    R,
+    P,
+    Bias,
+    FirstK,
+    stride_rb,
+    stride_rh,
+    stride_rr,
+    stride_pr,
+    stride_pe,
+    stride_bb,
+    stride_bh,
+    stride_be,
+    stride_fb,
+    stride_fm,
+    S,
+    E,
     H: tl.constexpr,
     D_REL: tl.constexpr,
     BLOCK_M: tl.constexpr,
@@ -2066,12 +2617,22 @@ def _causal_panel_bias_prod_kernel(
 
 @triton.jit
 def _causal_panel_dr_contract_kernel(
-    dBias, P, dR, FirstK,
-    stride_dbb, stride_dbh, stride_dbe,
-    stride_pr, stride_pe,
-    stride_drb, stride_drh, stride_drr,
-    stride_fb, stride_fm,
-    S, E,
+    dBias,
+    P,
+    dR,
+    FirstK,
+    stride_dbb,
+    stride_dbh,
+    stride_dbe,
+    stride_pr,
+    stride_pe,
+    stride_drb,
+    stride_drh,
+    stride_drr,
+    stride_fb,
+    stride_fm,
+    S,
+    E,
     H: tl.constexpr,
     D_REL: tl.constexpr,
     BLOCK_M: tl.constexpr,
@@ -2119,12 +2680,24 @@ def _causal_panel_dr_contract_kernel(
 
 @triton.jit
 def _causal_panel_bias_prod_ring_slot_kernel(
-    R, P, Bias, FirstK,
-    stride_rb, stride_rs, stride_rh, stride_rr,
-    stride_pr, stride_pe,
-    stride_bb, stride_bs, stride_bh, stride_be,
-    stride_fb, stride_fm,
-    S, E,
+    R,
+    P,
+    Bias,
+    FirstK,
+    stride_rb,
+    stride_rs,
+    stride_rh,
+    stride_rr,
+    stride_pr,
+    stride_pe,
+    stride_bb,
+    stride_bs,
+    stride_bh,
+    stride_be,
+    stride_fb,
+    stride_fm,
+    S,
+    E,
     H: tl.constexpr,
     D_REL: tl.constexpr,
     BLOCK_H: tl.constexpr,
@@ -2142,7 +2715,9 @@ def _causal_panel_bias_prod_ring_slot_kernel(
     offs_h = tl.arange(0, BLOCK_H)
     mask_h = offs_h < H
     offs_r = tl.arange(0, D_REL)
-    r_ptrs = R + b * stride_rb + s64 * stride_rs + offs_h[:, None].to(tl.int64) * stride_rh + offs_r[None, :] * stride_rr
+    r_ptrs = (
+        R + b * stride_rb + s64 * stride_rs + offs_h[:, None].to(tl.int64) * stride_rh + offs_r[None, :] * stride_rr
+    )
     r_tile = tl.load(r_ptrs, mask=mask_h[:, None], other=0.0)
 
     fk = tl.load(FirstK + b * stride_fb + s64 * stride_fm)
@@ -2166,12 +2741,24 @@ def _causal_panel_bias_prod_ring_slot_kernel(
 
 @triton.jit
 def _causal_panel_dr_contract_ring_slot_kernel(
-    dBias, P, dR, FirstK,
-    stride_dbb, stride_dbs, stride_dbh, stride_dbe,
-    stride_pr, stride_pe,
-    stride_drb, stride_drs, stride_drh, stride_drr,
-    stride_fb, stride_fm,
-    S, E,
+    dBias,
+    P,
+    dR,
+    FirstK,
+    stride_dbb,
+    stride_dbs,
+    stride_dbh,
+    stride_dbe,
+    stride_pr,
+    stride_pe,
+    stride_drb,
+    stride_drs,
+    stride_drh,
+    stride_drr,
+    stride_fb,
+    stride_fm,
+    S,
+    E,
     H: tl.constexpr,
     D_REL: tl.constexpr,
     BLOCK_H: tl.constexpr,
@@ -2206,18 +2793,34 @@ def _causal_panel_dr_contract_ring_slot_kernel(
             p_tile = tl.load(P + offs_r[:, None] * stride_pr + d_slot[None, :] * stride_pe)
             dr_acc = tl.dot(db_tile, tl.trans(p_tile), dr_acc, out_dtype=tl.float32)
 
-    dr_ptrs = dR + b * stride_drb + s64 * stride_drs + offs_h[:, None].to(tl.int64) * stride_drh + offs_r[None, :] * stride_drr
+    dr_ptrs = (
+        dR
+        + b * stride_drb
+        + s64 * stride_drs
+        + offs_h[:, None].to(tl.int64) * stride_drh
+        + offs_r[None, :] * stride_drr
+    )
     tl.store(dr_ptrs, dr_acc.to(dR.dtype.element_ty), mask=mask_h[:, None])
 
 
 @triton.jit
 def _causal_panel_bias_prod_ring_dtile_kernel(
-    R, P, Bias, FirstK,
-    stride_rb, stride_rh, stride_rr,
-    stride_pr, stride_pe,
-    stride_bb, stride_bh, stride_be,
-    stride_fb, stride_fm,
-    S, E,
+    R,
+    P,
+    Bias,
+    FirstK,
+    stride_rb,
+    stride_rh,
+    stride_rr,
+    stride_pr,
+    stride_pe,
+    stride_bb,
+    stride_bh,
+    stride_be,
+    stride_fb,
+    stride_fm,
+    S,
+    E,
     H: tl.constexpr,
     D_REL: tl.constexpr,
     BLOCK_M: tl.constexpr,
@@ -2262,12 +2865,22 @@ def _causal_panel_bias_prod_ring_dtile_kernel(
 
 @triton.jit
 def _causal_panel_dr_contract_ring_dtile_kernel(
-    dBias, P, dR, FirstK,
-    stride_dbb, stride_dbh, stride_dbe,
-    stride_pr, stride_pe,
-    stride_drb, stride_drh, stride_drr,
-    stride_fb, stride_fm,
-    S, E,
+    dBias,
+    P,
+    dR,
+    FirstK,
+    stride_dbb,
+    stride_dbh,
+    stride_dbe,
+    stride_pr,
+    stride_pe,
+    stride_drb,
+    stride_drh,
+    stride_drr,
+    stride_fb,
+    stride_fm,
+    S,
+    E,
     H: tl.constexpr,
     D_REL: tl.constexpr,
     BLOCK_M: tl.constexpr,
@@ -2326,12 +2939,24 @@ def _launch_causal_panel_bias_prod(
         block_h = max(16, triton.next_power_of_2(h))
         block_e = min(128, e)
         _causal_panel_bias_prod_ring_slot_kernel[(s, b)](
-            rel_c, proj_c, bias_bsh, first_k,
-            rel_c.stride(0), rel_c.stride(1), rel_c.stride(2), rel_c.stride(3),
-            proj_c.stride(0), proj_c.stride(1),
-            bias_bsh.stride(0), bias_bsh.stride(1), bias_bsh.stride(2), bias_bsh.stride(3),
-            first_k.stride(0), first_k.stride(1),
-            s, e,
+            rel_c,
+            proj_c,
+            bias_bsh,
+            first_k,
+            rel_c.stride(0),
+            rel_c.stride(1),
+            rel_c.stride(2),
+            rel_c.stride(3),
+            proj_c.stride(0),
+            proj_c.stride(1),
+            bias_bsh.stride(0),
+            bias_bsh.stride(1),
+            bias_bsh.stride(2),
+            bias_bsh.stride(3),
+            first_k.stride(0),
+            first_k.stride(1),
+            s,
+            e,
             H=h,
             D_REL=d_rel,
             BLOCK_H=block_h,
@@ -2344,12 +2969,22 @@ def _launch_causal_panel_bias_prod(
         bm = 64
         block_e = min(128, e)
         _causal_panel_bias_prod_ring_dtile_kernel[(triton.cdiv(s * h, bm), b)](
-            rel_c, proj_c, bias_bsh, first_k,
-            rel_c.stride(0), rel_c.stride(2), rel_c.stride(3),
-            proj_c.stride(0), proj_c.stride(1),
-            bias_bsh.stride(0), bias_bsh.stride(2), bias_bsh.stride(3),
-            first_k.stride(0), first_k.stride(1),
-            s, e,
+            rel_c,
+            proj_c,
+            bias_bsh,
+            first_k,
+            rel_c.stride(0),
+            rel_c.stride(2),
+            rel_c.stride(3),
+            proj_c.stride(0),
+            proj_c.stride(1),
+            bias_bsh.stride(0),
+            bias_bsh.stride(2),
+            bias_bsh.stride(3),
+            first_k.stride(0),
+            first_k.stride(1),
+            s,
+            e,
             H=h,
             D_REL=d_rel,
             BLOCK_M=bm,
@@ -2361,12 +2996,22 @@ def _launch_causal_panel_bias_prod(
         return
     bm = 128
     _causal_panel_bias_prod_kernel[(triton.cdiv(s * h, bm), b)](
-        rel_c, proj_c, bias_bsh, first_k,
-        rel_c.stride(0), rel_c.stride(2), rel_c.stride(3),
-        proj_c.stride(0), proj_c.stride(1),
-        bias_bsh.stride(0), bias_bsh.stride(2), bias_bsh.stride(3),
-        first_k.stride(0), first_k.stride(1),
-        s, e,
+        rel_c,
+        proj_c,
+        bias_bsh,
+        first_k,
+        rel_c.stride(0),
+        rel_c.stride(2),
+        rel_c.stride(3),
+        proj_c.stride(0),
+        proj_c.stride(1),
+        bias_bsh.stride(0),
+        bias_bsh.stride(2),
+        bias_bsh.stride(3),
+        first_k.stride(0),
+        first_k.stride(1),
+        s,
+        e,
         H=h,
         D_REL=d_rel,
         BLOCK_M=bm,
@@ -2391,12 +3036,24 @@ def _launch_causal_panel_dr_contract(
         block_h = max(16, triton.next_power_of_2(h))
         block_e = min(128, e)
         _causal_panel_dr_contract_ring_slot_kernel[(s, b)](
-            dbias_bsh, proj_c, grad_r, first_k,
-            dbias_bsh.stride(0), dbias_bsh.stride(1), dbias_bsh.stride(2), dbias_bsh.stride(3),
-            proj_c.stride(0), proj_c.stride(1),
-            grad_r.stride(0), grad_r.stride(1), grad_r.stride(2), grad_r.stride(3),
-            first_k.stride(0), first_k.stride(1),
-            s, e,
+            dbias_bsh,
+            proj_c,
+            grad_r,
+            first_k,
+            dbias_bsh.stride(0),
+            dbias_bsh.stride(1),
+            dbias_bsh.stride(2),
+            dbias_bsh.stride(3),
+            proj_c.stride(0),
+            proj_c.stride(1),
+            grad_r.stride(0),
+            grad_r.stride(1),
+            grad_r.stride(2),
+            grad_r.stride(3),
+            first_k.stride(0),
+            first_k.stride(1),
+            s,
+            e,
             H=h,
             D_REL=d_rel,
             BLOCK_H=block_h,
@@ -2409,12 +3066,22 @@ def _launch_causal_panel_dr_contract(
         bm = 64
         block_e = min(128, e)
         _causal_panel_dr_contract_ring_dtile_kernel[(triton.cdiv(s * h, bm), b)](
-            dbias_bsh, proj_c, grad_r, first_k,
-            dbias_bsh.stride(0), dbias_bsh.stride(2), dbias_bsh.stride(3),
-            proj_c.stride(0), proj_c.stride(1),
-            grad_r.stride(0), grad_r.stride(2), grad_r.stride(3),
-            first_k.stride(0), first_k.stride(1),
-            s, e,
+            dbias_bsh,
+            proj_c,
+            grad_r,
+            first_k,
+            dbias_bsh.stride(0),
+            dbias_bsh.stride(2),
+            dbias_bsh.stride(3),
+            proj_c.stride(0),
+            proj_c.stride(1),
+            grad_r.stride(0),
+            grad_r.stride(2),
+            grad_r.stride(3),
+            first_k.stride(0),
+            first_k.stride(1),
+            s,
+            e,
             H=h,
             D_REL=d_rel,
             BLOCK_M=bm,
@@ -2426,12 +3093,22 @@ def _launch_causal_panel_dr_contract(
         return
     bm = 64
     _causal_panel_dr_contract_kernel[(triton.cdiv(s * h, bm), b)](
-        dbias_bsh, proj_c, grad_r, first_k,
-        dbias_bsh.stride(0), dbias_bsh.stride(2), dbias_bsh.stride(3),
-        proj_c.stride(0), proj_c.stride(1),
-        grad_r.stride(0), grad_r.stride(2), grad_r.stride(3),
-        first_k.stride(0), first_k.stride(1),
-        s, e,
+        dbias_bsh,
+        proj_c,
+        grad_r,
+        first_k,
+        dbias_bsh.stride(0),
+        dbias_bsh.stride(2),
+        dbias_bsh.stride(3),
+        proj_c.stride(0),
+        proj_c.stride(1),
+        grad_r.stride(0),
+        grad_r.stride(2),
+        grad_r.stride(3),
+        first_k.stride(0),
+        first_k.stride(1),
+        s,
+        e,
         H=h,
         D_REL=d_rel,
         BLOCK_M=bm,
@@ -2523,11 +3200,31 @@ class _Inkling2RelativeTritonFactoredFn(torch.autograd.Function):
             dev_ctx = torch.cuda.device(query.device) if query.is_cuda else contextlib.nullcontext()
             with dev_ctx:
                 fwd_prep = launch_sm120_nvfp4_warpspec_fwd(
-                    query, key, value, rel_states, proj_c, sinks_3d, first_k, valid, out, lse, scaling,
-                    window_fits_extent=window_fits_extent, nvfp4_qk=nvfp4_qk,
+                    query,
+                    key,
+                    value,
+                    rel_states,
+                    proj_c,
+                    sinks_3d,
+                    first_k,
+                    valid,
+                    out,
+                    lse,
+                    scaling,
+                    window_fits_extent=window_fits_extent,
+                    nvfp4_qk=nvfp4_qk,
                 )
             ctx.save_for_backward(
-                query, key, value, rel_states, proj_c, sinks_3d, out, lse, first_k, last_q,
+                query,
+                key,
+                value,
+                rel_states,
+                proj_c,
+                sinks_3d,
+                out,
+                lse,
+                first_k,
+                last_q,
                 valid if has_valid else torch.empty(0, device=query.device, dtype=torch.int8),
                 torch.empty(0, device=query.device, dtype=rel_states.dtype),
                 *(fwd_prep if nvfp4_warpspec_reuse_max_seq() >= S else ()),
@@ -2558,9 +3255,7 @@ class _Inkling2RelativeTritonFactoredFn(torch.autograd.Function):
         fwd_ring_bn = _resolve_sm120_fwd_cfg(
             DEFAULT_SM120_FWD_CFG, D, window_fits_extent, ring_bias=True, seq_len=S, extent=E
         )[1]
-        dkdv_ring_bn = _resolve_sm120_dkdv_cfg(
-            DEFAULT_SM120_BWD_DKDV_CFG, B, H_KV, S, D, ring_bias=True, extent=E
-        )[1]
+        dkdv_ring_bn = _resolve_sm120_dkdv_cfg(DEFAULT_SM120_BWD_DKDV_CFG, B, H_KV, S, D, ring_bias=True, extent=E)[1]
         dq_ring_bn = _resolve_sm120_dq_cfg(
             DEFAULT_SM120_BWD_DQ_CFG, B, H, S, D, ring_bias=True, window_fits_extent=window_fits_extent, extent=E
         )[1]
@@ -2599,8 +3294,7 @@ class _Inkling2RelativeTritonFactoredFn(torch.autograd.Function):
                 and proj_c.dtype == query.dtype
             )
             if (
-                bias_bytes > _FACTORED_SAVE_BIAS_MAX_BYTES
-                or warpspec_factored_fwd_mode() == "on"
+                bias_bytes > _FACTORED_SAVE_BIAS_MAX_BYTES or warpspec_factored_fwd_mode() == "on"
             ) and can_use_sm120_warpspec_factored_fwd(
                 query,
                 key,
@@ -2662,18 +3356,47 @@ class _Inkling2RelativeTritonFactoredFn(torch.autograd.Function):
                     bias = bias_bsh.transpose(1, 2)
                     fwd_extra = {"maxnreg": 168} if (bm, bn, nw, ns) == DEFAULT_SM120_FWD_SLIDING_CFG else {}
                     _inkling2_attn_fwd_kernel[(triton.cdiv(S, bm), B * H)](
-                        query, key, value, bias, sinks_3d, out, lse,
-                        first_k, valid_buf,
-                        query.stride(0), query.stride(1), query.stride(2), query.stride(3),
-                        key.stride(0), key.stride(1), key.stride(2), key.stride(3),
-                        value.stride(0), value.stride(1), value.stride(2), value.stride(3),
-                        bias.stride(0), bias.stride(1), bias.stride(2), bias.stride(3),
-                        sinks_3d.stride(0), sinks_3d.stride(1), sinks_3d.stride(2),
-                        out.stride(0), out.stride(1), out.stride(2), out.stride(3),
-                        lse.stride(0), lse.stride(1), lse.stride(2),
-                        first_k.stride(0), first_k.stride(1),
-                        valid_buf.stride(0), valid_buf.stride(1),
-                        S, E,
+                        query,
+                        key,
+                        value,
+                        bias,
+                        sinks_3d,
+                        out,
+                        lse,
+                        first_k,
+                        valid_buf,
+                        query.stride(0),
+                        query.stride(1),
+                        query.stride(2),
+                        query.stride(3),
+                        key.stride(0),
+                        key.stride(1),
+                        key.stride(2),
+                        key.stride(3),
+                        value.stride(0),
+                        value.stride(1),
+                        value.stride(2),
+                        value.stride(3),
+                        bias.stride(0),
+                        bias.stride(1),
+                        bias.stride(2),
+                        bias.stride(3),
+                        sinks_3d.stride(0),
+                        sinks_3d.stride(1),
+                        sinks_3d.stride(2),
+                        out.stride(0),
+                        out.stride(1),
+                        out.stride(2),
+                        out.stride(3),
+                        lse.stride(0),
+                        lse.stride(1),
+                        lse.stride(2),
+                        first_k.stride(0),
+                        first_k.stride(1),
+                        valid_buf.stride(0),
+                        valid_buf.stride(1),
+                        S,
+                        E,
                         scaling,
                         H=H,
                         GQA_GROUPS=gqa_groups,
@@ -2697,19 +3420,50 @@ class _Inkling2RelativeTritonFactoredFn(torch.autograd.Function):
             bm, bn, nw, ns = fwd_cfg
             slice_w = triton.next_power_of_2(bm + bn - 1)
             _inkling2_attn_factored_fwd_kernel[(triton.cdiv(S, bm), B * H)](
-                query, key, value, rel_states, proj_c, sinks_3d, out, lse,
-                first_k, valid_buf,
-                query.stride(0), query.stride(1), query.stride(2), query.stride(3),
-                key.stride(0), key.stride(1), key.stride(2), key.stride(3),
-                value.stride(0), value.stride(1), value.stride(2), value.stride(3),
-                rel_states.stride(0), rel_states.stride(1), rel_states.stride(2), rel_states.stride(3),
-                proj_c.stride(0), proj_c.stride(1),
-                sinks_3d.stride(0), sinks_3d.stride(1), sinks_3d.stride(2),
-                out.stride(0), out.stride(1), out.stride(2), out.stride(3),
-                lse.stride(0), lse.stride(1), lse.stride(2),
-                first_k.stride(0), first_k.stride(1),
-                valid_buf.stride(0), valid_buf.stride(1),
-                S, E,
+                query,
+                key,
+                value,
+                rel_states,
+                proj_c,
+                sinks_3d,
+                out,
+                lse,
+                first_k,
+                valid_buf,
+                query.stride(0),
+                query.stride(1),
+                query.stride(2),
+                query.stride(3),
+                key.stride(0),
+                key.stride(1),
+                key.stride(2),
+                key.stride(3),
+                value.stride(0),
+                value.stride(1),
+                value.stride(2),
+                value.stride(3),
+                rel_states.stride(0),
+                rel_states.stride(1),
+                rel_states.stride(2),
+                rel_states.stride(3),
+                proj_c.stride(0),
+                proj_c.stride(1),
+                sinks_3d.stride(0),
+                sinks_3d.stride(1),
+                sinks_3d.stride(2),
+                out.stride(0),
+                out.stride(1),
+                out.stride(2),
+                out.stride(3),
+                lse.stride(0),
+                lse.stride(1),
+                lse.stride(2),
+                first_k.stride(0),
+                first_k.stride(1),
+                valid_buf.stride(0),
+                valid_buf.stride(1),
+                S,
+                E,
                 scaling,
                 H=H,
                 GQA_GROUPS=gqa_groups,
@@ -2730,7 +3484,16 @@ class _Inkling2RelativeTritonFactoredFn(torch.autograd.Function):
             else E
         )
         ctx.save_for_backward(
-            query, key, value, rel_states, proj_c, sinks_3d, out, lse, first_k, last_q,
+            query,
+            key,
+            value,
+            rel_states,
+            proj_c,
+            sinks_3d,
+            out,
+            lse,
+            first_k,
+            last_q,
             valid if has_valid else torch.empty(0, device=query.device, dtype=torch.int8),
             saved_bias if has_saved_bias else torch.empty(0, device=query.device, dtype=rel_states.dtype),
         )
@@ -2747,7 +3510,18 @@ class _Inkling2RelativeTritonFactoredFn(torch.autograd.Function):
     @staticmethod
     def backward(ctx, grad_out: torch.Tensor):
         (
-            query, key, value, rel_states, proj_c, sinks_3d, out, lse, first_k, last_q, valid_saved, bias_saved,
+            query,
+            key,
+            value,
+            rel_states,
+            proj_c,
+            sinks_3d,
+            out,
+            lse,
+            first_k,
+            last_q,
+            valid_saved,
+            bias_saved,
         ) = ctx.saved_tensors[:12]
         B, H, S, D = query.shape
         H_KV = key.shape[1]
@@ -2771,34 +3545,79 @@ class _Inkling2RelativeTritonFactoredFn(torch.autograd.Function):
             dev_ctx = torch.cuda.device(query.device) if query.is_cuda else contextlib.nullcontext()
             with dev_ctx:
                 grad_q_nv, grad_k_nv, grad_v_nv, grad_r_nv, grad_sinks_3d_nv = launch_sm120_nvfp4_warpspec_bwd(
-                    query, key, value, rel_states, proj_c, sinks_3d, out, lse, grad_out,
-                    first_k, last_q, valid_opt, ctx.scaling,
+                    query,
+                    key,
+                    value,
+                    rel_states,
+                    proj_c,
+                    sinks_3d,
+                    out,
+                    lse,
+                    grad_out,
+                    first_k,
+                    last_q,
+                    valid_opt,
+                    ctx.scaling,
                     window_fits_extent=ctx.window_fits_extent,
-                    needs_dq=needs_dq, needs_dk=needs_dk, needs_dv=needs_dv, needs_dr=needs_dr,
-                    needs_dsinks=needs_dsinks, fwd_prep=ctx.saved_tensors[12:] or None,
+                    needs_dq=needs_dq,
+                    needs_dk=needs_dk,
+                    needs_dv=needs_dv,
+                    needs_dr=needs_dr,
+                    needs_dsinks=needs_dsinks,
+                    fwd_prep=ctx.saved_tensors[12:] or None,
                     nvfp4_qk=ctx.nvfp4_qk,
                 )
-            grad_sinks_nv = (
-                grad_sinks_3d_nv.unsqueeze(-1) if needs_dsinks and grad_sinks_3d_nv is not None else None
-            )
+            grad_sinks_nv = grad_sinks_3d_nv.unsqueeze(-1) if needs_dsinks and grad_sinks_3d_nv is not None else None
             return (
-                grad_q_nv, grad_k_nv, grad_v_nv, grad_r_nv, None, grad_sinks_nv,
-                None, None, None, None, None, None, None, None, None, None,
+                grad_q_nv,
+                grad_k_nv,
+                grad_v_nv,
+                grad_r_nv,
+                None,
+                grad_sinks_nv,
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
             )
-
 
         delta = torch.empty((B, H, S), device=query.device, dtype=torch.float32)
         grad_sinks_3d = torch.empty((B, H, S), device=query.device, dtype=sinks_3d.dtype) if needs_dsinks else delta
 
         pre_bm = 64
         _inkling2_attn_bwd_preprocess_kernel[(triton.cdiv(S, pre_bm), B * H)](
-            out, grad_out, sinks_3d, lse, delta, grad_sinks_3d,
-            out.stride(0), out.stride(1), out.stride(2), out.stride(3),
-            grad_out.stride(0), grad_out.stride(1), grad_out.stride(2), grad_out.stride(3),
-            sinks_3d.stride(0), sinks_3d.stride(1), sinks_3d.stride(2),
-            lse.stride(0), lse.stride(1), lse.stride(2),
-            delta.stride(0), delta.stride(1), delta.stride(2),
-            grad_sinks_3d.stride(0), grad_sinks_3d.stride(1), grad_sinks_3d.stride(2),
+            out,
+            grad_out,
+            sinks_3d,
+            lse,
+            delta,
+            grad_sinks_3d,
+            out.stride(0),
+            out.stride(1),
+            out.stride(2),
+            out.stride(3),
+            grad_out.stride(0),
+            grad_out.stride(1),
+            grad_out.stride(2),
+            grad_out.stride(3),
+            sinks_3d.stride(0),
+            sinks_3d.stride(1),
+            sinks_3d.stride(2),
+            lse.stride(0),
+            lse.stride(1),
+            lse.stride(2),
+            delta.stride(0),
+            delta.stride(1),
+            delta.stride(2),
+            grad_sinks_3d.stride(0),
+            grad_sinks_3d.stride(1),
+            grad_sinks_3d.stride(2),
             S,
             H=H,
             HEAD_DIM=D,
@@ -2828,8 +3647,16 @@ class _Inkling2RelativeTritonFactoredFn(torch.autograd.Function):
             dev_ctx = torch.cuda.device(query.device) if query.is_cuda else contextlib.nullcontext()
             with dev_ctx:
                 use_warpspec_full_dq = can_use_sm120_warpspec_factored_bwd_dq(
-                    query, key, value, rel_c_full, proj_c, grad_out, lse, delta,
-                    first_k, valid_opt,
+                    query,
+                    key,
+                    value,
+                    rel_c_full,
+                    proj_c,
+                    grad_out,
+                    lse,
+                    delta,
+                    first_k,
+                    valid_opt,
                     window_fits_extent=ctx.window_fits_extent,
                     compute_dq=needs_dq,
                     compute_dr=needs_dr,
@@ -2842,14 +3669,42 @@ class _Inkling2RelativeTritonFactoredFn(torch.autograd.Function):
                         grad_k_fast = torch.empty((B, H_KV, S, D), device=query.device, dtype=key.dtype)
                         grad_v_fast = torch.empty((B, H_KV, S, D), device=query.device, dtype=value.dtype)
                         if can_use_sm120_warpspec_factored_dkdv(
-                            query, key, value, rel_c_full, proj_c, grad_out, lse, delta,
-                            grad_k_fast, grad_v_fast, None, first_k, last_q, valid_opt,
-                            use_ring=False, window_fits_extent=False, write_ds=False,
+                            query,
+                            key,
+                            value,
+                            rel_c_full,
+                            proj_c,
+                            grad_out,
+                            lse,
+                            delta,
+                            grad_k_fast,
+                            grad_v_fast,
+                            None,
+                            first_k,
+                            last_q,
+                            valid_opt,
+                            use_ring=False,
+                            window_fits_extent=False,
+                            write_ds=False,
                         ):
                             launch_sm120_warpspec_factored_dkdv(
-                                query, key, value, rel_c_full, proj_c, grad_out, lse, delta,
-                                grad_k_fast, grad_v_fast, None, first_k, last_q, valid_opt,
-                                ctx.scaling, window_fits_extent=False, write_ds=False,
+                                query,
+                                key,
+                                value,
+                                rel_c_full,
+                                proj_c,
+                                grad_out,
+                                lse,
+                                delta,
+                                grad_k_fast,
+                                grad_v_fast,
+                                None,
+                                first_k,
+                                last_q,
+                                valid_opt,
+                                ctx.scaling,
+                                window_fits_extent=False,
+                                write_ds=False,
                             )
                             dkdv_can_skip_bias = True
                         else:
@@ -2864,9 +3719,7 @@ class _Inkling2RelativeTritonFactoredFn(torch.autograd.Function):
                             grad_v_fast = None
                     if dkdv_can_skip_bias:
                         grad_q_fast = (
-                            torch.empty((B, H, S, D), device=query.device, dtype=query.dtype)
-                            if needs_dq
-                            else None
+                            torch.empty((B, H, S, D), device=query.device, dtype=query.dtype) if needs_dq else None
                         )
                         grad_r_fast = (
                             torch.empty((B, S, H, D_REL), device=query.device, dtype=rel_states.dtype)
@@ -2874,16 +3727,41 @@ class _Inkling2RelativeTritonFactoredFn(torch.autograd.Function):
                             else None
                         )
                         launch_sm120_warpspec_factored_bwd_dq(
-                            query, key, value, rel_c_full, proj_c, grad_out, lse, delta,
-                            grad_q_fast, grad_r_fast, first_k, valid_opt, ctx.scaling,
+                            query,
+                            key,
+                            value,
+                            rel_c_full,
+                            proj_c,
+                            grad_out,
+                            lse,
+                            delta,
+                            grad_q_fast,
+                            grad_r_fast,
+                            first_k,
+                            valid_opt,
+                            ctx.scaling,
                         )
                         if not needs_dk:
                             grad_k_fast = None
                         if not needs_dv:
                             grad_v_fast = None
                         return (
-                            grad_q_fast, grad_k_fast, grad_v_fast, grad_r_fast, None, grad_sinks,
-                            None, None, None, None, None, None, None, None, None, None,
+                            grad_q_fast,
+                            grad_k_fast,
+                            grad_v_fast,
+                            grad_r_fast,
+                            None,
+                            grad_sinks,
+                            None,
+                            None,
+                            None,
+                            None,
+                            None,
+                            None,
+                            None,
+                            None,
+                            None,
+                            None,
                         )
 
         # Causal-panel zero-memset in-place backward:
@@ -2928,10 +3806,7 @@ class _Inkling2RelativeTritonFactoredFn(torch.autograd.Function):
             # Explicit on bypasses dS reuse at every shape; auto bypasses it from the same sequence threshold as DQDR.
             warpspec_dqdr_m = warpspec_dqdr_mode()
             bypass_ds_reuse_for_warpspec = (
-                (
-                    warpspec_dqdr_m == "on"
-                    or (warpspec_dqdr_m == "auto" and S >= WARPSPEC_DQDR_AUTO_MIN_SEQ)
-                )
+                (warpspec_dqdr_m == "on" or (warpspec_dqdr_m == "auto" and S >= WARPSPEC_DQDR_AUTO_MIN_SEQ))
                 and (not use_warpspec_full_dq)
                 and (_reuse_ds_mode() != "on")
             )
@@ -2972,7 +3847,12 @@ class _Inkling2RelativeTritonFactoredFn(torch.autograd.Function):
                 if (rel_states.stride(-1) == 1 and (rel_states.stride(1) % D_REL) == 0)
                 else rel_states.contiguous()
             )
-            if (not use_warpspec_full_dq) and (not use_ds_reuse) and (needs_dq or needs_dr) and warpspec_dqdr_m != "off":
+            if (
+                (not use_warpspec_full_dq)
+                and (not use_ds_reuse)
+                and (needs_dq or needs_dr)
+                and warpspec_dqdr_m != "off"
+            ):
                 grad_q = torch.empty((B, H, S, D), device=query.device, dtype=query.dtype)
                 grad_r = torch.empty((B, S, H, D_REL), device=query.device, dtype=rel_states.dtype)
                 use_factored_dqdr = can_use_sm120_warpspec_factored_dq_dr(
@@ -3062,34 +3942,95 @@ class _Inkling2RelativeTritonFactoredFn(torch.autograd.Function):
                 if use_factored_dkdv_ds:
                     rel_c = rel_c_ws
                     if can_use_sm120_warpspec_factored_dkdv(
-                        query, key, value, rel_c, proj_c, grad_out, lse, delta, grad_k, grad_v,
-                        bias_bsh, first_k, last_q, valid_opt,
-                        use_ring=effective_ring, window_fits_extent=True, write_ds=True,
+                        query,
+                        key,
+                        value,
+                        rel_c,
+                        proj_c,
+                        grad_out,
+                        lse,
+                        delta,
+                        grad_k,
+                        grad_v,
+                        bias_bsh,
+                        first_k,
+                        last_q,
+                        valid_opt,
+                        use_ring=effective_ring,
+                        window_fits_extent=True,
+                        write_ds=True,
                     ):
                         launch_sm120_warpspec_factored_dkdv(
-                            query, key, value, rel_c, proj_c, grad_out, lse, delta, grad_k, grad_v,
-                            bias_bsh, first_k, last_q, valid_opt, ctx.scaling,
-                            window_fits_extent=True, write_ds=True,
+                            query,
+                            key,
+                            value,
+                            rel_c,
+                            proj_c,
+                            grad_out,
+                            lse,
+                            delta,
+                            grad_k,
+                            grad_v,
+                            bias_bsh,
+                            first_k,
+                            last_q,
+                            valid_opt,
+                            ctx.scaling,
+                            window_fits_extent=True,
+                            write_ds=True,
                         )
                     else:
                         bm, bn, nw, ns = DEFAULT_SM120_FACTORED_BWD_DKDV_DS_CFG
                         slice_w = triton.next_power_of_2(bm + bn)
                         _inkling2_attn_factored_bwd_dkdv_write_ds_kernel[(triton.cdiv(S, bn), B * H_KV)](
-                            query, key, value, rel_c, proj_c, grad_out, lse, delta, grad_k, grad_v, bias,
-                            first_k, last_q, valid_buf,
-                            query.stride(0), query.stride(1), query.stride(2),
-                            key.stride(0), key.stride(1), key.stride(2),
-                            value.stride(0), value.stride(1), value.stride(2),
-                            rel_c.stride(0), rel_c.stride(1), rel_c.stride(2),
+                            query,
+                            key,
+                            value,
+                            rel_c,
+                            proj_c,
+                            grad_out,
+                            lse,
+                            delta,
+                            grad_k,
+                            grad_v,
+                            bias,
+                            first_k,
+                            last_q,
+                            valid_buf,
+                            query.stride(0),
+                            query.stride(1),
+                            query.stride(2),
+                            key.stride(0),
+                            key.stride(1),
+                            key.stride(2),
+                            value.stride(0),
+                            value.stride(1),
+                            value.stride(2),
+                            rel_c.stride(0),
+                            rel_c.stride(1),
+                            rel_c.stride(2),
                             proj_c.stride(0),
-                            grad_out.stride(0), grad_out.stride(1), grad_out.stride(2),
-                            lse.stride(0), lse.stride(1),
-                            delta.stride(0), delta.stride(1),
-                            grad_k.stride(0), grad_k.stride(1), grad_k.stride(2),
-                            grad_v.stride(0), grad_v.stride(1), grad_v.stride(2),
-                            bias.stride(0), bias.stride(1), bias.stride(2),
-                            first_k.stride(0), last_q.stride(0), valid_buf.stride(0),
-                            S, E,
+                            grad_out.stride(0),
+                            grad_out.stride(1),
+                            grad_out.stride(2),
+                            lse.stride(0),
+                            lse.stride(1),
+                            delta.stride(0),
+                            delta.stride(1),
+                            grad_k.stride(0),
+                            grad_k.stride(1),
+                            grad_k.stride(2),
+                            grad_v.stride(0),
+                            grad_v.stride(1),
+                            grad_v.stride(2),
+                            bias.stride(0),
+                            bias.stride(1),
+                            bias.stride(2),
+                            first_k.stride(0),
+                            last_q.stride(0),
+                            valid_buf.stride(0),
+                            S,
+                            E,
                             ctx.scaling,
                             H_KV=H_KV,
                             GQA_GROUPS=gqa_groups,
@@ -3105,14 +4046,42 @@ class _Inkling2RelativeTritonFactoredFn(torch.autograd.Function):
                             num_stages=ns,
                         )
                 elif (not use_ds_reuse) and can_use_sm120_warpspec_factored_dkdv(
-                    query, key, value, rel_states, proj_c, grad_out, lse, delta, grad_k, grad_v,
-                    None, first_k, last_q, valid_opt,
-                    use_ring=use_ring, window_fits_extent=ctx.window_fits_extent, write_ds=False,
+                    query,
+                    key,
+                    value,
+                    rel_states,
+                    proj_c,
+                    grad_out,
+                    lse,
+                    delta,
+                    grad_k,
+                    grad_v,
+                    None,
+                    first_k,
+                    last_q,
+                    valid_opt,
+                    use_ring=use_ring,
+                    window_fits_extent=ctx.window_fits_extent,
+                    write_ds=False,
                 ):
                     launch_sm120_warpspec_factored_dkdv(
-                        query, key, value, rel_states, proj_c, grad_out, lse, delta, grad_k, grad_v,
-                        None, first_k, last_q, valid_opt, ctx.scaling,
-                        window_fits_extent=ctx.window_fits_extent, write_ds=False,
+                        query,
+                        key,
+                        value,
+                        rel_states,
+                        proj_c,
+                        grad_out,
+                        lse,
+                        delta,
+                        grad_k,
+                        grad_v,
+                        None,
+                        first_k,
+                        last_q,
+                        valid_opt,
+                        ctx.scaling,
+                        window_fits_extent=ctx.window_fits_extent,
+                        write_ds=False,
                     )
                 else:
                     bm, bn, nw, ns = _resolve_sm120_dkdv_cfg(
@@ -3120,21 +4089,60 @@ class _Inkling2RelativeTritonFactoredFn(torch.autograd.Function):
                     )
                     dkdv_extra = {"maxnreg": 168} if (bm, bn, nw, ns) == DEFAULT_SM120_BWD_DKDV_SMALL_GRID_CFG else {}
                     _inkling2_attn_bwd_dkdv_kernel[(triton.cdiv(S, bn), B * H_KV)](
-                        query, key, value, bias, grad_out, lse, delta, grad_k, grad_v,
-                        first_k, last_q, valid_buf,
-                        query.stride(0), query.stride(1), query.stride(2), query.stride(3),
-                        key.stride(0), key.stride(1), key.stride(2), key.stride(3),
-                        value.stride(0), value.stride(1), value.stride(2), value.stride(3),
-                        bias.stride(0), bias.stride(1), bias.stride(2), bias.stride(3),
-                        grad_out.stride(0), grad_out.stride(1), grad_out.stride(2), grad_out.stride(3),
-                        lse.stride(0), lse.stride(1), lse.stride(2),
-                        delta.stride(0), delta.stride(1), delta.stride(2),
-                        grad_k.stride(0), grad_k.stride(1), grad_k.stride(2), grad_k.stride(3),
-                        grad_v.stride(0), grad_v.stride(1), grad_v.stride(2), grad_v.stride(3),
-                        first_k.stride(0), first_k.stride(1),
-                        last_q.stride(0), last_q.stride(1),
-                        valid_buf.stride(0), valid_buf.stride(1),
-                        S, E,
+                        query,
+                        key,
+                        value,
+                        bias,
+                        grad_out,
+                        lse,
+                        delta,
+                        grad_k,
+                        grad_v,
+                        first_k,
+                        last_q,
+                        valid_buf,
+                        query.stride(0),
+                        query.stride(1),
+                        query.stride(2),
+                        query.stride(3),
+                        key.stride(0),
+                        key.stride(1),
+                        key.stride(2),
+                        key.stride(3),
+                        value.stride(0),
+                        value.stride(1),
+                        value.stride(2),
+                        value.stride(3),
+                        bias.stride(0),
+                        bias.stride(1),
+                        bias.stride(2),
+                        bias.stride(3),
+                        grad_out.stride(0),
+                        grad_out.stride(1),
+                        grad_out.stride(2),
+                        grad_out.stride(3),
+                        lse.stride(0),
+                        lse.stride(1),
+                        lse.stride(2),
+                        delta.stride(0),
+                        delta.stride(1),
+                        delta.stride(2),
+                        grad_k.stride(0),
+                        grad_k.stride(1),
+                        grad_k.stride(2),
+                        grad_k.stride(3),
+                        grad_v.stride(0),
+                        grad_v.stride(1),
+                        grad_v.stride(2),
+                        grad_v.stride(3),
+                        first_k.stride(0),
+                        first_k.stride(1),
+                        last_q.stride(0),
+                        last_q.stride(1),
+                        valid_buf.stride(0),
+                        valid_buf.stride(1),
+                        S,
+                        E,
                         ctx.scaling,
                         H_KV=H_KV,
                         GQA_GROUPS=gqa_groups,
@@ -3170,12 +4178,26 @@ class _Inkling2RelativeTritonFactoredFn(torch.autograd.Function):
                             grad_q = torch.empty((B, H, S, D), device=query.device, dtype=query.dtype)
                         bm, bn, nw, ns = _resolve_sm120_dq_from_ds_cfg(D, E)
                         _inkling2_attn_bwd_dq_from_ds_kernel[(triton.cdiv(S, bm), B * H)](
-                            bias, key, grad_q, first_k,
-                            bias.stride(0), bias.stride(1), bias.stride(2), bias.stride(3),
-                            key.stride(0), key.stride(1), key.stride(2), key.stride(3),
-                            grad_q.stride(0), grad_q.stride(1), grad_q.stride(2), grad_q.stride(3),
-                            first_k.stride(0), first_k.stride(1),
-                            S, E,
+                            bias,
+                            key,
+                            grad_q,
+                            first_k,
+                            bias.stride(0),
+                            bias.stride(1),
+                            bias.stride(2),
+                            bias.stride(3),
+                            key.stride(0),
+                            key.stride(1),
+                            key.stride(2),
+                            key.stride(3),
+                            grad_q.stride(0),
+                            grad_q.stride(1),
+                            grad_q.stride(2),
+                            grad_q.stride(3),
+                            first_k.stride(0),
+                            first_k.stride(1),
+                            S,
+                            E,
                             ctx.scaling,
                             H=H,
                             GQA_GROUPS=gqa_groups,
@@ -3189,19 +4211,18 @@ class _Inkling2RelativeTritonFactoredFn(torch.autograd.Function):
                         if grad_r is None:
                             grad_r = torch.empty((B, S, H, D_REL), device=query.device, dtype=rel_states.dtype)
                         _launch_causal_panel_dr_contract(
-                            bias_bsh, proj_c, grad_r, first_k,
+                            bias_bsh,
+                            proj_c,
+                            grad_r,
+                            first_k,
                             ring_mode="slot" if effective_ring else active_ring,
                         )
             elif needs_dq or needs_dr:
                 if use_warpspec_full_dq and rel_c_full is not None:
-                    dev_ctx_fb = (
-                        torch.cuda.device(query.device) if query.is_cuda else contextlib.nullcontext()
-                    )
+                    dev_ctx_fb = torch.cuda.device(query.device) if query.is_cuda else contextlib.nullcontext()
                     with dev_ctx_fb:
                         grad_q = (
-                            torch.empty((B, H, S, D), device=query.device, dtype=query.dtype)
-                            if needs_dq
-                            else None
+                            torch.empty((B, H, S, D), device=query.device, dtype=query.dtype) if needs_dq else None
                         )
                         grad_r = (
                             torch.empty((B, S, H, D_REL), device=query.device, dtype=rel_states.dtype)
@@ -3209,8 +4230,19 @@ class _Inkling2RelativeTritonFactoredFn(torch.autograd.Function):
                             else None
                         )
                         launch_sm120_warpspec_factored_bwd_dq(
-                            query, key, value, rel_c_full, proj_c, grad_out, lse, delta,
-                            grad_q, grad_r, first_k, valid_opt, ctx.scaling,
+                            query,
+                            key,
+                            value,
+                            rel_c_full,
+                            proj_c,
+                            grad_out,
+                            lse,
+                            delta,
+                            grad_q,
+                            grad_r,
+                            first_k,
+                            valid_opt,
+                            ctx.scaling,
                         )
                 elif use_factored_dqdr:
                     assert grad_q is not None and grad_r is not None
@@ -3244,20 +4276,57 @@ class _Inkling2RelativeTritonFactoredFn(torch.autograd.Function):
                         extent=E,
                     )
                     _inkling2_attn_bwd_dq_kernel[(triton.cdiv(S, bm), B * H)](
-                        query, key, value, bias, grad_out, lse, delta, grad_q, bias,
-                        first_k, valid_buf,
-                        query.stride(0), query.stride(1), query.stride(2), query.stride(3),
-                        key.stride(0), key.stride(1), key.stride(2), key.stride(3),
-                        value.stride(0), value.stride(1), value.stride(2), value.stride(3),
-                        bias.stride(0), bias.stride(1), bias.stride(2), bias.stride(3),
-                        grad_out.stride(0), grad_out.stride(1), grad_out.stride(2), grad_out.stride(3),
-                        lse.stride(0), lse.stride(1), lse.stride(2),
-                        delta.stride(0), delta.stride(1), delta.stride(2),
-                        grad_q.stride(0), grad_q.stride(1), grad_q.stride(2), grad_q.stride(3),
-                        bias.stride(0), bias.stride(1), bias.stride(2), bias.stride(3),
-                        first_k.stride(0), first_k.stride(1),
-                        valid_buf.stride(0), valid_buf.stride(1),
-                        S, E,
+                        query,
+                        key,
+                        value,
+                        bias,
+                        grad_out,
+                        lse,
+                        delta,
+                        grad_q,
+                        bias,
+                        first_k,
+                        valid_buf,
+                        query.stride(0),
+                        query.stride(1),
+                        query.stride(2),
+                        query.stride(3),
+                        key.stride(0),
+                        key.stride(1),
+                        key.stride(2),
+                        key.stride(3),
+                        value.stride(0),
+                        value.stride(1),
+                        value.stride(2),
+                        value.stride(3),
+                        bias.stride(0),
+                        bias.stride(1),
+                        bias.stride(2),
+                        bias.stride(3),
+                        grad_out.stride(0),
+                        grad_out.stride(1),
+                        grad_out.stride(2),
+                        grad_out.stride(3),
+                        lse.stride(0),
+                        lse.stride(1),
+                        lse.stride(2),
+                        delta.stride(0),
+                        delta.stride(1),
+                        delta.stride(2),
+                        grad_q.stride(0),
+                        grad_q.stride(1),
+                        grad_q.stride(2),
+                        grad_q.stride(3),
+                        bias.stride(0),
+                        bias.stride(1),
+                        bias.stride(2),
+                        bias.stride(3),
+                        first_k.stride(0),
+                        first_k.stride(1),
+                        valid_buf.stride(0),
+                        valid_buf.stride(1),
+                        S,
+                        E,
                         ctx.scaling,
                         H=H,
                         GQA_GROUPS=gqa_groups,
@@ -3283,27 +4352,49 @@ class _Inkling2RelativeTritonFactoredFn(torch.autograd.Function):
                     grad_r = None
 
             del bias_bsh, bias
-            return grad_q, grad_k, grad_v, grad_r, None, grad_sinks, None, None, None, None, None, None, None, None, None, None
+            return (
+                grad_q,
+                grad_k,
+                grad_v,
+                grad_r,
+                None,
+                grad_sinks,
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+            )
 
         if needs_dq or needs_dr:
             if use_warpspec_full_dq and rel_c_full is not None:
-                dev_ctx_fb2 = (
-                    torch.cuda.device(query.device) if query.is_cuda else contextlib.nullcontext()
-                )
+                dev_ctx_fb2 = torch.cuda.device(query.device) if query.is_cuda else contextlib.nullcontext()
                 with dev_ctx_fb2:
-                    grad_q = (
-                        torch.empty((B, H, S, D), device=query.device, dtype=query.dtype)
-                        if needs_dq
-                        else None
-                    )
+                    grad_q = torch.empty((B, H, S, D), device=query.device, dtype=query.dtype) if needs_dq else None
                     grad_r = (
                         torch.empty((B, S, H, D_REL), device=query.device, dtype=rel_states.dtype)
                         if needs_dr
                         else None
                     )
                     launch_sm120_warpspec_factored_bwd_dq(
-                        query, key, value, rel_c_full, proj_c, grad_out, lse, delta,
-                        grad_q, grad_r, first_k, valid_opt, ctx.scaling,
+                        query,
+                        key,
+                        value,
+                        rel_c_full,
+                        proj_c,
+                        grad_out,
+                        lse,
+                        delta,
+                        grad_q,
+                        grad_r,
+                        first_k,
+                        valid_opt,
+                        ctx.scaling,
                     )
             else:
                 grad_q = torch.empty((B, H, S, D), device=query.device, dtype=query.dtype)
@@ -3311,21 +4402,60 @@ class _Inkling2RelativeTritonFactoredFn(torch.autograd.Function):
                 bm, bn, nw, ns = ctx.bwd_dq_cfg
                 slice_w = triton.next_power_of_2(bm + bn - 1)
                 _inkling2_attn_factored_bwd_dq_dr_kernel[(triton.cdiv(S, bm), B * H)](
-                    query, key, value, rel_states, proj_c, grad_out, lse, delta, grad_q, grad_r,
-                    first_k, valid_buf,
-                    query.stride(0), query.stride(1), query.stride(2), query.stride(3),
-                    key.stride(0), key.stride(1), key.stride(2), key.stride(3),
-                    value.stride(0), value.stride(1), value.stride(2), value.stride(3),
-                    rel_states.stride(0), rel_states.stride(1), rel_states.stride(2), rel_states.stride(3),
-                    proj_c.stride(0), proj_c.stride(1),
-                    grad_out.stride(0), grad_out.stride(1), grad_out.stride(2), grad_out.stride(3),
-                    lse.stride(0), lse.stride(1), lse.stride(2),
-                    delta.stride(0), delta.stride(1), delta.stride(2),
-                    grad_q.stride(0), grad_q.stride(1), grad_q.stride(2), grad_q.stride(3),
-                    grad_r.stride(0), grad_r.stride(1), grad_r.stride(2), grad_r.stride(3),
-                    first_k.stride(0), first_k.stride(1),
-                    valid_buf.stride(0), valid_buf.stride(1),
-                    S, E,
+                    query,
+                    key,
+                    value,
+                    rel_states,
+                    proj_c,
+                    grad_out,
+                    lse,
+                    delta,
+                    grad_q,
+                    grad_r,
+                    first_k,
+                    valid_buf,
+                    query.stride(0),
+                    query.stride(1),
+                    query.stride(2),
+                    query.stride(3),
+                    key.stride(0),
+                    key.stride(1),
+                    key.stride(2),
+                    key.stride(3),
+                    value.stride(0),
+                    value.stride(1),
+                    value.stride(2),
+                    value.stride(3),
+                    rel_states.stride(0),
+                    rel_states.stride(1),
+                    rel_states.stride(2),
+                    rel_states.stride(3),
+                    proj_c.stride(0),
+                    proj_c.stride(1),
+                    grad_out.stride(0),
+                    grad_out.stride(1),
+                    grad_out.stride(2),
+                    grad_out.stride(3),
+                    lse.stride(0),
+                    lse.stride(1),
+                    lse.stride(2),
+                    delta.stride(0),
+                    delta.stride(1),
+                    delta.stride(2),
+                    grad_q.stride(0),
+                    grad_q.stride(1),
+                    grad_q.stride(2),
+                    grad_q.stride(3),
+                    grad_r.stride(0),
+                    grad_r.stride(1),
+                    grad_r.stride(2),
+                    grad_r.stride(3),
+                    first_k.stride(0),
+                    first_k.stride(1),
+                    valid_buf.stride(0),
+                    valid_buf.stride(1),
+                    S,
+                    E,
                     ctx.scaling,
                     H=H,
                     GQA_GROUPS=gqa_groups,
@@ -3348,35 +4478,104 @@ class _Inkling2RelativeTritonFactoredFn(torch.autograd.Function):
             grad_k = torch.empty((B, H_KV, S, D), device=query.device, dtype=key.dtype)
             grad_v = torch.empty((B, H_KV, S, D), device=query.device, dtype=value.dtype)
             if can_use_sm120_warpspec_factored_dkdv(
-                query, key, value, rel_states, proj_c, grad_out, lse, delta, grad_k, grad_v,
-                None, first_k, last_q, valid_opt,
-                use_ring=False, window_fits_extent=ctx.window_fits_extent, write_ds=False,
+                query,
+                key,
+                value,
+                rel_states,
+                proj_c,
+                grad_out,
+                lse,
+                delta,
+                grad_k,
+                grad_v,
+                None,
+                first_k,
+                last_q,
+                valid_opt,
+                use_ring=False,
+                window_fits_extent=ctx.window_fits_extent,
+                write_ds=False,
             ):
                 launch_sm120_warpspec_factored_dkdv(
-                    query, key, value, rel_states, proj_c, grad_out, lse, delta, grad_k, grad_v,
-                    None, first_k, last_q, valid_opt, ctx.scaling,
-                    window_fits_extent=ctx.window_fits_extent, write_ds=False,
+                    query,
+                    key,
+                    value,
+                    rel_states,
+                    proj_c,
+                    grad_out,
+                    lse,
+                    delta,
+                    grad_k,
+                    grad_v,
+                    None,
+                    first_k,
+                    last_q,
+                    valid_opt,
+                    ctx.scaling,
+                    window_fits_extent=ctx.window_fits_extent,
+                    write_ds=False,
                 )
             else:
                 bm, bn, nw, ns = ctx.bwd_dkdv_cfg
                 slice_w = triton.next_power_of_2(bm + bn - 1)
                 _inkling2_attn_factored_bwd_dkdv_kernel[(triton.cdiv(S, bn), B * H_KV)](
-                    query, key, value, rel_states, proj_c, grad_out, lse, delta, grad_k, grad_v,
-                    first_k, last_q, valid_buf,
-                    query.stride(0), query.stride(1), query.stride(2), query.stride(3),
-                    key.stride(0), key.stride(1), key.stride(2), key.stride(3),
-                    value.stride(0), value.stride(1), value.stride(2), value.stride(3),
-                    rel_states.stride(0), rel_states.stride(1), rel_states.stride(2), rel_states.stride(3),
-                    proj_c.stride(0), proj_c.stride(1),
-                    grad_out.stride(0), grad_out.stride(1), grad_out.stride(2), grad_out.stride(3),
-                    lse.stride(0), lse.stride(1), lse.stride(2),
-                    delta.stride(0), delta.stride(1), delta.stride(2),
-                    grad_k.stride(0), grad_k.stride(1), grad_k.stride(2), grad_k.stride(3),
-                    grad_v.stride(0), grad_v.stride(1), grad_v.stride(2), grad_v.stride(3),
-                    first_k.stride(0), first_k.stride(1),
-                    last_q.stride(0), last_q.stride(1),
-                    valid_buf.stride(0), valid_buf.stride(1),
-                    S, E,
+                    query,
+                    key,
+                    value,
+                    rel_states,
+                    proj_c,
+                    grad_out,
+                    lse,
+                    delta,
+                    grad_k,
+                    grad_v,
+                    first_k,
+                    last_q,
+                    valid_buf,
+                    query.stride(0),
+                    query.stride(1),
+                    query.stride(2),
+                    query.stride(3),
+                    key.stride(0),
+                    key.stride(1),
+                    key.stride(2),
+                    key.stride(3),
+                    value.stride(0),
+                    value.stride(1),
+                    value.stride(2),
+                    value.stride(3),
+                    rel_states.stride(0),
+                    rel_states.stride(1),
+                    rel_states.stride(2),
+                    rel_states.stride(3),
+                    proj_c.stride(0),
+                    proj_c.stride(1),
+                    grad_out.stride(0),
+                    grad_out.stride(1),
+                    grad_out.stride(2),
+                    grad_out.stride(3),
+                    lse.stride(0),
+                    lse.stride(1),
+                    lse.stride(2),
+                    delta.stride(0),
+                    delta.stride(1),
+                    delta.stride(2),
+                    grad_k.stride(0),
+                    grad_k.stride(1),
+                    grad_k.stride(2),
+                    grad_k.stride(3),
+                    grad_v.stride(0),
+                    grad_v.stride(1),
+                    grad_v.stride(2),
+                    grad_v.stride(3),
+                    first_k.stride(0),
+                    first_k.stride(1),
+                    last_q.stride(0),
+                    last_q.stride(1),
+                    valid_buf.stride(0),
+                    valid_buf.stride(1),
+                    S,
+                    E,
                     ctx.scaling,
                     H_KV=H_KV,
                     GQA_GROUPS=gqa_groups,
@@ -3394,7 +4593,24 @@ class _Inkling2RelativeTritonFactoredFn(torch.autograd.Function):
             if not needs_dv:
                 grad_v = None
 
-        return grad_q, grad_k, grad_v, grad_r, None, grad_sinks, None, None, None, None, None, None, None, None, None, None
+        return (
+            grad_q,
+            grad_k,
+            grad_v,
+            grad_r,
+            None,
+            grad_sinks,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+        )
 
 
 def inkling2_relative_triton_factored_attention(

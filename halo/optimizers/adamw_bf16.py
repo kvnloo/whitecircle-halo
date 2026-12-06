@@ -235,7 +235,20 @@ def _program_blocks_for_id(
     return tensor, n_elements, first, tl.minimum(first + BLOCKS_PER_PROGRAM, tl.cdiv(n_elements, BLOCK_SIZE))
 
 
-@triton.jit(do_not_specialize=["num_tensors", "step_hash_i64", "beta1", "beta2", "step_size", "bc2_sqrt", "eps", "wd_factor", "one_minus_beta1", "one_minus_beta2"])
+@triton.jit(
+    do_not_specialize=[
+        "num_tensors",
+        "step_hash_i64",
+        "beta1",
+        "beta2",
+        "step_size",
+        "bc2_sqrt",
+        "eps",
+        "wd_factor",
+        "one_minus_beta1",
+        "one_minus_beta2",
+    ]
+)
 def _adam_bf16_sr_nodma_kernel(
     p_base,
     grad_base,
@@ -654,7 +667,9 @@ def _tensors_per_launch(device: torch.device) -> int:
 def _copy_to_device_pinned(host_tensor: Tensor, device: torch.device) -> Tensor:
     """Copy a small host metadata table to ``device`` asynchronously using an event-guarded reusable pinned buffer."""
     if device.type != "cuda" or not torch.cuda.is_available() or torch.cuda.is_current_stream_capturing():
-        return host_tensor.pin_memory().to(device, non_blocking=True) if device.type == "cuda" else host_tensor.to(device)
+        return (
+            host_tensor.pin_memory().to(device, non_blocking=True) if device.type == "cuda" else host_tensor.to(device)
+        )
     key = (tuple(host_tensor.shape), host_tensor.dtype)
     slots = _pinned_staging[key]
     chosen = None
@@ -736,7 +751,9 @@ class _CachedFusedChunk:
                 [_u64_to_i64(idx) for idx in self.param_indices], dtype=torch.int64, device=device
             )
             self.sync_buf: Tensor | None = torch.zeros((2,), dtype=torch.int32, device=device)
-            self.partial_norm_sq: Tensor | None = torch.empty((_FUSED_STEP_MAX_CTAS,), dtype=torch.float64, device=device)
+            self.partial_norm_sq: Tensor | None = torch.empty(
+                (_FUSED_STEP_MAX_CTAS,), dtype=torch.float64, device=device
+            )
             self.out_norm: Tensor | None = torch.empty((), dtype=torch.float32, device=device)
             self.out_scale: Tensor | None = torch.empty((), dtype=torch.float32, device=device)
             self.out_skip: Tensor | None = torch.empty((), dtype=torch.uint8, device=device)
@@ -1163,7 +1180,9 @@ class AdamWBF16(DeviceStepSkipMixin, torch.optim.Optimizer):
                     or lg.dtype is not g_dt
                     or lea.dtype is not ea_dt
                     or leasq.dtype is not easq_dt
-                    or not (lp.is_contiguous() and lg.is_contiguous() and lea.is_contiguous() and leasq.is_contiguous())
+                    or not (
+                        lp.is_contiguous() and lg.is_contiguous() and lea.is_contiguous() and leasq.is_contiguous()
+                    )
                 ):
                     return False
         return True
@@ -1315,7 +1334,12 @@ class AdamWBF16(DeviceStepSkipMixin, torch.optim.Optimizer):
                 if p.dtype == torch.bfloat16 and self._use_triton and p.is_cuda:
                     fused_params.append(p)
                     st_step = state["step"]
-                    tensors = (to_local(p), to_local(p.grad), to_local(state["exp_avg"]), to_local(state["exp_avg_sq"]))
+                    tensors = (
+                        to_local(p),
+                        to_local(p.grad),
+                        to_local(state["exp_avg"]),
+                        to_local(state["exp_avg_sq"]),
+                    )
                     if not tensors[0].numel():
                         zero_numel_params.append(p)
                         continue
@@ -1382,9 +1406,7 @@ class AdamWBF16(DeviceStepSkipMixin, torch.optim.Optimizer):
             torch.autograd.graph.increment_version(fused_params)
         if can_cache and cached_chunks:
             self._fused_plan = _CachedFusedPlan(
-                group_snapshots=tuple(
-                    (g, tuple(g["params"]), tuple(g["param_names"])) for g in self.param_groups
-                ),
+                group_snapshots=tuple((g, tuple(g["params"]), tuple(g["param_names"])) for g in self.param_groups),
                 none_grad_params=tuple(none_grad_params),
                 zero_numel_params=tuple(zero_numel_params),
                 fused_params=fused_params,

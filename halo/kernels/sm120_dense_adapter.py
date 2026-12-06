@@ -138,7 +138,12 @@ def _has_hooks(module: nn.Module) -> bool:
 
 
 def _is_eligible_shape(n_out: int, k_in: int) -> bool:
-    return n_out >= _DENSE_ADAPTER_ALIGN and k_in >= _DENSE_ADAPTER_ALIGN and (n_out % _DENSE_ADAPTER_ALIGN) == 0 and (k_in % _DENSE_ADAPTER_ALIGN) == 0
+    return (
+        n_out >= _DENSE_ADAPTER_ALIGN
+        and k_in >= _DENSE_ADAPTER_ALIGN
+        and (n_out % _DENSE_ADAPTER_ALIGN) == 0
+        and (k_in % _DENSE_ADAPTER_ALIGN) == 0
+    )
 
 
 def _resolve_adapter_pair_mode(m_rows: int, n_out: int, k_in: int, *, exact_fwd: bool) -> str | None:
@@ -184,7 +189,10 @@ def _should_offload_frozen_bf16(device: torch.device, pair: DenseLowpWeightPair 
         return False
     if torch.cuda.is_current_stream_capturing():
         return False
-    return cached_free_vram_bytes(device, min_free_bytes=_OFFLOAD_TRIGGER_FREE_VRAM_BYTES) < _OFFLOAD_TRIGGER_FREE_VRAM_BYTES
+    return (
+        cached_free_vram_bytes(device, min_free_bytes=_OFFLOAD_TRIGGER_FREE_VRAM_BYTES)
+        < _OFFLOAD_TRIGGER_FREE_VRAM_BYTES
+    )
 
 
 def _maybe_offload_single_base(base: nn.Linear, m_rows: int, *, exact_fwd: bool) -> None:
@@ -704,9 +712,7 @@ class _PackedDenseLoRALinearFn(torch.autograd.Function):
                                 if need_das[k]:
                                     ab_grads[2 * k] = da_k
                     elif need_dx:
-                        dx = torch.addmm(
-                            dx, dh_all.to(dx.dtype), a_cat.to(dx.dtype), beta=1.0, alpha=scaling
-                        )
+                        dx = torch.addmm(dx, dh_all.to(dx.dtype), a_cat.to(dx.dtype), beta=1.0, alpha=scaling)
         else:
             dx = _base_bwd_mm(dy_all, w_cat, pair) if need_dx else None
 
@@ -742,7 +748,13 @@ class _SigmoidGateDenseLoRALinearFn(torch.autograd.Function):
         has_lora = lora_a_w is not None and lora_b_w is not None
         h: torch.Tensor | None = None
 
-        if pair is not None and pair.fwd_fmt == "mxfp8" and pair.op_w_fwd is not None and has_lora and lora_a_w.dtype == o_2d.dtype:
+        if (
+            pair is not None
+            and pair.fwd_fmt == "mxfp8"
+            and pair.op_w_fwd is not None
+            and has_lora
+            and lora_a_w.dtype == o_2d.dtype
+        ):
             op_x, h = fused_sigmoid_mxfp8_quant_and_lora_a(o_2d, g_2d, lora_a_w, return_operand=True)
             base_out = _mxfp8_gemm_from_operand(op_x, pair.op_w_fwd)
             out_2d = base_out.addmm_(h, lora_b_w.t(), beta=1.0, alpha=scaling) if base_out.numel() > 0 else base_out
@@ -964,7 +976,19 @@ def _wrap_slot_consumer(module: nn.Module, attn: nn.Module, slot_idx: int, *, ex
 
 def _is_glimmer_gated_attn(module: nn.Module) -> bool:
     """True for ``MuseGlimmerTextAttention``-style layers (``qk_norm``, ``qk_scale_factor``, ``gate_proj``, no ``o_norm``)."""
-    required = ("q_proj", "k_proj", "v_proj", "o_proj", "gate_proj", "qk_norm", "qk_scale_factor", "head_dim", "num_key_value_groups", "scaling", "sliding_window")
+    required = (
+        "q_proj",
+        "k_proj",
+        "v_proj",
+        "o_proj",
+        "gate_proj",
+        "qk_norm",
+        "qk_scale_factor",
+        "head_dim",
+        "num_key_value_groups",
+        "scaling",
+        "sliding_window",
+    )
     return all(hasattr(module, attr) for attr in required) and not hasattr(module, "o_norm")
 
 
@@ -1013,9 +1037,7 @@ def _can_use_flash_swa(
     return all(kwargs.get(name) is None for name in _FLASH_SWA_BLOCKING_KWARGS)
 
 
-def _wrap_attention_module(
-    module: nn.Module, *, exact_fwd: bool, share_packed_storage: bool
-) -> tuple[bool, bool]:
+def _wrap_attention_module(module: nn.Module, *, exact_fwd: bool, share_packed_storage: bool) -> tuple[bool, bool]:
     """Install packed QKV(/Gate) and optionally fused SigmoidGate+``o_proj`` on an HF attention module."""
     if getattr(module, "_halo_sm120_dense_installed", False) or _has_hooks(module):
         return False, False
@@ -1023,7 +1045,11 @@ def _wrap_attention_module(
         return False, False
 
     has_gate = hasattr(module, "gate_proj")
-    projs = (module.q_proj, module.k_proj, module.v_proj, module.gate_proj) if has_gate else (module.q_proj, module.k_proj, module.v_proj)
+    projs = (
+        (module.q_proj, module.k_proj, module.v_proj, module.gate_proj)
+        if has_gate
+        else (module.q_proj, module.k_proj, module.v_proj)
+    )
     bases = [_extract_frozen_base_linear(p) for p in projs]
     if any(b is None for b in bases):
         return False, False
@@ -1085,7 +1111,7 @@ def _wrap_attention_module(
                         q_raw, k_raw, v_raw, g_raw = packed
                         input_shape = hidden_states.shape[:-1]
                         hidden_shape = (*input_shape, -1, self.head_dim)
-                        query_states = (self.qk_norm(q_raw.view(hidden_shape).transpose(1, 2)) * self.qk_scale_factor)
+                        query_states = self.qk_norm(q_raw.view(hidden_shape).transpose(1, 2)) * self.qk_scale_factor
                         key_states = self.qk_norm(k_raw.view(hidden_shape).transpose(1, 2))
                         value_states = v_raw.view(hidden_shape).transpose(1, 2)
                         if position_embeddings is not None:
@@ -1210,7 +1236,9 @@ def _wrap_mlp_module(module: nn.Module, *, exact_fwd: bool, share_packed_storage
     """Pack ``(gate_proj, up_proj)`` and wrap ``down_proj`` on a canonical SwiGLU/GeGLU MLP."""
     if getattr(module, "_halo_sm120_dense_installed", False) or _has_hooks(module):
         return False
-    if hasattr(module, "q_proj") or not all(hasattr(module, a) for a in ("gate_proj", "up_proj", "down_proj", "act_fn")):
+    if hasattr(module, "q_proj") or not all(
+        hasattr(module, a) for a in ("gate_proj", "up_proj", "down_proj", "act_fn")
+    ):
         return False
     if any(hasattr(module, a) for a in ("global_scale", "swiglu_limit", "limit")):
         return False
@@ -1370,7 +1398,11 @@ def _wrap_glimmer_backbone_swa(module: nn.Module) -> bool:
     if getattr(cfg, "_attn_implementation", None) not in _FLASH_SWA_ATTN_IMPLS:
         return False
     num_layers = min(int(getattr(cfg, "num_hidden_layers", len(layers))), len(layers), len(layer_types))
-    swa_layers = [layers[i].self_attn for i in range(num_layers) if layer_types[i] == "sliding_attention" and hasattr(layers[i], "self_attn")]
+    swa_layers = [
+        layers[i].self_attn
+        for i in range(num_layers)
+        if layer_types[i] == "sliding_attention" and hasattr(layers[i], "self_attn")
+    ]
     if not swa_layers or not all(getattr(attn, "_halo_sm120_swa_flash_installed", False) for attn in swa_layers):
         return False
 
@@ -1426,7 +1458,7 @@ def _resolve_causal_lm_output_cls(module: nn.Module) -> type | None:
     mod = importlib.import_module(type(module).__module__)
     for suffix in ("ForConditionalGeneration", "ForCausalLM"):
         if cls_name.endswith(suffix):
-            cand = getattr(mod, f"{cls_name[:-len(suffix)]}CausalLMOutputWithPast", None)
+            cand = getattr(mod, f"{cls_name[: -len(suffix)]}CausalLMOutputWithPast", None)
             if cand is not None:
                 return cand
     from transformers.modeling_outputs import CausalLMOutputWithPast  # noqa: PLC0415
@@ -1589,7 +1621,12 @@ def install_sm120_dense_lora_adapters(
                 counts["packed_qkv"] += 1
             if sig_ok:
                 counts["o_proj_sigmoid"] += 1
-        elif hasattr(mod, "gate_proj") and hasattr(mod, "up_proj") and hasattr(mod, "down_proj") and hasattr(mod, "act_fn"):
+        elif (
+            hasattr(mod, "gate_proj")
+            and hasattr(mod, "up_proj")
+            and hasattr(mod, "down_proj")
+            and hasattr(mod, "act_fn")
+        ):
             if _wrap_mlp_module(mod, exact_fwd=exact_fwd, share_packed_storage=share_packed_storage):
                 counts["packed_mlp"] += 1
 

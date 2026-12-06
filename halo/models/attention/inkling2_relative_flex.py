@@ -200,9 +200,7 @@ def inkling2_relative_flex_attention(
     if attention_mask is not None and attention_mask.dim() != 2:
         raise ValueError(f"{INKLING2_RELATIVE_FLEX} takes a 2D padding mask, got shape {tuple(attention_mask.shape)}.")
     if isinstance(position_bias, FactoredPositionBias):
-        if can_use_inkling2_relative_triton_factored(
-            query, key, value, position_bias.rel_states, position_bias.proj
-        ):
+        if can_use_inkling2_relative_triton_factored(query, key, value, position_bias.rel_states, position_bias.proj):
             return (
                 inkling2_relative_triton_factored_attention(
                     query,

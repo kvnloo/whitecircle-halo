@@ -208,6 +208,7 @@ def test_inkling_dense_fwd_nvfp4_env_helpers(monkeypatch):
     monkeypatch.setenv("HALO_INKLING_DENSE_FWD_NVFP4_AMAX", "delayed")
     assert env_mod.inkling_dense_fwd_nvfp4_amax_mode() == "delayed"
 
+
 def test_env_flag_empty_value_falls_back_to_default():
     """Compose's ``${HALO_FOO:-}`` and a blank ``--env-file`` line export the name empty; reading that as False would
     disable every default-on knob."""

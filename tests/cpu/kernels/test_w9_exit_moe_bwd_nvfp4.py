@@ -221,13 +221,25 @@ def test_mxfp8_to_nvfp4_bwd_sm120_sass_zero_spill() -> None:
         (
             "bwd_transpose_gu",
             gmm._mxfp8_to_nvfp4_46_bwd_transpose_kernel,
-            {"w_ptr": "*fp8e4nv", "sc_ptr": "*u8", "g_ptr": "*fp32", "wt_q_ptr": "*u8", "sfb_t_blocked_ptr": "*fp8e4nv"},
+            {
+                "w_ptr": "*fp8e4nv",
+                "sc_ptr": "*u8",
+                "g_ptr": "*fp32",
+                "wt_q_ptr": "*u8",
+                "sfb_t_blocked_ptr": "*fp8e4nv",
+            },
             {"N": 2304, "K": 2304, "SCALE_MODE": 0, "USE_PTX": True},
         ),
         (
             "bwd_transpose_dn",
             gmm._mxfp8_to_nvfp4_46_bwd_transpose_kernel,
-            {"w_ptr": "*fp8e4nv", "sc_ptr": "*u8", "g_ptr": "*fp32", "wt_q_ptr": "*u8", "sfb_t_blocked_ptr": "*fp8e4nv"},
+            {
+                "w_ptr": "*fp8e4nv",
+                "sc_ptr": "*u8",
+                "g_ptr": "*fp32",
+                "wt_q_ptr": "*u8",
+                "sfb_t_blocked_ptr": "*fp8e4nv",
+            },
             {"N": 2304, "K": 1152, "SCALE_MODE": 0, "USE_PTX": True},
         ),
     ]

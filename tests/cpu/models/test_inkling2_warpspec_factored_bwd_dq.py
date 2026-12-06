@@ -412,10 +412,7 @@ def test_bwd_dq_warmup_compiles_all_reachable_grad_and_mask_variants(
         bwd_dq.warm_sm120_warpspec_factored_bwd_dq(
             dtype=torch.bfloat16, head_dim=128, d_rel=16, gqa_groups=3, device=torch.device("cuda:0")
         )
-        got = {
-            (c["compute_dq"], c["compute_dr"], c["has_valid_mask"], c["interior_fast"])
-            for c in compiled_calls
-        }
+        got = {(c["compute_dq"], c["compute_dr"], c["has_valid_mask"], c["interior_fast"]) for c in compiled_calls}
         expected = {
             (compute_dq, compute_dr, has_valid_mask, interior_fast)
             for compute_dq, compute_dr in ((True, True), (True, False), (False, True))

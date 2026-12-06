@@ -3615,11 +3615,7 @@ def _get_or_compile_module() -> Any:
 
 
 def _ptr_aligned_16(t: torch.Tensor) -> bool:
-    return (
-        t.stride(-1) == 1
-        and (t.data_ptr() & 15) == 0
-        and all((t.stride(i) & 7) == 0 for i in range(t.dim() - 1))
-    )
+    return t.stride(-1) == 1 and (t.data_ptr() & 15) == 0 and all((t.stride(i) & 7) == 0 for i in range(t.dim() - 1))
 
 
 def can_use_sm120_nvfp4_warpspec_attn(

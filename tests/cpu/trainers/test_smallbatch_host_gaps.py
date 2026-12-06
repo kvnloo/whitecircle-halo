@@ -300,10 +300,7 @@ def test_captured_entry_pins_lora_tile_meta_across_cache_evictions():
         pinned_meta_tensors=pinned,
     )
 
-    tracked = [
-        (weakref.ref(t), t.data_ptr(), t.clone())
-        for t in (fwd_meta, g1, s1, g2, s2)
-    ]
+    tracked = [(weakref.ref(t), t.data_ptr(), t.clone()) for t in (fwd_meta, g1, s1, g2, s2)]
     bwd_results.clear()
     del fwd_meta, g1, s1, g2, s2, _autograd_worker, worker, captured_meta_refs, pinned
 

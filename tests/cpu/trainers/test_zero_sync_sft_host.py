@@ -96,9 +96,7 @@ def test_cpu_precompacted_targets_partially_masked_parity(monkeypatch):
     valid_idx = torch.nonzero(shift_valid.reshape(-1), as_tuple=False).squeeze(-1)
     register_cpu_precompacted_labels(labels, valid_idx, n_active=int(valid_idx.numel()), all_valid=False)
 
-    monkeypatch.setattr(
-        torch, "nonzero", lambda *a, **k: (_ for _ in ()).throw(AssertionError("unexpected nonzero"))
-    )
+    monkeypatch.setattr(torch, "nonzero", lambda *a, **k: (_ for _ in ()).throw(AssertionError("unexpected nonzero")))
     pre = inkling2._prepare_compacted_targets(
         labels, None, device=hidden.device, ignore_index=-100, num_items_in_batch=None
     )

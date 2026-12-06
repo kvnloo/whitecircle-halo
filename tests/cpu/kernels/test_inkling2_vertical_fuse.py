@@ -34,7 +34,9 @@ def _cosine_sim(a: torch.Tensor, b: torch.Tensor) -> float:
 def _realistic_bf16(shape: tuple[int, ...], *, seed: int, std: float = 0.7) -> torch.Tensor:
     gen = torch.Generator(device="cpu").manual_seed(seed)
     base = torch.randn(shape, generator=gen, dtype=torch.float32) * std
-    ch_scale = torch.exp(torch.randn((1,) * (len(shape) - 1) + (shape[-1],), generator=gen, dtype=torch.float32) * 0.35)
+    ch_scale = torch.exp(
+        torch.randn((1,) * (len(shape) - 1) + (shape[-1],), generator=gen, dtype=torch.float32) * 0.35
+    )
     t = base * ch_scale + 0.0137 * torch.sin(torch.arange(shape[-1], dtype=torch.float32) * 0.37)
     return t.to(torch.bfloat16)
 
@@ -80,7 +82,9 @@ def _run_in_interpreter(func_name: str) -> None:
     env["CUDA_VISIBLE_DEVICES"] = ""
     code = f"from tests.cpu.kernels.test_inkling2_vertical_fuse import {func_name}; {func_name}()"
     proc = subprocess.run([sys.executable, "-c", code], env=env, capture_output=True, text=True, check=False)
-    assert proc.returncode == 0, f"{func_name} failed under TRITON_INTERPRET=1:\nSTDOUT:\n{proc.stdout}\nSTDERR:\n{proc.stderr}"
+    assert proc.returncode == 0, (
+        f"{func_name} failed under TRITON_INTERPRET=1:\nSTDOUT:\n{proc.stdout}\nSTDERR:\n{proc.stderr}"
+    )
 
 
 # ---------------------------------------------------------------------------
@@ -194,7 +198,9 @@ def _body_bar_rmsnorm_q1_add_and_no_add() -> None:
     pb_g = _realistic_bf16((1, 4, 192), seed=90).requires_grad_(True)
     bs_g = _realistic_bf16((1, 4, 2, 192), seed=91).requires_grad_(True)
     dres_g = _realistic_bf16((1, 4, 192), seed=92).float()
-    _, res_only = fused_block_attn_res_rmsnorm(bs_g, pa_g, q0, partial_b=pb_g, rms_weights=w0, out_dtype=torch.bfloat16)
+    _, res_only = fused_block_attn_res_rmsnorm(
+        bs_g, pa_g, q0, partial_b=pb_g, rms_weights=w0, out_dtype=torch.bfloat16
+    )
     res_only.backward(dres_g)
     assert torch.equal(pa_g.grad, dres_g.to(torch.bfloat16))
     assert torch.equal(pb_g.grad, dres_g.to(torch.bfloat16))
@@ -719,7 +725,9 @@ def test_is_plain_rms_norm_accepts_liger_native_subclass_and_gates_tokens():
         def is_cuda(self):
             return True
 
-    bar = ink_loop.Inkling2LoopBlockAttentionResidual(ink_loop.Inkling2LoopTextConfig(hidden_size=64, num_hidden_layers=2))
+    bar = ink_loop.Inkling2LoopBlockAttentionResidual(
+        ink_loop.Inkling2LoopTextConfig(hidden_size=64, num_hidden_layers=2)
+    )
     bs_1k = torch.zeros((1, 1024, 1, 64))
     pa_1k = torch.zeros((1, 1024, 64)).as_subclass(_FakeCudaTensor)
     bs_2k = torch.zeros((1, 2048, 1, 64))
@@ -780,9 +788,7 @@ def _body_bar_zero_copy_modes() -> None:
     pb_16 = (torch.randn(B, S, H) * 0.5).to(torch.bfloat16).requires_grad_(True)
     bs_d = bs.clone().requires_grad_(True)
     q1 = (torch.randn(1, H) * 0.25).to(torch.float32)
-    out_d, res_d = fused_block_attn_res_rmsnorm(
-        bs_d, pa_32, q1, partial_b=pb_16, out_dtype=torch.float32
-    )
+    out_d, res_d = fused_block_attn_res_rmsnorm(bs_d, pa_32, q1, partial_b=pb_16, out_dtype=torch.float32)
     g_out = torch.randn_like(out_d)
     g_res = torch.randn_like(res_d)
     ((out_d * g_out).sum() + (res_d * g_res).sum()).backward()
@@ -1067,8 +1073,13 @@ def _body_bar_serial_chain_and_split1p() -> None:
                 bsi, xi, q1s[0], rms_weights=w1s[0], skip_slot0=True, chain_blocks=True, chain_partial=True
             )
             m0_c, res0_c, bsi_2 = fused_block_attn_res_rmsnorm(
-                bsi_1, pa0_1, q1s[1], partial_b=a0_c[..., 0, :] + pb_add[0], rms_weights=w1s[1],
-                skip_slot0=True, chain_blocks=True,
+                bsi_1,
+                pa0_1,
+                q1s[1],
+                partial_b=a0_c[..., 0, :] + pb_add[0],
+                rms_weights=w1s[1],
+                skip_slot0=True,
+                chain_blocks=True,
             )
             return (m0_c[..., 0, :].float() + res0_c).to(torch.bfloat16), bsi_2
 
@@ -1083,8 +1094,13 @@ def _body_bar_serial_chain_and_split1p() -> None:
             bs_mid, x1_c, q1s[2], rms_weights=w1s[2], skip_slot0=True, chain_blocks=True, chain_partial=True
         )
         m1_c, _bs_drop = fused_block_attn_res_rmsnorm(
-            bs_3, a1_c[..., 0, :] + pb_add[1], q1s[3], extra_block=pa1_1, rms_weights=w1s[3],
-            skip_slot0=True, chain_blocks=True,
+            bs_3,
+            a1_c[..., 0, :] + pb_add[1],
+            q1s[3],
+            extra_block=pa1_1,
+            rms_weights=w1s[3],
+            skip_slot0=True,
+            chain_blocks=True,
         )
         (m1_c[..., 0, :].float() * g_out.float()).sum().backward()
 
@@ -1104,8 +1120,15 @@ def _body_bar_serial_chain_and_split1p() -> None:
     bs2_f = bs2.clone().requires_grad_(True)
     pa2_f = pa2.clone().requires_grad_(True)
     o0, o1, o2, bs2_next, pa2_next = fused_block_attn_res_rmsnorm(
-        bs2_f, pa2_f, q3, rms_weights=w3, out_dtype=torch.bfloat16, q_first=True, return_tuple=True,
-        chain_blocks=True, chain_partial=True,
+        bs2_f,
+        pa2_f,
+        q3,
+        rms_weights=w3,
+        out_dtype=torch.bfloat16,
+        q_first=True,
+        return_tuple=True,
+        chain_blocks=True,
+        chain_partial=True,
     )
     o_extra, _ = fused_block_attn_res_rmsnorm(
         bs2_next, o0, q3[:1], extra_block=pa2_next, rms_weights=w3[:1], out_dtype=torch.bfloat16, chain_blocks=True
@@ -1178,6 +1201,8 @@ def _body_bar_accum_dbs_storage_alias_safety():
 def test_bar_accum_dbs_detached_block_states_alias_safety():
     """Verify TRITON_INTERPRET=1 parity when grad_bs_next is a detached alias of saved block_states."""
     _run_in_interpreter("_body_bar_accum_dbs_storage_alias_safety")
+
+
 def test_sm120_sass_bar_deferred_db():
     """Verify sm_120 split1p DEFER_DBS and flush kernels compile with REG<=160, STACK:0, approx:0, 128-bit, U16:0."""
     if not shutil.which("cuobjdump"):
@@ -1430,12 +1455,27 @@ def _body_bar_deferred_db_parity() -> None:
             bs_r = bs0.clone().requires_grad_(True)
             x_r = x0.clone().requires_grad_(True)
             q_r, k_r, v_r, pa_r = vf.fused_block_attn_res_rmsnorm(
-                bs_r, x_r, q3, rms_weights=w3_rms, out_dtype=torch.bfloat16 if has_rms else torch.float32,
-                skip_slot0=skip0, q_first=True, return_tuple=True, chain_blocks=False, chain_partial=True,
+                bs_r,
+                x_r,
+                q3,
+                rms_weights=w3_rms,
+                out_dtype=torch.bfloat16 if has_rms else torch.float32,
+                skip_slot0=skip0,
+                q_first=True,
+                return_tuple=True,
+                chain_blocks=False,
+                chain_partial=True,
             )
             m_r, res_r = vf.fused_block_attn_res_rmsnorm(
-                bs_r, pa_r, q1s[0], partial_b=q_r + pb, rms_weights=w_rms[0],
-                out_dtype=torch.bfloat16 if has_rms else torch.float32, skip_slot0=skip0, chain_blocks=False, squeeze_q1=True,
+                bs_r,
+                pa_r,
+                q1s[0],
+                partial_b=q_r + pb,
+                rms_weights=w_rms[0],
+                out_dtype=torch.bfloat16 if has_rms else torch.float32,
+                skip_slot0=skip0,
+                chain_blocks=False,
+                squeeze_q1=True,
             )
             loss_r = (
                 (k_r.float() * g1).sum()
@@ -1450,12 +1490,27 @@ def _body_bar_deferred_db_parity() -> None:
             bs_f = bs0.clone().requires_grad_(True)
             x_f = x0.clone().requires_grad_(True)
             q_f, k_f, v_f, bs1, pa_f = vf.fused_block_attn_res_rmsnorm(
-                bs_f, x_f, q3, rms_weights=w3_rms, out_dtype=torch.bfloat16 if has_rms else torch.float32,
-                skip_slot0=skip0, q_first=True, return_tuple=True, chain_blocks=True, chain_partial=True,
+                bs_f,
+                x_f,
+                q3,
+                rms_weights=w3_rms,
+                out_dtype=torch.bfloat16 if has_rms else torch.float32,
+                skip_slot0=skip0,
+                q_first=True,
+                return_tuple=True,
+                chain_blocks=True,
+                chain_partial=True,
             )
             m_f, res_f, _ = vf.fused_block_attn_res_rmsnorm(
-                bs1, pa_f, q1s[0], partial_b=q_f + pb, rms_weights=w_rms[0],
-                out_dtype=torch.bfloat16 if has_rms else torch.float32, skip_slot0=skip0, chain_blocks=True, squeeze_q1=True,
+                bs1,
+                pa_f,
+                q1s[0],
+                partial_b=q_f + pb,
+                rms_weights=w_rms[0],
+                out_dtype=torch.bfloat16 if has_rms else torch.float32,
+                skip_slot0=skip0,
+                chain_blocks=True,
+                squeeze_q1=True,
             )
             loss_f = (
                 (k_f.float() * g1).sum()

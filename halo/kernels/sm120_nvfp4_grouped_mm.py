@@ -469,9 +469,7 @@ def moe_mxfp8_bwd_nvfp4_enabled(
     return total_m is None or total_m >= min_m
 
 
-def _mxfp8_w8a8_fwd_allows(
-    out_features: int, in_features: int, has_a_idx: bool, total_m: int | None = None
-) -> bool:
+def _mxfp8_w8a8_fwd_allows(out_features: int, in_features: int, has_a_idx: bool, total_m: int | None = None) -> bool:
     """Which native MXFP8 projections run W8A8 forward: ``auto`` (default), ``full``, ``gate_up``, or ``off``."""
     raw = (env_str("HALO_MXFP8_W8A8_FWD") or "auto").strip().lower()
     if raw in ("0", "false", "off", "no", "none"):
@@ -1016,9 +1014,7 @@ def _quantize_tokens_nvfp4_fwd_kernel(
     amax_y = tl.max(tl.abs(y_blk), axis=2)
 
     if USE_46:
-        q_u8, sc_f32 = _quantize_nvfp4_46_tile_f32(
-            y_blk, amax_y, SCALE_MODE, USE_PTX, EXACT_F32_CANDIDATES=True
-        )
+        q_u8, sc_f32 = _quantize_nvfp4_46_tile_f32(y_blk, amax_y, SCALE_MODE, USE_PTX, EXACT_F32_CANDIDATES=True)
     else:
         sc_fp8 = tl.minimum(tl.maximum(amax_y * (1.0 / 6.0), 0.001953125), 448.0).to(tl.float8e4nv)
         sc_f32 = sc_fp8.to(tl.float32)
@@ -1164,12 +1160,16 @@ def _gather_nvfp4_varlen_blocked_kernel(
                         tl.multiple_of(rk_group * Q_TILE_COLS + offs_q, Q_TILE_COLS), Q_TILE_COLS
                     )[None, :].to(tl.int64)
                     q_u8 = tl.load(
-                        tl.multiple_of(q_tok_ptr + tl.multiple_of(src_row[:, None] * K_HALF, [1, 32]) + q_col_base, [1, 32]),
+                        tl.multiple_of(
+                            q_tok_ptr + tl.multiple_of(src_row[:, None] * K_HALF, [1, 32]) + q_col_base, [1, 32]
+                        ),
                         mask=m_mask[:, None],
                         other=0,
                     )
                     tl.store(
-                        tl.multiple_of(qa_ptr + tl.multiple_of(out_row[:, None] * K_HALF, [1, 32]) + q_col_base, [1, 32]),
+                        tl.multiple_of(
+                            qa_ptr + tl.multiple_of(out_row[:, None] * K_HALF, [1, 32]) + q_col_base, [1, 32]
+                        ),
                         q_u8,
                         mask=m_mask[:, None],
                     )
@@ -1179,16 +1179,18 @@ def _gather_nvfp4_varlen_blocked_kernel(
                     rk_group_i64 = rk_group.to(tl.int64)
                     for rk_off in tl.static_range(RK_PER_TILE):
                         rk_idx = rk_group_i64 * RK_PER_TILE + rk_off
-                        sc_cols = tl.max_contiguous(tl.multiple_of(rk_idx.to(tl.int32) * 4 + offs_k4, 4), 4)[None, :].to(
-                            tl.int64
-                        )
+                        sc_cols = tl.max_contiguous(tl.multiple_of(rk_idx.to(tl.int32) * 4 + offs_k4, 4), 4)[
+                            None, :
+                        ].to(tl.int64)
                         sc_ptrs = tl.multiple_of(
                             sc_tok_ptr + tl.multiple_of(src_row[:, None] * S_K, [1, 4]) + sc_cols, [1, 4]
                         )
                         sc_raw = tl.load(sc_ptrs, mask=m_mask[:, None], other=0.0)
                         sc_scaled = sc_raw * g_ratio if USE_G_RATIO else sc_raw
                         if USE_SF_SR:
-                            blk_id = ((m_start + r_local)[:, None] * S_K + (rk_idx * 4 + offs_k4)[None, :]).to(tl.int32)
+                            blk_id = ((m_start + r_local)[:, None] * S_K + (rk_idx * 4 + offs_k4)[None, :]).to(
+                                tl.int32
+                            )
                             u_blk = tl.rand(sr_seed_sf, blk_id)
                             sc_fp8 = _e4m3_sr_nonneg(sc_scaled, u_blk)
                         else:
@@ -2554,9 +2556,7 @@ if _HAS_QUACK_SM120_EPI:
             is_tma_warp,
         ):
             """Barrier-free register-to-REDG epilogue when ``mD=None, mC=None, split_k=1``."""
-            epi_tile_shape = cute.zipped_divide(
-                cute.make_layout(self.cta_tile_shape_mnk[:2]), epi_tile
-            ).shape[1]
+            epi_tile_shape = cute.zipped_divide(cute.make_layout(self.cta_tile_shape_mnk[:2]), epi_tile).shape[1]
             epi_tile_layout = cute.make_ordered_layout(
                 epi_tile_shape, order=(0, 1) if const_expr(self.epi_m_major) else (1, 0)
             )
@@ -2739,12 +2739,7 @@ if _HAS_QUACK_SM120_EPI:
 
     def _cute_ptx_div_full_f32(a: Float32, b: Float32) -> Float32:
         return cute.arch.inline_ptx(
-            "{\n"
-            "  .reg .f32 va, vb;\n"
-            "  mov.f32 va, {$r0};\n"
-            "  mov.f32 vb, {$r1};\n"
-            "  div.full.f32 {$w0}, va, vb;\n"
-            "}",
+            "{\n  .reg .f32 va, vb;\n  mov.f32 va, {$r0};\n  mov.f32 vb, {$r1};\n  div.full.f32 {$w0}, va, vb;\n}",
             write_only_types=[Float32],
             read_only_args=[a, b],
         )
@@ -3080,11 +3075,7 @@ if _HAS_QUACK_SM120_EPI:
 
     def _cute_ptx_f32_to_f16_u16(x: Float32) -> Uint32:
         return cute.arch.inline_ptx(
-            "{\n"
-            "  .reg .b16 h;\n"
-            "  cvt.rn.f16.f32 h, {$r0};\n"
-            "  cvt.u32.u16 {$w0}, h;\n"
-            "}",
+            "{\n  .reg .b16 h;\n  cvt.rn.f16.f32 h, {$r0};\n  cvt.u32.u16 {$w0}, h;\n}",
             write_only_types=[Uint32],
             read_only_args=[x],
         )
@@ -3426,7 +3417,9 @@ if _HAS_QUACK_SM120_EPI:
                     )
                     f8_row_u32 = Int64(dst_row) * Int64(self.k_dim // 2)
                     if pack_valid:
-                        _cute_ptx_st_v4_u32_cs(mGuF8U32.iterator + f8_row_u32 + Int64(blk * Int32(4)), gf0, gf1, gf2, gf3)
+                        _cute_ptx_st_v4_u32_cs(
+                            mGuF8U32.iterator + f8_row_u32 + Int64(blk * Int32(4)), gf0, gf1, gf2, gf3
+                        )
                     g_sc_u16 = _cute_ptx_f32_to_f16_u16(Float32(g_sc_f16))
                     g_sc_hi = cute.arch.shuffle_sync_bfly(g_sc_u16, offset=4)
                     if pack_valid and ((blk & Int32(7)) == Int32(0)):
@@ -3519,9 +3512,7 @@ if _HAS_QUACK_SM120_EPI:
 
                 yy = _cute_ptx_sumsq8_f32(
                     rY[0], rY[1], rY[2], rY[3], rY[4], rY[5], rY[6], rY[7]
-                ) + _cute_ptx_sumsq8_f32(
-                    rY[8], rY[9], rY[10], rY[11], rY[12], rY[13], rY[14], rY[15]
-                )
+                ) + _cute_ptx_sumsq8_f32(rY[8], rY[9], rY[10], rY[11], rY[12], rY[13], rY[14], rY[15])
 
                 sc6_u8 = _cute_ptx_f32_to_e4m3_u8(
                     cute.arch.fmin(cute.arch.fmax(amax_y * Float32(1.0 / 6.0), Float32(0.001953125)), Float32(448.0))
@@ -3529,12 +3520,24 @@ if _HAS_QUACK_SM120_EPI:
                 sc6_f32 = _cute_ptx_e4m3_u8_to_f32(sc6_u8)
                 inv_sc6 = _cute_ptx_rcp_full_f32(sc6_f32)
                 q6_lo = _cute_ptx_pack_8xe2m1_to_u32(
-                    rY[0] * inv_sc6, rY[1] * inv_sc6, rY[2] * inv_sc6, rY[3] * inv_sc6,
-                    rY[4] * inv_sc6, rY[5] * inv_sc6, rY[6] * inv_sc6, rY[7] * inv_sc6,
+                    rY[0] * inv_sc6,
+                    rY[1] * inv_sc6,
+                    rY[2] * inv_sc6,
+                    rY[3] * inv_sc6,
+                    rY[4] * inv_sc6,
+                    rY[5] * inv_sc6,
+                    rY[6] * inv_sc6,
+                    rY[7] * inv_sc6,
                 )
                 q6_hi = _cute_ptx_pack_8xe2m1_to_u32(
-                    rY[8] * inv_sc6, rY[9] * inv_sc6, rY[10] * inv_sc6, rY[11] * inv_sc6,
-                    rY[12] * inv_sc6, rY[13] * inv_sc6, rY[14] * inv_sc6, rY[15] * inv_sc6,
+                    rY[8] * inv_sc6,
+                    rY[9] * inv_sc6,
+                    rY[10] * inv_sc6,
+                    rY[11] * inv_sc6,
+                    rY[12] * inv_sc6,
+                    rY[13] * inv_sc6,
+                    rY[14] * inv_sc6,
+                    rY[15] * inv_sc6,
                 )
 
                 q_out_lo = q6_lo
@@ -3543,23 +3546,71 @@ if _HAS_QUACK_SM120_EPI:
 
                 if const_expr(self.use_46):
                     d0, d1, d2, d3, d4, d5, d6, d7 = _cute_ptx_decode_8xe2m1_u32_to_f32x8(q6_lo)
-                    e0, e1, e2, e3 = rY[0] - d0 * sc6_f32, rY[1] - d1 * sc6_f32, rY[2] - d2 * sc6_f32, rY[3] - d3 * sc6_f32
-                    e4, e5, e6, e7 = rY[4] - d4 * sc6_f32, rY[5] - d5 * sc6_f32, rY[6] - d6 * sc6_f32, rY[7] - d7 * sc6_f32
+                    e0, e1, e2, e3 = (
+                        rY[0] - d0 * sc6_f32,
+                        rY[1] - d1 * sc6_f32,
+                        rY[2] - d2 * sc6_f32,
+                        rY[3] - d3 * sc6_f32,
+                    )
+                    e4, e5, e6, e7 = (
+                        rY[4] - d4 * sc6_f32,
+                        rY[5] - d5 * sc6_f32,
+                        rY[6] - d6 * sc6_f32,
+                        rY[7] - d7 * sc6_f32,
+                    )
                     err6_lo = _cute_ptx_sumsq8_f32(e0, e1, e2, e3, e4, e5, e6, e7)
                     qq6_lo = _cute_ptx_sumsq8_f32(d0, d1, d2, d3, d4, d5, d6, d7)
                     yq6_lo = _cute_ptx_dot8_f32(
-                        rY[0], rY[1], rY[2], rY[3], rY[4], rY[5], rY[6], rY[7],
-                        d0, d1, d2, d3, d4, d5, d6, d7,
+                        rY[0],
+                        rY[1],
+                        rY[2],
+                        rY[3],
+                        rY[4],
+                        rY[5],
+                        rY[6],
+                        rY[7],
+                        d0,
+                        d1,
+                        d2,
+                        d3,
+                        d4,
+                        d5,
+                        d6,
+                        d7,
                     )
 
                     d0, d1, d2, d3, d4, d5, d6, d7 = _cute_ptx_decode_8xe2m1_u32_to_f32x8(q6_hi)
-                    e0, e1, e2, e3 = rY[8] - d0 * sc6_f32, rY[9] - d1 * sc6_f32, rY[10] - d2 * sc6_f32, rY[11] - d3 * sc6_f32
-                    e4, e5, e6, e7 = rY[12] - d4 * sc6_f32, rY[13] - d5 * sc6_f32, rY[14] - d6 * sc6_f32, rY[15] - d7 * sc6_f32
+                    e0, e1, e2, e3 = (
+                        rY[8] - d0 * sc6_f32,
+                        rY[9] - d1 * sc6_f32,
+                        rY[10] - d2 * sc6_f32,
+                        rY[11] - d3 * sc6_f32,
+                    )
+                    e4, e5, e6, e7 = (
+                        rY[12] - d4 * sc6_f32,
+                        rY[13] - d5 * sc6_f32,
+                        rY[14] - d6 * sc6_f32,
+                        rY[15] - d7 * sc6_f32,
+                    )
                     err6 = err6_lo + _cute_ptx_sumsq8_f32(e0, e1, e2, e3, e4, e5, e6, e7)
                     qq6 = qq6_lo + _cute_ptx_sumsq8_f32(d0, d1, d2, d3, d4, d5, d6, d7)
                     yq6 = yq6_lo + _cute_ptx_dot8_f32(
-                        rY[8], rY[9], rY[10], rY[11], rY[12], rY[13], rY[14], rY[15],
-                        d0, d1, d2, d3, d4, d5, d6, d7,
+                        rY[8],
+                        rY[9],
+                        rY[10],
+                        rY[11],
+                        rY[12],
+                        rY[13],
+                        rY[14],
+                        rY[15],
+                        d0,
+                        d1,
+                        d2,
+                        d3,
+                        d4,
+                        d5,
+                        d6,
+                        d7,
                     )
 
                     sc4_u8 = _cute_ptx_f32_to_e4m3_u8(
@@ -3568,31 +3619,91 @@ if _HAS_QUACK_SM120_EPI:
                     sc4_f32 = _cute_ptx_e4m3_u8_to_f32(sc4_u8)
                     inv_sc4 = _cute_ptx_rcp_full_f32(sc4_f32)
                     q4_lo = _cute_ptx_pack_8xe2m1_to_u32(
-                        rY[0] * inv_sc4, rY[1] * inv_sc4, rY[2] * inv_sc4, rY[3] * inv_sc4,
-                        rY[4] * inv_sc4, rY[5] * inv_sc4, rY[6] * inv_sc4, rY[7] * inv_sc4,
+                        rY[0] * inv_sc4,
+                        rY[1] * inv_sc4,
+                        rY[2] * inv_sc4,
+                        rY[3] * inv_sc4,
+                        rY[4] * inv_sc4,
+                        rY[5] * inv_sc4,
+                        rY[6] * inv_sc4,
+                        rY[7] * inv_sc4,
                     )
                     q4_hi = _cute_ptx_pack_8xe2m1_to_u32(
-                        rY[8] * inv_sc4, rY[9] * inv_sc4, rY[10] * inv_sc4, rY[11] * inv_sc4,
-                        rY[12] * inv_sc4, rY[13] * inv_sc4, rY[14] * inv_sc4, rY[15] * inv_sc4,
+                        rY[8] * inv_sc4,
+                        rY[9] * inv_sc4,
+                        rY[10] * inv_sc4,
+                        rY[11] * inv_sc4,
+                        rY[12] * inv_sc4,
+                        rY[13] * inv_sc4,
+                        rY[14] * inv_sc4,
+                        rY[15] * inv_sc4,
                     )
                     d0, d1, d2, d3, d4, d5, d6, d7 = _cute_ptx_decode_8xe2m1_u32_to_f32x8(q4_lo)
-                    e0, e1, e2, e3 = rY[0] - d0 * sc4_f32, rY[1] - d1 * sc4_f32, rY[2] - d2 * sc4_f32, rY[3] - d3 * sc4_f32
-                    e4, e5, e6, e7 = rY[4] - d4 * sc4_f32, rY[5] - d5 * sc4_f32, rY[6] - d6 * sc4_f32, rY[7] - d7 * sc4_f32
+                    e0, e1, e2, e3 = (
+                        rY[0] - d0 * sc4_f32,
+                        rY[1] - d1 * sc4_f32,
+                        rY[2] - d2 * sc4_f32,
+                        rY[3] - d3 * sc4_f32,
+                    )
+                    e4, e5, e6, e7 = (
+                        rY[4] - d4 * sc4_f32,
+                        rY[5] - d5 * sc4_f32,
+                        rY[6] - d6 * sc4_f32,
+                        rY[7] - d7 * sc4_f32,
+                    )
                     err4_lo = _cute_ptx_sumsq8_f32(e0, e1, e2, e3, e4, e5, e6, e7)
                     qq4_lo = _cute_ptx_sumsq8_f32(d0, d1, d2, d3, d4, d5, d6, d7)
                     yq4_lo = _cute_ptx_dot8_f32(
-                        rY[0], rY[1], rY[2], rY[3], rY[4], rY[5], rY[6], rY[7],
-                        d0, d1, d2, d3, d4, d5, d6, d7,
+                        rY[0],
+                        rY[1],
+                        rY[2],
+                        rY[3],
+                        rY[4],
+                        rY[5],
+                        rY[6],
+                        rY[7],
+                        d0,
+                        d1,
+                        d2,
+                        d3,
+                        d4,
+                        d5,
+                        d6,
+                        d7,
                     )
 
                     d0, d1, d2, d3, d4, d5, d6, d7 = _cute_ptx_decode_8xe2m1_u32_to_f32x8(q4_hi)
-                    e0, e1, e2, e3 = rY[8] - d0 * sc4_f32, rY[9] - d1 * sc4_f32, rY[10] - d2 * sc4_f32, rY[11] - d3 * sc4_f32
-                    e4, e5, e6, e7 = rY[12] - d4 * sc4_f32, rY[13] - d5 * sc4_f32, rY[14] - d6 * sc4_f32, rY[15] - d7 * sc4_f32
+                    e0, e1, e2, e3 = (
+                        rY[8] - d0 * sc4_f32,
+                        rY[9] - d1 * sc4_f32,
+                        rY[10] - d2 * sc4_f32,
+                        rY[11] - d3 * sc4_f32,
+                    )
+                    e4, e5, e6, e7 = (
+                        rY[12] - d4 * sc4_f32,
+                        rY[13] - d5 * sc4_f32,
+                        rY[14] - d6 * sc4_f32,
+                        rY[15] - d7 * sc4_f32,
+                    )
                     err4 = err4_lo + _cute_ptx_sumsq8_f32(e0, e1, e2, e3, e4, e5, e6, e7)
                     qq4 = qq4_lo + _cute_ptx_sumsq8_f32(d0, d1, d2, d3, d4, d5, d6, d7)
                     yq4 = yq4_lo + _cute_ptx_dot8_f32(
-                        rY[8], rY[9], rY[10], rY[11], rY[12], rY[13], rY[14], rY[15],
-                        d0, d1, d2, d3, d4, d5, d6, d7,
+                        rY[8],
+                        rY[9],
+                        rY[10],
+                        rY[11],
+                        rY[12],
+                        rY[13],
+                        rY[14],
+                        rY[15],
+                        d0,
+                        d1,
+                        d2,
+                        d3,
+                        d4,
+                        d5,
+                        d6,
+                        d7,
                     )
 
                     use4 = err4 < err6
@@ -3751,7 +3862,9 @@ if _HAS_QUACK_SM120_EPI:
                 out_row = bid * Int32(self.rows_per_cta) + r_off
                 smem = _CuteSmemAllocator()
                 st = smem.allocate(Shared)
-                s_part = st.s_part.get_tensor(cute.make_layout((self.rows_per_cta, self.n_grps), stride=(self.n_grps, 1)))
+                s_part = st.s_part.get_tensor(
+                    cute.make_layout((self.rows_per_cta, self.n_grps), stride=(self.n_grps, 1))
+                )
             else:
                 global_blk = bid * Int32(self.num_threads) + tid
                 out_row = global_blk // Int32(self.n_blk)
@@ -3799,9 +3912,7 @@ if _HAS_QUACK_SM120_EPI:
                         mGuScU32[out_row, Int32(self.rk // 2) + (rk >> Int32(1))], rk & Int32(1)
                     )
                     gu_row_u32 = Int64(out_row) * Int64(self.k_dim // 2)
-                    gf0, gf1, gf2, gf3 = _cute_ptx_ld_v4_u32_ef(
-                        mGUU32.iterator + gu_row_u32 + Int64(blk * Int32(4))
-                    )
+                    gf0, gf1, gf2, gf3 = _cute_ptx_ld_v4_u32_ef(mGUU32.iterator + gu_row_u32 + Int64(blk * Int32(4)))
                     uf0, uf1, uf2, uf3 = _cute_ptx_ld_v4_u32_ef(
                         mGUU32.iterator + gu_row_u32 + Int64((Int32(self.n_blk) + blk) * Int32(4))
                     )
@@ -3882,16 +3993,24 @@ if _HAS_QUACK_SM120_EPI:
                 ug4, ug5, uu4, uu5 = _cute_ptx_philox4x32_7_uniform(sr_seed, base_ctr + Uint32(2))
                 ug6, ug7, uu6, uu7 = _cute_ptx_philox4x32_7_uniform(sr_seed, base_ctr + Uint32(3))
                 qg_lo = _cute_ptx_pack_8xe2m1_to_u32(
-                    _cute_sr_e2m1_f32(rYG[0] * inv_scg, ug0), _cute_sr_e2m1_f32(rYG[1] * inv_scg, ug1),
-                    _cute_sr_e2m1_f32(rYG[2] * inv_scg, ug2), _cute_sr_e2m1_f32(rYG[3] * inv_scg, ug3),
-                    _cute_sr_e2m1_f32(rYG[4] * inv_scg, ug4), _cute_sr_e2m1_f32(rYG[5] * inv_scg, ug5),
-                    _cute_sr_e2m1_f32(rYG[6] * inv_scg, ug6), _cute_sr_e2m1_f32(rYG[7] * inv_scg, ug7),
+                    _cute_sr_e2m1_f32(rYG[0] * inv_scg, ug0),
+                    _cute_sr_e2m1_f32(rYG[1] * inv_scg, ug1),
+                    _cute_sr_e2m1_f32(rYG[2] * inv_scg, ug2),
+                    _cute_sr_e2m1_f32(rYG[3] * inv_scg, ug3),
+                    _cute_sr_e2m1_f32(rYG[4] * inv_scg, ug4),
+                    _cute_sr_e2m1_f32(rYG[5] * inv_scg, ug5),
+                    _cute_sr_e2m1_f32(rYG[6] * inv_scg, ug6),
+                    _cute_sr_e2m1_f32(rYG[7] * inv_scg, ug7),
                 )
                 qu_lo = _cute_ptx_pack_8xe2m1_to_u32(
-                    _cute_sr_e2m1_f32(rYU[0] * inv_scu, uu0), _cute_sr_e2m1_f32(rYU[1] * inv_scu, uu1),
-                    _cute_sr_e2m1_f32(rYU[2] * inv_scu, uu2), _cute_sr_e2m1_f32(rYU[3] * inv_scu, uu3),
-                    _cute_sr_e2m1_f32(rYU[4] * inv_scu, uu4), _cute_sr_e2m1_f32(rYU[5] * inv_scu, uu5),
-                    _cute_sr_e2m1_f32(rYU[6] * inv_scu, uu6), _cute_sr_e2m1_f32(rYU[7] * inv_scu, uu7),
+                    _cute_sr_e2m1_f32(rYU[0] * inv_scu, uu0),
+                    _cute_sr_e2m1_f32(rYU[1] * inv_scu, uu1),
+                    _cute_sr_e2m1_f32(rYU[2] * inv_scu, uu2),
+                    _cute_sr_e2m1_f32(rYU[3] * inv_scu, uu3),
+                    _cute_sr_e2m1_f32(rYU[4] * inv_scu, uu4),
+                    _cute_sr_e2m1_f32(rYU[5] * inv_scu, uu5),
+                    _cute_sr_e2m1_f32(rYU[6] * inv_scu, uu6),
+                    _cute_sr_e2m1_f32(rYU[7] * inv_scu, uu7),
                 )
 
                 ug0, ug1, uu0, uu1 = _cute_ptx_philox4x32_7_uniform(sr_seed, base_ctr + Uint32(4))
@@ -3899,16 +4018,24 @@ if _HAS_QUACK_SM120_EPI:
                 ug4, ug5, uu4, uu5 = _cute_ptx_philox4x32_7_uniform(sr_seed, base_ctr + Uint32(6))
                 ug6, ug7, uu6, uu7 = _cute_ptx_philox4x32_7_uniform(sr_seed, base_ctr + Uint32(7))
                 qg_hi = _cute_ptx_pack_8xe2m1_to_u32(
-                    _cute_sr_e2m1_f32(rYG[8] * inv_scg, ug0), _cute_sr_e2m1_f32(rYG[9] * inv_scg, ug1),
-                    _cute_sr_e2m1_f32(rYG[10] * inv_scg, ug2), _cute_sr_e2m1_f32(rYG[11] * inv_scg, ug3),
-                    _cute_sr_e2m1_f32(rYG[12] * inv_scg, ug4), _cute_sr_e2m1_f32(rYG[13] * inv_scg, ug5),
-                    _cute_sr_e2m1_f32(rYG[14] * inv_scg, ug6), _cute_sr_e2m1_f32(rYG[15] * inv_scg, ug7),
+                    _cute_sr_e2m1_f32(rYG[8] * inv_scg, ug0),
+                    _cute_sr_e2m1_f32(rYG[9] * inv_scg, ug1),
+                    _cute_sr_e2m1_f32(rYG[10] * inv_scg, ug2),
+                    _cute_sr_e2m1_f32(rYG[11] * inv_scg, ug3),
+                    _cute_sr_e2m1_f32(rYG[12] * inv_scg, ug4),
+                    _cute_sr_e2m1_f32(rYG[13] * inv_scg, ug5),
+                    _cute_sr_e2m1_f32(rYG[14] * inv_scg, ug6),
+                    _cute_sr_e2m1_f32(rYG[15] * inv_scg, ug7),
                 )
                 qu_hi = _cute_ptx_pack_8xe2m1_to_u32(
-                    _cute_sr_e2m1_f32(rYU[8] * inv_scu, uu0), _cute_sr_e2m1_f32(rYU[9] * inv_scu, uu1),
-                    _cute_sr_e2m1_f32(rYU[10] * inv_scu, uu2), _cute_sr_e2m1_f32(rYU[11] * inv_scu, uu3),
-                    _cute_sr_e2m1_f32(rYU[12] * inv_scu, uu4), _cute_sr_e2m1_f32(rYU[13] * inv_scu, uu5),
-                    _cute_sr_e2m1_f32(rYU[14] * inv_scu, uu6), _cute_sr_e2m1_f32(rYU[15] * inv_scu, uu7),
+                    _cute_sr_e2m1_f32(rYU[8] * inv_scu, uu0),
+                    _cute_sr_e2m1_f32(rYU[9] * inv_scu, uu1),
+                    _cute_sr_e2m1_f32(rYU[10] * inv_scu, uu2),
+                    _cute_sr_e2m1_f32(rYU[11] * inv_scu, uu3),
+                    _cute_sr_e2m1_f32(rYU[12] * inv_scu, uu4),
+                    _cute_sr_e2m1_f32(rYU[13] * inv_scu, uu5),
+                    _cute_sr_e2m1_f32(rYU[14] * inv_scu, uu6),
+                    _cute_sr_e2m1_f32(rYU[15] * inv_scu, uu7),
                 )
                 rQG = cute.make_rmem_tensor((2,), Uint32)
                 rQG[0] = qg_lo
@@ -4025,13 +4152,7 @@ def _get_or_compile_glu_fwd_nvfp4_sm120(
     use_hw_tanh: bool,
 ):
     """Compile and cache ``_FusedSoftcappedGluFwdSm120`` once (safe against CUDA graph capture)."""
-    if (
-        not _HAS_QUACK_SM120_EPI
-        or k_dim <= 0
-        or k_dim % 64 != 0
-        or (k_dim // 16) % 8 != 0
-        or num_experts < 1
-    ):
+    if not _HAS_QUACK_SM120_EPI or k_dim <= 0 or k_dim % 64 != 0 or (k_dim // 16) % 8 != 0 or num_experts < 1:
         return None
     key = (k_dim, num_experts, use_g_ratio, use_46, scale_mode, save_fp8_gu, use_hw_tanh)
     cached = _w4a4_glu_fwd_cute_cache.get(key)
@@ -7838,16 +7959,13 @@ def sm120_frozen_grouped_mm_fwd(
             return torch.ops.halo.sm120_w4a4_grouped_mm_fwd(
                 mat_a, w_data, sfb_blocked, g_max, g_ratio, offs, a_idx, False
             )
-    elif (
-        _mxfp8_w8a8_fwd_allows(w_data.shape[1], w_data.shape[2], has_a_idx, total_m=total_m)
-        and supports_sm120_mxfp8_w8a8(mat_a, offs, quant_format, w_data.shape[1], w_data.shape[2])
-    ):
+    elif _mxfp8_w8a8_fwd_allows(
+        w_data.shape[1], w_data.shape[2], has_a_idx, total_m=total_m
+    ) and supports_sm120_mxfp8_w8a8(mat_a, offs, quant_format, w_data.shape[1], w_data.shape[2]):
         sfb_blocked = get_or_build_w8a8_fwd_cache(w_data, w_scales)
         if sfb_blocked is not None:
             return torch.ops.halo.sm120_w8a8_mxfp8_grouped_mm(mat_a, w_data, sfb_blocked, offs, a_idx)
-    return torch.ops.halo.sm120_frozen_grouped_mm_fwd(
-        mat_a, w_data, w_scales, w_global, offs, a_idx, quant_format
-    )
+    return torch.ops.halo.sm120_frozen_grouped_mm_fwd(mat_a, w_data, w_scales, w_global, offs, a_idx, quant_format)
 
 
 def sm120_frozen_grouped_mm_bwd(
@@ -7878,9 +7996,7 @@ def sm120_frozen_grouped_mm_bwd(
         if cached8 is not None:
             wt_f8, sfb_t = cached8
             return torch.ops.halo.sm120_w8a8_mxfp8_grouped_mm(grad_output, wt_f8, sfb_t, offs, None)
-    return torch.ops.halo.sm120_frozen_grouped_mm_bwd(
-        grad_output, w_data, w_scales, w_global, offs, quant_format
-    )
+    return torch.ops.halo.sm120_frozen_grouped_mm_bwd(grad_output, w_data, w_scales, w_global, offs, quant_format)
 
 
 # ---------------------------------------------------------------------------

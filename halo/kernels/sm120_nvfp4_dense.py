@@ -1090,7 +1090,9 @@ def _prepare_delayed_nvfp4_amax_kernel(amax_ptr, snapshot_ptr):
     tl.store(amax_ptr, 0)
 
 
-_dense_delayed_amax_cache: dict[tuple[int, int, int, bool, bool], tuple[weakref.ReferenceType[torch.Tensor], torch.Tensor]] = {}
+_dense_delayed_amax_cache: dict[
+    tuple[int, int, int, bool, bool], tuple[weakref.ReferenceType[torch.Tensor], torch.Tensor]
+] = {}
 
 
 def _fused_dense_nvfp4_quant_and_lora_a_impl(

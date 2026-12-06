@@ -22,15 +22,15 @@ KERNELS = (
 def _predicate(filename: str, kernel: str):
     tree = ast.parse((ROOT / filename).read_text())
     owner = next(
-        node for node in ast.walk(tree)
-        if isinstance(node, (ast.ClassDef, ast.FunctionDef)) and node.name == kernel
+        node for node in ast.walk(tree) if isinstance(node, (ast.ClassDef, ast.FunctionDef)) and node.name == kernel
     )
     method = next(
         (node for node in owner.body if isinstance(node, ast.FunctionDef) and node.name == "kernel"),
         owner,
     )
     expr = next(
-        node.value for node in ast.walk(method)
+        node.value
+        for node in ast.walk(method)
         if isinstance(node, ast.Assign)
         and any(isinstance(target, ast.Name) and target.id == "interior" for target in node.targets)
         and isinstance(node.value, (ast.IfExp, ast.BoolOp, ast.BinOp))
@@ -67,16 +67,29 @@ def _fast(filename, kernel, length, tile_m, tile_n, first, q_start, k_start, mas
         return eval(
             PREDICATES[filename, kernel],
             {},
-            {"q_start": q_start, "BLOCK_M": tile_m, "S": length, "start_n": k_start,
-             "BLOCK_N": tile_n, "hi_first_k": max(first[q_start : q_start + tile_m])},
+            {
+                "q_start": q_start,
+                "BLOCK_M": tile_m,
+                "S": length,
+                "start_n": k_start,
+                "BLOCK_N": tile_n,
+                "hi_first_k": max(first[q_start : q_start + tile_m]),
+            },
         )
-    config = type("Kernel", (), {"tile_n": tile_n, "tile_m": tile_m,
-                                  "interior_fast": True, "has_valid_mask": masked})()
+    config = type(
+        "Kernel", (), {"tile_n": tile_n, "tile_m": tile_m, "interior_fast": True, "has_valid_mask": masked}
+    )()
     return eval(
         PREDICATES[filename, kernel],
         {"const_expr": bool, "Int32": int, "cutlass": SimpleNamespace(min=min)},
-        {"k_start": k_start, "q_start": q_start, "seq_len": length, "batch_idx": 0,
-         "mFirstK": _FirstK(first), "self": config},
+        {
+            "k_start": k_start,
+            "q_start": q_start,
+            "seq_len": length,
+            "batch_idx": 0,
+            "mFirstK": _FirstK(first),
+            "self": config,
+        },
     )
 
 
@@ -105,8 +118,11 @@ def test_interior_tiles_cover_exact_attention(filename, kernel, tile_m, tile_n, 
             # first_k is nondecreasing across packed documents and sliding windows.
             assert first[q_start] <= first[q_end - 1]
             fully_in_band = (
-                not masked and q_end - q_start == tile_m and k_end - k_start == tile_n
-                and k_end - 1 <= q_start and first[q_end - 1] <= k_start
+                not masked
+                and q_end - q_start == tile_m
+                and k_end - k_start == tile_n
+                and k_end - 1 <= q_start
+                and first[q_end - 1] <= k_start
             )
             assert interior == fully_in_band, (filename, kernel, length, window, m, n)
             if interior:

@@ -425,11 +425,7 @@ class DynamicCheckpointingControllerCallback(TrainerCallback):
                 if self.reader is CUDA_MEMORY and torch.cuda.is_available():
                     torch.cuda.empty_cache()
                 self._probe = StepMemoryProbe(model, self.reader)
-        elif (
-            self._steps_begun == MEASURE_STEP + 1
-            and self._reading is not None
-            and not self._step3_calibrated
-        ):
+        elif self._steps_begun == MEASURE_STEP + 1 and self._reading is not None and not self._step3_calibrated:
             # Reset peak stats before Step 3 (eager warmup of Step-2's relaxed plan) so on_step_end reads Step 3's
             # true steady-state allocated & reserved peak before Step-4 CUDA Graph capture.
             if self.reader is CUDA_MEMORY and torch.cuda.is_available():
@@ -643,9 +639,7 @@ class DynamicCheckpointingControllerCallback(TrainerCallback):
                             )
                         return
             elif not any_currently_ckpt and self._pass_aware:
-                compress_mode = (
-                    resolve_compression_mode(self._measured_tokens) if self._measured_tokens > 0 else None
-                )
+                compress_mode = resolve_compression_mode(self._measured_tokens) if self._measured_tokens > 0 else None
                 replay_active = (
                     should_use_moe_expert_replay(self._measured_tokens) if self._measured_tokens > 0 else False
                 )

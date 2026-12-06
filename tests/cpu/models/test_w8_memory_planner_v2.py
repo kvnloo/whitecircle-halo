@@ -75,7 +75,11 @@ def test_dynamic_budget_bytes_additive_fragmentation() -> None:
     )
     budget = dynamic_budget_bytes(step, total_dev, ep_group_size=1)
     # Additive gap (2.90 GiB) recovers ~2.3 GiB vs multiplicative ratio while staying strictly <= 94% / >= 5.5 GiB free.
-    expected = min(int(total_dev * 0.94), total_dev - int(5.5 * _GIB)) - step.non_torch_bytes - (step.reserved_peak - step.peak)
+    expected = (
+        min(int(total_dev * 0.94), total_dev - int(5.5 * _GIB))
+        - step.non_torch_bytes
+        - (step.reserved_peak - step.peak)
+    )
     assert budget == expected
     assert budget + (step.reserved_peak - step.peak) + step.non_torch_bytes <= int(total_dev * 0.94)
     # Multi-GPU EP stays strictly on conservative plan_budget_bytes.
@@ -90,9 +94,7 @@ def test_full_attention_layer_indices_hybrid_and_uniform() -> None:
     assert full_attention_layer_indices(hybrid_attr) == frozenset({5, 11})
 
     # 2. Hybrid via self_attn.sliding_window (None vs int)
-    hybrid_sw = _MockBackbone(
-        [_MockLayer(has_attn=True, sliding_window=None if i == 3 else 1024) for i in range(6)]
-    )
+    hybrid_sw = _MockBackbone([_MockLayer(has_attn=True, sliding_window=None if i == 3 else 1024) for i in range(6)])
     assert full_attention_layer_indices(hybrid_sw) == frozenset({3})
 
     # 3. Hybrid via config.layer_types fallback
@@ -112,8 +114,7 @@ def test_full_attention_layer_indices_hybrid_and_uniform() -> None:
 def test_resolve_pass_mask_prioritizes_full_attention_layers() -> None:
     passes = (1,) * 6 + (3,) * 12 + (1,) * 6
     per_call = tuple(
-        (int(1.20 * _GIB),) if p == 1 else (int(1.15 * _GIB), int(1.90 * _GIB), int(1.90 * _GIB))
-        for p in passes
+        (int(1.20 * _GIB),) if p == 1 else (int(1.15 * _GIB), int(1.90 * _GIB), int(1.90 * _GIB)) for p in passes
     )
     step = StepMemory(
         peak=int(57.33 * _GIB),
@@ -151,9 +152,12 @@ def test_step3_closed_loop_calibration_and_pareto_knapsack(monkeypatch: pytest.M
         )
         assert 0.70 < scale_32k < 0.75
         # Accurate Step-2 prediction (ratio >= 0.92) stays neutral at 1.0.
-        assert calibrate_step3_activation_scale(
-            full_ckpt_peak=50 * _GIB, step2_predicted_peak=80 * _GIB, step3_actual_alloc_peak=79 * _GIB
-        ) == 1.0
+        assert (
+            calibrate_step3_activation_scale(
+                full_ckpt_peak=50 * _GIB, step2_predicted_peak=80 * _GIB, step3_actual_alloc_peak=79 * _GIB
+            )
+            == 1.0
+        )
 
         # 2. 0/48 ckpt with fp32_only COAT: a measured Step-3 allocated peak of 72.60 GiB allows COAT "off".
         step_2k5 = StepMemory(
@@ -215,7 +219,9 @@ def test_step3_closed_loop_calibration_and_pareto_knapsack(monkeypatch: pytest.M
         monkeypatch.delenv("HALO_MOE_EXPERT_REPLAY", raising=False)
 
         # 4. End-to-end callback Step-3 calibration + Step-4/5 safety tightening + on_train_end cleanup.
-        model = _MockBackbone([_MockLayer(layer_type="full_attention" if i == 1 else "sliding_attention") for i in range(4)])
+        model = _MockBackbone(
+            [_MockLayer(layer_type="full_attention" if i == 1 else "sliding_attention") for i in range(4)]
+        )
         for layer in model.layers:
             layer.gradient_checkpointing = True
         peak_now = [int(78.25 * _GIB)]

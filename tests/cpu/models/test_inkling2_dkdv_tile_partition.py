@@ -59,9 +59,7 @@ def _bounds(length: int, window: int | None, documents: bool):
 @pytest.mark.parametrize("documents", [False, True])
 @pytest.mark.parametrize("valid_mask", [False, True])
 @pytest.mark.parametrize("tile_n", [32, 64])
-def test_tile_partition_exact(
-    length: int, window: int | None, documents: bool, valid_mask: bool, tile_n: int
-):
+def test_tile_partition_exact(length: int, window: int | None, documents: bool, valid_mask: bool, tile_n: int):
     first, last = _bounds(length, window, documents)
     tile_m = 64
     num_blocks = (length + tile_n - 1) // tile_n
@@ -81,18 +79,20 @@ def test_tile_partition_exact(
             q_end = min(qs + tile_m, length)
             assert (n, m) not in visited
             visited.add((n, m))
-            interior = (
-                eval(
-                    _INTERIOR,
-                    {"const_expr": lambda x: x},
-                    {
-                        "k_start": ks,
-                        "q_start": qs,
-                        "seq_len": length,
-                        "sFirstK_wg": first[qs : qs + tile_m],
-                        "self": type("Config", (), {"tile_n": tile_n, "tile_m": tile_m, "interior_fast": True, "has_valid_mask": valid_mask})(),
-                    },
-                )
+            interior = eval(
+                _INTERIOR,
+                {"const_expr": lambda x: x},
+                {
+                    "k_start": ks,
+                    "q_start": qs,
+                    "seq_len": length,
+                    "sFirstK_wg": first[qs : qs + tile_m],
+                    "self": type(
+                        "Config",
+                        (),
+                        {"tile_n": tile_n, "tile_m": tile_m, "interior_fast": True, "has_valid_mask": valid_mask},
+                    )(),
+                },
             )
             if interior:
                 interior_count += 1
@@ -103,7 +103,11 @@ def test_tile_partition_exact(
                 # lower-left and upper-left corners, not a few sampled pairs.
                 assert all(first[q] <= first[q_end - 1] for q in range(qs, q_end))
                 extent = window if window is not None else 1024
-                bias_all = eval(_BIAS_ALL, {}, {"q_start": qs, "k_start": ks, "extent": extent, "self": type("Config", (), {"tile_m": tile_m})()})
+                bias_all = eval(
+                    _BIAS_ALL,
+                    {},
+                    {"q_start": qs, "k_start": ks, "extent": extent, "self": type("Config", (), {"tile_m": tile_m})()},
+                )
                 if bias_all:
                     assert q_end - 1 - ks < extent
             else:
@@ -111,13 +115,18 @@ def test_tile_partition_exact(
                 for q in {qs, q_end - 1}:
                     for k in {ks, k_end - 1}:
                         want = valid[k] and first[q] <= k <= q
-                        edge = eval(_EDGE_OK, {}, {"k_valid": [int(valid[k])], "rk": 0, "kr": k, "qc": q, "fk": first[q]})
+                        edge = eval(
+                            _EDGE_OK, {}, {"k_valid": [int(valid[k])], "rk": 0, "kr": k, "qc": q, "fk": first[q]}
+                        )
                         assert edge == want
     for n in range(num_blocks):
         ks = n * tile_n
         for m in range(num_q_blocks):
             qs = m * tile_m
-            if any(valid[k] and max(qs, k) <= min(last[k], min(qs + tile_m, length) - 1) for k in range(ks, min(ks + tile_n, length))):
+            if any(
+                valid[k] and max(qs, k) <= min(last[k], min(qs + tile_m, length) - 1)
+                for k in range(ks, min(ks + tile_n, length))
+            ):
                 assert (n, m) in visited, (length, window, documents, n, m)
     if length >= 2048 and not valid_mask:
         assert interior_count > 0
@@ -151,16 +160,10 @@ def test_key_first_grid_is_bijective_and_nonpersistent(length: int, window_fits_
         assert len(jobs) == batch_size * num_heads * n_blocks
         assert len(set(jobs)) == len(jobs)
         assert set(jobs) == {
-            (batch, head, n)
-            for batch in range(batch_size)
-            for head in range(num_heads)
-            for n in range(n_blocks)
+            (batch, head, n) for batch in range(batch_size) for head in range(num_heads) for n in range(n_blocks)
         }
         expected = [
-            (batch, head, n)
-            for n in range(n_blocks)
-            for batch in range(batch_size)
-            for head in range(num_heads)
+            (batch, head, n) for n in range(n_blocks) for batch in range(batch_size) for head in range(num_heads)
         ]
         assert jobs == expected  # The first wave of 188 CTAs starts with the earliest key columns.
     # Full-causal work decreases with key index; sliding-window work is flat until the tail.

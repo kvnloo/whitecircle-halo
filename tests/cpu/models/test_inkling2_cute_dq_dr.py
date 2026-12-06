@@ -33,7 +33,11 @@ def _make_tensors(
     transposed_k: bool = True,
 ):
     ds = torch.empty((B, S, H, E), dtype=dtype).transpose(1, 2)
-    k = torch.empty((B, S, H_KV, D), dtype=dtype).transpose(1, 2) if transposed_k else torch.empty((B, H_KV, S, D), dtype=dtype)
+    k = (
+        torch.empty((B, S, H_KV, D), dtype=dtype).transpose(1, 2)
+        if transposed_k
+        else torch.empty((B, H_KV, S, D), dtype=dtype)
+    )
     proj = torch.empty((D_REL, E), dtype=dtype)
     dq = torch.empty((B, H, S, D), dtype=dtype)
     dr = torch.empty((B, S, H, D_REL), dtype=dtype)

@@ -258,7 +258,9 @@ class _FrozenBankSoftcappedGluDownMM(Function):
         if (
             offs_i32 is not None
             and bank.global_scale is not None
-            and supports_sm120_sonicmoe_glu_down_fwd(gate_up, offs_i32, bank.quant_format, bank.data, bank.global_scale)
+            and supports_sm120_sonicmoe_glu_down_fwd(
+                gate_up, offs_i32, bank.quant_format, bank.data, bank.global_scale
+            )
         ):
             min_m = sonicmoe_fp8_gu_min_m()
             save_fp8 = min_m > 0 and gate_up.shape[0] >= min_m
@@ -437,13 +439,10 @@ class _FrozenBankSonicMoEFFN(Function):
                 None if use_gemm_glu else _run_gate_up_fwd(tokens, sorted_token_idx_c, offs_i32, gate_up_bank)
             )
 
-            use_sonicmoe_glu_down = (
-                down_bank.global_scale is not None
-                and (
-                    use_gemm_glu
-                    or supports_sm120_sonicmoe_glu_down_fwd(
-                        gate_up, offs_i32, down_bank.quant_format, down_bank.data, down_bank.global_scale
-                    )
+            use_sonicmoe_glu_down = down_bank.global_scale is not None and (
+                use_gemm_glu
+                or supports_sm120_sonicmoe_glu_down_fwd(
+                    gate_up, offs_i32, down_bank.quant_format, down_bank.data, down_bank.global_scale
                 )
             )
             want_fp8 = fp8_rows and use_sonicmoe_glu_down
@@ -556,9 +555,7 @@ class _FrozenBankSonicMoEFFN(Function):
 
         if use_expert_replay:
             # Sub-layer expert-only replay: retain ONLY exact input tokens + routing metadata (zero gate_up / expert_out).
-            ctx.save_for_backward(
-                _view_raw_int(tokens), offs_i32, sorted_token_idx_c, inv_map_c, sorted_weights_c
-            )
+            ctx.save_for_backward(_view_raw_int(tokens), offs_i32, sorted_token_idx_c, inv_map_c, sorted_weights_c)
             return out
 
         if saved_fp8:
@@ -653,7 +650,9 @@ class _FrozenBankSonicMoEFFN(Function):
             bwd_weights = sorted_weights
             bwd_inv_map = inv_map
 
-        assert bwd_offs is not None and bwd_token_idx is not None and bwd_weights is not None and bwd_inv_map is not None
+        assert (
+            bwd_offs is not None and bwd_token_idx is not None and bwd_weights is not None and bwd_inv_map is not None
+        )
         amax_dmid_i32: torch.Tensor | None = None
         d_mid_unscaled: torch.Tensor | None = None
         wabs_res = sm120_sonicmoe_bwd_down_gather_wabs(
@@ -787,8 +786,10 @@ class _FrozenBankSonicMoEFFN(Function):
                     else gate_up.float()
                 )
                 g_val, u_val = gu_full.chunk(2, dim=-1)
-                a_act = (ctx.gate_cap * torch.tanh(g_val / ctx.gate_cap)) * torch.sigmoid(g_val) * (
-                    ctx.up_cap * torch.tanh(u_val / ctx.up_cap)
+                a_act = (
+                    (ctx.gate_cap * torch.tanh(g_val / ctx.gate_cap))
+                    * torch.sigmoid(g_val)
+                    * (ctx.up_cap * torch.tanh(u_val / ctx.up_cap))
                 )
                 grad_weights = (d_mid_unscaled.float() * a_act).sum(dim=-1).to(ctx.weights_dtype)
 

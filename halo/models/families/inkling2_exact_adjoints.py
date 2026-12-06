@@ -665,10 +665,7 @@ class _ZeroSaveFrozenShortConvFn(torch.autograd.Function):
             and out.data_ptr() % 16 == 0
             and out.stride(0) % 8 == 0
             and out.stride(1) % 8 == 0
-            and (
-                not has_res
-                or (res_c.data_ptr() % 16 == 0 and res_c.stride(0) % 8 == 0 and res_c.stride(1) % 8 == 0)
-            )
+            and (not has_res or (res_c.data_ptr() % 16 == 0 and res_c.stride(0) % 8 == 0 and res_c.stride(1) % 8 == 0))
         )
         if _use_short_conv_v2(k_size, b_size, s_len, h_dim):
             chunk_s, block_h_v2, nw_v2 = _short_conv_v2_launch_cfg(b_size, s_len, h_dim)
@@ -784,8 +781,10 @@ class _ZeroSaveFrozenShortConvFn(torch.autograd.Function):
         dy = grad_out if grad_out.stride(-1) == 1 else grad_out.contiguous()
         dx = torch.empty((b_size, s_len, h_dim), device=dy.device, dtype=x_dtype)
         fuse_dres = need_dres and dy.dtype != res_dtype
-        dres = torch.empty((b_size, s_len, h_dim), device=dy.device, dtype=res_dtype) if fuse_dres else (
-            dy if need_dres else None
+        dres = (
+            torch.empty((b_size, s_len, h_dim), device=dy.device, dtype=res_dtype)
+            if fuse_dres
+            else (dy if need_dres else None)
         )
         seq_c = seq_saved if has_seq else dy
         cm_c = cm_saved if has_cm else dy
@@ -2262,7 +2261,19 @@ def _compact_dyn_short_conv_fwd_kernel(
     )
 
 
-@triton.jit(do_not_specialize=["B", "S", "stride_xb", "stride_xs", "stride_dyb", "stride_dys", "stride_dwb", "stride_dws", "stride_dwh"])
+@triton.jit(
+    do_not_specialize=[
+        "B",
+        "S",
+        "stride_xb",
+        "stride_xs",
+        "stride_dyb",
+        "stride_dys",
+        "stride_dwb",
+        "stride_dws",
+        "stride_dwh",
+    ]
+)
 def _compact_dyn_short_conv_bwd_kernel(
     x_ptr,
     dw_ptr,
@@ -2456,14 +2467,10 @@ class _CompactDynamicShortConvFn(torch.autograd.Function):
         if not (need_dx or need_ddw):
             return None, None, None, None, None, None
         x_c, dw_c, sw_c, seq_saved, cm_saved = ctx.saved_tensors
-        b_size, s_len, h_kv, n_heads, head_dim, k_size, denom, block_s, block_d, has_seq, has_cm, acc_fp64 = (
-            ctx.meta
-        )
+        b_size, s_len, h_kv, n_heads, head_dim, k_size, denom, block_s, block_d, has_seq, has_cm, acc_fp64 = ctx.meta
         dy = grad_out if grad_out.stride(-1) == 1 else grad_out.contiguous()
         dx = torch.empty((b_size, s_len, h_kv), device=x_c.device, dtype=x_c.dtype) if need_dx else x_c
-        ddw = (
-            torch.empty((b_size, s_len, n_heads, k_size), device=dw_c.device, dtype=dw_c.dtype) if need_ddw else dw_c
-        )
+        ddw = torch.empty((b_size, s_len, n_heads, k_size), device=dw_c.device, dtype=dw_c.dtype) if need_ddw else dw_c
         seq_c = seq_saved if has_seq else dy
         cm_c = cm_saved if has_cm else dy
 

@@ -113,7 +113,9 @@ UPSTREAM_MESSAGE_ATTENTION_RESIDUAL_FORWARD = inkling2_loop_modeling.Inkling2Loo
 _crossing_taps_cache: dict[int, tuple[weakref.ref[torch.Tensor], dict[int, tuple[tuple[int, torch.Tensor], ...]]]] = {}
 _restarts_cache: dict[int, tuple[weakref.ref[torch.Tensor], bool]] = {}
 _seq_idx_cache: dict[int, tuple[weakref.ref[torch.Tensor], dict[tuple[int, int, int], torch.Tensor]]] = {}
-_conv_window_mask_cache: dict[int, tuple[weakref.ref[torch.Tensor], dict[tuple[int, int, int, int], torch.Tensor]]] = {}
+_conv_window_mask_cache: dict[
+    int, tuple[weakref.ref[torch.Tensor], dict[tuple[int, int, int, int], torch.Tensor]]
+] = {}
 _model_local = threading.local()
 # Set True only in CPU TRITON_INTERPRET tests so normal CPU tests stay on pure PyTorch.
 _simplex_allow_cpu = False
@@ -704,7 +706,11 @@ class _FusedBlockAttnRes(torch.autograd.Function):
                 dq_f = dq_f + torch.einsum("nmq,nmh->qh", coeff[:, :K, :], bs.float())
             dq = dq_f.to(q_dtype)
 
-        dbs_out = dbs.view(*orig_lead, K, H) if compute_dbs else (torch.zeros_like(bs).view(*orig_lead, K, H) if ctx.needs_input_grad[0] else None)
+        dbs_out = (
+            dbs.view(*orig_lead, K, H)
+            if compute_dbs
+            else (torch.zeros_like(bs).view(*orig_lead, K, H) if ctx.needs_input_grad[0] else None)
+        )
         dps_out = dps.view(*orig_lead, H) if need_dps else None
         return dbs_out, dps_out, dq, None, None
 
@@ -884,7 +890,9 @@ def _l2_clip_forward(self, hidden_states: torch.Tensor) -> torch.Tensor:
     return (hidden_states * (self.threshold / (norm + _L2_CLIP_EPS)).clamp(max=1.0)).to(input_dtype)
 
 
-def _scaled_l2_clip_forward(self, hidden_states: torch.Tensor, position_ids: torch.Tensor | None = None) -> torch.Tensor:
+def _scaled_l2_clip_forward(
+    self, hidden_states: torch.Tensor, position_ids: torch.Tensor | None = None
+) -> torch.Tensor:
     if (
         _FUSED_L2_CLIP_ENABLED
         and hidden_states.is_cuda
@@ -1914,7 +1922,9 @@ def _fused_qkv_message_gates_distinct(
     return (1.0 - forget_gate) * h_f + message_gate * m_f
 
 
-def _message_attention_residual_all(self, block_states: torch.Tensor, partial_block_states: torch.Tensor) -> list[torch.Tensor]:
+def _message_attention_residual_all(
+    self, block_states: torch.Tensor, partial_block_states: torch.Tensor
+) -> list[torch.Tensor]:
     """Compute all ``L`` looped layers' messages in one ``cat`` + one fp32 RMSNorm + one batched matmul per loop pass."""
     stacked_states = torch.cat([block_states, partial_block_states.unsqueeze(-2)], dim=-2).float()
     stacked_states = self.norm(stacked_states)
@@ -2043,9 +2053,7 @@ def _apply_rms_norm_to_dtype(norm_mod, hidden_states: torch.Tensor, out_dtype: t
         and not hasattr(norm_mod, "_hf_hook")
         and not torch.compiler.is_compiling()
     ):
-        return apply_mixed_dtype_rms_norm(
-            hidden_states, weight, float(norm_mod.variance_epsilon), out_dtype=out_dtype
-        )
+        return apply_mixed_dtype_rms_norm(hidden_states, weight, float(norm_mod.variance_epsilon), out_dtype=out_dtype)
     return norm_mod(hidden_states).to(out_dtype)
 
 
@@ -2688,21 +2696,37 @@ def _decoder_layer_forward(upstream, *, layer_kind: str, is_loop: bool = False):
                                 hidden_states = args[0] if len(args) >= 1 else kwargs["hidden_states"]
                                 block_states = args[1] if len(args) >= 2 else kwargs["block_states"]
                                 call_kwargs = {
-                                    k: v for k, v in kwargs.items() if k not in ("hidden_states", "block_states", "messages")
+                                    k: v
+                                    for k, v in kwargs.items()
+                                    if k not in ("hidden_states", "block_states", "messages")
                                 }
                                 if layer_kind == "sliding":
                                     return _run_sliding_loop_layer_simplex(
-                                        self, hidden_states, block_states, messages, pack, pack.layers[layer_idx], **call_kwargs
+                                        self,
+                                        hidden_states,
+                                        block_states,
+                                        messages,
+                                        pack,
+                                        pack.layers[layer_idx],
+                                        **call_kwargs,
                                     )
                                 return _run_full_loop_layer_simplex(
-                                    self, hidden_states, block_states, messages, pack, pack.layers[layer_idx], **call_kwargs
+                                    self,
+                                    hidden_states,
+                                    block_states,
+                                    messages,
+                                    pack,
+                                    pack.layers[layer_idx],
+                                    **call_kwargs,
                                 )
                         packed = _get_qkv_packed_gate_weights(self)
                         if packed is not None:
                             hidden_states = args[0] if len(args) >= 1 else kwargs["hidden_states"]
                             block_states = args[1] if len(args) >= 2 else kwargs["block_states"]
                             call_kwargs = {
-                                k: v for k, v in kwargs.items() if k not in ("hidden_states", "block_states", "messages")
+                                k: v
+                                for k, v in kwargs.items()
+                                if k not in ("hidden_states", "block_states", "messages")
                             }
                             if layer_kind == "sliding":
                                 return _run_sliding_loop_layer_fused(
@@ -2916,7 +2940,9 @@ def _dynamic_short_convolution_forward(upstream):
                 and head_dim <= 256
                 and hidden_size == self.num_heads * head_dim
             ):
-                dynamic_weights = self.weight_proj(dynamic_input).float().view(batch_size, seq_len, self.num_heads, kernel_size)
+                dynamic_weights = (
+                    self.weight_proj(dynamic_input).float().view(batch_size, seq_len, self.num_heads, kernel_size)
+                )
                 seq_idx = _document_seq_idx(positions, batch_size) if positions is not None else None
                 return apply_compact_dynamic_short_conv(
                     hidden_states, dynamic_weights, self.static_weight, seq_idx=seq_idx, conv_mask=conv_mask
@@ -3174,6 +3200,7 @@ def _softcap_ce_to_mxfp8_kernel(
         rk_mask = rk_base < rk_tot
         sf_ptrs = sf_ptr + (rm_idx * rk_tot + rk_base[:, None]) * 512 + sf_row_off + offs_k4[None, :]
         tl.store(sf_ptrs, tl.reshape(code_u8, [N_RK_128, 4]), mask=rk_mask[:, None])
+
 
 @triton.jit(do_not_specialize=["n_rows", "n_cols", "rk_total"])
 def _softcap_ce_to_mxfp8_opt_kernel(
@@ -3625,7 +3652,6 @@ class _CompactedChunkedSoftcapCE(torch.autograd.Function):
             else loss_all
         )
 
-
         for start in range(0, n_active, eff_chunk_rows):
             end = min(start + eff_chunk_rows, n_active)
             m_rows = end - start
@@ -3666,7 +3692,9 @@ class _CompactedChunkedSoftcapCE(torch.autograd.Function):
                 hit_1d = hit_all[start:end] if (return_token_accuracy and hit_all is not None) else loss_1d
             else:
                 loss_1d = torch.empty((m_rows,), device=device, dtype=torch.float32)
-                hit_1d = torch.empty((m_rows,), device=device, dtype=torch.float32) if return_token_accuracy else loss_1d
+                hit_1d = (
+                    torch.empty((m_rows,), device=device, dtype=torch.float32) if return_token_accuracy else loss_1d
+                )
 
             raw_stride0 = raw.stride(0)
             n_cols_load = min(raw_stride0, vocab_pad)
@@ -3915,7 +3943,8 @@ def _compacted_chunked_softcap_ce(
     num_items_in_batch: torch.Tensor | int | float | None = None,
     return_token_accuracy: bool = False,
     chunk_rows: int = _COMPACTED_CE_CHUNK_ROWS,
-    precomputed_targets: tuple[torch.Tensor | None, torch.Tensor, int, float, tuple[int, ...] | int, bool] | None = None,
+    precomputed_targets: tuple[torch.Tensor | None, torch.Tensor, int, float, tuple[int, ...] | int, bool]
+    | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor | None]:
     hidden_size = lm_head.weight.shape[-1]
     use_precomputed = False
@@ -3963,7 +3992,9 @@ def _compacted_chunked_softcap_ce(
         active_labels = flat_labels.index_select(0, valid_idx)
 
         if num_items_in_batch is not None:
-            denom = float(num_items_in_batch.item() if isinstance(num_items_in_batch, torch.Tensor) else num_items_in_batch)
+            denom = float(
+                num_items_in_batch.item() if isinstance(num_items_in_batch, torch.Tensor) else num_items_in_batch
+            )
         else:
             denom = float(n_active)
         inv_denom = 1.0 / max(denom, 1.0)
@@ -4269,7 +4300,9 @@ class _FusedShortConvNormFn(torch.autograd.Function):
             w_use=w_use,
         )
         empty = torch.empty(0, device=x.device)
-        ctx.save_for_backward(out, stat, w_use, seq_idx if seq_idx is not None else empty, conv_mask if conv_mask is not None else empty)
+        ctx.save_for_backward(
+            out, stat, w_use, seq_idx if seq_idx is not None else empty, conv_mask if conv_mask is not None else empty
+        )
         ctx.meta = (is_l2_clip, conv1d_weight.shape[-1], float(norm_param), seq_idx is not None, conv_mask is not None)
         return out
 
@@ -4412,30 +4445,66 @@ class _FusedPackedQKVPostFn(torch.autograd.Function):
                 k_raw_c = k_raw if k_raw.is_contiguous() else k_raw.contiguous()
                 v_raw_c = v_raw if v_raw.is_contiguous() else v_raw.contiguous()
                 k_out, k_stat = fused_dyn_short_conv_norm_fwd(
-                    k_raw_c, dw_k, k_w, is_l2_clip=True, norm_param=k_thr, seq_idx=k_seq, conv_mask=cm,
+                    k_raw_c,
+                    dw_k,
+                    k_w,
+                    is_l2_clip=True,
+                    norm_param=k_thr,
+                    seq_idx=k_seq,
+                    conv_mask=cm,
                 )
                 v_out, v_stat = fused_dyn_short_conv_norm_fwd(
-                    v_raw_c, dw_v, v_w, is_l2_clip=False, norm_param=v_eps, seq_idx=v_seq, conv_mask=cm,
+                    v_raw_c,
+                    dw_v,
+                    v_w,
+                    is_l2_clip=False,
+                    norm_param=v_eps,
+                    seq_idx=v_seq,
+                    conv_mask=cm,
                 )
                 conv_saved = (
-                    k_out, k_stat, k_raw_c, dw_k, k_w,
-                    v_out, v_stat, v_raw_c, dw_v, v_w,
+                    k_out,
+                    k_stat,
+                    k_raw_c,
+                    dw_k,
+                    k_w,
+                    v_out,
+                    v_stat,
+                    v_raw_c,
+                    dw_v,
+                    v_w,
                     k_seq if k_seq is not None else empty,
                     v_seq if v_seq is not None else empty,
                     cm if cm is not None else empty,
                 )
             else:
                 k_out, k_stat, _ = fused_short_conv_norm_fwd(
-                    k_raw, k_w, is_l2_clip=True, num_kv_heads=h_kv, norm_param=k_thr,
-                    seq_idx=k_seq, conv_mask=cm, w_use=k_w_use,
+                    k_raw,
+                    k_w,
+                    is_l2_clip=True,
+                    num_kv_heads=h_kv,
+                    norm_param=k_thr,
+                    seq_idx=k_seq,
+                    conv_mask=cm,
+                    w_use=k_w_use,
                 )
                 v_out, v_stat, _ = fused_short_conv_norm_fwd(
-                    v_raw, v_w, is_l2_clip=False, num_kv_heads=h_kv, norm_param=v_eps,
-                    seq_idx=v_seq, conv_mask=cm, w_use=v_w_use,
+                    v_raw,
+                    v_w,
+                    is_l2_clip=False,
+                    num_kv_heads=h_kv,
+                    norm_param=v_eps,
+                    seq_idx=v_seq,
+                    conv_mask=cm,
+                    w_use=v_w_use,
                 )
                 conv_saved = (
-                    k_out, k_stat, k_w_use,
-                    v_out, v_stat, v_w_use,
+                    k_out,
+                    k_stat,
+                    k_w_use,
+                    v_out,
+                    v_stat,
+                    v_w_use,
                     k_seq if k_seq is not None else empty,
                     v_seq if v_seq is not None else empty,
                     cm if cm is not None else empty,
@@ -4583,25 +4652,44 @@ class _FusedPackedQKVPostFn(torch.autograd.Function):
         if has_conv:
             off5 = off4 + splits[4]
             if is_dyn:
-                k_out, k_stat, k_raw_c, dw_k, k_w, v_out, v_stat, v_raw_c, dw_v, v_w, k_seq_s, v_seq_s, cm_s = conv_saved
+                k_out, k_stat, k_raw_c, dw_k, k_w, v_out, v_stat, v_raw_c, dw_v, v_w, k_seq_s, v_seq_s, cm_s = (
+                    conv_saved
+                )
                 k_seq = k_seq_s if has_k_seq else None
                 v_seq = v_seq_s if has_v_seq else None
                 cm = cm_s if has_cm else None
                 if dk_attn is not None:
                     _, ddw_k = fused_dyn_short_conv_norm_bwd(
-                        k_raw_c, dw_k, k_w, k_out, dk_attn, k_stat,
-                        is_l2_clip=True, threshold=k_thr, seq_idx=k_seq, conv_mask=cm,
+                        k_raw_c,
+                        dw_k,
+                        k_w,
+                        k_out,
+                        dk_attn,
+                        k_stat,
+                        is_l2_clip=True,
+                        threshold=k_thr,
+                        seq_idx=k_seq,
+                        conv_mask=cm,
                         dx_out=dy_all_3d[:, :, off4:off5],
-                        compute_dx=True, compute_ddw=ctx.needs_input_grad[9],
+                        compute_dx=True,
+                        compute_ddw=ctx.needs_input_grad[9],
                     )
                 else:
                     dy_all_3d[:, :, off4:off5].zero_()
                 if dv_attn is not None:
                     _, ddw_v = fused_dyn_short_conv_norm_bwd(
-                        v_raw_c, dw_v, v_w, v_out, dv_attn, v_stat,
-                        is_l2_clip=False, seq_idx=v_seq, conv_mask=cm,
+                        v_raw_c,
+                        dw_v,
+                        v_w,
+                        v_out,
+                        dv_attn,
+                        v_stat,
+                        is_l2_clip=False,
+                        seq_idx=v_seq,
+                        conv_mask=cm,
                         dx_out=dy_all_3d[:, :, off5:w_tot],
-                        compute_dx=True, compute_ddw=ctx.needs_input_grad[10],
+                        compute_dx=True,
+                        compute_ddw=ctx.needs_input_grad[10],
                     )
                 else:
                     dy_all_3d[:, :, off5:w_tot].zero_()
@@ -4612,17 +4700,30 @@ class _FusedPackedQKVPostFn(torch.autograd.Function):
                 cm = cm_s if has_cm else None
                 if dk_attn is not None:
                     fused_short_conv_norm_bwd(
-                        k_out, dk_attn, k_stat, k_w_use,
-                        is_l2_clip=True, k_size=k_size, threshold=k_thr,
-                        seq_idx=k_seq, conv_mask=cm, dx_out=dy_all_3d[:, :, off4:off5],
+                        k_out,
+                        dk_attn,
+                        k_stat,
+                        k_w_use,
+                        is_l2_clip=True,
+                        k_size=k_size,
+                        threshold=k_thr,
+                        seq_idx=k_seq,
+                        conv_mask=cm,
+                        dx_out=dy_all_3d[:, :, off4:off5],
                     )
                 else:
                     dy_all_3d[:, :, off4:off5].zero_()
                 if dv_attn is not None:
                     fused_short_conv_norm_bwd(
-                        v_out, dv_attn, v_stat, v_w_use,
-                        is_l2_clip=False, k_size=k_size,
-                        seq_idx=v_seq, conv_mask=cm, dx_out=dy_all_3d[:, :, off5:w_tot],
+                        v_out,
+                        dv_attn,
+                        v_stat,
+                        v_w_use,
+                        is_l2_clip=False,
+                        k_size=k_size,
+                        seq_idx=v_seq,
+                        conv_mask=cm,
+                        dx_out=dy_all_3d[:, :, off5:w_tot],
                     )
                 else:
                     dy_all_3d[:, :, off5:w_tot].zero_()
@@ -4671,7 +4772,15 @@ def _extract_kv_conv_norm_spec(
     sconv = getattr(proj, "sconv", None)
     norm = getattr(proj, "norm", None)
     lin = getattr(proj, "linear", None)
-    if sconv is None or norm is None or lin is None or _has_hooks(proj) or _has_hooks(lin) or _has_hooks(sconv) or _has_hooks(norm):
+    if (
+        sconv is None
+        or norm is None
+        or lin is None
+        or _has_hooks(proj)
+        or _has_hooks(lin)
+        or _has_hooks(sconv)
+        or _has_hooks(norm)
+    ):
         return None
     if conv_mask is not None and not (conv_mask.ndim == 2 and conv_mask.shape == (b_size, s_len)):
         return None
@@ -4683,7 +4792,13 @@ def _extract_kv_conv_norm_spec(
     base_lin = getattr(lin, "base_layer", lin)
     out_features = int(getattr(base_lin, "out_features", 0))
     d_dim = int(getattr(proj, "head_dim", 0))
-    if d_dim <= 0 or d_dim > 256 or d_dim != triton.next_power_of_2(d_dim) or out_features <= 0 or out_features % d_dim != 0:
+    if (
+        d_dim <= 0
+        or d_dim > 256
+        or d_dim != triton.next_power_of_2(d_dim)
+        or out_features <= 0
+        or out_features % d_dim != 0
+    ):
         return None
     h_kv = out_features // d_dim
 
@@ -4767,9 +4882,16 @@ def _extract_qrs_post_spec(
             return None
         q_alpha = float(q_norm.log_scale.log_scaling_alpha)
         q_floor = float(q_norm.log_scale.log_scaling_n_floor)
-        if q_alpha != float(r_norm.log_scale.log_scaling_alpha) or q_floor != float(r_norm.log_scale.log_scaling_n_floor):
+        if q_alpha != float(r_norm.log_scale.log_scaling_alpha) or q_floor != float(
+            r_norm.log_scale.log_scaling_n_floor
+        ):
             return None
-        return q_scale, r_scale, position_ids, (float(q_norm.l2_clip.threshold), float(r_norm.l2_clip.threshold), q_alpha, q_floor)
+        return (
+            q_scale,
+            r_scale,
+            position_ids,
+            (float(q_norm.l2_clip.threshold), float(r_norm.l2_clip.threshold), q_alpha, q_floor),
+        )
     return q_scale, r_scale, None, (float(q_norm.threshold), float(r_norm.threshold), 0.0, 8192.0)
 
 
@@ -4878,9 +5000,7 @@ def _apply_packed_base_and_lora(
             ab_weights.append(loras[i][0].weight)
             ab_weights.append(loras[i][1].weight)
         return list(
-            _FusedPackedBaseAndLoraFn.apply(
-                x, w_cat, splits, active_indices, loras[active_indices[0]][2], *ab_weights
-            )
+            _FusedPackedBaseAndLoraFn.apply(x, w_cat, splits, active_indices, loras[active_indices[0]][2], *ab_weights)
         )
 
     base_outs = list(F.linear(x, w_cat).split(splits, dim=-1))
@@ -5072,15 +5192,44 @@ def _packed_attention_forward(upstream, *, is_full: bool):
             dw_v = None
             kv_ok = True
             if same_qkv:
-                k_sp = _extract_kv_conv_norm_spec(self.k_proj, is_key=True, b_size=b_size, s_len=s_len, conv_mask=conv_mask)
-                v_sp = _extract_kv_conv_norm_spec(self.v_proj, is_key=False, b_size=b_size, s_len=s_len, conv_mask=conv_mask)
-                if k_sp is not None and v_sp is not None and k_sp[0] == v_sp[0] and k_sp[1] == v_sp[1] and k_sp[2] == v_sp[2]:
+                k_sp = _extract_kv_conv_norm_spec(
+                    self.k_proj, is_key=True, b_size=b_size, s_len=s_len, conv_mask=conv_mask
+                )
+                v_sp = _extract_kv_conv_norm_spec(
+                    self.v_proj, is_key=False, b_size=b_size, s_len=s_len, conv_mask=conv_mask
+                )
+                if (
+                    k_sp is not None
+                    and v_sp is not None
+                    and k_sp[0] == v_sp[0]
+                    and k_sp[1] == v_sp[1]
+                    and k_sp[2] == v_sp[2]
+                ):
                     is_dyn_kv, h_kv, k_size, k_thr, k_w, k_w_use, k_seq = k_sp
                     _, _, _, v_eps, v_w, v_w_use, v_seq = v_sp
                     if is_dyn_kv:
-                        dw_k = self.k_proj.sconv.weight_proj(key_hidden_states).float().view(b_size, s_len, h_kv, k_size)
-                        dw_v = self.v_proj.sconv.weight_proj(value_hidden_states).float().view(b_size, s_len, h_kv, k_size)
-                    conv_spec = (is_dyn_kv, h_kv, k_size, k_thr, v_eps, k_w, v_w, k_w_use, v_w_use, k_seq, v_seq, conv_mask)
+                        dw_k = (
+                            self.k_proj.sconv.weight_proj(key_hidden_states).float().view(b_size, s_len, h_kv, k_size)
+                        )
+                        dw_v = (
+                            self.v_proj.sconv.weight_proj(value_hidden_states)
+                            .float()
+                            .view(b_size, s_len, h_kv, k_size)
+                        )
+                    conv_spec = (
+                        is_dyn_kv,
+                        h_kv,
+                        k_size,
+                        k_thr,
+                        v_eps,
+                        k_w,
+                        v_w,
+                        k_w_use,
+                        v_w_use,
+                        k_seq,
+                        v_seq,
+                        conv_mask,
+                    )
                 else:
                     kv_ok = False
 
@@ -5106,31 +5255,59 @@ def _packed_attention_forward(upstream, *, is_full: bool):
                     *ab_weights,
                 )
                 if not same_qkv:
-                    k_sp = _extract_kv_conv_norm_spec(self.k_proj, is_key=True, b_size=b_size, s_len=s_len, conv_mask=conv_mask)
+                    k_sp = _extract_kv_conv_norm_spec(
+                        self.k_proj, is_key=True, b_size=b_size, s_len=s_len, conv_mask=conv_mask
+                    )
                     if k_sp is not None:
                         is_dyn_k, h_kv, k_size, k_thr, k_w, k_w_use, k_seq = k_sp
                         k_raw_s = self.k_proj.linear(key_hidden_states)
                         if is_dyn_k:
-                            dw_k_s = self.k_proj.sconv.weight_proj(key_hidden_states).float().view(b_size, s_len, h_kv, k_size)
-                            key_states = _FusedDynShortConvNormFn.apply(k_raw_s, dw_k_s, k_w, k_seq, conv_mask, True, k_thr)
+                            dw_k_s = (
+                                self.k_proj.sconv.weight_proj(key_hidden_states)
+                                .float()
+                                .view(b_size, s_len, h_kv, k_size)
+                            )
+                            key_states = _FusedDynShortConvNormFn.apply(
+                                k_raw_s, dw_k_s, k_w, k_seq, conv_mask, True, k_thr
+                            )
                         else:
-                            key_states = _FusedShortConvNormFn.apply(k_raw_s, k_w_use, k_w, k_seq, conv_mask, True, h_kv, k_thr)
+                            key_states = _FusedShortConvNormFn.apply(
+                                k_raw_s, k_w_use, k_w, k_seq, conv_mask, True, h_kv, k_thr
+                            )
                     else:
                         key_states = self.k_proj(
-                            key_hidden_states, cache=None, conv_mask=conv_mask, cache_offset=cache_offset, **extra_kwargs
+                            key_hidden_states,
+                            cache=None,
+                            conv_mask=conv_mask,
+                            cache_offset=cache_offset,
+                            **extra_kwargs,
                         )
-                    v_sp = _extract_kv_conv_norm_spec(self.v_proj, is_key=False, b_size=b_size, s_len=s_len, conv_mask=conv_mask)
+                    v_sp = _extract_kv_conv_norm_spec(
+                        self.v_proj, is_key=False, b_size=b_size, s_len=s_len, conv_mask=conv_mask
+                    )
                     if v_sp is not None:
                         is_dyn_v, h_kv, k_size, v_eps, v_w, v_w_use, v_seq = v_sp
                         v_raw_s = self.v_proj.linear(value_hidden_states)
                         if is_dyn_v:
-                            dw_v_s = self.v_proj.sconv.weight_proj(value_hidden_states).float().view(b_size, s_len, h_kv, k_size)
-                            value_states = _FusedDynShortConvNormFn.apply(v_raw_s, dw_v_s, v_w, v_seq, conv_mask, False, v_eps)
+                            dw_v_s = (
+                                self.v_proj.sconv.weight_proj(value_hidden_states)
+                                .float()
+                                .view(b_size, s_len, h_kv, k_size)
+                            )
+                            value_states = _FusedDynShortConvNormFn.apply(
+                                v_raw_s, dw_v_s, v_w, v_seq, conv_mask, False, v_eps
+                            )
                         else:
-                            value_states = _FusedShortConvNormFn.apply(v_raw_s, v_w_use, v_w, v_seq, conv_mask, False, h_kv, v_eps)
+                            value_states = _FusedShortConvNormFn.apply(
+                                v_raw_s, v_w_use, v_w, v_seq, conv_mask, False, h_kv, v_eps
+                            )
                     else:
                         value_states = self.v_proj(
-                            value_hidden_states, cache=None, conv_mask=conv_mask, cache_offset=cache_offset, **extra_kwargs
+                            value_hidden_states,
+                            cache=None,
+                            conv_mask=conv_mask,
+                            cache_offset=cache_offset,
+                            **extra_kwargs,
                         )
                 used_fused_post = True
 
@@ -5138,18 +5315,28 @@ def _packed_attention_forward(upstream, *, is_full: bool):
             outs = _apply_packed_base_and_lora(hidden_states, w_cat, splits, loras)
 
             q_raw, r_raw, sink_raw, ogate_raw = outs[0], outs[1], outs[2], outs[3]
-            query_states = self.q_proj.norm(q_raw.view(*input_shape, -1, self.q_proj.head_dim), position_ids).transpose(
-                1, 2
-            )
+            query_states = self.q_proj.norm(
+                q_raw.view(*input_shape, -1, self.q_proj.head_dim), position_ids
+            ).transpose(1, 2)
 
             if same_qkv:
                 k_raw, v_raw = outs[4], outs[5]
                 k_conv = self.k_proj.sconv(
-                    k_raw, key_hidden_states, cache=None, conv_mask=conv_mask, cache_offset=cache_offset, **extra_kwargs
+                    k_raw,
+                    key_hidden_states,
+                    cache=None,
+                    conv_mask=conv_mask,
+                    cache_offset=cache_offset,
+                    **extra_kwargs,
                 )
                 key_states = self.k_proj.norm(k_conv.view(*input_shape, -1, self.k_proj.head_dim)).transpose(1, 2)
                 v_conv = self.v_proj.sconv(
-                    v_raw, value_hidden_states, cache=None, conv_mask=conv_mask, cache_offset=cache_offset, **extra_kwargs
+                    v_raw,
+                    value_hidden_states,
+                    cache=None,
+                    conv_mask=conv_mask,
+                    cache_offset=cache_offset,
+                    **extra_kwargs,
                 )
                 value_states = self.v_proj.norm(v_conv.view(*input_shape, -1, self.v_proj.head_dim)).transpose(1, 2)
             else:

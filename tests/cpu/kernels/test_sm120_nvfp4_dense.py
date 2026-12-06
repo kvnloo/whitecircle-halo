@@ -296,7 +296,11 @@ def _check_mxfp8_vectorized_zero_ulp() -> None:
 
     for kernel in (m._quantize_2d_mxfp8_blocked_kernel, cgd._quantize_2d_mxfp8_blocked_kernel):
         for m_rows, k_cols, transpose in ((64, 256, False), (70, 152, False), (40, 134, False), (48, 136, True)):
-            x = _make_realistic_bf16(k_cols, m_rows, seed=91).t() if transpose else _make_realistic_bf16(m_rows, k_cols, seed=91)
+            x = (
+                _make_realistic_bf16(k_cols, m_rows, seed=91).t()
+                if transpose
+                else _make_realistic_bf16(m_rows, k_cols, seed=91)
+            )
             rm = (m_rows + 127) // 128
             rk = (k_cols + 127) // 128
             k_pad = rk * 128
@@ -310,8 +314,19 @@ def _check_mxfp8_vectorized_zero_ulp() -> None:
             q_vec = torch.empty_like(q_ref)
             sf_vec = torch.empty_like(sf_ref)
             kernel[(rm * 4, rk)](
-                x, q_vec, sf_vec, m_rows, k_cols, k_pad, rm, rk, x.stride(0), x.stride(1),
-                CONTIG_K=contig_k, ALIGNED_XM=aligned_xm, ALIGNED_K8=aligned_k8,
+                x,
+                q_vec,
+                sf_vec,
+                m_rows,
+                k_cols,
+                k_pad,
+                rm,
+                rk,
+                x.stride(0),
+                x.stride(1),
+                CONTIG_K=contig_k,
+                ALIGNED_XM=aligned_xm,
+                ALIGNED_K8=aligned_k8,
             )
             assert torch.equal(q_vec.view(torch.uint8), q_ref.view(torch.uint8))
             assert torch.equal(sf_vec, sf_ref)
@@ -338,9 +353,16 @@ def test_mxfp8_blocked_sm120_cuobjdump_vectorized_ldg128_stg128():
 
     target = GPUTarget("cuda", 120, 32)
     sig = {
-        "x_ptr": "*bf16", "q_ptr": "*fp8e4nv", "sf_ptr": "*u8",
-        "M": "i32", "K": "i32", "K_PAD": "i32", "RM": "i32", "RK": "i32",
-        "stride_xm": "i32", "stride_xk": "i32",
+        "x_ptr": "*bf16",
+        "q_ptr": "*fp8e4nv",
+        "sf_ptr": "*u8",
+        "M": "i32",
+        "K": "i32",
+        "K_PAD": "i32",
+        "RM": "i32",
+        "RK": "i32",
+        "stride_xm": "i32",
+        "stride_xk": "i32",
     }
     attrs = {(i,): [["tt.divisibility", 16]] for i, (_, v) in enumerate(sig.items()) if v.startswith("*")}
     for name, fn in (
@@ -379,15 +401,46 @@ def _check_nvfp4_vectorized_zero_ulp() -> None:
         q_ref = torch.empty((m_rows, k_half_pad), dtype=torch.uint8)
         sf_ref = torch.empty((rm, rk, 32, 4, 4), dtype=torch.float8_e4m3fn)
         m._quantize_2d_nvfp4_fwd_blocked_kernel[(rm * 4, rk)](
-            x, x, amax_i32, pts_ref, q_ref, sf_ref, m_rows, k_cols, k_half_pad, rm, rk, x.stride(0), x.stride(1),
-            x.stride(0), SCALE_MODE=1, USE_PTX=False
+            x,
+            x,
+            amax_i32,
+            pts_ref,
+            q_ref,
+            sf_ref,
+            m_rows,
+            k_cols,
+            k_half_pad,
+            rm,
+            rk,
+            x.stride(0),
+            x.stride(1),
+            x.stride(0),
+            SCALE_MODE=1,
+            USE_PTX=False,
         )
         pts_vec = torch.empty_like(pts_ref)
         q_vec = torch.empty_like(q_ref)
         sf_vec = torch.empty_like(sf_ref)
         m._quantize_2d_nvfp4_fwd_blocked_kernel[(rm * 4, rk)](
-            x, x, amax_i32, pts_vec, q_vec, sf_vec, m_rows, k_cols, k_half_pad, rm, rk, x.stride(0), x.stride(1),
-            x.stride(0), SCALE_MODE=1, USE_PTX=False, CONTIG_K=contig_k, ALIGNED_XM=aligned_xm, ALIGNED_K8=aligned_k8
+            x,
+            x,
+            amax_i32,
+            pts_vec,
+            q_vec,
+            sf_vec,
+            m_rows,
+            k_cols,
+            k_half_pad,
+            rm,
+            rk,
+            x.stride(0),
+            x.stride(1),
+            x.stride(0),
+            SCALE_MODE=1,
+            USE_PTX=False,
+            CONTIG_K=contig_k,
+            ALIGNED_XM=aligned_xm,
+            ALIGNED_K8=aligned_k8,
         )
         assert torch.equal(pts_vec, pts_ref)
         assert torch.equal(q_vec, q_ref)
@@ -396,12 +449,41 @@ def _check_nvfp4_vectorized_zero_ulp() -> None:
         seed_t = torch.tensor([17], dtype=torch.int32)
         for use_ceil in (True, False):
             m._quantize_2d_nvfp4_bwd_sr_blocked_kernel[(rm * 4, rk)](
-                x, amax_i32, pts_ref, seed_t, q_ref, sf_ref, m_rows, k_cols, k_half_pad, rm, rk, x.stride(0), x.stride(1),
-                USE_E4M3_CEIL=use_ceil, USE_PTX=False,
+                x,
+                amax_i32,
+                pts_ref,
+                seed_t,
+                q_ref,
+                sf_ref,
+                m_rows,
+                k_cols,
+                k_half_pad,
+                rm,
+                rk,
+                x.stride(0),
+                x.stride(1),
+                USE_E4M3_CEIL=use_ceil,
+                USE_PTX=False,
             )
             m._quantize_2d_nvfp4_bwd_sr_blocked_kernel[(rm * 4, rk)](
-                x, amax_i32, pts_vec, seed_t, q_vec, sf_vec, m_rows, k_cols, k_half_pad, rm, rk, x.stride(0), x.stride(1),
-                USE_E4M3_CEIL=use_ceil, USE_PTX=False, CONTIG_K=contig_k, ALIGNED_XM=aligned_xm, ALIGNED_K8=aligned_k8,
+                x,
+                amax_i32,
+                pts_vec,
+                seed_t,
+                q_vec,
+                sf_vec,
+                m_rows,
+                k_cols,
+                k_half_pad,
+                rm,
+                rk,
+                x.stride(0),
+                x.stride(1),
+                USE_E4M3_CEIL=use_ceil,
+                USE_PTX=False,
+                CONTIG_K=contig_k,
+                ALIGNED_XM=aligned_xm,
+                ALIGNED_K8=aligned_k8,
             )
             assert torch.equal(pts_vec, pts_ref)
             assert torch.equal(q_vec, q_ref)
@@ -458,24 +540,70 @@ def test_nvfp4_blocked_sm120_cuobjdump_vectorized_ldg128_stg64():
         "stride_gm": "i32",
     }
     sig_bwd = {
-        "x_ptr": "*bf16", "amax_i32_ptr": "*i32", "pts_out_ptr": "*fp32", "sr_seed_ptr": "*i32",
-        "q_ptr": "*u8", "sf_ptr": "*fp8e4nv",
-        "M": "i32", "K": "i32", "K_HALF_PAD": "i32", "RM": "i32", "RK": "i32", "stride_xm": "i32", "stride_xk": "i32",
+        "x_ptr": "*bf16",
+        "amax_i32_ptr": "*i32",
+        "pts_out_ptr": "*fp32",
+        "sr_seed_ptr": "*i32",
+        "q_ptr": "*u8",
+        "sf_ptr": "*fp8e4nv",
+        "M": "i32",
+        "K": "i32",
+        "K_HALF_PAD": "i32",
+        "RM": "i32",
+        "RK": "i32",
+        "stride_xm": "i32",
+        "stride_xk": "i32",
     }
     cases = (
-        ("nvfp4_fwd_46_l2", m._quantize_2d_nvfp4_fwd_blocked_kernel, sig_fwd,
-         {"SCALE_MODE": 1, "USE_PTX": True, "CONTIG_K": True, "GATED": False, "USE_RHT": False, "ALIGNED_XM": True,
-          "ALIGNED_K8": True, "RK_PER_CTA": 1}),
-        ("nvfp4_bwd_ceil", m._quantize_2d_nvfp4_bwd_sr_blocked_kernel, sig_bwd,
-         {"USE_E4M3_CEIL": True, "USE_PTX": True, "CONTIG_K": True, "ALIGNED_XM": True, "ALIGNED_K8": True, "RK_PER_CTA": 1}),
-        ("nvfp4_bwd_sr", m._quantize_2d_nvfp4_bwd_sr_blocked_kernel, sig_bwd,
-         {"USE_E4M3_CEIL": False, "USE_PTX": True, "CONTIG_K": True, "ALIGNED_XM": True, "ALIGNED_K8": True, "RK_PER_CTA": 1}),
+        (
+            "nvfp4_fwd_46_l2",
+            m._quantize_2d_nvfp4_fwd_blocked_kernel,
+            sig_fwd,
+            {
+                "SCALE_MODE": 1,
+                "USE_PTX": True,
+                "CONTIG_K": True,
+                "GATED": False,
+                "USE_RHT": False,
+                "ALIGNED_XM": True,
+                "ALIGNED_K8": True,
+                "RK_PER_CTA": 1,
+            },
+        ),
+        (
+            "nvfp4_bwd_ceil",
+            m._quantize_2d_nvfp4_bwd_sr_blocked_kernel,
+            sig_bwd,
+            {
+                "USE_E4M3_CEIL": True,
+                "USE_PTX": True,
+                "CONTIG_K": True,
+                "ALIGNED_XM": True,
+                "ALIGNED_K8": True,
+                "RK_PER_CTA": 1,
+            },
+        ),
+        (
+            "nvfp4_bwd_sr",
+            m._quantize_2d_nvfp4_bwd_sr_blocked_kernel,
+            sig_bwd,
+            {
+                "USE_E4M3_CEIL": False,
+                "USE_PTX": True,
+                "CONTIG_K": True,
+                "ALIGNED_XM": True,
+                "ALIGNED_K8": True,
+                "RK_PER_CTA": 1,
+            },
+        ),
     )
     for name, fn, sig, consts in cases:
         # Triton types each parameter from the signature or the constants, and fails on one that is in neither.
         assert set(sig) | set(consts) == set(fn.arg_names), f"{name} leaves a parameter untyped"
         attrs = {(i,): [["tt.divisibility", 16]] for i, (_, v) in enumerate(sig.items()) if v.startswith("*")}
-        comp = triton.compile(ASTSource(fn, sig, consts, attrs), target=target, options={"num_warps": 4, "num_stages": 2})
+        comp = triton.compile(
+            ASTSource(fn, sig, consts, attrs), target=target, options={"num_warps": 4, "num_stages": 2}
+        )
         with tempfile.NamedTemporaryFile(suffix=".cubin") as f:
             f.write(comp.asm["cubin"])
             f.flush()
@@ -491,7 +619,9 @@ def test_nvfp4_blocked_sm120_cuobjdump_vectorized_ldg128_stg64():
     sig_abs = {"x_ptr": "*bf16", "out_i32_ptr": "*i32", "sr_seed_ptr": "*i32", "n_elements": "i32"}
     attrs_abs = {(i,): [["tt.divisibility", 16]] for i, (_, v) in enumerate(sig_abs.items()) if v.startswith("*")}
     comp_abs = triton.compile(
-        ASTSource(m._dense_absmax_i32_kernel, sig_abs, {"BLOCK_SIZE": 4096, "ALIGNED_N8": True, "BUMP_SEED": True}, attrs_abs),
+        ASTSource(
+            m._dense_absmax_i32_kernel, sig_abs, {"BLOCK_SIZE": 4096, "ALIGNED_N8": True, "BUMP_SEED": True}, attrs_abs
+        ),
         target=target,
         options={"num_warps": 8, "num_stages": 2},
     )
@@ -516,7 +646,9 @@ def test_dense_nvfp4_proj_env_and_role_resolution(monkeypatch):
     assert m.dense_nvfp4_min_tokens() == 4096
     assert m.dense_nvfp4_bwd_min_tokens() == 1024
     assert (
-        m.resolve_dense_proj_pair_mode("o_proj", 8192, mxfp8_enabled=True, mxfp8_min_tokens=4096, n_out=2304, k_in=3072)
+        m.resolve_dense_proj_pair_mode(
+            "o_proj", 8192, mxfp8_enabled=True, mxfp8_min_tokens=4096, n_out=2304, k_in=3072
+        )
         == "mxfp8_fwd_nvfp4_bwd"
     )
     assert (
@@ -524,22 +656,42 @@ def test_dense_nvfp4_proj_env_and_role_resolution(monkeypatch):
         == "mxfp8_fwd_nvfp4_bwd"
     )
     assert (
-        m.resolve_dense_proj_pair_mode("o_proj", 2048, mxfp8_enabled=True, mxfp8_min_tokens=4096, n_out=2304, k_in=3072)
+        m.resolve_dense_proj_pair_mode(
+            "o_proj", 2048, mxfp8_enabled=True, mxfp8_min_tokens=4096, n_out=2304, k_in=3072
+        )
         == "bf16_fwd_mxfp8_bwd"
     )
-    assert m.resolve_dense_proj_pair_mode("o_proj", 2048, mxfp8_enabled=False, mxfp8_min_tokens=4096, n_out=2304, k_in=3072) is None
     assert (
-        m.resolve_dense_proj_pair_mode("o_proj", 1024, mxfp8_enabled=True, mxfp8_min_tokens=4096, n_out=2304, k_in=3072)
+        m.resolve_dense_proj_pair_mode(
+            "o_proj", 2048, mxfp8_enabled=False, mxfp8_min_tokens=4096, n_out=2304, k_in=3072
+        )
+        is None
+    )
+    assert (
+        m.resolve_dense_proj_pair_mode(
+            "o_proj", 1024, mxfp8_enabled=True, mxfp8_min_tokens=4096, n_out=2304, k_in=3072
+        )
         is None
     )
     assert (
         m.resolve_dense_proj_pair_mode("qkv", 1024, mxfp8_enabled=True, mxfp8_min_tokens=4096, n_out=6552, k_in=2304)
         == "bf16_fwd_nvfp4_bwd"
     )
-    assert m.resolve_dense_proj_pair_mode("qkv", 512, mxfp8_enabled=True, mxfp8_min_tokens=4096, n_out=6552, k_in=2304) is None
+    assert (
+        m.resolve_dense_proj_pair_mode("qkv", 512, mxfp8_enabled=True, mxfp8_min_tokens=4096, n_out=6552, k_in=2304)
+        is None
+    )
     monkeypatch.setenv("HALO_DENSE_NVFP4_BWD_MIN_TOKENS", "4096")
-    assert m.resolve_dense_proj_pair_mode("o_proj", 2048, mxfp8_enabled=True, mxfp8_min_tokens=4096, n_out=2304, k_in=3072) is None
-    assert m.resolve_dense_proj_pair_mode("qkv", 1024, mxfp8_enabled=True, mxfp8_min_tokens=4096, n_out=6552, k_in=2304) is None
+    assert (
+        m.resolve_dense_proj_pair_mode(
+            "o_proj", 2048, mxfp8_enabled=True, mxfp8_min_tokens=4096, n_out=2304, k_in=3072
+        )
+        is None
+    )
+    assert (
+        m.resolve_dense_proj_pair_mode("qkv", 1024, mxfp8_enabled=True, mxfp8_min_tokens=4096, n_out=6552, k_in=2304)
+        is None
+    )
     monkeypatch.delenv("HALO_DENSE_NVFP4_BWD_MIN_TOKENS", raising=False)
 
     monkeypatch.setenv("HALO_DENSE_NVFP4_PROJ", "off")
@@ -547,31 +699,86 @@ def test_dense_nvfp4_proj_env_and_role_resolution(monkeypatch):
     assert m.resolve_dense_proj_pair_mode("o_proj", 8192, mxfp8_enabled=True, mxfp8_min_tokens=4096) is None
 
     monkeypatch.setenv("HALO_DENSE_NVFP4_PROJ", "o_proj")
-    assert m.resolve_dense_proj_pair_mode("o_proj", 4096, mxfp8_enabled=True, mxfp8_min_tokens=4096, n_out=2304, k_in=3072) == "nvfp4"
-    assert m.resolve_dense_proj_pair_mode("o_proj", 2048, mxfp8_enabled=True, mxfp8_min_tokens=4096, n_out=2304, k_in=3072) is None
-    assert m.resolve_dense_proj_pair_mode("qkv", 8192, mxfp8_enabled=True, mxfp8_min_tokens=4096, n_out=6552, k_in=2304) is None
+    assert (
+        m.resolve_dense_proj_pair_mode(
+            "o_proj", 4096, mxfp8_enabled=True, mxfp8_min_tokens=4096, n_out=2304, k_in=3072
+        )
+        == "nvfp4"
+    )
+    assert (
+        m.resolve_dense_proj_pair_mode(
+            "o_proj", 2048, mxfp8_enabled=True, mxfp8_min_tokens=4096, n_out=2304, k_in=3072
+        )
+        is None
+    )
+    assert (
+        m.resolve_dense_proj_pair_mode("qkv", 8192, mxfp8_enabled=True, mxfp8_min_tokens=4096, n_out=6552, k_in=2304)
+        is None
+    )
 
     monkeypatch.setenv("HALO_DENSE_NVFP4_PROJ", "qkv")
-    assert m.resolve_dense_proj_pair_mode("qkv", 8192, mxfp8_enabled=True, mxfp8_min_tokens=4096, n_out=6552, k_in=2304) == "nvfp4"
+    assert (
+        m.resolve_dense_proj_pair_mode("qkv", 8192, mxfp8_enabled=True, mxfp8_min_tokens=4096, n_out=6552, k_in=2304)
+        == "nvfp4"
+    )
     # Narrow kv_1024 (n_out=1024 < 2048) is automatically excluded to prevent quant-overhead regression.
-    assert m.resolve_dense_proj_pair_mode("qkv", 8192, mxfp8_enabled=True, mxfp8_min_tokens=4096, n_out=1024, k_in=2304) is None
-    assert m.resolve_dense_proj_pair_mode("o_proj", 8192, mxfp8_enabled=True, mxfp8_min_tokens=4096, n_out=2304, k_in=3072) is None
+    assert (
+        m.resolve_dense_proj_pair_mode("qkv", 8192, mxfp8_enabled=True, mxfp8_min_tokens=4096, n_out=1024, k_in=2304)
+        is None
+    )
+    assert (
+        m.resolve_dense_proj_pair_mode(
+            "o_proj", 8192, mxfp8_enabled=True, mxfp8_min_tokens=4096, n_out=2304, k_in=3072
+        )
+        is None
+    )
 
     monkeypatch.setenv("HALO_DENSE_NVFP4_PROJ", "all")
-    assert m.resolve_dense_proj_pair_mode("qkv", 8192, mxfp8_enabled=True, mxfp8_min_tokens=4096, n_out=8600, k_in=2304) == "nvfp4"
-    assert m.resolve_dense_proj_pair_mode("qkv", 8192, mxfp8_enabled=True, mxfp8_min_tokens=4096, n_out=1024, k_in=2304) is None
-    assert m.resolve_dense_proj_pair_mode("o_proj", 8192, mxfp8_enabled=True, mxfp8_min_tokens=4096, n_out=2304, k_in=3072) == "nvfp4"
-    assert m.resolve_dense_proj_pair_mode("other", 8192, mxfp8_enabled=True, mxfp8_min_tokens=4096, n_out=2304, k_in=2304) is None
+    assert (
+        m.resolve_dense_proj_pair_mode("qkv", 8192, mxfp8_enabled=True, mxfp8_min_tokens=4096, n_out=8600, k_in=2304)
+        == "nvfp4"
+    )
+    assert (
+        m.resolve_dense_proj_pair_mode("qkv", 8192, mxfp8_enabled=True, mxfp8_min_tokens=4096, n_out=1024, k_in=2304)
+        is None
+    )
+    assert (
+        m.resolve_dense_proj_pair_mode(
+            "o_proj", 8192, mxfp8_enabled=True, mxfp8_min_tokens=4096, n_out=2304, k_in=3072
+        )
+        == "nvfp4"
+    )
+    assert (
+        m.resolve_dense_proj_pair_mode("other", 8192, mxfp8_enabled=True, mxfp8_min_tokens=4096, n_out=2304, k_in=2304)
+        is None
+    )
 
     monkeypatch.setenv("HALO_DENSE_NVFP4_PROJ", "bwd")
     monkeypatch.setenv("HALO_DENSE_NVFP4_MIN_TOKENS", "1024")
-    assert m.resolve_dense_proj_pair_mode("qkv", 1024, mxfp8_enabled=True, mxfp8_min_tokens=4096, n_out=6552, k_in=2304) == "bf16_fwd_nvfp4_bwd"
-    assert m.resolve_dense_proj_pair_mode("qkv", 8192, mxfp8_enabled=True, mxfp8_min_tokens=4096, n_out=6552, k_in=2304) == "mxfp8_fwd_nvfp4_bwd"
+    assert (
+        m.resolve_dense_proj_pair_mode("qkv", 1024, mxfp8_enabled=True, mxfp8_min_tokens=4096, n_out=6552, k_in=2304)
+        == "bf16_fwd_nvfp4_bwd"
+    )
+    assert (
+        m.resolve_dense_proj_pair_mode("qkv", 8192, mxfp8_enabled=True, mxfp8_min_tokens=4096, n_out=6552, k_in=2304)
+        == "mxfp8_fwd_nvfp4_bwd"
+    )
 
     monkeypatch.setenv("HALO_DENSE_NVFP4_PROJ", "o_proj_qkv_bwd")
-    assert m.resolve_dense_proj_pair_mode("o_proj", 1024, mxfp8_enabled=True, mxfp8_min_tokens=4096, n_out=2304, k_in=3072) == "nvfp4"
-    assert m.resolve_dense_proj_pair_mode("qkv", 1024, mxfp8_enabled=True, mxfp8_min_tokens=4096, n_out=6552, k_in=2304) == "bf16_fwd_nvfp4_bwd"
-    assert m.resolve_dense_proj_pair_mode("qkv", 8192, mxfp8_enabled=True, mxfp8_min_tokens=4096, n_out=6552, k_in=2304) == "mxfp8_fwd_nvfp4_bwd"
+    assert (
+        m.resolve_dense_proj_pair_mode(
+            "o_proj", 1024, mxfp8_enabled=True, mxfp8_min_tokens=4096, n_out=2304, k_in=3072
+        )
+        == "nvfp4"
+    )
+    assert (
+        m.resolve_dense_proj_pair_mode("qkv", 1024, mxfp8_enabled=True, mxfp8_min_tokens=4096, n_out=6552, k_in=2304)
+        == "bf16_fwd_nvfp4_bwd"
+    )
+    assert (
+        m.resolve_dense_proj_pair_mode("qkv", 8192, mxfp8_enabled=True, mxfp8_min_tokens=4096, n_out=6552, k_in=2304)
+        == "mxfp8_fwd_nvfp4_bwd"
+    )
 
     assert cgd._classify_dense_proj_role("model.layers.0.self_attn.o_proj.linear") == "o_proj"
     assert cgd._classify_dense_proj_role("model.layers.0.self_attn.k_proj.linear") == "qkv"
@@ -619,44 +826,62 @@ def test_inkling_dense_fwd_nvfp4_policy_resolution(monkeypatch):
     monkeypatch.setenv("HALO_INKLING_DENSE_FWD_NVFP4_SCOPE", "all")
     monkeypatch.setenv("HALO_INKLING_DENSE_FWD_NVFP4_MIN_TOKENS", "2048")
     assert (
-        m.resolve_inkling_dense_proj_pair_mode("qkv", 1024, mxfp8_enabled=True, mxfp8_min_tokens=4096, n_out=6552, k_in=2304)
+        m.resolve_inkling_dense_proj_pair_mode(
+            "qkv", 1024, mxfp8_enabled=True, mxfp8_min_tokens=4096, n_out=6552, k_in=2304
+        )
         == "bf16_fwd_nvfp4_bwd"
     )
     assert (
-        m.resolve_inkling_dense_proj_pair_mode("qkv", 2048, mxfp8_enabled=True, mxfp8_min_tokens=4096, n_out=6552, k_in=2304)
+        m.resolve_inkling_dense_proj_pair_mode(
+            "qkv", 2048, mxfp8_enabled=True, mxfp8_min_tokens=4096, n_out=6552, k_in=2304
+        )
         == "nvfp4_rht16"
     )
     assert (
-        m.resolve_inkling_dense_proj_pair_mode("o_proj", 2048, mxfp8_enabled=True, mxfp8_min_tokens=4096, n_out=2304, k_in=3072)
+        m.resolve_inkling_dense_proj_pair_mode(
+            "o_proj", 2048, mxfp8_enabled=True, mxfp8_min_tokens=4096, n_out=2304, k_in=3072
+        )
         == "nvfp4_rht16_fwd_mxfp8_bwd"
     )
     assert (
-        m.resolve_inkling_dense_proj_pair_mode("o_proj", 8192, mxfp8_enabled=True, mxfp8_min_tokens=4096, n_out=2304, k_in=3072)
+        m.resolve_inkling_dense_proj_pair_mode(
+            "o_proj", 8192, mxfp8_enabled=True, mxfp8_min_tokens=4096, n_out=2304, k_in=3072
+        )
         == "nvfp4_rht16"
     )
     assert (
-        m.resolve_inkling_dense_proj_pair_mode("qkv", 8192, mxfp8_enabled=True, mxfp8_min_tokens=4096, n_out=1024, k_in=2304)
+        m.resolve_inkling_dense_proj_pair_mode(
+            "qkv", 8192, mxfp8_enabled=True, mxfp8_min_tokens=4096, n_out=1024, k_in=2304
+        )
         is None
     )
 
     # Scope gating: qkv / o / interior
     monkeypatch.setenv("HALO_INKLING_DENSE_FWD_NVFP4_SCOPE", "qkv")
     assert (
-        m.resolve_inkling_dense_proj_pair_mode("qkv", 8192, mxfp8_enabled=True, mxfp8_min_tokens=4096, n_out=8600, k_in=2304)
+        m.resolve_inkling_dense_proj_pair_mode(
+            "qkv", 8192, mxfp8_enabled=True, mxfp8_min_tokens=4096, n_out=8600, k_in=2304
+        )
         == "nvfp4_rht16"
     )
     assert (
-        m.resolve_inkling_dense_proj_pair_mode("o_proj", 8192, mxfp8_enabled=True, mxfp8_min_tokens=4096, n_out=2304, k_in=3072)
+        m.resolve_inkling_dense_proj_pair_mode(
+            "o_proj", 8192, mxfp8_enabled=True, mxfp8_min_tokens=4096, n_out=2304, k_in=3072
+        )
         == "mxfp8_fwd_nvfp4_bwd"
     )
 
     monkeypatch.setenv("HALO_INKLING_DENSE_FWD_NVFP4_SCOPE", "o")
     assert (
-        m.resolve_inkling_dense_proj_pair_mode("qkv", 8192, mxfp8_enabled=True, mxfp8_min_tokens=4096, n_out=8600, k_in=2304)
+        m.resolve_inkling_dense_proj_pair_mode(
+            "qkv", 8192, mxfp8_enabled=True, mxfp8_min_tokens=4096, n_out=8600, k_in=2304
+        )
         == "mxfp8_fwd_nvfp4_bwd"
     )
     assert (
-        m.resolve_inkling_dense_proj_pair_mode("o_proj", 8192, mxfp8_enabled=True, mxfp8_min_tokens=4096, n_out=2304, k_in=3072)
+        m.resolve_inkling_dense_proj_pair_mode(
+            "o_proj", 8192, mxfp8_enabled=True, mxfp8_min_tokens=4096, n_out=2304, k_in=3072
+        )
         == "nvfp4_rht16"
     )
 
@@ -678,7 +903,9 @@ def test_inkling_dense_fwd_nvfp4_policy_resolution(monkeypatch):
     monkeypatch.setenv("HALO_INKLING_DENSE_FWD_NVFP4", "plain")
     monkeypatch.setenv("HALO_INKLING_DENSE_FWD_NVFP4_SCOPE", "all")
     assert (
-        m.resolve_inkling_dense_proj_pair_mode("o_proj", 8192, mxfp8_enabled=True, mxfp8_min_tokens=4096, n_out=2304, k_in=3072)
+        m.resolve_inkling_dense_proj_pair_mode(
+            "o_proj", 8192, mxfp8_enabled=True, mxfp8_min_tokens=4096, n_out=2304, k_in=3072
+        )
         == "nvfp4"
     )
 
@@ -702,33 +929,45 @@ def test_inkling_dense_fwd_nvfp4_preserves_exact_baseline_bwd_policy(monkeypatch
     # Legacy HALO_DENSE_NVFP4_PROJ=all at M=2048 (< fwd_min=4096, < mxfp8_min=4096): baseline bwd is BF16.
     monkeypatch.setenv("HALO_DENSE_NVFP4_PROJ", "all")
     assert (
-        m.resolve_inkling_dense_proj_pair_mode("qkv", 2048, mxfp8_enabled=True, mxfp8_min_tokens=4096, n_out=6552, k_in=2304)
+        m.resolve_inkling_dense_proj_pair_mode(
+            "qkv", 2048, mxfp8_enabled=True, mxfp8_min_tokens=4096, n_out=6552, k_in=2304
+        )
         == "nvfp4_rht16_fwd_bf16_bwd"
     )
     assert (
-        m.resolve_inkling_dense_proj_pair_mode("o_proj", 2048, mxfp8_enabled=True, mxfp8_min_tokens=4096, n_out=2304, k_in=3072)
+        m.resolve_inkling_dense_proj_pair_mode(
+            "o_proj", 2048, mxfp8_enabled=True, mxfp8_min_tokens=4096, n_out=2304, k_in=3072
+        )
         == "nvfp4_rht16_fwd_bf16_bwd"
     )
 
     # Legacy o_proj mode does not enable NVFP4 backward on qkv.
     monkeypatch.setenv("HALO_DENSE_NVFP4_PROJ", "o_proj")
     assert (
-        m.resolve_inkling_dense_proj_pair_mode("qkv", 2048, mxfp8_enabled=True, mxfp8_min_tokens=4096, n_out=6552, k_in=2304)
+        m.resolve_inkling_dense_proj_pair_mode(
+            "qkv", 2048, mxfp8_enabled=True, mxfp8_min_tokens=4096, n_out=6552, k_in=2304
+        )
         == "nvfp4_rht16_fwd_bf16_bwd"
     )
     assert (
-        m.resolve_inkling_dense_proj_pair_mode("qkv", 4096, mxfp8_enabled=True, mxfp8_min_tokens=4096, n_out=6552, k_in=2304)
+        m.resolve_inkling_dense_proj_pair_mode(
+            "qkv", 4096, mxfp8_enabled=True, mxfp8_min_tokens=4096, n_out=6552, k_in=2304
+        )
         == "nvfp4_rht16_fwd_mxfp8_bwd"
     )
     assert (
-        m.resolve_inkling_dense_proj_pair_mode("qkv", 4096, mxfp8_enabled=False, mxfp8_min_tokens=4096, n_out=6552, k_in=2304)
+        m.resolve_inkling_dense_proj_pair_mode(
+            "qkv", 4096, mxfp8_enabled=False, mxfp8_min_tokens=4096, n_out=6552, k_in=2304
+        )
         == "nvfp4_rht16_fwd_bf16_bwd"
     )
 
     # Default bwd mode with MXFP8 disabled at M=2048 on o_proj: baseline bwd is BF16.
     monkeypatch.setenv("HALO_DENSE_NVFP4_PROJ", "bwd")
     assert (
-        m.resolve_inkling_dense_proj_pair_mode("o_proj", 2048, mxfp8_enabled=False, mxfp8_min_tokens=4096, n_out=2304, k_in=3072)
+        m.resolve_inkling_dense_proj_pair_mode(
+            "o_proj", 2048, mxfp8_enabled=False, mxfp8_min_tokens=4096, n_out=2304, k_in=3072
+        )
         == "nvfp4_rht16_fwd_bf16_bwd"
     )
 
@@ -763,7 +1002,9 @@ def test_inkling_dense_fwd_nvfp4_preserves_exact_baseline_bwd_policy(monkeypatch
                                 n_out=n_out,
                                 k_in=k_in,
                             )
-                            assert _effective_bwd(opt, m_rows=m_rows, mxfp8_enabled=mxfp8_enabled, mxfp8_min_tokens=4096) == (
+                            assert _effective_bwd(
+                                opt, m_rows=m_rows, mxfp8_enabled=mxfp8_enabled, mxfp8_min_tokens=4096
+                            ) == (
                                 _effective_bwd(base, m_rows=m_rows, mxfp8_enabled=mxfp8_enabled, mxfp8_min_tokens=4096)
                             ), (proj_mode, fwd_mode, min_tok, role, m_rows, mxfp8_enabled, base, opt)
 
@@ -846,7 +1087,9 @@ def test_dense_base_fwd_and_lora_a_dispatch_no_fallthrough(monkeypatch):
     assert calls == ["nvfp4_fused:rht=True", "nvfp4_mm_from_op:nvfp4_op_x:nvfp4_rht16"]
 
     # 2. NVFP4/RHT16 multi-pointer LoRA-A + BF16 backward: no MXFP8 fallthrough and bwd_spec is None.
-    p_rht16_bf16 = m.DenseLowpWeightPair("nvfp4_rht16_fwd_bf16_bwd", "nvfp4_rht16", "bf16", 8, 16, "w_nvfp4_rht16", None)
+    p_rht16_bf16 = m.DenseLowpWeightPair(
+        "nvfp4_rht16_fwd_bf16_bwd", "nvfp4_rht16", "bf16", 8, 16, "w_nvfp4_rht16", None
+    )
     out, h, bwd = _run_case(p_rht16_bf16, a_ws=lora_a_pair)
     assert out is nvfp4_out and h is nvfp4_h_ptrs and bwd is None
     assert calls == ["nvfp4_fused_ptrs:rht=True", "nvfp4_mm_from_op:nvfp4_op_x_ptrs:nvfp4_rht16"]
@@ -1547,16 +1790,37 @@ def test_softcap_ce_nvfp4_sm120_cuobjdump_zero_spill():
 
     target = GPUTarget("cuda", 120, 32)
     sig1 = {
-        "x_ptr": "*bf16", "y_ptr": "*i64", "loss_ptr": "*fp32", "hit_ptr": "*fp32",
-        "lse_ptr": "*fp32", "amax_i32_ptr": "*i32", "sr_seed_ptr": "*i32",
-        "stride_x_row": "i32", "n_rows": "i32", "n_cols": "i32", "n_cols_load": "i32",
-        "inv_denom": "fp32", "softcap": "fp32",
+        "x_ptr": "*bf16",
+        "y_ptr": "*i64",
+        "loss_ptr": "*fp32",
+        "hit_ptr": "*fp32",
+        "lse_ptr": "*fp32",
+        "amax_i32_ptr": "*i32",
+        "sr_seed_ptr": "*i32",
+        "stride_x_row": "i32",
+        "n_rows": "i32",
+        "n_cols": "i32",
+        "n_cols_load": "i32",
+        "inv_denom": "fp32",
+        "softcap": "fp32",
     }
     sig2 = {
-        "x_ptr": "*bf16", "y_ptr": "*i64", "lse_ptr": "*fp32", "amax_i32_ptr": "*i32",
-        "pts_out_ptr": "*fp32", "sr_seed_ptr": "*i32", "q_ptr": "*u8", "sf_ptr": "*fp8e4nv",
-        "stride_x_row": "i32", "n_rows": "i32", "n_cols": "i32", "n_cols_load": "i32",
-        "n_cols_pad": "i32", "rk_total": "i32", "inv_denom": "fp32", "softcap": "fp32",
+        "x_ptr": "*bf16",
+        "y_ptr": "*i64",
+        "lse_ptr": "*fp32",
+        "amax_i32_ptr": "*i32",
+        "pts_out_ptr": "*fp32",
+        "sr_seed_ptr": "*i32",
+        "q_ptr": "*u8",
+        "sf_ptr": "*fp8e4nv",
+        "stride_x_row": "i32",
+        "n_rows": "i32",
+        "n_cols": "i32",
+        "n_cols_load": "i32",
+        "n_cols_pad": "i32",
+        "rk_total": "i32",
+        "inv_denom": "fp32",
+        "softcap": "fp32",
     }
     lse_amax = {"HAS_SOFTCAP": True, "RETURN_HITS": True, "BLOCK_SIZE": 4096}
     bars = {}
@@ -1581,7 +1845,9 @@ def test_softcap_ce_nvfp4_sm120_cuobjdump_zero_spill():
         ),
     ):
         attrs = {(i,): [["tt.divisibility", 16]] for i, (_, v) in enumerate(sig.items()) if v.startswith("*")}
-        comp = triton.compile(ASTSource(fn, sig, consts, attrs), target=target, options={"num_warps": 8, "num_stages": 1})
+        comp = triton.compile(
+            ASTSource(fn, sig, consts, attrs), target=target, options={"num_warps": 8, "num_stages": 1}
+        )
         with tempfile.NamedTemporaryFile(suffix=".cubin") as f:
             f.write(comp.asm["cubin"])
             f.flush()
@@ -1609,27 +1875,57 @@ def test_unaligned_k_interior_tiles_emit_ldg128_zero_spill():
 
     target = GPUTarget("cuda", 120, 32)
     sig_mx = {
-        "x_ptr": "*bf16", "q_ptr": "*fp8e4nv", "sf_ptr": "*u8",
-        "M": "i32", "K": "i32", "K_PAD": "i32", "RM": "i32", "RK": "i32",
-        "stride_xm": "i32", "stride_xk": "i32",
+        "x_ptr": "*bf16",
+        "q_ptr": "*fp8e4nv",
+        "sf_ptr": "*u8",
+        "M": "i32",
+        "K": "i32",
+        "K_PAD": "i32",
+        "RM": "i32",
+        "RK": "i32",
+        "stride_xm": "i32",
+        "stride_xk": "i32",
     }
     sig_fp4 = {
-        "x_ptr": "*bf16", "amax_i32_ptr": "*i32", "pts_out_ptr": "*fp32", "sr_seed_ptr": "*i32",
-        "q_ptr": "*u8", "sf_ptr": "*fp8e4nv",
-        "M": "i32", "K": "i32", "K_HALF_PAD": "i32", "RM": "i32", "RK": "i32",
-        "stride_xm": "i32", "stride_xk": "i32",
+        "x_ptr": "*bf16",
+        "amax_i32_ptr": "*i32",
+        "pts_out_ptr": "*fp32",
+        "sr_seed_ptr": "*i32",
+        "q_ptr": "*u8",
+        "sf_ptr": "*fp8e4nv",
+        "M": "i32",
+        "K": "i32",
+        "K_HALF_PAD": "i32",
+        "RM": "i32",
+        "RK": "i32",
+        "stride_xm": "i32",
+        "stride_xk": "i32",
     }
     for name, fn, sig, consts in (
-        ("mxfp8_unaligned_k", m._quantize_2d_mxfp8_blocked_kernel, sig_mx, {"CONTIG_K": True, "ALIGNED_XM": True, "ALIGNED_K8": False}),
+        (
+            "mxfp8_unaligned_k",
+            m._quantize_2d_mxfp8_blocked_kernel,
+            sig_mx,
+            {"CONTIG_K": True, "ALIGNED_XM": True, "ALIGNED_K8": False},
+        ),
         (
             "nvfp4_bwd_sr_unaligned_k",
             m._quantize_2d_nvfp4_bwd_sr_blocked_kernel,
             sig_fp4,
-            {"USE_E4M3_CEIL": True, "USE_PTX": True, "CONTIG_K": True, "ALIGNED_XM": True, "ALIGNED_K8": False, "RK_PER_CTA": 2},
+            {
+                "USE_E4M3_CEIL": True,
+                "USE_PTX": True,
+                "CONTIG_K": True,
+                "ALIGNED_XM": True,
+                "ALIGNED_K8": False,
+                "RK_PER_CTA": 2,
+            },
         ),
     ):
         attrs = {(i,): [["tt.divisibility", 16]] for i, (_, v) in enumerate(sig.items()) if v.startswith("*")}
-        comp = triton.compile(ASTSource(fn, sig, consts, attrs), target=target, options={"num_warps": 4, "num_stages": 2})
+        comp = triton.compile(
+            ASTSource(fn, sig, consts, attrs), target=target, options={"num_warps": 4, "num_stages": 2}
+        )
         with tempfile.NamedTemporaryFile(suffix=".cubin") as f:
             f.write(comp.asm["cubin"])
             f.flush()

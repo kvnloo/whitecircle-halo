@@ -32,6 +32,7 @@ def _prepare_frozen_short_conv_weights(weight: torch.Tensor) -> tuple[torch.Tens
         weakref.finalize(weight, _short_conv_w_cache.pop, tid, None)
     return w_nomask, w_raw
 
+
 @triton.jit
 def _scaled_stride(stride, VEC8: tl.constexpr):
     """Multiply ``stride`` by 8 when ``VEC8`` is True so Triton proves 16-byte alignment through ``do_not_specialize``."""
@@ -109,11 +110,16 @@ def _is_vec8(t: torch.Tensor, min_cols: int) -> bool:
 
 @triton.jit(
     do_not_specialize=[
-        "B", "S",
-        "stride_qb", "stride_qs",
-        "stride_rb", "stride_rs",
-        "stride_sb", "stride_ss",
-        "stride_pos_b", "stride_pos_s",
+        "B",
+        "S",
+        "stride_qb",
+        "stride_qs",
+        "stride_rb",
+        "stride_rs",
+        "stride_sb",
+        "stride_ss",
+        "stride_pos_b",
+        "stride_pos_s",
     ]
 )
 def _fused_qrs_post_fwd_kernel(
@@ -282,12 +288,18 @@ def _fused_qrs_post_fwd_kernel(
 
 @triton.jit(
     do_not_specialize=[
-        "B", "S",
-        "stride_dqb", "stride_dqs",
-        "stride_drb", "stride_drs",
-        "stride_dsb", "stride_dss",
-        "stride_dgb", "stride_dgs",
-        "stride_pos_b", "stride_pos_s",
+        "B",
+        "S",
+        "stride_dqb",
+        "stride_dqs",
+        "stride_drb",
+        "stride_drs",
+        "stride_dsb",
+        "stride_dss",
+        "stride_dgb",
+        "stride_dgs",
+        "stride_pos_b",
+        "stride_pos_s",
     ]
 )
 def _fused_qrs_post_bwd_kernel(
@@ -378,7 +390,9 @@ def _fused_qrs_post_bwd_kernel(
             eviction_policy="evict_first",
         ).to(acc_ty)
     else:
-        q_norm = tl.load(q_norm_ptr + bh_base + s_offs, mask=s_mask, other=1.0, eviction_policy="evict_first").to(acc_ty)
+        q_norm = tl.load(q_norm_ptr + bh_base + s_offs, mask=s_mask, other=1.0, eviction_policy="evict_first").to(
+            acc_ty
+        )
         dq_in = tl.load(
             dq_attn_ptr + (bh_base + s_offs[:, None]) * D + d_offs[None, :],
             mask=s_mask[:, None],
@@ -594,18 +608,41 @@ def fused_qrs_post_fwd(
 
     grid = (h_heads, triton.cdiv(s_len, block_t), b_size)
     _fused_qrs_post_fwd_kernel[grid](
-        q_raw, r_raw, sink_raw,
-        qs_c, rs_c, pos_c,
-        q_out, r_out, sinks, q_norms, r_norms,
-        b_size, s_len,
-        q_raw.stride(0), q_raw.stride(1),
-        r_raw.stride(0), r_raw.stride(1),
-        sink_raw.stride(0), sink_raw.stride(1),
-        stride_pos_b, stride_pos_s,
-        float(q_threshold), float(r_threshold), float(log_alpha), float(log_n_floor),
-        H=h_heads, D=d_dim, D_REL=d_rel, BLOCK_T=block_t,
-        HAS_Q_SCALE=has_qs, HAS_R_SCALE=has_rs, HAS_LOG_SCALE=has_log, ACC_FP64=acc_fp64,
-        VEC8_Q=_is_vec8(q_raw, d_dim), VEC8_R=_is_vec8(r_raw, d_rel),
+        q_raw,
+        r_raw,
+        sink_raw,
+        qs_c,
+        rs_c,
+        pos_c,
+        q_out,
+        r_out,
+        sinks,
+        q_norms,
+        r_norms,
+        b_size,
+        s_len,
+        q_raw.stride(0),
+        q_raw.stride(1),
+        r_raw.stride(0),
+        r_raw.stride(1),
+        sink_raw.stride(0),
+        sink_raw.stride(1),
+        stride_pos_b,
+        stride_pos_s,
+        float(q_threshold),
+        float(r_threshold),
+        float(log_alpha),
+        float(log_n_floor),
+        H=h_heads,
+        D=d_dim,
+        D_REL=d_rel,
+        BLOCK_T=block_t,
+        HAS_Q_SCALE=has_qs,
+        HAS_R_SCALE=has_rs,
+        HAS_LOG_SCALE=has_log,
+        ACC_FP64=acc_fp64,
+        VEC8_Q=_is_vec8(q_raw, d_dim),
+        VEC8_R=_is_vec8(r_raw, d_rel),
         S_DIVISIBLE=(s_len % block_t == 0),
         num_warps=num_warps,
     )
@@ -670,21 +707,47 @@ def fused_qrs_post_bwd(
 
     grid = (h_heads, triton.cdiv(s_len, block_t), b_size)
     _fused_qrs_post_bwd_kernel[grid](
-        q_out_c, dq_in, q_norms,
-        r_out_c, dr_in, r_norms,
-        ds_in, dg_in_c,
-        qs_c, rs_c, pos_c,
-        dq_out, dr_out, ds_out_buf, dg_out_buf,
-        b_size, s_len,
-        dq_out.stride(0), dq_out.stride(1),
-        dr_out.stride(0), dr_out.stride(1),
-        ds_out_buf.stride(0), ds_out_buf.stride(1),
-        dg_out_buf.stride(0), dg_out_buf.stride(1),
-        stride_pos_b, stride_pos_s,
-        float(q_threshold), float(r_threshold), float(log_alpha), float(log_n_floor),
-        H=h_heads, D=d_dim, D_REL=d_rel, BLOCK_T=block_t,
-        HAS_Q_SCALE=has_qs, HAS_R_SCALE=has_rs, HAS_LOG_SCALE=has_log,
-        WRITE_DSINK=write_dsink, COPY_DOGATE=copy_dogate, ACC_FP64=acc_fp64,
+        q_out_c,
+        dq_in,
+        q_norms,
+        r_out_c,
+        dr_in,
+        r_norms,
+        ds_in,
+        dg_in_c,
+        qs_c,
+        rs_c,
+        pos_c,
+        dq_out,
+        dr_out,
+        ds_out_buf,
+        dg_out_buf,
+        b_size,
+        s_len,
+        dq_out.stride(0),
+        dq_out.stride(1),
+        dr_out.stride(0),
+        dr_out.stride(1),
+        ds_out_buf.stride(0),
+        ds_out_buf.stride(1),
+        dg_out_buf.stride(0),
+        dg_out_buf.stride(1),
+        stride_pos_b,
+        stride_pos_s,
+        float(q_threshold),
+        float(r_threshold),
+        float(log_alpha),
+        float(log_n_floor),
+        H=h_heads,
+        D=d_dim,
+        D_REL=d_rel,
+        BLOCK_T=block_t,
+        HAS_Q_SCALE=has_qs,
+        HAS_R_SCALE=has_rs,
+        HAS_LOG_SCALE=has_log,
+        WRITE_DSINK=write_dsink,
+        COPY_DOGATE=copy_dogate,
+        ACC_FP64=acc_fp64,
         VEC8_Q=_is_vec8(dq_out, d_dim),
         VEC8_R=_is_vec8(dr_out, d_rel),
         VEC8_G=(_is_vec8(dg_out_buf, d_dim) if copy_dogate else False),
@@ -1236,16 +1299,28 @@ def fused_short_conv_norm_fwd(
         vec8 = _is_vec8(x_c, d_dim)
         grid = (num_kv_heads, triton.cdiv(s_len, chunk_s), b_size)
         _fused_short_conv_norm_fwd_v2_kernel[grid](
-            x_c, w_use, seq_c, cm_c, out, stat,
-            b_size, s_len,
+            x_c,
+            w_use,
+            seq_c,
+            cm_c,
+            out,
+            stat,
+            b_size,
+            s_len,
             x_c.stride(0) // 8 if vec8 else x_c.stride(0),
             x_c.stride(1) // 8 if vec8 else x_c.stride(1),
             seq_c.stride(0) if has_seq else 0,
             cm_c.stride(0) if has_cm else 0,
-            denom, float(norm_param),
-            H_KV=num_kv_heads, D=d_dim, CHUNK_S=chunk_s,
-            IS_L2_CLIP=is_l2_clip, HAS_SEQ_IDX=has_seq, HAS_CONV_MASK=has_cm,
-            VEC8=vec8, ACC_FP64=acc_fp64,
+            denom,
+            float(norm_param),
+            H_KV=num_kv_heads,
+            D=d_dim,
+            CHUNK_S=chunk_s,
+            IS_L2_CLIP=is_l2_clip,
+            HAS_SEQ_IDX=has_seq,
+            HAS_CONV_MASK=has_cm,
+            VEC8=vec8,
+            ACC_FP64=acc_fp64,
             num_warps=nw,
         )
         return out, stat, w_use
@@ -1254,14 +1329,28 @@ def fused_short_conv_norm_fwd(
     nw = 4 if num_warps is None else num_warps
     grid = (triton.cdiv(s_len, bs), b_size, num_kv_heads)
     _fused_short_conv_norm_fwd_kernel[grid](
-        x_c, w_use, seq_c, cm_c, out, stat,
-        b_size, s_len,
-        x_c.stride(0), x_c.stride(1),
+        x_c,
+        w_use,
+        seq_c,
+        cm_c,
+        out,
+        stat,
+        b_size,
+        s_len,
+        x_c.stride(0),
+        x_c.stride(1),
         seq_c.stride(0) if has_seq else 0,
         cm_c.stride(0) if has_cm else 0,
-        denom, float(norm_param),
-        H_KV=num_kv_heads, D=d_dim, K=k_size, BLOCK_S=bs,
-        IS_L2_CLIP=is_l2_clip, HAS_SEQ_IDX=has_seq, HAS_CONV_MASK=has_cm, ACC_FP64=acc_fp64,
+        denom,
+        float(norm_param),
+        H_KV=num_kv_heads,
+        D=d_dim,
+        K=k_size,
+        BLOCK_S=bs,
+        IS_L2_CLIP=is_l2_clip,
+        HAS_SEQ_IDX=has_seq,
+        HAS_CONV_MASK=has_cm,
+        ACC_FP64=acc_fp64,
         num_warps=nw,
     )
     return out, stat, w_use
@@ -1302,16 +1391,29 @@ def fused_short_conv_norm_bwd(
         vec8 = _is_vec8(dx_out, d_dim)
         grid = (num_kv_heads, triton.cdiv(s_len, chunk_s), b_size)
         _fused_short_conv_norm_bwd_v2_kernel[grid](
-            y_c, dy_c, stat, w_use, seq_c, cm_c, dx_out,
-            b_size, s_len,
+            y_c,
+            dy_c,
+            stat,
+            w_use,
+            seq_c,
+            cm_c,
+            dx_out,
+            b_size,
+            s_len,
             dx_out.stride(0) // 8 if vec8 else dx_out.stride(0),
             dx_out.stride(1) // 8 if vec8 else dx_out.stride(1),
             seq_c.stride(0) if has_seq else 0,
             cm_c.stride(0) if has_cm else 0,
-            denom, float(threshold),
-            H_KV=num_kv_heads, D=d_dim, CHUNK_S=chunk_s,
-            IS_L2_CLIP=is_l2_clip, HAS_SEQ_IDX=has_seq, HAS_CONV_MASK=has_cm,
-            VEC8=vec8, ACC_FP64=acc_fp64,
+            denom,
+            float(threshold),
+            H_KV=num_kv_heads,
+            D=d_dim,
+            CHUNK_S=chunk_s,
+            IS_L2_CLIP=is_l2_clip,
+            HAS_SEQ_IDX=has_seq,
+            HAS_CONV_MASK=has_cm,
+            VEC8=vec8,
+            ACC_FP64=acc_fp64,
             num_warps=nw,
         )
         return dx_out
@@ -1320,14 +1422,29 @@ def fused_short_conv_norm_bwd(
     nw = 4 if num_warps is None else num_warps
     grid = (triton.cdiv(s_len, bs), b_size, num_kv_heads)
     _fused_short_conv_norm_bwd_kernel[grid](
-        y_c, dy_c, stat, w_use, seq_c, cm_c, dx_out,
-        b_size, s_len,
-        dx_out.stride(0), dx_out.stride(1),
+        y_c,
+        dy_c,
+        stat,
+        w_use,
+        seq_c,
+        cm_c,
+        dx_out,
+        b_size,
+        s_len,
+        dx_out.stride(0),
+        dx_out.stride(1),
         seq_c.stride(0) if has_seq else 0,
         cm_c.stride(0) if has_cm else 0,
-        denom, float(threshold),
-        H_KV=num_kv_heads, D=d_dim, K=k_size, BLOCK_S=bs,
-        IS_L2_CLIP=is_l2_clip, HAS_SEQ_IDX=has_seq, HAS_CONV_MASK=has_cm, ACC_FP64=acc_fp64,
+        denom,
+        float(threshold),
+        H_KV=num_kv_heads,
+        D=d_dim,
+        K=k_size,
+        BLOCK_S=bs,
+        IS_L2_CLIP=is_l2_clip,
+        HAS_SEQ_IDX=has_seq,
+        HAS_CONV_MASK=has_cm,
+        ACC_FP64=acc_fp64,
         num_warps=nw,
     )
     return dx_out
@@ -1341,10 +1458,16 @@ def fused_short_conv_norm_bwd(
 
 @triton.jit(
     do_not_specialize=[
-        "B", "S",
-        "stride_xb", "stride_xs",
-        "stride_dwb", "stride_dws", "stride_dwh",
-        "stride_sw_k", "stride_seq_b", "stride_cm_b",
+        "B",
+        "S",
+        "stride_xb",
+        "stride_xs",
+        "stride_dwb",
+        "stride_dws",
+        "stride_dwh",
+        "stride_sw_k",
+        "stride_seq_b",
+        "stride_cm_b",
     ]
 )
 def _fused_dyn_short_conv_norm_fwd_kernel(
@@ -1402,7 +1525,9 @@ def _fused_dyn_short_conv_norm_fwd_kernel(
         if HAS_CONV_MASK:
             m_src = tl.load(cm_ptr + b * stride_cm_b + s_src, mask=valid, other=0) != 0
             valid = valid & m_src
-        x_lag = tl.load(x_base + s_src[:, None] * stride_xs + c_offs[None, :], mask=valid[:, None], other=0.0).to(acc_ty)
+        x_lag = tl.load(x_base + s_src[:, None] * stride_xs + c_offs[None, :], mask=valid[:, None], other=0.0).to(
+            acc_ty
+        )
         sw_lag = tl.load(sw_ptr + lag * stride_sw_k + c_offs).to(acc_ty)
         dw_lag = tl.load(dw_base + s_offs * stride_dws + lag, mask=s_mask, other=0.0).to(acc_ty)
         acc += (sw_lag[None, :] + dw_lag[:, None]) * x_lag
@@ -1437,11 +1562,18 @@ def _fused_dyn_short_conv_norm_fwd_kernel(
 
 @triton.jit(
     do_not_specialize=[
-        "B", "S",
-        "stride_xb", "stride_xs",
-        "stride_dxb", "stride_dxs",
-        "stride_dwb", "stride_dws", "stride_dwh",
-        "stride_sw_k", "stride_seq_b", "stride_cm_b",
+        "B",
+        "S",
+        "stride_xb",
+        "stride_xs",
+        "stride_dxb",
+        "stride_dxs",
+        "stride_dwb",
+        "stride_dws",
+        "stride_dwh",
+        "stride_sw_k",
+        "stride_seq_b",
+        "stride_cm_b",
     ]
 )
 def _fused_dyn_short_conv_norm_bwd_kernel(
@@ -1870,7 +2002,15 @@ def _fused_dyn_short_conv_norm_bwd_v2_kernel(
         s_load = s0 + t
         if s_load < S:
             dc_in = _norm_vjp_1d(
-                y_ptr, dy_ptr, stat_ptr, bh_base + s_load, d_offs, threshold, D, IS_L2_CLIP, ACC_FP64,
+                y_ptr,
+                dy_ptr,
+                stat_ptr,
+                bh_base + s_load,
+                d_offs,
+                threshold,
+                D,
+                IS_L2_CLIP,
+                ACC_FP64,
                 FAST_UNCLIPPED=False,
             )
             seq_in = tl.load(seq_base + s_load) if HAS_SEQ_IDX else tl.zeros((), dtype=tl.int32)
@@ -1999,18 +2139,35 @@ def fused_dyn_short_conv_norm_fwd(
         vec8 = _is_vec8(x_c, d_dim) and (sw_c.data_ptr() % 16 == 0) and (sw_c.stride(0) % 8 == 0)
         grid = (n_heads, triton.cdiv(s_len, chunk_s), b_size)
         _fused_dyn_short_conv_norm_fwd_v2_kernel[grid](
-            x_c, dw_c, sw_c, seq_c, cm_c, out, stat, out,
-            b_size, s_len,
+            x_c,
+            dw_c,
+            sw_c,
+            seq_c,
+            cm_c,
+            out,
+            stat,
+            out,
+            b_size,
+            s_len,
             x_c.stride(0) // 8 if vec8 else x_c.stride(0),
             x_c.stride(1) // 8 if vec8 else x_c.stride(1),
-            dw_c.stride(0), dw_c.stride(1), dw_c.stride(2),
+            dw_c.stride(0),
+            dw_c.stride(1),
+            dw_c.stride(2),
             sw_c.stride(0) // 8 if vec8 else sw_c.stride(0),
             seq_c.stride(0) if has_seq else 0,
             cm_c.stride(0) if has_cm else 0,
-            denom, float(norm_param),
-            H_KV=n_heads, D=d_dim, CHUNK_S=chunk_s,
-            IS_L2_CLIP=is_l2_clip, HAS_SEQ_IDX=has_seq, HAS_CONV_MASK=has_cm,
-            COPY_X_CONTIG=False, VEC8=vec8, ACC_FP64=acc_fp64,
+            denom,
+            float(norm_param),
+            H_KV=n_heads,
+            D=d_dim,
+            CHUNK_S=chunk_s,
+            IS_L2_CLIP=is_l2_clip,
+            HAS_SEQ_IDX=has_seq,
+            HAS_CONV_MASK=has_cm,
+            COPY_X_CONTIG=False,
+            VEC8=vec8,
+            ACC_FP64=acc_fp64,
             num_warps=nw,
         )
         return out, stat
@@ -2019,16 +2176,33 @@ def fused_dyn_short_conv_norm_fwd(
     nw = 4 if num_warps is None else num_warps
     grid = (triton.cdiv(s_len, bs), b_size, n_heads)
     _fused_dyn_short_conv_norm_fwd_kernel[grid](
-        x_c, dw_c, sw_c, seq_c, cm_c, out, stat,
-        b_size, s_len,
-        x_c.stride(0), x_c.stride(1),
-        dw_c.stride(0), dw_c.stride(1), dw_c.stride(2),
+        x_c,
+        dw_c,
+        sw_c,
+        seq_c,
+        cm_c,
+        out,
+        stat,
+        b_size,
+        s_len,
+        x_c.stride(0),
+        x_c.stride(1),
+        dw_c.stride(0),
+        dw_c.stride(1),
+        dw_c.stride(2),
         sw_c.stride(0),
         seq_c.stride(0) if has_seq else 0,
         cm_c.stride(0) if has_cm else 0,
-        denom, float(norm_param),
-        H_KV=n_heads, D=d_dim, K=k_size, BLOCK_S=bs,
-        IS_L2_CLIP=is_l2_clip, HAS_SEQ_IDX=has_seq, HAS_CONV_MASK=has_cm, ACC_FP64=acc_fp64,
+        denom,
+        float(norm_param),
+        H_KV=n_heads,
+        D=d_dim,
+        K=k_size,
+        BLOCK_S=bs,
+        IS_L2_CLIP=is_l2_clip,
+        HAS_SEQ_IDX=has_seq,
+        HAS_CONV_MASK=has_cm,
+        ACC_FP64=acc_fp64,
         num_warps=nw,
     )
     return out, stat
@@ -2065,11 +2239,7 @@ def fused_dyn_short_conv_norm_bwd(
     if compute_dx and dx_out is None:
         dx_out = torch.empty((b_size, s_len, n_heads * d_dim), device=x_c.device, dtype=x_c.dtype)
     dx_buf = dx_out if (compute_dx and dx_out is not None) else x_c
-    ddw = (
-        torch.empty((b_size, s_len, n_heads, k_size), device=dw_c.device, dtype=dw_c.dtype)
-        if compute_ddw
-        else dw_c
-    )
+    ddw = torch.empty((b_size, s_len, n_heads, k_size), device=dw_c.device, dtype=dw_c.dtype) if compute_ddw else dw_c
 
     has_seq = seq_idx is not None
     seq_c = seq_idx.contiguous() if has_seq else x_c
@@ -2080,23 +2250,48 @@ def fused_dyn_short_conv_norm_bwd(
     if k_size == 4 and s_len > 0:
         chunk_s = _scn_v2_chunk_s(b_size, s_len) if block_s is None else block_s
         nw = 1 if num_warps is None else num_warps
-        vec8 = _is_vec8(x_c, d_dim) and _is_vec8(dx_buf, d_dim) and (sw_c.data_ptr() % 16 == 0) and (sw_c.stride(0) % 8 == 0)
+        vec8 = (
+            _is_vec8(x_c, d_dim)
+            and _is_vec8(dx_buf, d_dim)
+            and (sw_c.data_ptr() % 16 == 0)
+            and (sw_c.stride(0) % 8 == 0)
+        )
         grid = (n_heads, triton.cdiv(s_len, chunk_s), b_size)
         _fused_dyn_short_conv_norm_bwd_v2_kernel[grid](
-            x_c, dw_c, sw_c, y_c, dy_c, stat, seq_c, cm_c, dx_buf, ddw,
-            b_size, s_len,
+            x_c,
+            dw_c,
+            sw_c,
+            y_c,
+            dy_c,
+            stat,
+            seq_c,
+            cm_c,
+            dx_buf,
+            ddw,
+            b_size,
+            s_len,
             x_c.stride(0) // 8 if vec8 else x_c.stride(0),
             x_c.stride(1) // 8 if vec8 else x_c.stride(1),
             dx_buf.stride(0) // 8 if vec8 else dx_buf.stride(0),
             dx_buf.stride(1) // 8 if vec8 else dx_buf.stride(1),
-            dw_c.stride(0), dw_c.stride(1), dw_c.stride(2),
+            dw_c.stride(0),
+            dw_c.stride(1),
+            dw_c.stride(2),
             sw_c.stride(0) // 8 if vec8 else sw_c.stride(0),
             seq_c.stride(0) if has_seq else 0,
             cm_c.stride(0) if has_cm else 0,
-            denom, float(threshold),
-            H_KV=n_heads, D=d_dim, CHUNK_S=chunk_s,
-            IS_L2_CLIP=is_l2_clip, HAS_SEQ_IDX=has_seq, HAS_CONV_MASK=has_cm,
-            COMPUTE_DX=compute_dx, COMPUTE_DDW=compute_ddw, VEC8=vec8, ACC_FP64=acc_fp64,
+            denom,
+            float(threshold),
+            H_KV=n_heads,
+            D=d_dim,
+            CHUNK_S=chunk_s,
+            IS_L2_CLIP=is_l2_clip,
+            HAS_SEQ_IDX=has_seq,
+            HAS_CONV_MASK=has_cm,
+            COMPUTE_DX=compute_dx,
+            COMPUTE_DDW=compute_ddw,
+            VEC8=vec8,
+            ACC_FP64=acc_fp64,
             num_warps=nw,
         )
         return (dx_out if compute_dx else None), (ddw if compute_ddw else None)
@@ -2105,18 +2300,40 @@ def fused_dyn_short_conv_norm_bwd(
     nw = 4 if num_warps is None else num_warps
     grid = (triton.cdiv(s_len, bs), b_size, n_heads)
     _fused_dyn_short_conv_norm_bwd_kernel[grid](
-        x_c, dw_c, sw_c, y_c, dy_c, stat, seq_c, cm_c, dx_buf, ddw,
-        b_size, s_len,
-        x_c.stride(0), x_c.stride(1),
-        dx_buf.stride(0), dx_buf.stride(1),
-        dw_c.stride(0), dw_c.stride(1), dw_c.stride(2),
+        x_c,
+        dw_c,
+        sw_c,
+        y_c,
+        dy_c,
+        stat,
+        seq_c,
+        cm_c,
+        dx_buf,
+        ddw,
+        b_size,
+        s_len,
+        x_c.stride(0),
+        x_c.stride(1),
+        dx_buf.stride(0),
+        dx_buf.stride(1),
+        dw_c.stride(0),
+        dw_c.stride(1),
+        dw_c.stride(2),
         sw_c.stride(0),
         seq_c.stride(0) if has_seq else 0,
         cm_c.stride(0) if has_cm else 0,
-        denom, float(threshold),
-        H_KV=n_heads, D=d_dim, K=k_size, BLOCK_S=bs,
-        IS_L2_CLIP=is_l2_clip, HAS_SEQ_IDX=has_seq, HAS_CONV_MASK=has_cm,
-        COMPUTE_DX=compute_dx, COMPUTE_DDW=compute_ddw, ACC_FP64=acc_fp64,
+        denom,
+        float(threshold),
+        H_KV=n_heads,
+        D=d_dim,
+        K=k_size,
+        BLOCK_S=bs,
+        IS_L2_CLIP=is_l2_clip,
+        HAS_SEQ_IDX=has_seq,
+        HAS_CONV_MASK=has_cm,
+        COMPUTE_DX=compute_dx,
+        COMPUTE_DDW=compute_ddw,
+        ACC_FP64=acc_fp64,
         num_warps=nw,
     )
     return (dx_out if compute_dx else None), (ddw if compute_ddw else None)
@@ -2183,8 +2400,16 @@ def fused_sigmoid_gate_bwd_direct(
     )
     grid = (n_rows, triton.cdiv(d_dim, block_d))
     _sigmoid_gate_bwd_direct_kernel[grid](
-        x_c, g_c, dout_c, dx, dg_2d,
-        n_rows, d_dim, dg_2d.stride(0),
-        BLOCK_D=block_d, VEC8=vec8, num_warps=num_warps,
+        x_c,
+        g_c,
+        dout_c,
+        dx,
+        dg_2d,
+        n_rows,
+        d_dim,
+        dg_2d.stride(0),
+        BLOCK_D=block_d,
+        VEC8=vec8,
+        num_warps=num_warps,
     )
     return dx

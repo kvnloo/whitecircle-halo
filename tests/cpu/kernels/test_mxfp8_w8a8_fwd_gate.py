@@ -133,9 +133,7 @@ def test_mxfp8_w8a8_fwd_auto_gate_thresholds(gmm_module, monkeypatch: pytest.Mon
     assert not gmm_module._mxfp8_w8a8_fwd_allows(2304, 1152, False, total_m=65536)
 
 
-def test_sm120_frozen_grouped_mm_fwd_routes_down_proj_by_total_m(
-    gmm_module, monkeypatch: pytest.MonkeyPatch
-) -> None:
+def test_sm120_frozen_grouped_mm_fwd_routes_down_proj_by_total_m(gmm_module, monkeypatch: pytest.MonkeyPatch) -> None:
     """``sm120_frozen_grouped_mm_fwd`` routes MXFP8 ``down_proj`` to W8A16 at ``total_m=8192`` and W8A8 at ``>=16384``."""
     monkeypatch.delenv("HALO_MXFP8_W8A8_FWD", raising=False)
     monkeypatch.delenv("HALO_MXFP8_W8A8", raising=False)

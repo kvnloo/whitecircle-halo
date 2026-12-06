@@ -138,9 +138,7 @@ def _aligned_3d_matrix(t: torch.Tensor, *, compiling: bool) -> bool:
         return False
     if e > 1 and se % align != 0:
         return False
-    inner_ok = (sn == 1 and sk >= max(n, 1) and sk % align == 0) or (
-        sk == 1 and sn >= max(k, 1) and sn % align == 0
-    )
+    inner_ok = (sn == 1 and sk >= max(n, 1) and sk % align == 0) or (sk == 1 and sn >= max(k, 1) and sn % align == 0)
     return inner_ok and _check_16b_ptr(t, compiling=compiling)
 
 

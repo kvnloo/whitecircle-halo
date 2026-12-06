@@ -352,7 +352,9 @@ def test_sm120_cubin_zero_stack_spills() -> None:
             f.write(res.asm["cubin"])
             cubin = f.name
         try:
-            out_res = subprocess.run([cuobjdump, "-res-usage", cubin], capture_output=True, text=True, check=True).stdout
+            out_res = subprocess.run(
+                [cuobjdump, "-res-usage", cubin], capture_output=True, text=True, check=True
+            ).stdout
             out_sass = subprocess.run([cuobjdump, "-sass", cubin], capture_output=True, text=True, check=True).stdout
             assert "STACK:0" in out_res and "LOCAL:0" in out_res, f"{name}:\n{out_res}"
             assert "STL" not in out_sass and "LDL" not in out_sass, f"{name} emitted local spill"
@@ -464,7 +466,14 @@ def test_sm120_moe_glu_gather_zero_scalar_sass() -> None:
                 "offs_ptr": "*i32",
                 "sr_seed_ptr": "*i32",
             },
-            {"K": 2304, "NUM_EXPERTS": 128, "NUM_PROGS": 564, "RK_PER_TILE": 2, "USE_G_RATIO": True, "USE_SF_SR": False},
+            {
+                "K": 2304,
+                "NUM_EXPERTS": 128,
+                "NUM_PROGS": 564,
+                "RK_PER_TILE": 2,
+                "USE_G_RATIO": True,
+                "USE_SF_SR": False,
+            },
             4,
             2,
             ("LDG.E.U8", "STG.E.U8"),
@@ -472,7 +481,14 @@ def test_sm120_moe_glu_gather_zero_scalar_sass() -> None:
         (
             "gather_reduce_256",
             _gather_reduce_kernel,
-            {"src_ptr": "*bf16", "weight_ptr": "*fp32", "inv_map_ptr": "*i64", "out_ptr": "*bf16", "n_src": "i32", "hidden": "i32"},
+            {
+                "src_ptr": "*bf16",
+                "weight_ptr": "*fp32",
+                "inv_map_ptr": "*i64",
+                "out_ptr": "*bf16",
+                "n_src": "i32",
+                "hidden": "i32",
+            },
             {"TOP_K": 8, "HAS_WEIGHT": True, "BLOCK_H": 256, "EVEN_H": True},
             2,
             3,
@@ -489,7 +505,9 @@ def test_sm120_moe_glu_gather_zero_scalar_sass() -> None:
             f.write(res.asm["cubin"])
             cubin = f.name
         try:
-            out_res = subprocess.run([cuobjdump, "-res-usage", cubin], capture_output=True, text=True, check=True).stdout
+            out_res = subprocess.run(
+                [cuobjdump, "-res-usage", cubin], capture_output=True, text=True, check=True
+            ).stdout
             out_sass = subprocess.run([cuobjdump, "-sass", cubin], capture_output=True, text=True, check=True).stdout
             assert "STACK:0" in out_res and "LOCAL:0" in out_res, f"{name}:\n{out_res}"
             assert "STL" not in out_sass and "LDL" not in out_sass, f"{name} spilled"

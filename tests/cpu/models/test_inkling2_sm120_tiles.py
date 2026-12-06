@@ -60,36 +60,96 @@ def _run_triton_interpret(script: str) -> None:
 def test_sm120_ring_tile_selection_policy() -> None:
     """Ring-aware exact BF16 SM120 tile selection: non-ring layers keep their tiles, ring layers pick tiles by S."""
     # Non-ring layers (the linear-bias layout that RING_BIAS=auto keeps below 2048 tokens) keep the non-ring tiles.
-    assert _resolve_sm120_fwd_cfg(DEFAULT_SM120_FWD_CFG, 128, True, ring_bias=False, seq_len=1024, extent=1024) == DEFAULT_SM120_FWD_SLIDING_CFG
-    assert _resolve_sm120_fwd_cfg(DEFAULT_SM120_FWD_CFG, 128, False, ring_bias=False, seq_len=1024, extent=1024) == DEFAULT_SM120_FWD_CFG
+    assert (
+        _resolve_sm120_fwd_cfg(DEFAULT_SM120_FWD_CFG, 128, True, ring_bias=False, seq_len=1024, extent=1024)
+        == DEFAULT_SM120_FWD_SLIDING_CFG
+    )
+    assert (
+        _resolve_sm120_fwd_cfg(DEFAULT_SM120_FWD_CFG, 128, False, ring_bias=False, seq_len=1024, extent=1024)
+        == DEFAULT_SM120_FWD_CFG
+    )
 
     # Ring S <= 2048: 32x32_4w2s on both sliding and full layers
-    assert _resolve_sm120_fwd_cfg(DEFAULT_SM120_FWD_CFG, 128, True, ring_bias=True, seq_len=1024, extent=1024) == DEFAULT_SM120_FWD_RING_32X32_CFG
-    assert _resolve_sm120_fwd_cfg(DEFAULT_SM120_FWD_CFG, 128, True, ring_bias=True, seq_len=2048, extent=1024) == DEFAULT_SM120_FWD_RING_32X32_CFG
-    assert _resolve_sm120_fwd_cfg(DEFAULT_SM120_FWD_CFG, 128, False, ring_bias=True, seq_len=2048, extent=1024) == DEFAULT_SM120_FWD_RING_32X32_CFG
+    assert (
+        _resolve_sm120_fwd_cfg(DEFAULT_SM120_FWD_CFG, 128, True, ring_bias=True, seq_len=1024, extent=1024)
+        == DEFAULT_SM120_FWD_RING_32X32_CFG
+    )
+    assert (
+        _resolve_sm120_fwd_cfg(DEFAULT_SM120_FWD_CFG, 128, True, ring_bias=True, seq_len=2048, extent=1024)
+        == DEFAULT_SM120_FWD_RING_32X32_CFG
+    )
+    assert (
+        _resolve_sm120_fwd_cfg(DEFAULT_SM120_FWD_CFG, 128, False, ring_bias=True, seq_len=2048, extent=1024)
+        == DEFAULT_SM120_FWD_RING_32X32_CFG
+    )
 
     # Ring S >= 4096: 32x64_4w2s on sliding, 32x32_4w2s on full layers
-    assert _resolve_sm120_fwd_cfg(DEFAULT_SM120_FWD_CFG, 128, True, ring_bias=True, seq_len=4096, extent=1024) == DEFAULT_SM120_FWD_RING_32X64_CFG
-    assert _resolve_sm120_fwd_cfg(DEFAULT_SM120_FWD_CFG, 128, True, ring_bias=True, seq_len=8192, extent=1024) == DEFAULT_SM120_FWD_RING_32X64_CFG
-    assert _resolve_sm120_fwd_cfg(DEFAULT_SM120_FWD_CFG, 128, False, ring_bias=True, seq_len=8192, extent=1024) == DEFAULT_SM120_FWD_RING_32X32_CFG
+    assert (
+        _resolve_sm120_fwd_cfg(DEFAULT_SM120_FWD_CFG, 128, True, ring_bias=True, seq_len=4096, extent=1024)
+        == DEFAULT_SM120_FWD_RING_32X64_CFG
+    )
+    assert (
+        _resolve_sm120_fwd_cfg(DEFAULT_SM120_FWD_CFG, 128, True, ring_bias=True, seq_len=8192, extent=1024)
+        == DEFAULT_SM120_FWD_RING_32X64_CFG
+    )
+    assert (
+        _resolve_sm120_fwd_cfg(DEFAULT_SM120_FWD_CFG, 128, False, ring_bias=True, seq_len=8192, extent=1024)
+        == DEFAULT_SM120_FWD_RING_32X32_CFG
+    )
 
     # Small extent & D=256 safety fallbacks
-    assert _resolve_sm120_fwd_cfg(DEFAULT_SM120_FWD_CFG, 128, True, ring_bias=True, seq_len=4096, extent=32) == DEFAULT_SM120_FWD_RING_32X32_CFG
-    assert _resolve_sm120_fwd_cfg(DEFAULT_SM120_FWD_CFG, 128, True, ring_bias=True, seq_len=4096, extent=16) == DEFAULT_SM120_FWD_SLIDING_CFG
-    assert _resolve_sm120_fwd_cfg(DEFAULT_SM120_FWD_CFG, 256, True, ring_bias=True, seq_len=4096, extent=1024) == DEFAULT_SM120_FWD_CFG
+    assert (
+        _resolve_sm120_fwd_cfg(DEFAULT_SM120_FWD_CFG, 128, True, ring_bias=True, seq_len=4096, extent=32)
+        == DEFAULT_SM120_FWD_RING_32X32_CFG
+    )
+    assert (
+        _resolve_sm120_fwd_cfg(DEFAULT_SM120_FWD_CFG, 128, True, ring_bias=True, seq_len=4096, extent=16)
+        == DEFAULT_SM120_FWD_SLIDING_CFG
+    )
+    assert (
+        _resolve_sm120_fwd_cfg(DEFAULT_SM120_FWD_CFG, 256, True, ring_bias=True, seq_len=4096, extent=1024)
+        == DEFAULT_SM120_FWD_CFG
+    )
 
     # dKdV policy: small-grid 32x16 when the 32-row grid has fewer than 188 CTAs, 64x64_8w2s for ring S >= 4096 when
     # the 64-row grid still has 188 CTAs or more, and the default 32x32 otherwise
-    assert _resolve_sm120_dkdv_cfg(DEFAULT_SM120_BWD_DKDV_CFG, 1, 4, 1024, 128, ring_bias=False, extent=1024) == DEFAULT_SM120_BWD_DKDV_SMALL_GRID_CFG
-    assert _resolve_sm120_dkdv_cfg(DEFAULT_SM120_BWD_DKDV_CFG, 1, 8, 1024, 128, ring_bias=False, extent=1024) == DEFAULT_SM120_BWD_DKDV_CFG
-    assert _resolve_sm120_dkdv_cfg(DEFAULT_SM120_BWD_DKDV_CFG, 8, 8, 1024, 128, ring_bias=True, extent=1024) == DEFAULT_SM120_BWD_DKDV_CFG
-    assert _resolve_sm120_dkdv_cfg(DEFAULT_SM120_BWD_DKDV_CFG, 5, 8, 2048, 128, ring_bias=True, extent=1024) == DEFAULT_SM120_BWD_DKDV_CFG
-    assert _resolve_sm120_dkdv_cfg(DEFAULT_SM120_BWD_DKDV_CFG, 1, 8, 4096, 128, ring_bias=True, extent=1024) == DEFAULT_SM120_BWD_DKDV_LONG_SEQ_CFG
-    assert _resolve_sm120_dkdv_cfg(DEFAULT_SM120_BWD_DKDV_CFG, 1, 8, 8192, 128, ring_bias=True, extent=1024) == DEFAULT_SM120_BWD_DKDV_LONG_SEQ_CFG
+    assert (
+        _resolve_sm120_dkdv_cfg(DEFAULT_SM120_BWD_DKDV_CFG, 1, 4, 1024, 128, ring_bias=False, extent=1024)
+        == DEFAULT_SM120_BWD_DKDV_SMALL_GRID_CFG
+    )
+    assert (
+        _resolve_sm120_dkdv_cfg(DEFAULT_SM120_BWD_DKDV_CFG, 1, 8, 1024, 128, ring_bias=False, extent=1024)
+        == DEFAULT_SM120_BWD_DKDV_CFG
+    )
+    assert (
+        _resolve_sm120_dkdv_cfg(DEFAULT_SM120_BWD_DKDV_CFG, 8, 8, 1024, 128, ring_bias=True, extent=1024)
+        == DEFAULT_SM120_BWD_DKDV_CFG
+    )
+    assert (
+        _resolve_sm120_dkdv_cfg(DEFAULT_SM120_BWD_DKDV_CFG, 5, 8, 2048, 128, ring_bias=True, extent=1024)
+        == DEFAULT_SM120_BWD_DKDV_CFG
+    )
+    assert (
+        _resolve_sm120_dkdv_cfg(DEFAULT_SM120_BWD_DKDV_CFG, 1, 8, 4096, 128, ring_bias=True, extent=1024)
+        == DEFAULT_SM120_BWD_DKDV_LONG_SEQ_CFG
+    )
+    assert (
+        _resolve_sm120_dkdv_cfg(DEFAULT_SM120_BWD_DKDV_CFG, 1, 8, 8192, 128, ring_bias=True, extent=1024)
+        == DEFAULT_SM120_BWD_DKDV_LONG_SEQ_CFG
+    )
     # Guard when 64-col grid would underfill 188 SMs or extent < 64 or D > 128
-    assert _resolve_sm120_dkdv_cfg(DEFAULT_SM120_BWD_DKDV_CFG, 1, 2, 4096, 128, ring_bias=True, extent=1024) == DEFAULT_SM120_BWD_DKDV_CFG
-    assert _resolve_sm120_dkdv_cfg(DEFAULT_SM120_BWD_DKDV_CFG, 1, 8, 4096, 128, ring_bias=True, extent=32) == DEFAULT_SM120_BWD_DKDV_CFG
-    assert _resolve_sm120_dkdv_cfg(DEFAULT_SM120_BWD_DKDV_CFG, 1, 8, 4096, 256, ring_bias=True, extent=1024) == DEFAULT_SM120_BWD_DKDV_CFG
+    assert (
+        _resolve_sm120_dkdv_cfg(DEFAULT_SM120_BWD_DKDV_CFG, 1, 2, 4096, 128, ring_bias=True, extent=1024)
+        == DEFAULT_SM120_BWD_DKDV_CFG
+    )
+    assert (
+        _resolve_sm120_dkdv_cfg(DEFAULT_SM120_BWD_DKDV_CFG, 1, 8, 4096, 128, ring_bias=True, extent=32)
+        == DEFAULT_SM120_BWD_DKDV_CFG
+    )
+    assert (
+        _resolve_sm120_dkdv_cfg(DEFAULT_SM120_BWD_DKDV_CFG, 1, 8, 4096, 256, ring_bias=True, extent=1024)
+        == DEFAULT_SM120_BWD_DKDV_CFG
+    )
 
 
 def test_ring_larger_tiles_triton_interpret_parity_and_poison_immunity() -> None:
@@ -242,19 +302,86 @@ def test_sm120_ring_tiles_offline_cuobjdump_zero_spill() -> None:
     """Offline ``sm_120`` compilation + ``cuobjdump`` audit verifying ``STACK:0`` and SMEM fit (<= 99 KiB)."""
     target = GPUTarget("cuda", 120, 32)
     fwd_sig = {
-        "Q": "*bf16", "K": "*bf16", "V": "*bf16", "Bias": "*bf16", "Sinks": "*bf16", "Out": "*bf16", "LSE": "*fp32",
-        "FirstK": "*i32", "Valid": "*i8",
-        "stride_qb": "i32", "stride_qh": "i32", "stride_qm": "i32", "stride_qd": "i32",
-        "stride_kb": "i32", "stride_kh": "i32", "stride_kn": "i32", "stride_kd": "i32",
-        "stride_vb": "i32", "stride_vh": "i32", "stride_vn": "i32", "stride_vd": "i32",
-        "stride_bb": "i32", "stride_bh": "i32", "stride_bm": "i32", "stride_be": "i32",
-        "stride_sb": "i32", "stride_sh": "i32", "stride_sm": "i32",
-        "stride_ob": "i32", "stride_om": "i32", "stride_oh": "i32", "stride_od": "i32",
-        "stride_lb": "i32", "stride_lh": "i32", "stride_lm": "i32",
-        "stride_fb": "i32", "stride_fm": "i32", "stride_mb": "i32", "stride_mn": "i32",
-        "S": "i32", "EXTENT": "i32", "SM_SCALE": "fp32",
+        "Q": "*bf16",
+        "K": "*bf16",
+        "V": "*bf16",
+        "Bias": "*bf16",
+        "Sinks": "*bf16",
+        "Out": "*bf16",
+        "LSE": "*fp32",
+        "FirstK": "*i32",
+        "Valid": "*i8",
+        "stride_qb": "i32",
+        "stride_qh": "i32",
+        "stride_qm": "i32",
+        "stride_qd": "i32",
+        "stride_kb": "i32",
+        "stride_kh": "i32",
+        "stride_kn": "i32",
+        "stride_kd": "i32",
+        "stride_vb": "i32",
+        "stride_vh": "i32",
+        "stride_vn": "i32",
+        "stride_vd": "i32",
+        "stride_bb": "i32",
+        "stride_bh": "i32",
+        "stride_bm": "i32",
+        "stride_be": "i32",
+        "stride_sb": "i32",
+        "stride_sh": "i32",
+        "stride_sm": "i32",
+        "stride_ob": "i32",
+        "stride_om": "i32",
+        "stride_oh": "i32",
+        "stride_od": "i32",
+        "stride_lb": "i32",
+        "stride_lh": "i32",
+        "stride_lm": "i32",
+        "stride_fb": "i32",
+        "stride_fm": "i32",
+        "stride_mb": "i32",
+        "stride_mn": "i32",
+        "S": "i32",
+        "EXTENT": "i32",
+        "SM_SCALE": "fp32",
     }
-    fwd_attrs = {(i,): [["tt.divisibility", 16]] for i in [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 13, 14, 15, 17, 18, 19, 21, 22, 23, 25, 26, 28, 29, 30, 32, 33, 35, 37, 39, 40]}
+    fwd_attrs = {
+        (i,): [["tt.divisibility", 16]]
+        for i in [
+            0,
+            1,
+            2,
+            3,
+            4,
+            5,
+            6,
+            7,
+            8,
+            9,
+            10,
+            11,
+            13,
+            14,
+            15,
+            17,
+            18,
+            19,
+            21,
+            22,
+            23,
+            25,
+            26,
+            28,
+            29,
+            30,
+            32,
+            33,
+            35,
+            37,
+            39,
+            40,
+        ]
+    }
     for i in [12, 16, 20, 24, 27, 31, 34, 36, 38]:
         fwd_attrs[(i,)] = [["tt.equal_to", 1]]
 
@@ -269,9 +396,15 @@ def test_sm120_ring_tiles_offline_cuobjdump_zero_spill() -> None:
                 fn=_inkling2_attn_fwd_kernel,
                 signature=fwd_sig,
                 constexprs={
-                    "H": 24, "GQA_GROUPS": 3, "HEAD_DIM": 128,
-                    "HAS_VALID_MASK": False, "WINDOW_FITS_EXTENT": wfe,
-                    "BIAS_CONTIG_E": True, "BLOCK_M": bm, "BLOCK_N": bn, "RING_BIAS": True,
+                    "H": 24,
+                    "GQA_GROUPS": 3,
+                    "HEAD_DIM": 128,
+                    "HAS_VALID_MASK": False,
+                    "WINDOW_FITS_EXTENT": wfe,
+                    "BIAS_CONTIG_E": True,
+                    "BLOCK_M": bm,
+                    "BLOCK_N": bn,
+                    "RING_BIAS": True,
                 },
                 attrs=fwd_attrs,
             ),
@@ -288,21 +421,109 @@ def test_sm120_ring_tiles_offline_cuobjdump_zero_spill() -> None:
 
     # Verify dkdv 64x64_8w2s fits 99 KiB SMEM and emits coalesced STG.E.128 on WRITE_DS=True
     dkdv_sig = {
-        "Q": "*bf16", "K": "*bf16", "V": "*bf16", "Bias": "*bf16", "dO": "*bf16", "LSE": "*fp32", "Delta": "*fp32",
-        "dK": "*bf16", "dV": "*bf16", "FirstK": "*i32", "LastQ": "*i32", "Valid": "*i8",
-        "stride_qb": "i32", "stride_qh": "i32", "stride_qm": "i32", "stride_qd": "i32",
-        "stride_kb": "i32", "stride_kh": "i32", "stride_kn": "i32", "stride_kd": "i32",
-        "stride_vb": "i32", "stride_vh": "i32", "stride_vn": "i32", "stride_vd": "i32",
-        "stride_bb": "i32", "stride_bh": "i32", "stride_bm": "i32", "stride_be": "i32",
-        "stride_dob": "i32", "stride_dom": "i32", "stride_doh": "i32", "stride_dod": "i32",
-        "stride_lb": "i32", "stride_lh": "i32", "stride_lm": "i32",
-        "stride_delb": "i32", "stride_delh": "i32", "stride_delm": "i32",
-        "stride_dkb": "i32", "stride_dkh": "i32", "stride_dkn": "i32", "stride_dkd": "i32",
-        "stride_dvb": "i32", "stride_dvh": "i32", "stride_dvn": "i32", "stride_dvd": "i32",
-        "stride_fb": "i32", "stride_fm": "i32", "stride_lqb": "i32", "stride_lqn": "i32", "stride_mb": "i32", "stride_mn": "i32",
-        "S": "i32", "EXTENT": "i32", "SM_SCALE": "fp32",
+        "Q": "*bf16",
+        "K": "*bf16",
+        "V": "*bf16",
+        "Bias": "*bf16",
+        "dO": "*bf16",
+        "LSE": "*fp32",
+        "Delta": "*fp32",
+        "dK": "*bf16",
+        "dV": "*bf16",
+        "FirstK": "*i32",
+        "LastQ": "*i32",
+        "Valid": "*i8",
+        "stride_qb": "i32",
+        "stride_qh": "i32",
+        "stride_qm": "i32",
+        "stride_qd": "i32",
+        "stride_kb": "i32",
+        "stride_kh": "i32",
+        "stride_kn": "i32",
+        "stride_kd": "i32",
+        "stride_vb": "i32",
+        "stride_vh": "i32",
+        "stride_vn": "i32",
+        "stride_vd": "i32",
+        "stride_bb": "i32",
+        "stride_bh": "i32",
+        "stride_bm": "i32",
+        "stride_be": "i32",
+        "stride_dob": "i32",
+        "stride_dom": "i32",
+        "stride_doh": "i32",
+        "stride_dod": "i32",
+        "stride_lb": "i32",
+        "stride_lh": "i32",
+        "stride_lm": "i32",
+        "stride_delb": "i32",
+        "stride_delh": "i32",
+        "stride_delm": "i32",
+        "stride_dkb": "i32",
+        "stride_dkh": "i32",
+        "stride_dkn": "i32",
+        "stride_dkd": "i32",
+        "stride_dvb": "i32",
+        "stride_dvh": "i32",
+        "stride_dvn": "i32",
+        "stride_dvd": "i32",
+        "stride_fb": "i32",
+        "stride_fm": "i32",
+        "stride_lqb": "i32",
+        "stride_lqn": "i32",
+        "stride_mb": "i32",
+        "stride_mn": "i32",
+        "S": "i32",
+        "EXTENT": "i32",
+        "SM_SCALE": "fp32",
     }
-    dkdv_attrs = {(i,): [["tt.divisibility", 16]] for i in [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 16, 17, 18, 20, 21, 22, 24, 25, 26, 28, 29, 30, 32, 33, 35, 36, 38, 39, 40, 42, 43, 44, 46, 48, 50, 52, 53]}
+    dkdv_attrs = {
+        (i,): [["tt.divisibility", 16]]
+        for i in [
+            0,
+            1,
+            2,
+            3,
+            4,
+            5,
+            6,
+            7,
+            8,
+            9,
+            10,
+            11,
+            12,
+            13,
+            14,
+            16,
+            17,
+            18,
+            20,
+            21,
+            22,
+            24,
+            25,
+            26,
+            28,
+            29,
+            30,
+            32,
+            33,
+            35,
+            36,
+            38,
+            39,
+            40,
+            42,
+            43,
+            44,
+            46,
+            48,
+            50,
+            52,
+            53,
+        ]
+    }
     for i in [15, 19, 23, 27, 31, 34, 37, 41, 45, 47, 49, 51]:
         dkdv_attrs[(i,)] = [["tt.equal_to", 1]]
     bm, bn, nw, ns = DEFAULT_SM120_BWD_DKDV_LONG_SEQ_CFG
@@ -311,10 +532,16 @@ def test_sm120_ring_tiles_offline_cuobjdump_zero_spill() -> None:
             fn=_inkling2_attn_bwd_dkdv_kernel,
             signature=dkdv_sig,
             constexprs={
-                "H_KV": 8, "GQA_GROUPS": 3, "HEAD_DIM": 128,
-                "HAS_VALID_MASK": False, "WINDOW_FITS_EXTENT": True,
-                "BIAS_CONTIG_E": True, "BLOCK_M": bm, "BLOCK_N": bn,
-                "RING_BIAS": True, "WRITE_DS": True,
+                "H_KV": 8,
+                "GQA_GROUPS": 3,
+                "HEAD_DIM": 128,
+                "HAS_VALID_MASK": False,
+                "WINDOW_FITS_EXTENT": True,
+                "BIAS_CONTIG_E": True,
+                "BLOCK_M": bm,
+                "BLOCK_N": bn,
+                "RING_BIAS": True,
+                "WRITE_DS": True,
             },
             attrs=dkdv_attrs,
         ),
@@ -349,11 +576,36 @@ def test_factored_dkdv_ds_env_and_dq_full_ring_policy(monkeypatch: pytest.Monkey
             == DEFAULT_SM120_BWD_DQ_FULL_RING_CFG
         )
     # Guards: non-ring, sliding/S<=E (window_fits_extent=True), small extent, D>128, small grid -> 32x32
-    assert _resolve_sm120_dq_cfg(DEFAULT_SM120_BWD_DQ_CFG, 1, 24, 1024, 128, ring_bias=False, window_fits_extent=False, extent=1024) == DEFAULT_SM120_BWD_DQ_CFG
-    assert _resolve_sm120_dq_cfg(DEFAULT_SM120_BWD_DQ_CFG, 5, 24, 2048, 128, ring_bias=True, window_fits_extent=True, extent=1024) == DEFAULT_SM120_BWD_DQ_CFG
-    assert _resolve_sm120_dq_cfg(DEFAULT_SM120_BWD_DQ_CFG, 5, 24, 2048, 128, ring_bias=True, window_fits_extent=False, extent=32) == DEFAULT_SM120_BWD_DQ_CFG
-    assert _resolve_sm120_dq_cfg(DEFAULT_SM120_BWD_DQ_CFG, 5, 24, 2048, 256, ring_bias=True, window_fits_extent=False, extent=1024) == DEFAULT_SM120_BWD_DQ_CFG
-    assert _resolve_sm120_dq_cfg(DEFAULT_SM120_BWD_DQ_CFG, 1, 4, 2048, 128, ring_bias=True, window_fits_extent=False, extent=1024) == DEFAULT_SM120_BWD_DQ_CFG
+    assert (
+        _resolve_sm120_dq_cfg(
+            DEFAULT_SM120_BWD_DQ_CFG, 1, 24, 1024, 128, ring_bias=False, window_fits_extent=False, extent=1024
+        )
+        == DEFAULT_SM120_BWD_DQ_CFG
+    )
+    assert (
+        _resolve_sm120_dq_cfg(
+            DEFAULT_SM120_BWD_DQ_CFG, 5, 24, 2048, 128, ring_bias=True, window_fits_extent=True, extent=1024
+        )
+        == DEFAULT_SM120_BWD_DQ_CFG
+    )
+    assert (
+        _resolve_sm120_dq_cfg(
+            DEFAULT_SM120_BWD_DQ_CFG, 5, 24, 2048, 128, ring_bias=True, window_fits_extent=False, extent=32
+        )
+        == DEFAULT_SM120_BWD_DQ_CFG
+    )
+    assert (
+        _resolve_sm120_dq_cfg(
+            DEFAULT_SM120_BWD_DQ_CFG, 5, 24, 2048, 256, ring_bias=True, window_fits_extent=False, extent=1024
+        )
+        == DEFAULT_SM120_BWD_DQ_CFG
+    )
+    assert (
+        _resolve_sm120_dq_cfg(
+            DEFAULT_SM120_BWD_DQ_CFG, 1, 4, 2048, 128, ring_bias=True, window_fits_extent=False, extent=1024
+        )
+        == DEFAULT_SM120_BWD_DQ_CFG
+    )
 
 
 def test_factored_bwd_dkdv_write_ds_triton_interpret_bitwise_parity() -> None:
@@ -510,22 +762,55 @@ def test_factored_dkdv_ds_and_dq_full_offline_sm120_zero_spill() -> None:
     """Offline sm_120 cuobjdump audit: w7_fac_dkdv_v4 (STACK:0, LDG.E.U16:0, STG.E.128>0) and dq_64x64 (STACK:0)."""
     target = GPUTarget("cuda", 120, 32)
     fac_sig = {
-        "Q": "*bf16", "K": "*bf16", "V": "*bf16", "R": "*bf16", "P": "*bf16",
-        "dO": "*bf16", "LSE": "*fp32", "Delta": "*fp32", "dK": "*bf16", "dV": "*bf16", "dS": "*bf16",
-        "FirstK": "*i32", "LastQ": "*i32", "Valid": "*i8",
-        "stride_qb": "i32", "stride_qh": "i32", "stride_qm": "i32",
-        "stride_kb": "i32", "stride_kh": "i32", "stride_kn": "i32",
-        "stride_vb": "i32", "stride_vh": "i32", "stride_vn": "i32",
-        "stride_rb": "i32", "stride_rm": "i32", "stride_rh": "i32",
+        "Q": "*bf16",
+        "K": "*bf16",
+        "V": "*bf16",
+        "R": "*bf16",
+        "P": "*bf16",
+        "dO": "*bf16",
+        "LSE": "*fp32",
+        "Delta": "*fp32",
+        "dK": "*bf16",
+        "dV": "*bf16",
+        "dS": "*bf16",
+        "FirstK": "*i32",
+        "LastQ": "*i32",
+        "Valid": "*i8",
+        "stride_qb": "i32",
+        "stride_qh": "i32",
+        "stride_qm": "i32",
+        "stride_kb": "i32",
+        "stride_kh": "i32",
+        "stride_kn": "i32",
+        "stride_vb": "i32",
+        "stride_vh": "i32",
+        "stride_vn": "i32",
+        "stride_rb": "i32",
+        "stride_rm": "i32",
+        "stride_rh": "i32",
         "stride_pr": "i32",
-        "stride_dob": "i32", "stride_dom": "i32", "stride_doh": "i32",
-        "stride_lb": "i32", "stride_lh": "i32",
-        "stride_delb": "i32", "stride_delh": "i32",
-        "stride_dkb": "i32", "stride_dkh": "i32", "stride_dkn": "i32",
-        "stride_dvb": "i32", "stride_dvh": "i32", "stride_dvn": "i32",
-        "stride_dsb": "i32", "stride_dsh": "i32", "stride_dsm": "i32",
-        "stride_fb": "i32", "stride_lqb": "i32", "stride_mb": "i32",
-        "S": "i32", "EXTENT": "i32", "SM_SCALE": "fp32",
+        "stride_dob": "i32",
+        "stride_dom": "i32",
+        "stride_doh": "i32",
+        "stride_lb": "i32",
+        "stride_lh": "i32",
+        "stride_delb": "i32",
+        "stride_delh": "i32",
+        "stride_dkb": "i32",
+        "stride_dkh": "i32",
+        "stride_dkn": "i32",
+        "stride_dvb": "i32",
+        "stride_dvh": "i32",
+        "stride_dvn": "i32",
+        "stride_dsb": "i32",
+        "stride_dsh": "i32",
+        "stride_dsm": "i32",
+        "stride_fb": "i32",
+        "stride_lqb": "i32",
+        "stride_mb": "i32",
+        "S": "i32",
+        "EXTENT": "i32",
+        "SM_SCALE": "fp32",
     }
     fac_attrs = {(i,): [["tt.divisibility", 16]] for i in range(len(fac_sig) - 1)}
     bm, bn, nw, ns = DEFAULT_SM120_FACTORED_BWD_DKDV_DS_CFG
@@ -534,9 +819,16 @@ def test_factored_dkdv_ds_and_dq_full_offline_sm120_zero_spill() -> None:
             fn=_inkling2_attn_factored_bwd_dkdv_write_ds_kernel,
             signature=fac_sig,
             constexprs={
-                "H_KV": 8, "GQA_GROUPS": 3, "HEAD_DIM": 128, "D_REL": 16, "SLICE": bm + bn,
-                "HAS_VALID_MASK": False, "WINDOW_FITS_EXTENT": True, "WRITE_DS": True,
-                "BLOCK_M": bm, "BLOCK_N": bn,
+                "H_KV": 8,
+                "GQA_GROUPS": 3,
+                "HEAD_DIM": 128,
+                "D_REL": 16,
+                "SLICE": bm + bn,
+                "HAS_VALID_MASK": False,
+                "WINDOW_FITS_EXTENT": True,
+                "WRITE_DS": True,
+                "BLOCK_M": bm,
+                "BLOCK_N": bn,
             },
             attrs=fac_attrs,
         ),
@@ -558,22 +850,72 @@ def test_factored_dkdv_ds_and_dq_full_offline_sm120_zero_spill() -> None:
 
     # C4: S > E full ring bwd_dq 64x64_8w2s
     dq_sig = {
-        "Q": "*bf16", "K": "*bf16", "V": "*bf16", "Bias": "*bf16", "dO": "*bf16",
-        "LSE": "*fp32", "Delta": "*fp32", "dQ": "*bf16", "dBias": "*bf16",
-        "FirstK": "*i32", "Valid": "*i8",
-        "stride_qb": "i32", "stride_qh": "i32", "stride_qm": "i32", "stride_qd": "i32",
-        "stride_kb": "i32", "stride_kh": "i32", "stride_kn": "i32", "stride_kd": "i32",
-        "stride_vb": "i32", "stride_vh": "i32", "stride_vn": "i32", "stride_vd": "i32",
-        "stride_bb": "i32", "stride_bh": "i32", "stride_bm": "i32", "stride_be": "i32",
-        "stride_dob": "i32", "stride_dom": "i32", "stride_doh": "i32", "stride_dod": "i32",
-        "stride_lb": "i32", "stride_lh": "i32", "stride_lm": "i32",
-        "stride_delb": "i32", "stride_delh": "i32", "stride_delm": "i32",
-        "stride_dqb": "i32", "stride_dqh": "i32", "stride_dqm": "i32", "stride_dqd": "i32",
-        "stride_dbb": "i32", "stride_dbh": "i32", "stride_dbm": "i32", "stride_dbe": "i32",
-        "stride_fb": "i32", "stride_fm": "i32", "stride_mb": "i32", "stride_mn": "i32",
-        "S": "i32", "EXTENT": "i32", "SM_SCALE": "fp32",
+        "Q": "*bf16",
+        "K": "*bf16",
+        "V": "*bf16",
+        "Bias": "*bf16",
+        "dO": "*bf16",
+        "LSE": "*fp32",
+        "Delta": "*fp32",
+        "dQ": "*bf16",
+        "dBias": "*bf16",
+        "FirstK": "*i32",
+        "Valid": "*i8",
+        "stride_qb": "i32",
+        "stride_qh": "i32",
+        "stride_qm": "i32",
+        "stride_qd": "i32",
+        "stride_kb": "i32",
+        "stride_kh": "i32",
+        "stride_kn": "i32",
+        "stride_kd": "i32",
+        "stride_vb": "i32",
+        "stride_vh": "i32",
+        "stride_vn": "i32",
+        "stride_vd": "i32",
+        "stride_bb": "i32",
+        "stride_bh": "i32",
+        "stride_bm": "i32",
+        "stride_be": "i32",
+        "stride_dob": "i32",
+        "stride_dom": "i32",
+        "stride_doh": "i32",
+        "stride_dod": "i32",
+        "stride_lb": "i32",
+        "stride_lh": "i32",
+        "stride_lm": "i32",
+        "stride_delb": "i32",
+        "stride_delh": "i32",
+        "stride_delm": "i32",
+        "stride_dqb": "i32",
+        "stride_dqh": "i32",
+        "stride_dqm": "i32",
+        "stride_dqd": "i32",
+        "stride_dbb": "i32",
+        "stride_dbh": "i32",
+        "stride_dbm": "i32",
+        "stride_dbe": "i32",
+        "stride_fb": "i32",
+        "stride_fm": "i32",
+        "stride_mb": "i32",
+        "stride_mn": "i32",
+        "S": "i32",
+        "EXTENT": "i32",
+        "SM_SCALE": "fp32",
     }
-    dq_unit = {"stride_qd", "stride_kd", "stride_vd", "stride_be", "stride_dod", "stride_lm", "stride_delm", "stride_dqd", "stride_dbe", "stride_fm", "stride_mn"}
+    dq_unit = {
+        "stride_qd",
+        "stride_kd",
+        "stride_vd",
+        "stride_be",
+        "stride_dod",
+        "stride_lm",
+        "stride_delm",
+        "stride_dqd",
+        "stride_dbe",
+        "stride_fm",
+        "stride_mn",
+    }
     dq_attrs = {
         (i,): [["tt.equal_to", 1]] if k in dq_unit else [["tt.divisibility", 16]]
         for i, (k, v) in enumerate(dq_sig.items())
@@ -585,10 +927,17 @@ def test_factored_dkdv_ds_and_dq_full_offline_sm120_zero_spill() -> None:
             fn=_inkling2_attn_bwd_dq_kernel,
             signature=dq_sig,
             constexprs={
-                "H": 24, "GQA_GROUPS": 3, "HEAD_DIM": 128,
-                "HAS_VALID_MASK": False, "WINDOW_FITS_EXTENT": False,
-                "WRITE_DBIAS": True, "BIAS_CONTIG_E": True,
-                "BLOCK_M": bm, "BLOCK_N": bn, "INPLACE_ZERO_MASKED": True, "RING_BIAS": True,
+                "H": 24,
+                "GQA_GROUPS": 3,
+                "HEAD_DIM": 128,
+                "HAS_VALID_MASK": False,
+                "WINDOW_FITS_EXTENT": False,
+                "WRITE_DBIAS": True,
+                "BIAS_CONTIG_E": True,
+                "BLOCK_M": bm,
+                "BLOCK_N": bn,
+                "INPLACE_ZERO_MASKED": True,
+                "RING_BIAS": True,
             },
             attrs=dq_attrs,
         ),

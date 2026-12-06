@@ -102,16 +102,32 @@ def test_nvfp4_hybrid_full_pvbwd_dispatches_per_layer(
     ):
         ctx = mock.Mock()
         attn._Inkling2RelativeTritonFactoredFn.forward(
-            ctx, q, k, v, rel, proj, sinks.unsqueeze(-1), first_k, first_k, None,
-            1.0, window_fits_extent, 4 if window_fits_extent else 5,
-            (64, 64, 4, 1), (64, 64, 4, 1), (64, 64, 4, 1), 64,
+            ctx,
+            q,
+            k,
+            v,
+            rel,
+            proj,
+            sinks.unsqueeze(-1),
+            first_k,
+            first_k,
+            None,
+            1.0,
+            window_fits_extent,
+            4 if window_fits_extent else 5,
+            (64, 64, 4, 1),
+            (64, 64, 4, 1),
+            (64, 64, 4, 1),
+            64,
         )
     assert launch.call_args.kwargs["nvfp4_qk"] is expected_qk
     assert ctx.nvfp4_qk is expected_qk
 
 
 @pytest.mark.parametrize("needs_grad", [False, True])
-def test_nvfp4_backward_returns_one_gradient_per_forward_input(monkeypatch: pytest.MonkeyPatch, needs_grad: bool) -> None:
+def test_nvfp4_backward_returns_one_gradient_per_forward_input(
+    monkeypatch: pytest.MonkeyPatch, needs_grad: bool
+) -> None:
     monkeypatch.setenv("HALO_INKLING_NVFP4_ATTN", "all")
     monkeypatch.setenv("HALO_INKLING_NVFP4_ATTN_MIN_SEQ", "2048")
     monkeypatch.setenv("HALO_INKLING_NVFP4_ATTN_LAYER_POLICY", "all")
@@ -125,8 +141,23 @@ def test_nvfp4_backward_returns_one_gradient_per_forward_input(monkeypatch: pyte
     ):
         ctx = mock.Mock()
         attn._Inkling2RelativeTritonFactoredFn.forward(
-            ctx, q, k, v, rel, proj, sinks.unsqueeze(-1), first_k, first_k, None,
-            1.0, True, 5, (64, 64, 4, 1), (64, 64, 4, 1), (64, 64, 4, 1), 64,
+            ctx,
+            q,
+            k,
+            v,
+            rel,
+            proj,
+            sinks.unsqueeze(-1),
+            first_k,
+            first_k,
+            None,
+            1.0,
+            True,
+            5,
+            (64, 64, 4, 1),
+            (64, 64, 4, 1),
+            (64, 64, 4, 1),
+            64,
         )
         ctx.saved_tensors = ctx.save_for_backward.call_args.args
         ctx.needs_input_grad = (needs_grad,) + (False,) * 15
@@ -150,8 +181,23 @@ def test_nvfp4_forward_releases_quantization_above_reuse_limit(monkeypatch: pyte
             q, k, v, rel, proj, sinks, first_k, _ = _inputs(batch=1, seq=seq)
             ctx = mock.Mock()
             attn._Inkling2RelativeTritonFactoredFn.forward(
-                ctx, q, k, v, rel, proj, sinks.unsqueeze(-1), first_k, first_k, None,
-                1.0, True, 5, (64, 64, 4, 1), (64, 64, 4, 1), (64, 64, 4, 1), 64,
+                ctx,
+                q,
+                k,
+                v,
+                rel,
+                proj,
+                sinks.unsqueeze(-1),
+                first_k,
+                first_k,
+                None,
+                1.0,
+                True,
+                5,
+                (64, 64, 4, 1),
+                (64, 64, 4, 1),
+                (64, 64, 4, 1),
+                64,
             )
             saved = ctx.save_for_backward.call_args.args
             assert len(saved) == (12 + len(prep) if retained else 12)

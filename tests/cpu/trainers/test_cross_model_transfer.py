@@ -405,7 +405,9 @@ def test_inkling2_compatibility_and_trainer_callsite(monkeypatch):
 
     dummy = Inkling2LoopTextModel()
     monkeypatch.setattr(cgd, "is_sm120_gpu", lambda: True)
-    monkeypatch.setattr(cgd, "install_inkling2_decoder_cuda_graphs", lambda m, clone_grads=False: called.append(clone_grads) or True)
+    monkeypatch.setattr(
+        cgd, "install_inkling2_decoder_cuda_graphs", lambda m, clone_grads=False: called.append(clone_grads) or True
+    )
     assert cgd.install_decoder_cuda_graphs(dummy, clone_grads=True) is True
     assert called == [True]
 
@@ -489,25 +491,52 @@ def test_glimmer_swa_flash_attn_and_rmsnorm_gating(monkeypatch):
     assert sda._can_use_flash_swa(swa_attn, q, k, v, torch.ones((1, 1, 16, 16), dtype=torch.bool), {}) is False
     assert sda._can_use_flash_swa(swa_attn, q, k, v, None, {"pixel_values": torch.zeros(1)}) is False
     assert sda._can_use_flash_swa(swa_attn, q, k, v, None, {"output_attentions": True}) is False
-    assert sda._can_use_flash_swa(swa_attn, SimpleNamespace(is_cuda=True, dtype=torch.float32, shape=(2, 4, 16, 64)), k, v, None, {}) is False
+    assert (
+        sda._can_use_flash_swa(
+            swa_attn, SimpleNamespace(is_cuda=True, dtype=torch.float32, shape=(2, 4, 16, 64)), k, v, None, {}
+        )
+        is False
+    )
 
     # Backbone mask elision respects CUDA Graph dict masks, padding, packed position_ids, cache, and multimodal guards.
-    assert sda._can_elide_glimmer_swa_mask(
-        backbone, None, {"full_attention": None, "sliding_attention": torch.zeros(1)}, None, None, None, False, {}
-    ) is True
-    assert sda._can_elide_glimmer_swa_mask(
-        backbone, None, {"full_attention": torch.zeros(1), "sliding_attention": torch.zeros(1)}, None, None, None, False, {}
-    ) is False
-    assert sda._can_elide_glimmer_swa_mask(
-        backbone, None, {"full_attention": None, "sliding_attention": None}, None, object(), None, False, {}
-    ) is False
-    assert sda._can_elide_glimmer_swa_mask(
-        backbone, None, {"full_attention": None, "sliding_attention": None}, None, None, None, True, {}
-    ) is False
+    assert (
+        sda._can_elide_glimmer_swa_mask(
+            backbone, None, {"full_attention": None, "sliding_attention": torch.zeros(1)}, None, None, None, False, {}
+        )
+        is True
+    )
+    assert (
+        sda._can_elide_glimmer_swa_mask(
+            backbone,
+            None,
+            {"full_attention": torch.zeros(1), "sliding_attention": torch.zeros(1)},
+            None,
+            None,
+            None,
+            False,
+            {},
+        )
+        is False
+    )
+    assert (
+        sda._can_elide_glimmer_swa_mask(
+            backbone, None, {"full_attention": None, "sliding_attention": None}, None, object(), None, False, {}
+        )
+        is False
+    )
+    assert (
+        sda._can_elide_glimmer_swa_mask(
+            backbone, None, {"full_attention": None, "sliding_attention": None}, None, None, None, True, {}
+        )
+        is False
+    )
     backbone._halo_mm_eager_fallback = True
-    assert sda._can_elide_glimmer_swa_mask(
-        backbone, None, {"full_attention": None, "sliding_attention": None}, None, None, None, False, {}
-    ) is False
+    assert (
+        sda._can_elide_glimmer_swa_mask(
+            backbone, None, {"full_attention": None, "sliding_attention": None}, None, None, None, False, {}
+        )
+        is False
+    )
     backbone._halo_mm_eager_fallback = False
 
     pos_ok = torch.arange(16).unsqueeze(0)
@@ -632,7 +661,9 @@ def test_sm120_dense_adapter_mxfp8_mode_fallback_and_no_quack_overlap(monkeypatc
         return sentinel_pair if mode == "bf16_fwd_nvfp4_bwd" else None
 
     monkeypatch.setattr(sda, "get_dense_lowp_weight_pair", _fake_get_pair)
-    fake_w = SimpleNamespace(is_cuda=True, dtype=torch.bfloat16, requires_grad=False, shape=(4096, 4096), dim=lambda: 2)
+    fake_w = SimpleNamespace(
+        is_cuda=True, dtype=torch.bfloat16, requires_grad=False, shape=(4096, 4096), dim=lambda: 2
+    )
     monkeypatch.setenv("HALO_DENSE_OFFLOAD_FROZEN_BF16", "0")
     pair = sda._get_adapter_pair(fake_w, 4096, exact_fwd=False)
     assert pair is sentinel_pair
@@ -747,7 +778,9 @@ def test_sm120_dense_adapter_compacted_softcap_ce_glimmer_and_qwen3(monkeypatch)
     calls_upstream: list[tuple[bool, float | None]] = []
 
     class _FakeMoECausalLM(torch.nn.Module):
-        def __init__(self, *, cfg_router_logits: bool = False, bias: bool = False, output_multiplier: float | None = None):
+        def __init__(
+            self, *, cfg_router_logits: bool = False, bias: bool = False, output_multiplier: float | None = None
+        ):
             super().__init__()
             self.config = SimpleNamespace(output_router_logits=cfg_router_logits, output_multiplier=output_multiplier)
             self.model = torch.nn.Linear(64, 64, bias=False)
@@ -759,17 +792,26 @@ def test_sm120_dense_adapter_compacted_softcap_ce_glimmer_and_qwen3(monkeypatch)
 
     m_router_kw = _FakeMoECausalLM()
     assert sda._wrap_causal_lm_compacted_ce(m_router_kw) is True
-    out_kw = m_router_kw(input_ids=torch.zeros(1, 2, dtype=torch.long), labels=torch.zeros(1, 2, dtype=torch.long), skip_logits=True, output_router_logits=True)
+    out_kw = m_router_kw(
+        input_ids=torch.zeros(1, 2, dtype=torch.long),
+        labels=torch.zeros(1, 2, dtype=torch.long),
+        skip_logits=True,
+        output_router_logits=True,
+    )
     assert out_kw["logits"] is not None
 
     m_router_cfg = _FakeMoECausalLM(cfg_router_logits=True)
     assert sda._wrap_causal_lm_compacted_ce(m_router_cfg) is True
-    out_cfg = m_router_cfg(input_ids=torch.zeros(1, 2, dtype=torch.long), labels=torch.zeros(1, 2, dtype=torch.long), skip_logits=True)
+    out_cfg = m_router_cfg(
+        input_ids=torch.zeros(1, 2, dtype=torch.long), labels=torch.zeros(1, 2, dtype=torch.long), skip_logits=True
+    )
     assert out_cfg["logits"] is not None
 
     m_mult_bias = _FakeMoECausalLM(bias=True, output_multiplier=0.5)
     assert sda._wrap_causal_lm_compacted_ce(m_mult_bias) is True
-    out_mb = m_mult_bias(input_ids=torch.zeros(1, 2, dtype=torch.long), labels=torch.zeros(1, 2, dtype=torch.long), skip_logits=True)
+    out_mb = m_mult_bias(
+        input_ids=torch.zeros(1, 2, dtype=torch.long), labels=torch.zeros(1, 2, dtype=torch.long), skip_logits=True
+    )
     assert out_mb["logits"] is not None
     assert len(calls_upstream) == 3
 

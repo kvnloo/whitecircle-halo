@@ -101,7 +101,12 @@ def test_sm120_sass_zero_spill_zero_approx_vectorized() -> None:
         extra_div16=(5,),
     )
     assert st_strided["stack"] == 0 and st_strided["local"] == 0 and st_strided["stl"] == 0 and st_strided["ldl"] == 0
-    assert st_strided["ptx_approx"] == 0 and st_strided["ldg128"] > 0 and st_strided["stg128"] > 0 and st_strided["lu16"] == 0
+    assert (
+        st_strided["ptx_approx"] == 0
+        and st_strided["ldg128"] > 0
+        and st_strided["stg128"] > 0
+        and st_strided["lu16"] == 0
+    )
 
     sig_fwd = {
         "fg_mg_ptr": "*bf16",
@@ -164,7 +169,15 @@ def test_sm120_sass_zero_spill_zero_approx_vectorized() -> None:
         st_f = _audit_cubin(
             sm._simplex_msg_gate_rmsnorm_fwd_kernel,
             sig_fwd,
-            {"H": 2304, "G": g, "H_SHARED": hs, "RW_SHARED": rws, "BLOCK_H": 4096, "SINGLE_TILE": True, "ACC_FP64": False},
+            {
+                "H": 2304,
+                "G": g,
+                "H_SHARED": hs,
+                "RW_SHARED": rws,
+                "BLOCK_H": 4096,
+                "SINGLE_TILE": True,
+                "ACC_FP64": False,
+            },
             ptr_count=10,
             num_warps=8,
         )
@@ -1470,12 +1483,35 @@ def test_sm120_cute_simplex_superkernels_zero_spill_vectorized(tmp_path: pathlib
     z_ir = torch.zeros((3, 4), dtype=torch.float32)
     z_dy = torch.zeros((4, 2304), dtype=torch.bfloat16)
     assert not sm._try_launch_simplex_msg_bwd_cute(
-        z_bf, z_h, z_h, z_h, z_a, z_w, z_ir, z_dy, z_dy, z_dy, z_h, z_h, z_bf, z_h, z_h, z_h, z_a,
-        h_dim=2304, g_count=3, h_shared=True, rw_shared=True,
-        has_dy0=True, has_dy1=True, has_dy2=True, has_gu0=True, has_gu1=True, acc_fp64=False,
+        z_bf,
+        z_h,
+        z_h,
+        z_h,
+        z_a,
+        z_w,
+        z_ir,
+        z_dy,
+        z_dy,
+        z_dy,
+        z_h,
+        z_h,
+        z_bf,
+        z_h,
+        z_h,
+        z_h,
+        z_a,
+        h_dim=2304,
+        g_count=3,
+        h_shared=True,
+        rw_shared=True,
+        has_dy0=True,
+        has_dy1=True,
+        has_dy2=True,
+        has_gu0=True,
+        has_gu1=True,
+        acc_fp64=False,
     )
 
 
 if __name__ == "__main__":
     raise SystemExit(pytest.main([__file__, "-v"]))
-

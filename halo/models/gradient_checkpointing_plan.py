@@ -186,7 +186,9 @@ def predict_peak_for_mask(
     ``passes_per_layer``.
     """
     num_layers = len(checkpointed)
-    passes = passes_per_layer if passes_per_layer is not None and len(passes_per_layer) == num_layers else (1,) * num_layers
+    passes = (
+        passes_per_layer if passes_per_layer is not None and len(passes_per_layer) == num_layers else (1,) * num_layers
+    )
     if len(step.per_layer_recompute_bytes) == num_layers:
         extra = sum(
             (
@@ -340,7 +342,9 @@ def resolve_layer_mask(
     if pred_off <= budget_bytes:
         return all_off, pred_off
 
-    passes = passes_per_layer if passes_per_layer is not None and len(passes_per_layer) == num_layers else (1,) * num_layers
+    passes = (
+        passes_per_layer if passes_per_layer is not None and len(passes_per_layer) == num_layers else (1,) * num_layers
+    )
     costs = (
         step.per_layer_recompute_bytes
         if len(step.per_layer_recompute_bytes) == num_layers
@@ -397,9 +401,8 @@ def _resolved_per_call_costs(
 ) -> tuple[tuple[int, ...], ...]:
     """Return measured (or weighted-fallback) recompute bytes per ``(phys_layer, pass_idx)`` invocation."""
     num_layers = len(passes)
-    if (
-        len(step.per_call_recompute_bytes) == num_layers
-        and all(len(c) == passes[i] for i, c in enumerate(step.per_call_recompute_bytes))
+    if len(step.per_call_recompute_bytes) == num_layers and all(
+        len(c) == passes[i] for i, c in enumerate(step.per_call_recompute_bytes)
     ):
         return step.per_call_recompute_bytes
     has_per_layer = len(step.per_layer_recompute_bytes) == num_layers
@@ -985,9 +988,7 @@ def resolve_decoder_gc_and_compression(
     ``allow_act_compress`` allows FP8 COAT and FP8 uncheckpoints strictly more layers, enables ``"fp8"``.
     """
     budget = dynamic_budget_bytes(reading, total_device_bytes, ep_group_size)
-    mask_raw, pred_raw = resolve_layer_mask(
-        reading, num_layers, budget, full_attn_layers=full_attn_layers, scale=1.0
-    )
+    mask_raw, pred_raw = resolve_layer_mask(reading, num_layers, budget, full_attn_layers=full_attn_layers, scale=1.0)
     if not any(mask_raw):
         return mask_raw, pred_raw, ("off" if allow_act_compress else None), budget, 1.0
     if allow_act_compress:

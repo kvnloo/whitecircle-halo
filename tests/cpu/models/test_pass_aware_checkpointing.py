@@ -83,8 +83,7 @@ def test_resolve_pass_mask_checkpoints_pass12_before_pass0_and_beats_monolithic(
     # Inkling-2-Mini topology: 6 pre-loop (1x), 12 looped (3x), 6 post-loop (1x) = 48 effective calls.
     passes = (1,) * 6 + (3,) * 12 + (1,) * 6
     per_call = tuple(
-        (int(0.95 * _GIB),) if p == 1 else (int(0.90 * _GIB), int(1.53 * _GIB), int(1.53 * _GIB))
-        for p in passes
+        (int(0.95 * _GIB),) if p == 1 else (int(0.90 * _GIB), int(1.53 * _GIB), int(1.53 * _GIB)) for p in passes
     )
     per_layer = tuple(sum(row) for row in per_call)
     step = StepMemory(
@@ -239,9 +238,7 @@ def test_auto_skip_coat_and_fp32_only_relaxation_and_runtime_tighten(monkeypatch
         coat_fp32_saved_bytes=1 * _GIB,
     )
     assert (
-        resolve_runtime_compression_override(
-            step_post_w3a, budget, 56 * _GIB, any_ckpt=False, compress_mode="fp8"
-        )
+        resolve_runtime_compression_override(step_post_w3a, budget, 56 * _GIB, any_ckpt=False, compress_mode="fp8")
         == "off"
     )
 
@@ -258,9 +255,7 @@ def test_auto_skip_coat_and_fp32_only_relaxation_and_runtime_tighten(monkeypatch
         coat_fp32_saved_bytes=14 * _GIB,
     )
     assert (
-        resolve_runtime_compression_override(
-            step_fp32_only, budget, 68 * _GIB, any_ckpt=False, compress_mode="fp8"
-        )
+        resolve_runtime_compression_override(step_fp32_only, budget, 68 * _GIB, any_ckpt=False, compress_mode="fp8")
         == "fp32_only"
     )
 
@@ -334,15 +329,11 @@ def test_auto_skip_coat_and_fp32_only_relaxation_and_runtime_tighten(monkeypatch
 
     # Case 3 (tight or partial ckpt): stays None (full COAT).
     assert (
-        resolve_runtime_compression_override(
-            step_fp32_only, budget, 82 * _GIB, any_ckpt=False, compress_mode="fp8"
-        )
+        resolve_runtime_compression_override(step_fp32_only, budget, 82 * _GIB, any_ckpt=False, compress_mode="fp8")
         is None
     )
     assert (
-        resolve_runtime_compression_override(
-            step_post_w3a, budget, 56 * _GIB, any_ckpt=True, compress_mode="fp8"
-        )
+        resolve_runtime_compression_override(step_post_w3a, budget, 56 * _GIB, any_ckpt=True, compress_mode="fp8")
         is None
     )
 
@@ -396,6 +387,7 @@ def test_auto_skip_coat_and_fp32_only_relaxation_and_runtime_tighten(monkeypatch
 
 def test_graphed_autograd_fn_zero_copy_accumulate_grad() -> None:
     """_build_graphed_autograd_fn(clone_grads=False) must return fresh .detach() views so AccumulateGrad is zero-copy."""
+
     class _NoopGraph:
         def replay(self) -> None:
             pass
@@ -471,7 +463,9 @@ def test_sm120_attention_reg_recycle_tile_dispatch() -> None:
     assert _resolve_sm120_fwd_cfg((32, 32, 4, 2), 128, True) == (32, 32, 4, 2)
 
     # Small-grid dKdV (32*1*4 = 128 CTAs < 188 SMs) selects 32x16 4w2s; a saturated grid keeps 32x32 4w2s.
-    assert _resolve_sm120_dkdv_cfg(DEFAULT_SM120_BWD_DKDV_CFG, 1, 4, 1024, 128) == DEFAULT_SM120_BWD_DKDV_SMALL_GRID_CFG
+    assert (
+        _resolve_sm120_dkdv_cfg(DEFAULT_SM120_BWD_DKDV_CFG, 1, 4, 1024, 128) == DEFAULT_SM120_BWD_DKDV_SMALL_GRID_CFG
+    )
     assert _resolve_sm120_dkdv_cfg(DEFAULT_SM120_BWD_DKDV_CFG, 1, 4, 4096, 128) == DEFAULT_SM120_BWD_DKDV_CFG
     assert _resolve_sm120_dkdv_cfg(DEFAULT_SM120_BWD_DKDV_CFG, 8, 4, 1024, 128) == DEFAULT_SM120_BWD_DKDV_CFG
     assert _resolve_sm120_dkdv_cfg(DEFAULT_SM120_BWD_DKDV_CFG, 1, 4, 1024, 256) == DEFAULT_SM120_BWD_DKDV_CFG

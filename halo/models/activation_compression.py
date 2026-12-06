@@ -510,9 +510,7 @@ def _unpack_nvfp4_cpu(packed: torch.Tensor, scales: torch.Tensor, n: int, out_dt
 # ---------------------------------------------------------------------------
 
 
-def pack_flat_tensor(
-    flat: torch.Tensor, mode: str, fp8_group_size: int = 128
-) -> tuple[torch.Tensor, torch.Tensor]:
+def pack_flat_tensor(flat: torch.Tensor, mode: str, fp8_group_size: int = 128) -> tuple[torch.Tensor, torch.Tensor]:
     """Compress a contiguous 1D floating tensor into ``(packed_data, scales)``."""
     n = flat.numel()
     if mode == "fp8":

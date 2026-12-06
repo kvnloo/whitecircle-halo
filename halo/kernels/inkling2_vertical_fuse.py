@@ -197,9 +197,7 @@ def _fused_bar_rmsnorm_fwd_kernel(
             ir_out1 = tl.div_rn(1.0, tl.sqrt_rn(tl.div_rn(tl.sum(y1 * y1, axis=0), float(H)) + rms_eps))
             tl.store(iro_row + 1, ir_out1, eviction_policy="evict_first")
             w1 = tl.load(w_rms_ptr + stride_wrms_q + offs_h, mask=h_mask, other=0.0).to(tl.float32)
-            tl.store(
-                out_row + stride_out_q + offs_h, (y1 * ir_out1 * w1).to(out_ptr.dtype.element_ty), mask=h_mask
-            )
+            tl.store(out_row + stride_out_q + offs_h, (y1 * ir_out1 * w1).to(out_ptr.dtype.element_ty), mask=h_mask)
 
             ir_out2 = tl.div_rn(1.0, tl.sqrt_rn(tl.div_rn(tl.sum(y2 * y2, axis=0), float(H)) + rms_eps))
             tl.store(iro_row + 2, ir_out2, eviction_policy="evict_first")
@@ -367,9 +365,9 @@ def _fused_bar_rmsnorm_bwd_kernel(
                 y1 += tl.sum(tl.where(is_m, c1_vec, 0.0), axis=0) * x
                 y2 += tl.sum(tl.where(is_m, c2_vec, 0.0), axis=0) * x
         if HAS_EXTRA_BLOCK:
-            x_eb = tl.load(eb_ptr + row * stride_eb_n + offs_h, mask=h_mask, other=0.0, eviction_policy="evict_last").to(
-                tl.float32
-            )
+            x_eb = tl.load(
+                eb_ptr + row * stride_eb_n + offs_h, mask=h_mask, other=0.0, eviction_policy="evict_last"
+            ).to(tl.float32)
             is_eb = m_offs == K
             y0 += tl.sum(tl.where(is_eb, c0_vec, 0.0), axis=0) * x_eb
             if Q_VAL == 3:
@@ -385,7 +383,10 @@ def _fused_bar_rmsnorm_bwd_kernel(
         wr0 = tl.load(w_rms_ptr + offs_h, mask=h_mask, other=0.0).to(tl.float32)
         if COMPUTE_DW_RMS:
             tl.store(
-                dw_rms_part_ptr + row * stride_dwp_s + offs_h, do0 * y0 * ir_o0, mask=h_mask, eviction_policy="evict_first"
+                dw_rms_part_ptr + row * stride_dwp_s + offs_h,
+                do0 * y0 * ir_o0,
+                mask=h_mask,
+                eviction_policy="evict_first",
             )
         g0 = do0 * wr0
         beta_o0 = tl.div_rn(tl.sum(g0 * y0, axis=0), float(H)) * ir_o0 * ir_o0 * ir_o0
@@ -880,7 +881,9 @@ def _fused_bar_rmsnorm_bwd_split1p_kernel(
             )
 
     inv_r_ps = tl.sum(tl.where(is_ps, inv_r_vec, 0.0), axis=0)
-    dw0_vec = tl.where(is_ps, (tl.sum(x_ps_lo * do0_lo, axis=0) + tl.sum(x_ps_hi * do0_hi, axis=0)) * inv_r_ps, dw0_vec)
+    dw0_vec = tl.where(
+        is_ps, (tl.sum(x_ps_lo * do0_lo, axis=0) + tl.sum(x_ps_hi * do0_hi, axis=0)) * inv_r_ps, dw0_vec
+    )
     if Q_VAL == 3:
         dw1_vec = tl.where(
             is_ps, (tl.sum(x_ps_lo * do1_lo, axis=0) + tl.sum(x_ps_hi * do1_hi, axis=0)) * inv_r_ps, dw1_vec
@@ -1024,8 +1027,12 @@ def _fused_bar_rmsnorm_bwd_split1p_kernel(
         tl.store(dps_row + o_lo, dx_ps_lo.to(dps_ptr.dtype.element_ty), eviction_policy="evict_first")
         tl.store(dps_row + o_hi, dx_ps_hi.to(dps_ptr.dtype.element_ty), eviction_policy="evict_first")
         if DUAL_DPS:
-            tl.store(dpb_ptr + row * s_dpb_n + o_lo, dx_ps_lo.to(dpb_ptr.dtype.element_ty), eviction_policy="evict_first")
-            tl.store(dpb_ptr + row * s_dpb_n + o_hi, dx_ps_hi.to(dpb_ptr.dtype.element_ty), eviction_policy="evict_first")
+            tl.store(
+                dpb_ptr + row * s_dpb_n + o_lo, dx_ps_lo.to(dpb_ptr.dtype.element_ty), eviction_policy="evict_first"
+            )
+            tl.store(
+                dpb_ptr + row * s_dpb_n + o_hi, dx_ps_hi.to(dpb_ptr.dtype.element_ty), eviction_policy="evict_first"
+            )
 
 
 @triton.jit
@@ -1130,9 +1137,7 @@ def _flush_db_slot(
             if EVEN_H:
                 tl.store(dbs_ptr + row * s_dbs_n + j * s_dbs_k + offs_h, z, eviction_policy="evict_first")
             else:
-                tl.store(
-                    dbs_ptr + row * s_dbs_n + j * s_dbs_k + offs_h, z, mask=h_mask, eviction_policy="evict_first"
-                )
+                tl.store(dbs_ptr + row * s_dbs_n + j * s_dbs_k + offs_h, z, mask=h_mask, eviction_policy="evict_first")
         return
 
     if EVEN_H:
@@ -1264,9 +1269,27 @@ def _bar_deferred_db_flush_kernel(
 
     for q_idx in tl.static_range(Q_TOT):
         dy_l = _load_dy_slot(
-            q_idx, dy_base, o_h, h_mask, EVEN_H and ALIGNED_H8,
-            dy0_ptr, dy1_ptr, dy2_ptr, dy3_ptr, dy4_ptr, dy5_ptr, dy6_ptr, dy7_ptr,
-            dy8_ptr, dy9_ptr, dy10_ptr, dy11_ptr, dy12_ptr, dy13_ptr, dy14_ptr, dy15_ptr,
+            q_idx,
+            dy_base,
+            o_h,
+            h_mask,
+            EVEN_H and ALIGNED_H8,
+            dy0_ptr,
+            dy1_ptr,
+            dy2_ptr,
+            dy3_ptr,
+            dy4_ptr,
+            dy5_ptr,
+            dy6_ptr,
+            dy7_ptr,
+            dy8_ptr,
+            dy9_ptr,
+            dy10_ptr,
+            dy11_ptr,
+            dy12_ptr,
+            dy13_ptr,
+            dy14_ptr,
+            dy15_ptr,
         )
         q_row_ptr = q_all_ptr + q_idx * s_q_row + col_base
         if EVEN_H and ALIGNED_H8:
@@ -1292,21 +1315,181 @@ def _bar_deferred_db_flush_kernel(
 
     eh = EVEN_H and ALIGNED_H8
     if K_STATIC >= 1:
-        _flush_db_slot(acc0, 0, row, o_h, h_mask, eh, bs_ptr + col_base, gbs_ptr + col_base, dbs_ptr + col_base, beta_acc_ptr, s_bs_n, s_bs_k, s_gbs_n, s_gbs_k, s_dbs_n, s_dbs_k, stride_ba_n, HAS_GBS, SKIP_SLOT0)
+        _flush_db_slot(
+            acc0,
+            0,
+            row,
+            o_h,
+            h_mask,
+            eh,
+            bs_ptr + col_base,
+            gbs_ptr + col_base,
+            dbs_ptr + col_base,
+            beta_acc_ptr,
+            s_bs_n,
+            s_bs_k,
+            s_gbs_n,
+            s_gbs_k,
+            s_dbs_n,
+            s_dbs_k,
+            stride_ba_n,
+            HAS_GBS,
+            SKIP_SLOT0,
+        )
     if K_STATIC >= 2:
-        _flush_db_slot(acc1, 1, row, o_h, h_mask, eh, bs_ptr + col_base, gbs_ptr + col_base, dbs_ptr + col_base, beta_acc_ptr, s_bs_n, s_bs_k, s_gbs_n, s_gbs_k, s_dbs_n, s_dbs_k, stride_ba_n, HAS_GBS, False)
+        _flush_db_slot(
+            acc1,
+            1,
+            row,
+            o_h,
+            h_mask,
+            eh,
+            bs_ptr + col_base,
+            gbs_ptr + col_base,
+            dbs_ptr + col_base,
+            beta_acc_ptr,
+            s_bs_n,
+            s_bs_k,
+            s_gbs_n,
+            s_gbs_k,
+            s_dbs_n,
+            s_dbs_k,
+            stride_ba_n,
+            HAS_GBS,
+            False,
+        )
     if K_STATIC >= 3:
-        _flush_db_slot(acc2, 2, row, o_h, h_mask, eh, bs_ptr + col_base, gbs_ptr + col_base, dbs_ptr + col_base, beta_acc_ptr, s_bs_n, s_bs_k, s_gbs_n, s_gbs_k, s_dbs_n, s_dbs_k, stride_ba_n, HAS_GBS, False)
+        _flush_db_slot(
+            acc2,
+            2,
+            row,
+            o_h,
+            h_mask,
+            eh,
+            bs_ptr + col_base,
+            gbs_ptr + col_base,
+            dbs_ptr + col_base,
+            beta_acc_ptr,
+            s_bs_n,
+            s_bs_k,
+            s_gbs_n,
+            s_gbs_k,
+            s_dbs_n,
+            s_dbs_k,
+            stride_ba_n,
+            HAS_GBS,
+            False,
+        )
     if K_STATIC >= 4:
-        _flush_db_slot(acc3, 3, row, o_h, h_mask, eh, bs_ptr + col_base, gbs_ptr + col_base, dbs_ptr + col_base, beta_acc_ptr, s_bs_n, s_bs_k, s_gbs_n, s_gbs_k, s_dbs_n, s_dbs_k, stride_ba_n, HAS_GBS, False)
+        _flush_db_slot(
+            acc3,
+            3,
+            row,
+            o_h,
+            h_mask,
+            eh,
+            bs_ptr + col_base,
+            gbs_ptr + col_base,
+            dbs_ptr + col_base,
+            beta_acc_ptr,
+            s_bs_n,
+            s_bs_k,
+            s_gbs_n,
+            s_gbs_k,
+            s_dbs_n,
+            s_dbs_k,
+            stride_ba_n,
+            HAS_GBS,
+            False,
+        )
     if K_STATIC >= 5:
-        _flush_db_slot(acc4, 4, row, o_h, h_mask, eh, bs_ptr + col_base, gbs_ptr + col_base, dbs_ptr + col_base, beta_acc_ptr, s_bs_n, s_bs_k, s_gbs_n, s_gbs_k, s_dbs_n, s_dbs_k, stride_ba_n, HAS_GBS, False)
+        _flush_db_slot(
+            acc4,
+            4,
+            row,
+            o_h,
+            h_mask,
+            eh,
+            bs_ptr + col_base,
+            gbs_ptr + col_base,
+            dbs_ptr + col_base,
+            beta_acc_ptr,
+            s_bs_n,
+            s_bs_k,
+            s_gbs_n,
+            s_gbs_k,
+            s_dbs_n,
+            s_dbs_k,
+            stride_ba_n,
+            HAS_GBS,
+            False,
+        )
     if K_STATIC >= 6:
-        _flush_db_slot(acc5, 5, row, o_h, h_mask, eh, bs_ptr + col_base, gbs_ptr + col_base, dbs_ptr + col_base, beta_acc_ptr, s_bs_n, s_bs_k, s_gbs_n, s_gbs_k, s_dbs_n, s_dbs_k, stride_ba_n, HAS_GBS, False)
+        _flush_db_slot(
+            acc5,
+            5,
+            row,
+            o_h,
+            h_mask,
+            eh,
+            bs_ptr + col_base,
+            gbs_ptr + col_base,
+            dbs_ptr + col_base,
+            beta_acc_ptr,
+            s_bs_n,
+            s_bs_k,
+            s_gbs_n,
+            s_gbs_k,
+            s_dbs_n,
+            s_dbs_k,
+            stride_ba_n,
+            HAS_GBS,
+            False,
+        )
     if K_STATIC >= 7:
-        _flush_db_slot(acc6, 6, row, o_h, h_mask, eh, bs_ptr + col_base, gbs_ptr + col_base, dbs_ptr + col_base, beta_acc_ptr, s_bs_n, s_bs_k, s_gbs_n, s_gbs_k, s_dbs_n, s_dbs_k, stride_ba_n, HAS_GBS, False)
+        _flush_db_slot(
+            acc6,
+            6,
+            row,
+            o_h,
+            h_mask,
+            eh,
+            bs_ptr + col_base,
+            gbs_ptr + col_base,
+            dbs_ptr + col_base,
+            beta_acc_ptr,
+            s_bs_n,
+            s_bs_k,
+            s_gbs_n,
+            s_gbs_k,
+            s_dbs_n,
+            s_dbs_k,
+            stride_ba_n,
+            HAS_GBS,
+            False,
+        )
     if K_STATIC >= 8:
-        _flush_db_slot(acc7, 7, row, o_h, h_mask, eh, bs_ptr + col_base, gbs_ptr + col_base, dbs_ptr + col_base, beta_acc_ptr, s_bs_n, s_bs_k, s_gbs_n, s_gbs_k, s_dbs_n, s_dbs_k, stride_ba_n, HAS_GBS, False)
+        _flush_db_slot(
+            acc7,
+            7,
+            row,
+            o_h,
+            h_mask,
+            eh,
+            bs_ptr + col_base,
+            gbs_ptr + col_base,
+            dbs_ptr + col_base,
+            beta_acc_ptr,
+            s_bs_n,
+            s_bs_k,
+            s_gbs_n,
+            s_gbs_k,
+            s_dbs_n,
+            s_dbs_k,
+            stride_ba_n,
+            HAS_GBS,
+            False,
+        )
 
 
 class _BarDeferScratch:
@@ -1356,8 +1539,8 @@ class _BarDeferGroup:
         self.skip_slot0 = skip_slot0
         self.num_calls = 0
         self.total_q = 0
-        self.dummy_bs = torch.zeros((1,), device=device, dtype=bs_dtype).view((1,) * (len(orig_lead) + 2)).expand(
-            *orig_lead, k, h
+        self.dummy_bs = (
+            torch.zeros((1,), device=device, dtype=bs_dtype).view((1,) * (len(orig_lead) + 2)).expand(*orig_lead, k, h)
         )
         self.scratch: _BarDeferScratch | None = None
 
@@ -1385,7 +1568,11 @@ class _BarDeferGroup:
             return dbs_full
 
         gbs = (
-            (ext_gbs.reshape(self.n, self.k, self.h) if ext_gbs.stride(-1) == 1 else ext_gbs.contiguous().reshape(self.n, self.k, self.h))
+            (
+                ext_gbs.reshape(self.n, self.k, self.h)
+                if ext_gbs.stride(-1) == 1
+                else ext_gbs.contiguous().reshape(self.n, self.k, self.h)
+            )
             if has_gbs
             else dbs
         )
@@ -1703,8 +1890,12 @@ def launch_bar_rmsnorm_bwd_raw(
         grad_out = grad_outs[0]
         grad_res = grad_outs[1] if has_add else grad_pa_next
         if grad_out is None:
-            if grad_res is None and grad_bs_next is None and not (
-                use_defer and defer_call_idx == 0 and defer_group is not None and defer_group.scratch is not None
+            if (
+                grad_res is None
+                and grad_bs_next is None
+                and not (
+                    use_defer and defer_call_idx == 0 and defer_group is not None and defer_group.scratch is not None
+                )
             ):
                 return (None,) * 15
             if use_defer:
@@ -2094,9 +2285,7 @@ def launch_bar_rmsnorm_bwd_raw(
             dbs_out = defer_group.dummy_bs
     else:
         dbs_out = (
-            dbs_full
-            if need_dbs
-            else (torch.zeros_like(bs).view(*orig_lead, K, H) if needs_input_grad[0] else None)
+            dbs_full if need_dbs else (torch.zeros_like(bs).view(*orig_lead, K, H) if needs_input_grad[0] else None)
         )
     deb_out = deb.view(*orig_lead, H) if need_deb else None
     if dual_dps:

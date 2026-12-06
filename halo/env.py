@@ -324,9 +324,7 @@ def inkling_dense_fwd_nvfp4_mode() -> str:
         return "plain"
     if raw in ("rht16", "rht", "1", "true", "yes", "on"):
         return "rht16"
-    raise ValueError(
-        f"HALO_INKLING_DENSE_FWD_NVFP4 must be off, plain, or rht16, got {raw!r}"
-    )
+    raise ValueError(f"HALO_INKLING_DENSE_FWD_NVFP4 must be off, plain, or rht16, got {raw!r}")
 
 
 def inkling_dense_fwd_nvfp4_scope() -> str:

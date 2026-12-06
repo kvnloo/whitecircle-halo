@@ -102,7 +102,9 @@ def _choose_wave_split_m(
     return actual_splits, m_chunk
 
 
-def _choose_split_m(n_rows: int, block_m: int, n_col_blocks: int, target_ctas: int = 256, max_splits: int = 32) -> tuple[int, int]:
+def _choose_split_m(
+    n_rows: int, block_m: int, n_col_blocks: int, target_ctas: int = 256, max_splits: int = 32
+) -> tuple[int, int]:
     """Return ``(split_m, m_chunk)`` with ``split_m * m_chunk >= n_rows`` and every split non-empty."""
     n_m_tiles = triton.cdiv(n_rows, block_m)
     if n_m_tiles <= 1:
@@ -444,7 +446,9 @@ def _lora_fwd_b_add_inplace_packed_opt_kernel(
     y_ptrs = base_ptr + y_col_start64 + offs_m64[:, None] * stride_ym_a + offs_n[None, :]
     if EVEN_N:
         y_base = tl.load(y_ptrs, mask=m_mask[:, None], other=0.0, eviction_policy="evict_first").to(tl.float32)
-        tl.store(y_ptrs, (y_base + delta).to(base_ptr.dtype.element_ty), mask=m_mask[:, None], eviction_policy="evict_first")
+        tl.store(
+            y_ptrs, (y_base + delta).to(base_ptr.dtype.element_ty), mask=m_mask[:, None], eviction_policy="evict_first"
+        )
     else:
         mn_mask = m_mask[:, None] & n_mask[None, :]
         y_base = tl.load(y_ptrs, mask=mn_mask, other=0.0, eviction_policy="evict_first").to(tl.float32)
@@ -1027,23 +1031,35 @@ def _lora_bwd_dy_dh_db_packed_ptrs_kernel(
         if N_LORA == 2:
             if lora_idx == 0:
                 sbn = tl.multiple_of(stride_b0n.to(tl.int64), 8) if ALIGNED_BN else stride_b0n.to(tl.int64)
-                b0, b1 = _load_b_pair_from_ptr(b0_ptr, b_row64, sbn, local_n0, n_mask0, offs_r, r_mask, BLOCK_N, G_N, col_len)
+                b0, b1 = _load_b_pair_from_ptr(
+                    b0_ptr, b_row64, sbn, local_n0, n_mask0, offs_r, r_mask, BLOCK_N, G_N, col_len
+                )
             else:
                 sbn = tl.multiple_of(stride_b1n.to(tl.int64), 8) if ALIGNED_BN else stride_b1n.to(tl.int64)
-                b0, b1 = _load_b_pair_from_ptr(b1_ptr, b_row64, sbn, local_n0, n_mask0, offs_r, r_mask, BLOCK_N, G_N, col_len)
+                b0, b1 = _load_b_pair_from_ptr(
+                    b1_ptr, b_row64, sbn, local_n0, n_mask0, offs_r, r_mask, BLOCK_N, G_N, col_len
+                )
         else:
             if lora_idx == 0:
                 sbn = tl.multiple_of(stride_b0n.to(tl.int64), 8) if ALIGNED_BN else stride_b0n.to(tl.int64)
-                b0, b1 = _load_b_pair_from_ptr(b0_ptr, b_row64, sbn, local_n0, n_mask0, offs_r, r_mask, BLOCK_N, G_N, col_len)
+                b0, b1 = _load_b_pair_from_ptr(
+                    b0_ptr, b_row64, sbn, local_n0, n_mask0, offs_r, r_mask, BLOCK_N, G_N, col_len
+                )
             elif lora_idx == 1:
                 sbn = tl.multiple_of(stride_b1n.to(tl.int64), 8) if ALIGNED_BN else stride_b1n.to(tl.int64)
-                b0, b1 = _load_b_pair_from_ptr(b1_ptr, b_row64, sbn, local_n0, n_mask0, offs_r, r_mask, BLOCK_N, G_N, col_len)
+                b0, b1 = _load_b_pair_from_ptr(
+                    b1_ptr, b_row64, sbn, local_n0, n_mask0, offs_r, r_mask, BLOCK_N, G_N, col_len
+                )
             elif lora_idx == 2:
                 sbn = tl.multiple_of(stride_b2n.to(tl.int64), 8) if ALIGNED_BN else stride_b2n.to(tl.int64)
-                b0, b1 = _load_b_pair_from_ptr(b2_ptr, b_row64, sbn, local_n0, n_mask0, offs_r, r_mask, BLOCK_N, G_N, col_len)
+                b0, b1 = _load_b_pair_from_ptr(
+                    b2_ptr, b_row64, sbn, local_n0, n_mask0, offs_r, r_mask, BLOCK_N, G_N, col_len
+                )
             else:
                 sbn = tl.multiple_of(stride_b3n.to(tl.int64), 8) if ALIGNED_BN else stride_b3n.to(tl.int64)
-                b0, b1 = _load_b_pair_from_ptr(b3_ptr, b_row64, sbn, local_n0, n_mask0, offs_r, r_mask, BLOCK_N, G_N, col_len)
+                b0, b1 = _load_b_pair_from_ptr(
+                    b3_ptr, b_row64, sbn, local_n0, n_mask0, offs_r, r_mask, BLOCK_N, G_N, col_len
+                )
     else:
         b0 = tl.zeros((BLOCK_N, R_PAD), dtype=dy_ptr.dtype.element_ty)
         b1 = b0
@@ -1322,9 +1338,7 @@ def fused_lora_bwd_dy_dh_db_packed(
             dy_i = dy_c[:, col_off : col_off + width]
             h_i = h_c[:, h_off : h_off + rk]
             h_off += rk
-            dh_i, db_i = fused_lora_bwd_dy_dh_db(
-                dy_i, h_i, b_w, scaling, compute_dh=compute_dh, compute_db=compute_db
-            )
+            dh_i, db_i = fused_lora_bwd_dy_dh_db(dy_i, h_i, b_w, scaling, compute_dh=compute_dh, compute_db=compute_db)
             if compute_dh and dh_i is not None:
                 dh_parts.append(dh_i)
             dbs.append(db_i)
@@ -1357,7 +1371,9 @@ def fused_lora_bwd_dy_dh_db_packed(
 
     dh_part = torch.empty((total_g, n_rows, r), device=dy_c.device, dtype=torch.float32) if compute_dh else dy_c
     if compute_db:
-        db_buf = db_cat if direct_db else torch.empty((split_m, n_db_total, r), device=dy_c.device, dtype=torch.float32)
+        db_buf = (
+            db_cat if direct_db else torch.empty((split_m, n_db_total, r), device=dy_c.device, dtype=torch.float32)
+        )
     else:
         db_buf = dy_c
 
@@ -1736,25 +1752,41 @@ def _lora_bwd_da_dx_opt_kernel(
                     other=0.0,
                 )
 
-        dh0 = tl.load(dh_ptr + offs_m64[:, None] * stride_dhm + offs_re[None, :], mask=m_mask[:, None] & re_mask[None, :], other=0.0)
+        dh0 = tl.load(
+            dh_ptr + offs_m64[:, None] * stride_dhm + offs_re[None, :],
+            mask=m_mask[:, None] & re_mask[None, :],
+            other=0.0,
+        )
         if COMPUTE_DA:
             da0 = tl.dot(tl.trans(dh0), x_tile, da0, input_precision="ieee", out_dtype=tl.float32)
         if COMPUTE_DX:
             dx_delta = tl.dot(dh0, a0, input_precision="ieee", out_dtype=tl.float32)
         if N_LORA > 1:
-            dh1 = tl.load(dh_ptr + offs_m64[:, None] * stride_dhm + (R_EACH + offs_re)[None, :], mask=m_mask[:, None] & re_mask[None, :], other=0.0)
+            dh1 = tl.load(
+                dh_ptr + offs_m64[:, None] * stride_dhm + (R_EACH + offs_re)[None, :],
+                mask=m_mask[:, None] & re_mask[None, :],
+                other=0.0,
+            )
             if COMPUTE_DA:
                 da1 = tl.dot(tl.trans(dh1), x_tile, da1, input_precision="ieee", out_dtype=tl.float32)
             if COMPUTE_DX:
                 dx_delta = tl.dot(dh1, a1, dx_delta, input_precision="ieee", out_dtype=tl.float32)
         if N_LORA > 2:
-            dh2 = tl.load(dh_ptr + offs_m64[:, None] * stride_dhm + (2 * R_EACH + offs_re)[None, :], mask=m_mask[:, None] & re_mask[None, :], other=0.0)
+            dh2 = tl.load(
+                dh_ptr + offs_m64[:, None] * stride_dhm + (2 * R_EACH + offs_re)[None, :],
+                mask=m_mask[:, None] & re_mask[None, :],
+                other=0.0,
+            )
             if COMPUTE_DA:
                 da2 = tl.dot(tl.trans(dh2), x_tile, da2, input_precision="ieee", out_dtype=tl.float32)
             if COMPUTE_DX:
                 dx_delta = tl.dot(dh2, a2, dx_delta, input_precision="ieee", out_dtype=tl.float32)
         if N_LORA > 3:
-            dh3 = tl.load(dh_ptr + offs_m64[:, None] * stride_dhm + (3 * R_EACH + offs_re)[None, :], mask=m_mask[:, None] & re_mask[None, :], other=0.0)
+            dh3 = tl.load(
+                dh_ptr + offs_m64[:, None] * stride_dhm + (3 * R_EACH + offs_re)[None, :],
+                mask=m_mask[:, None] & re_mask[None, :],
+                other=0.0,
+            )
             if COMPUTE_DA:
                 da3 = tl.dot(tl.trans(dh3), x_tile, da3, input_precision="ieee", out_dtype=tl.float32)
             if COMPUTE_DX:
@@ -1788,26 +1820,57 @@ def _lora_bwd_da_dx_opt_kernel(
     if COMPUTE_DA:
         r0_idx = offs_re[:, None].to(tl.int64)
         if DIRECT_DA:
-            tl.store(da_out_ptr + r0_idx * stride_dao_r + offs_k[None, :], (da0 * scaling).to(da_out_ptr.dtype.element_ty), mask=ak_mask)
+            tl.store(
+                da_out_ptr + r0_idx * stride_dao_r + offs_k[None, :],
+                (da0 * scaling).to(da_out_ptr.dtype.element_ty),
+                mask=ak_mask,
+            )
             if N_LORA > 1:
-                tl.store(da_out_ptr + (R_EACH + r0_idx) * stride_dao_r + offs_k[None, :], (da1 * scaling).to(da_out_ptr.dtype.element_ty), mask=ak_mask)
+                tl.store(
+                    da_out_ptr + (R_EACH + r0_idx) * stride_dao_r + offs_k[None, :],
+                    (da1 * scaling).to(da_out_ptr.dtype.element_ty),
+                    mask=ak_mask,
+                )
             if N_LORA > 2:
-                tl.store(da_out_ptr + (2 * R_EACH + r0_idx) * stride_dao_r + offs_k[None, :], (da2 * scaling).to(da_out_ptr.dtype.element_ty), mask=ak_mask)
+                tl.store(
+                    da_out_ptr + (2 * R_EACH + r0_idx) * stride_dao_r + offs_k[None, :],
+                    (da2 * scaling).to(da_out_ptr.dtype.element_ty),
+                    mask=ak_mask,
+                )
             if N_LORA > 3:
-                tl.store(da_out_ptr + (3 * R_EACH + r0_idx) * stride_dao_r + offs_k[None, :], (da3 * scaling).to(da_out_ptr.dtype.element_ty), mask=ak_mask)
+                tl.store(
+                    da_out_ptr + (3 * R_EACH + r0_idx) * stride_dao_r + offs_k[None, :],
+                    (da3 * scaling).to(da_out_ptr.dtype.element_ty),
+                    mask=ak_mask,
+                )
         elif FUSED_REDUCE:
             part_base = da_part_ptr + pid_s.to(tl.int64) * stride_da_s
             da0 = da0 * scaling
             tl.store(part_base + r0_idx * stride_da_r + offs_k[None, :], da0, mask=ak_mask, cache_modifier=".cg")
             if N_LORA > 1:
                 da1 = da1 * scaling
-                tl.store(part_base + (R_EACH + r0_idx) * stride_da_r + offs_k[None, :], da1, mask=ak_mask, cache_modifier=".cg")
+                tl.store(
+                    part_base + (R_EACH + r0_idx) * stride_da_r + offs_k[None, :],
+                    da1,
+                    mask=ak_mask,
+                    cache_modifier=".cg",
+                )
             if N_LORA > 2:
                 da2 = da2 * scaling
-                tl.store(part_base + (2 * R_EACH + r0_idx) * stride_da_r + offs_k[None, :], da2, mask=ak_mask, cache_modifier=".cg")
+                tl.store(
+                    part_base + (2 * R_EACH + r0_idx) * stride_da_r + offs_k[None, :],
+                    da2,
+                    mask=ak_mask,
+                    cache_modifier=".cg",
+                )
             if N_LORA > 3:
                 da3 = da3 * scaling
-                tl.store(part_base + (3 * R_EACH + r0_idx) * stride_da_r + offs_k[None, :], da3, mask=ak_mask, cache_modifier=".cg")
+                tl.store(
+                    part_base + (3 * R_EACH + r0_idx) * stride_da_r + offs_k[None, :],
+                    da3,
+                    mask=ak_mask,
+                    cache_modifier=".cg",
+                )
             tl.debug_barrier()
             arrived = tl.atomic_add(done_cnt_ptr + pid_k, 1, sem="acq_rel", scope="gpu")
             if arrived == SPLIT_M - 1:
@@ -1821,29 +1884,66 @@ def _lora_bwd_da_dx_opt_kernel(
                     da3 = tl.zeros((R_PAD, BLOCK_K), dtype=tl.float32)
                 for s in range(SPLIT_M):
                     sp = da_part_ptr + s.to(tl.int64) * stride_da_s
-                    da0 += tl.load(sp + r0_idx * stride_da_r + offs_k[None, :], mask=ak_mask, other=0.0, cache_modifier=".cg")
+                    da0 += tl.load(
+                        sp + r0_idx * stride_da_r + offs_k[None, :], mask=ak_mask, other=0.0, cache_modifier=".cg"
+                    )
                     if N_LORA > 1:
-                        da1 += tl.load(sp + (R_EACH + r0_idx) * stride_da_r + offs_k[None, :], mask=ak_mask, other=0.0, cache_modifier=".cg")
+                        da1 += tl.load(
+                            sp + (R_EACH + r0_idx) * stride_da_r + offs_k[None, :],
+                            mask=ak_mask,
+                            other=0.0,
+                            cache_modifier=".cg",
+                        )
                     if N_LORA > 2:
-                        da2 += tl.load(sp + (2 * R_EACH + r0_idx) * stride_da_r + offs_k[None, :], mask=ak_mask, other=0.0, cache_modifier=".cg")
+                        da2 += tl.load(
+                            sp + (2 * R_EACH + r0_idx) * stride_da_r + offs_k[None, :],
+                            mask=ak_mask,
+                            other=0.0,
+                            cache_modifier=".cg",
+                        )
                     if N_LORA > 3:
-                        da3 += tl.load(sp + (3 * R_EACH + r0_idx) * stride_da_r + offs_k[None, :], mask=ak_mask, other=0.0, cache_modifier=".cg")
-                tl.store(da_out_ptr + r0_idx * stride_dao_r + offs_k[None, :], da0.to(da_out_ptr.dtype.element_ty), mask=ak_mask)
+                        da3 += tl.load(
+                            sp + (3 * R_EACH + r0_idx) * stride_da_r + offs_k[None, :],
+                            mask=ak_mask,
+                            other=0.0,
+                            cache_modifier=".cg",
+                        )
+                tl.store(
+                    da_out_ptr + r0_idx * stride_dao_r + offs_k[None, :],
+                    da0.to(da_out_ptr.dtype.element_ty),
+                    mask=ak_mask,
+                )
                 if N_LORA > 1:
-                    tl.store(da_out_ptr + (R_EACH + r0_idx) * stride_dao_r + offs_k[None, :], da1.to(da_out_ptr.dtype.element_ty), mask=ak_mask)
+                    tl.store(
+                        da_out_ptr + (R_EACH + r0_idx) * stride_dao_r + offs_k[None, :],
+                        da1.to(da_out_ptr.dtype.element_ty),
+                        mask=ak_mask,
+                    )
                 if N_LORA > 2:
-                    tl.store(da_out_ptr + (2 * R_EACH + r0_idx) * stride_dao_r + offs_k[None, :], da2.to(da_out_ptr.dtype.element_ty), mask=ak_mask)
+                    tl.store(
+                        da_out_ptr + (2 * R_EACH + r0_idx) * stride_dao_r + offs_k[None, :],
+                        da2.to(da_out_ptr.dtype.element_ty),
+                        mask=ak_mask,
+                    )
                 if N_LORA > 3:
-                    tl.store(da_out_ptr + (3 * R_EACH + r0_idx) * stride_dao_r + offs_k[None, :], da3.to(da_out_ptr.dtype.element_ty), mask=ak_mask)
+                    tl.store(
+                        da_out_ptr + (3 * R_EACH + r0_idx) * stride_dao_r + offs_k[None, :],
+                        da3.to(da_out_ptr.dtype.element_ty),
+                        mask=ak_mask,
+                    )
         else:
             part_base = da_part_ptr + pid_s.to(tl.int64) * stride_da_s
             tl.store(part_base + r0_idx * stride_da_r + offs_k[None, :], da0 * scaling, mask=ak_mask)
             if N_LORA > 1:
                 tl.store(part_base + (R_EACH + r0_idx) * stride_da_r + offs_k[None, :], da1 * scaling, mask=ak_mask)
             if N_LORA > 2:
-                tl.store(part_base + (2 * R_EACH + r0_idx) * stride_da_r + offs_k[None, :], da2 * scaling, mask=ak_mask)
+                tl.store(
+                    part_base + (2 * R_EACH + r0_idx) * stride_da_r + offs_k[None, :], da2 * scaling, mask=ak_mask
+                )
             if N_LORA > 3:
-                tl.store(part_base + (3 * R_EACH + r0_idx) * stride_da_r + offs_k[None, :], da3 * scaling, mask=ak_mask)
+                tl.store(
+                    part_base + (3 * R_EACH + r0_idx) * stride_da_r + offs_k[None, :], da3 * scaling, mask=ak_mask
+                )
 
 
 @triton.jit(do_not_specialize=["ROWS", "SPLITS"])
@@ -1940,14 +2040,13 @@ def _fused_lora_bwd_da_dx_chunk(
             )
         )
     )
-    r_exact = (
-        (r_dim == r_pad)
-        and ((r_dim % 8) == 0)
-        and (dh_c.data_ptr() % 16 == 0)
-        and (dh_c.stride(0) % 8 == 0)
-    )
+    r_exact = (r_dim == r_pad) and ((r_dim % 8) == 0) and (dh_c.data_ptr() % 16 == 0) and (dh_c.stride(0) % 8 == 0)
     num_warps = 8
-    done_cnt = _get_done_cnt_buffer(x_c.device, n_k_blocks) if (opt_on and compute_da and not direct_da and split_m <= 4) else None
+    done_cnt = (
+        _get_done_cnt_buffer(x_c.device, n_k_blocks)
+        if (opt_on and compute_da and not direct_da and split_m <= 4)
+        else None
+    )
     if opt_on and done_cnt is not None:
         fused_red = True
         _lora_bwd_da_dx_opt_kernel[(split_m, n_k_blocks)](
@@ -2090,7 +2189,9 @@ def fused_lora_bwd_da_dx(
     if n_rows == 0:
         da_dtype = a_c.dtype if a_c is not None else x_c.dtype
         da_zero = torch.zeros((r_tot, k_dim), device=x_c.device, dtype=da_dtype) if compute_da else None
-        dx_empty = (dx_base_c if inplace else torch.empty_like(dx_base_c)) if (compute_dx and dx_base_c is not None) else None
+        dx_empty = (
+            (dx_base_c if inplace else torch.empty_like(dx_base_c)) if (compute_dx and dx_base_c is not None) else None
+        )
         return da_zero, dx_empty
 
     if not compute_da and not compute_dx:
@@ -2165,11 +2266,17 @@ def fused_lora_bwd_da_dx_ptrs(
     x_c = x if x.stride(-1) == 1 else x.contiguous()
     dh_c = dh if dh.stride(-1) == 1 else dh.contiguous()
     a_cs = [a if a.stride(-1) == 1 else a.contiguous() for a in a_weights]
-    dx_base_c = (dx_base if dx_base.stride(-1) == 1 else dx_base.contiguous()) if (compute_dx and dx_base is not None) else None
+    dx_base_c = (
+        (dx_base if dx_base.stride(-1) == 1 else dx_base.contiguous())
+        if (compute_dx and dx_base is not None)
+        else None
+    )
     n_rows, k_dim = x_c.shape
     if n_rows == 0:
         da_zero = torch.zeros((r_tot, k_dim), device=x_c.device, dtype=a_cs[0].dtype) if compute_da else None
-        dx_empty = (dx_base_c if inplace else torch.empty_like(dx_base_c)) if (compute_dx and dx_base_c is not None) else None
+        dx_empty = (
+            (dx_base_c if inplace else torch.empty_like(dx_base_c)) if (compute_dx and dx_base_c is not None) else None
+        )
         return da_zero, dx_empty
 
     r_pad = max(16, triton.next_power_of_2(r_each))
@@ -2180,14 +2287,18 @@ def fused_lora_bwd_da_dx_ptrs(
     split_m, m_chunk = _choose_split_m(n_rows, block_m, n_k_blocks, target_ctas=288, max_splits=max_splits)
     direct_da = split_m == 1
 
-    dx_out = (dx_base_c if inplace else torch.empty_like(dx_base_c)) if (compute_dx and dx_base_c is not None) else None
+    dx_out = (
+        (dx_base_c if inplace else torch.empty_like(dx_base_c)) if (compute_dx and dx_base_c is not None) else None
+    )
     da_out = torch.empty((r_tot, k_dim), device=x_c.device, dtype=a_cs[0].dtype) if compute_da else None
     da_buf = (
         (da_out if direct_da else torch.empty((split_m, r_tot, k_dim), device=x_c.device, dtype=torch.float32))
         if compute_da
         else x_c
     )
-    done_cnt = _get_done_cnt_buffer(x_c.device, n_k_blocks) if (compute_da and not direct_da and split_m <= 4) else None
+    done_cnt = (
+        _get_done_cnt_buffer(x_c.device, n_k_blocks) if (compute_da and not direct_da and split_m <= 4) else None
+    )
     fused_red = compute_da and not direct_da and done_cnt is not None
 
     a0 = a_cs[0]
@@ -2522,13 +2633,29 @@ def _fused_mxfp8_quant_and_lora_a_opt_kernel(
 
     h_base = h_out_ptr if DIRECT_H else (h_out_ptr + pid_sk.to(tl.int64) * stride_hs)
     hm_mask = re_mask[None, :] if M_DIV_32 else (m_mask[:, None] & re_mask[None, :])
-    tl.store(h_base + rows64[:, None] * shm + offs_re[None, :], h0.to(h_out_ptr.dtype.element_ty) if DIRECT_H else h0, mask=hm_mask)
+    tl.store(
+        h_base + rows64[:, None] * shm + offs_re[None, :],
+        h0.to(h_out_ptr.dtype.element_ty) if DIRECT_H else h0,
+        mask=hm_mask,
+    )
     if N_LORA > 1:
-        tl.store(h_base + rows64[:, None] * shm + (R_EACH + offs_re)[None, :], h1.to(h_out_ptr.dtype.element_ty) if DIRECT_H else h1, mask=hm_mask)
+        tl.store(
+            h_base + rows64[:, None] * shm + (R_EACH + offs_re)[None, :],
+            h1.to(h_out_ptr.dtype.element_ty) if DIRECT_H else h1,
+            mask=hm_mask,
+        )
     if N_LORA > 2:
-        tl.store(h_base + rows64[:, None] * shm + (2 * R_EACH + offs_re)[None, :], h2.to(h_out_ptr.dtype.element_ty) if DIRECT_H else h2, mask=hm_mask)
+        tl.store(
+            h_base + rows64[:, None] * shm + (2 * R_EACH + offs_re)[None, :],
+            h2.to(h_out_ptr.dtype.element_ty) if DIRECT_H else h2,
+            mask=hm_mask,
+        )
     if N_LORA > 3:
-        tl.store(h_base + rows64[:, None] * shm + (3 * R_EACH + offs_re)[None, :], h3.to(h_out_ptr.dtype.element_ty) if DIRECT_H else h3, mask=hm_mask)
+        tl.store(
+            h_base + rows64[:, None] * shm + (3 * R_EACH + offs_re)[None, :],
+            h3.to(h_out_ptr.dtype.element_ty) if DIRECT_H else h3,
+            mask=hm_mask,
+        )
 
 
 def fused_mxfp8_quant_and_lora_a(
@@ -2821,8 +2948,12 @@ def _fused_sigmoid_mxfp8_quant_and_lora_a_kernel(
         rk_idx = (rk_start + it).to(tl.int64)
         k_off = rk_idx * 128
         if K_DIV_128:
-            o_raw = tl.load(o_ptr + rows64[:, None] * som + k_off + offs_k128[None, :], mask=m_mask[:, None], other=0.0)
-            g_raw = tl.load(g_ptr + rows64[:, None] * sgm + k_off + offs_k128[None, :], mask=m_mask[:, None], other=0.0)
+            o_raw = tl.load(
+                o_ptr + rows64[:, None] * som + k_off + offs_k128[None, :], mask=m_mask[:, None], other=0.0
+            )
+            g_raw = tl.load(
+                g_ptr + rows64[:, None] * sgm + k_off + offs_k128[None, :], mask=m_mask[:, None], other=0.0
+            )
         else:
             k_mask = (k_off + offs_k128) < K
             o_raw = tl.load(
@@ -3182,7 +3313,9 @@ def _fused_lora_da_dx_sigmoid_bwd_kernel(
             )
 
 
-@triton.jit(do_not_specialize=["N", "M_CHUNK", "SPLIT_M", "stride_om", "stride_gm", "stride_dxm", "stride_dom", "stride_dgm"])
+@triton.jit(
+    do_not_specialize=["N", "M_CHUNK", "SPLIT_M", "stride_om", "stride_gm", "stride_dxm", "stride_dom", "stride_dgm"]
+)
 def _fused_lora_da_dx_sigmoid_bwd_opt_kernel(
     o_ptr,
     g_ptr,
@@ -3386,7 +3519,11 @@ def _fused_lora_da_dx_sigmoid_bwd_opt_kernel(
                 da_scaled = tl.zeros((R_PAD, BLOCK_K), dtype=tl.float32)
                 for s_idx in range(SPLIT_M):
                     da_scaled += tl.load(
-                        da_part_ptr + s_idx.to(tl.int64) * stride_da_s + offs_r[:, None].to(tl.int64) * sdar + k_off + offs_k[None, :],
+                        da_part_ptr
+                        + s_idx.to(tl.int64) * stride_da_s
+                        + offs_r[:, None].to(tl.int64) * sdar
+                        + k_off
+                        + offs_k[None, :],
                         mask=da_mask,
                         other=0.0,
                         cache_modifier=".cg",
@@ -3435,14 +3572,18 @@ def fused_lora_da_dx_sigmoid_bwd(
 
     if need_dx and (dx_base is None or lora_a is None):
         raise ValueError("dx_base and lora_a are required when compute_do=True or compute_dg=True")
-    dx_base_c = (dx_base if dx_base.stride(-1) == 1 else dx_base.contiguous()) if (need_dx and dx_base is not None) else None
+    dx_base_c = (
+        (dx_base if dx_base.stride(-1) == 1 else dx_base.contiguous()) if (need_dx and dx_base is not None) else None
+    )
     a_c = (lora_a if lora_a.stride(-1) == 1 else lora_a.contiguous()) if lora_a is not None else None
 
     if n_rows == 0:
         do_empty = torch.empty((0, k_dim), device=o_c.device, dtype=o_c.dtype) if compute_do else None
         dg_empty = (
-            dg_out if dg_out is not None else torch.empty((0, k_dim), device=g_c.device, dtype=g_c.dtype)
-        ) if compute_dg else None
+            (dg_out if dg_out is not None else torch.empty((0, k_dim), device=g_c.device, dtype=g_c.dtype))
+            if compute_dg
+            else None
+        )
         da_dtype = a_c.dtype if a_c is not None else o_c.dtype
         da_zero = torch.zeros((r_dim, k_dim), device=o_c.device, dtype=da_dtype) if compute_da else None
         return do_empty, dg_empty, da_zero
@@ -3528,14 +3669,13 @@ def fused_lora_da_dx_sigmoid_bwd(
         and (da_row_stride % 8 == 0)
         and (k_dim % 8 == 0)
     )
-    r_aligned_8 = (
-        (r_dim == r_pad)
-        and (r_dim % 8 == 0)
-        and (dh_c.data_ptr() % 16 == 0)
-        and (dh_c.stride(0) % 8 == 0)
-    )
+    r_aligned_8 = (r_dim == r_pad) and (r_dim % 8 == 0) and (dh_c.data_ptr() % 16 == 0) and (dh_c.stride(0) % 8 == 0)
 
-    done_cnt = _get_done_cnt_buffer(o_c.device, n_k_tiles) if (opt_on and compute_da and not direct_da and actual_sm <= 4) else None
+    done_cnt = (
+        _get_done_cnt_buffer(o_c.device, n_k_tiles)
+        if (opt_on and compute_da and not direct_da and actual_sm <= 4)
+        else None
+    )
     if opt_on and done_cnt is not None:
         fused_red = True
         _fused_lora_da_dx_sigmoid_bwd_opt_kernel[(actual_sm, n_k_tiles)](

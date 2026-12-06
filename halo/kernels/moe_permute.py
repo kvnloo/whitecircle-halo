@@ -206,9 +206,7 @@ def _gather_reduce_kernel(
     for k in tl.static_range(TOP_K):
         src_row = tl.load(inv_map_ptr + row * TOP_K + k)
         valid = src_row < n_src
-        src_base = src_ptr + (
-            tl.multiple_of(src_row.to(tl.int64) * h64, 8) if EVEN_H else src_row.to(tl.int64) * h64
-        )
+        src_base = src_ptr + (tl.multiple_of(src_row.to(tl.int64) * h64, 8) if EVEN_H else src_row.to(tl.int64) * h64)
         if EVEN_H:
             vals = tl.load(src_base + cols, mask=valid, other=0.0, eviction_policy="evict_first").to(tl.float32)
         else:
@@ -350,7 +348,9 @@ def build_inv_map(sorted_token_idx: torch.Tensor, recv_N: int, width: int) -> to
         _build_inv_map_scatter_kernel[(triton.cdiv(n_sorted, 256),)](
             sorted_c, counts, inv_map, n_sorted, recv_N, WIDTH=8, BLOCK=256, num_warps=4
         )
-        _sort_inv_map_w8_kernel[(triton.cdiv(recv_N, 128),)](inv_map, counts, recv_N, n_sorted, BLOCK_R=128, num_warps=4)
+        _sort_inv_map_w8_kernel[(triton.cdiv(recv_N, 128),)](
+            inv_map, counts, recv_N, n_sorted, BLOCK_R=128, num_warps=4
+        )
         return inv_map
     inv_map = torch.full((recv_N, width), n_sorted, dtype=torch.long, device=device)
     order = torch.argsort(sorted_token_idx, stable=True)

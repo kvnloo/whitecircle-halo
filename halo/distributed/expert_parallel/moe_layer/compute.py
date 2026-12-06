@@ -206,9 +206,7 @@ class EPExpertComputeMixin:
         ):
             return False
         bank = self.build_frozen_bank("gate_up_proj")
-        return supports_sm120_frozen_grouped_mm(
-            tokens, tokens, bank.quant_format, bank.out_features, bank.in_features
-        )
+        return supports_sm120_frozen_grouped_mm(tokens, tokens, bank.quant_format, bank.out_features, bank.in_features)
 
     def _can_fuse_sonicmoe_ffn(
         self,
@@ -434,7 +432,9 @@ class EPExpertComputeMixin:
         gate_up_bank = self.build_frozen_bank("gate_up_proj")
         down_bank = self.build_frozen_bank("down_proj")
         tokens_cast = tokens if tokens.dtype == output_dtype else tokens.to(output_dtype)
-        sorted_weights_out = sorted_weights if sorted_weights.dtype == output_dtype else sorted_weights.to(output_dtype)
+        sorted_weights_out = (
+            sorted_weights if sorted_weights.dtype == output_dtype else sorted_weights.to(output_dtype)
+        )
         if self._can_fuse_sonicmoe_ffn(
             tokens_cast,
             offs,

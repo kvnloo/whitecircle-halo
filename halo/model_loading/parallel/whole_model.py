@@ -199,7 +199,9 @@ def warm_attention_kernels(model: PreTrainedModel, *, dtype: torch.dtype) -> Non
     banks, joined. A failed FA4 warm-up only warns, and that rank compiles at first use; any other failure reaches the
     join and raises on every rank."""
     # Always record frozen-bank layer order (even on world_size == 1 where _warm_then_join is a no-op).
-    register_frozen_banks_order(bank for _name, layer in named_ep_layers(model) for bank in layer.frozen_expert_banks())
+    register_frozen_banks_order(
+        bank for _name, layer in named_ep_layers(model) for bank in layer.frozen_expert_banks()
+    )
     _warm_then_join(
         partial(warm_fa4_kernels, model, dtype=dtype),
         partial(warm_flex_sliding_kernels, model, dtype=dtype),

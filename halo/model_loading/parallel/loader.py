@@ -291,9 +291,7 @@ def _checkpoint_has_packed_frozen_experts(local_dir: str, model_config) -> bool:
         weights = resolve_checkpoint_weights(local_dir).require_safetensors("checkpoint")
     except (FileNotFoundError, KeyError, OSError, ValueError):
         return False
-    suffixes = tuple(
-        f".{attr}" for slot in spec.frozen_expert_slots for attr in (slot.hub_stem, slot.weight) if attr
-    )
+    suffixes = tuple(f".{attr}" for slot in spec.frozen_expert_slots for attr in (slot.hub_stem, slot.weight) if attr)
     sample_key = next((k for k in weights.weight_map if k.endswith(suffixes)), None)
     if sample_key is None:
         return False

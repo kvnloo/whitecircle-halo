@@ -340,9 +340,7 @@ def _get_kernel_class() -> type:
             num_k_tiles = (k_end - k_begin + self.bn - 1) // self.bn
             e_mask = EXTENT - 1
 
-            atom_s128 = cute.make_copy_atom(
-                cute.nvgpu.CopyUniversalOp(), self.dtype, num_bits_per_copy=128
-            )
+            atom_s128 = cute.make_copy_atom(cute.nvgpu.CopyUniversalOp(), self.dtype, num_bits_per_copy=128)
             sShift_8 = cute.logical_divide(sShift, (None, 8))
             zero_vec = cute.make_rmem_tensor((8,), self.dtype)
             zero_vec.fill(self.dtype(0.0))
@@ -357,7 +355,9 @@ def _get_kernel_class() -> type:
                     tKgK = thr_g2s_K.partition_S(gK_tile)
                     tDSgDS = thr_g2s_DS.partition_S(gDS_tile)
                     cK = cute.local_tile(
-                        cute.make_identity_tensor((S, self.head_dim)), (self.bn, self.head_dim), (start_n // self.bn, 0)
+                        cute.make_identity_tensor((S, self.head_dim)),
+                        (self.bn, self.head_dim),
+                        (start_n // self.bn, 0),
                     )
                     tKcK = thr_g2s_K.partition_S(cK)
                     cDS = cute.local_tile(
@@ -496,7 +496,9 @@ def _get_kernel_class() -> type:
 
             gDQ_tile = cute.local_tile(mDQ[b, h, None, None], (self.bm, self.head_dim), (pid_m, 0))
             tCgDQ = thr_mma_dq.partition_C(gDQ_tile)
-            cDQ_tile = cute.local_tile(cute.make_identity_tensor((S, self.head_dim)), (self.bm, self.head_dim), (pid_m, 0))
+            cDQ_tile = cute.local_tile(
+                cute.make_identity_tensor((S, self.head_dim)), (self.bm, self.head_dim), (pid_m, 0)
+            )
             tCcDQ = thr_mma_dq.partition_C(cDQ_tile)
             for i in cutlass.range_constexpr(cute.size(acc_dq)):
                 if tCcDQ[i][0] < S:
@@ -572,14 +574,15 @@ def compile_sm120_cute_dq_dr(
         mK = cute.runtime.make_fake_tensor(
             cutlass_dt, (sym_b, h_kv, sym_s, head_dim), stride=(_s32(), _s32(), _s32(), 1), assumed_align=16
         )
-        mP = cute.runtime.make_fake_tensor(
-            cutlass_dt, (d_rel, sym_e), stride=(_s32(), 1), assumed_align=16
-        )
+        mP = cute.runtime.make_fake_tensor(cutlass_dt, (d_rel, sym_e), stride=(_s32(), 1), assumed_align=16)
         mDQ = cute.runtime.make_fake_tensor(
             cutlass_dt, (sym_b, num_heads, sym_s, head_dim), stride=(_s32(), _s32(), head_dim, 1), assumed_align=16
         )
         mDR = cute.runtime.make_fake_tensor(
-            cutlass_dt, (sym_b, sym_s, num_heads, d_rel), stride=(_s32(), num_heads * d_rel, d_rel, 1), assumed_align=16
+            cutlass_dt,
+            (sym_b, sym_s, num_heads, d_rel),
+            stride=(_s32(), num_heads * d_rel, d_rel, 1),
+            assumed_align=16,
         )
         mFirstK = cute.runtime.make_fake_tensor(
             cutlass.Int32, (sym_b, sym_s), stride=(cute.sym_int32(), 1), assumed_align=4
@@ -622,11 +625,7 @@ def compile_sm120_cute_dq_dr(
 
 
 def _aligned_128b(t: torch.Tensor) -> bool:
-    return (
-        t.stride(-1) == 1
-        and (t.data_ptr() & 15) == 0
-        and all((t.stride(i) & 7) == 0 for i in range(t.dim() - 1))
-    )
+    return t.stride(-1) == 1 and (t.data_ptr() & 15) == 0 and all((t.stride(i) & 7) == 0 for i in range(t.dim() - 1))
 
 
 def _fits_int32_span(t: torch.Tensor) -> bool:
@@ -634,9 +633,7 @@ def _fits_int32_span(t: torch.Tensor) -> bool:
     return span < (1 << 31)
 
 
-def _should_use_ws_dq_dr(
-    batch_size: int, seq_len: int, head_dim: int, d_rel: int, extent: int, mode: str
-) -> bool:
+def _should_use_ws_dq_dr(batch_size: int, seq_len: int, head_dim: int, d_rel: int, extent: int, mode: str) -> bool:
     return (
         (mode != "auto" or batch_size * seq_len >= _WS_DQ_DR_AUTO_MIN_TOKENS)
         and seq_len >= _WS_DQ_DR_TILE_M
@@ -827,7 +824,9 @@ def _get_ws_dq_dr_kernel_class() -> type:
             sP_chunks_struct = cute.struct.Align[
                 cute.struct.MemRange[self.dtype, cute.cosize(self.sP_chunks_layout)], self.buffer_align_bytes
             ]
-            sScr_struct = cute.struct.Align[cute.struct.MemRange[self.dtype, cosize_sScr_or_dR], self.buffer_align_bytes]
+            sScr_struct = cute.struct.Align[
+                cute.struct.MemRange[self.dtype, cosize_sScr_or_dR], self.buffer_align_bytes
+            ]
             mbar_ds_struct = cute.struct.MemRange[cutlass.Int64, self.num_stages * 2]
             mbar_k_struct = cute.struct.MemRange[cutlass.Int64, self.num_stages * 2]
             mbar_p_struct = cute.struct.MemRange[cutlass.Int64, self.num_stages_p * 2]
@@ -967,9 +966,7 @@ def _get_ws_dq_dr_kernel_class() -> type:
             storage = smem.allocate(SharedStorage)
 
             tma_group = cutlass.pipeline.CooperativeGroup(cutlass.pipeline.Agent.Thread, 1)
-            mma_group = cutlass.pipeline.CooperativeGroup(
-                cutlass.pipeline.Agent.Thread, self.num_mma_warps
-            )
+            mma_group = cutlass.pipeline.CooperativeGroup(cutlass.pipeline.Agent.Thread, self.num_mma_warps)
             pipeline_ds = pipeline_custom.PipelineTmaAsync.create(
                 barrier_storage=storage.mbar_ptr_DS.data_ptr(),
                 num_stages=self.num_stages,
@@ -1000,12 +997,8 @@ def _get_ws_dq_dr_kernel_class() -> type:
             sK = storage.sK.get_tensor(sK_layout.outer, swizzle=sK_layout.inner)
             sKt = layout_utils.transpose_view(sK)
             sdQ = storage.sK.get_tensor(sdQ_layout.outer, swizzle=sdQ_layout.inner)
-            sP_chunks = storage.sP_chunks.get_tensor(
-                sP_chunks_layout.outer, swizzle=sP_chunks_layout.inner
-            )
-            sScratch = storage.sScratch.get_tensor(
-                sScratch_layout.outer, swizzle=sScratch_layout.inner
-            )
+            sP_chunks = storage.sP_chunks.get_tensor(sP_chunks_layout.outer, swizzle=sP_chunks_layout.inner)
+            sScratch = storage.sScratch.get_tensor(sScratch_layout.outer, swizzle=sScratch_layout.inner)
             sdR = storage.sScratch.get_tensor(sdR_layout.outer, swizzle=sdR_layout.inner)
 
             q_start = m_block * self.tile_m
@@ -1028,15 +1021,9 @@ def _get_ws_dq_dr_kernel_class() -> type:
                     gDS = cute.local_tile(mDS_cur, (self.tile_m, self.tile_n), (m_block, None))
                     gK = cute.local_tile(mK_cur, (self.tile_n, self.tile_hdim), (None, 0))
                     gP_all = cute.local_tile(mP, (self.d_rel, 32), (0, None))
-                    load_DS, _, _ = copy_utils.tma_get_copy_fn(
-                        tma_atom_DS, 0, cute.make_layout(1), gDS, sDS
-                    )
-                    load_K, _, _ = copy_utils.tma_get_copy_fn(
-                        tma_atom_K, 0, cute.make_layout(1), gK, sK
-                    )
-                    load_P, _, _ = copy_utils.tma_get_copy_fn(
-                        tma_atom_P, 0, cute.make_layout(1), gP_all, sP_chunks
-                    )
+                    load_DS, _, _ = copy_utils.tma_get_copy_fn(tma_atom_DS, 0, cute.make_layout(1), gDS, sDS)
+                    load_K, _, _ = copy_utils.tma_get_copy_fn(tma_atom_K, 0, cute.make_layout(1), gK, sK)
+                    load_P, _, _ = copy_utils.tma_get_copy_fn(tma_atom_P, 0, cute.make_layout(1), gP_all, sP_chunks)
                     max_p_chk = (extent // 32) - 1
 
                     ds_prod_state = pipeline_custom.make_pipeline_state(
@@ -1073,9 +1060,7 @@ def _get_ws_dq_dr_kernel_class() -> type:
                         p_chk_base_i = (m_block * 2 - nb - 1) * 2
                         dst_base_i = p_prod_state.index * 6
                         for ci in cutlass.range_constexpr(6):
-                            safe_pc_i = cutlass.max(
-                                Int32(0), cutlass.min(p_chk_base_i + ci, max_p_chk)
-                            )
+                            safe_pc_i = cutlass.max(Int32(0), cutlass.min(p_chk_base_i + ci, max_p_chk))
                             load_P(src_idx=safe_pc_i, dst_idx=dst_base_i + ci, tma_bar_ptr=p_bar_i)
                         p_prod_state.advance()
             else:
@@ -1089,18 +1074,14 @@ def _get_ws_dq_dr_kernel_class() -> type:
 
                 tOrdS_dq = thr_mma_dq.make_fragment_A(thr_mma_dq.partition_A(sDS[None, None, 0]))
                 tOrKt_dq = thr_mma_dq.make_fragment_B(thr_mma_dq.partition_B(sKt[None, None, 0]))
-                acc_dQ = cute.make_rmem_tensor(
-                    thr_mma_dq.partition_shape_C((self.tile_m, self.tile_hdim)), Float32
-                )
+                acc_dQ = cute.make_rmem_tensor(thr_mma_dq.partition_shape_C((self.tile_m, self.tile_hdim)), Float32)
                 acc_dQ.fill(0.0)
 
                 sScr_0 = sScratch[None, None, 0]
                 sP_0 = sP_chunks[None, None, 0]
                 tOrSh_dr = thr_mma_dr.make_fragment_A(thr_mma_dr.partition_A(sScr_0))
                 tOrP_dr = thr_mma_dr.make_fragment_B(thr_mma_dr.partition_B(sP_0))
-                acc_dR = cute.make_rmem_tensor(
-                    thr_mma_dr.partition_shape_C((16, self.d_rel)), Float32
-                )
+                acc_dR = cute.make_rmem_tensor(thr_mma_dr.partition_shape_C((16, self.d_rel)), Float32)
                 acc_dR.fill(0.0)
 
                 smem_atom_Kmajor = cute.make_copy_atom(
@@ -1109,12 +1090,8 @@ def _get_ws_dq_dr_kernel_class() -> type:
                 smem_atom_Mmajor = cute.make_copy_atom(
                     warp.LdMatrix8x8x16bOp(transpose=True, num_matrices=4), self.dtype
                 )
-                smem_atom_R = cute.make_copy_atom(
-                    warp.LdMatrix8x8x16bOp(transpose=False, num_matrices=2), self.dtype
-                )
-                smem_store_C = cute.make_copy_atom(
-                    warp.StMatrix8x8x16bOp(transpose=False, num_matrices=4), self.dtype
-                )
+                smem_atom_R = cute.make_copy_atom(warp.LdMatrix8x8x16bOp(transpose=False, num_matrices=2), self.dtype)
+                smem_store_C = cute.make_copy_atom(warp.StMatrix8x8x16bOp(transpose=False, num_matrices=4), self.dtype)
 
                 smem_thr_dS_dq = utils.make_tiled_copy_A(smem_atom_Kmajor, tiled_mma_dq).get_slice(tidx)
                 smem_thr_Kt_dq = utils.make_tiled_copy_B(smem_atom_Mmajor, tiled_mma_dq).get_slice(tidx)
@@ -1131,9 +1108,7 @@ def _get_ws_dq_dr_kernel_class() -> type:
                     row_fk_w[r] = Int32(mFirstK[batch_idx, qr]) if qr < seq_len else seq_len
 
                 if n_tiles > 0 and wg_idx == 1:
-                    cute.arch.barrier_arrive(
-                        barrier_id=_WS_BARRIER_SCHED_WG0, number_of_threads=self.num_mma_threads
-                    )
+                    cute.arch.barrier_arrive(barrier_id=_WS_BARRIER_SCHED_WG0, number_of_threads=self.num_mma_threads)
 
                 ds_cons_state = pipeline_custom.make_pipeline_state(
                     cutlass.pipeline.PipelineUserType.Consumer, self.num_stages
@@ -1145,9 +1120,7 @@ def _get_ws_dq_dr_kernel_class() -> type:
                     cutlass.pipeline.PipelineUserType.Consumer, self.num_stages_p
                 )
 
-                atom_s128 = cute.make_copy_atom(
-                    cute.nvgpu.CopyUniversalOp(), self.dtype, num_bits_per_copy=128
-                )
+                atom_s128 = cute.make_copy_atom(cute.nvgpu.CopyUniversalOp(), self.dtype, num_bits_per_copy=128)
                 zero_vec = cute.make_rmem_tensor((8,), self.dtype)
                 zero_vec.fill(self.dtype(0.0))
 
@@ -1185,9 +1158,7 @@ def _get_ws_dq_dr_kernel_class() -> type:
                             for c_i in cutlass.range_constexpr(4):
                                 k_loc = c_pair + c_i
                                 d_off = r_in_w + warp_d_bias - k_loc
-                                sScratch[r_in_w, d_off & 31, scr_base + (d_off >> 5)] = sDS[
-                                    q_row, k_loc, ds_st
-                                ]
+                                sScratch[r_in_w, d_off & 31, scr_base + (d_off >> 5)] = sDS[q_row, k_loc, ds_st]
                     else:
                         for r_i in cutlass.range_constexpr(8):
                             r_in_w = r_half + r_i
@@ -1262,9 +1233,7 @@ def _get_ws_dq_dr_kernel_class() -> type:
                 smem_thr_st_dr = cute.make_tiled_copy_C(smem_store_dr, tiled_mma_dr).get_slice(lane_id)
                 sdR_warp = cute.local_tile(sdR, (16, self.d_rel), (warp_idx, 0))
                 cute.copy(smem_store_C, smem_thr_st_dq.retile(rdQ), smem_thr_st_dq.partition_D(sdQ))
-                cute.copy(
-                    smem_store_dr, smem_thr_st_dr.retile(rdR), smem_thr_st_dr.partition_D(sdR_warp)
-                )
+                cute.copy(smem_store_dr, smem_thr_st_dr.retile(rdR), smem_thr_st_dr.partition_D(sdR_warp))
                 cute.arch.fence_view_async_shared()
                 cute.arch.barrier(barrier_id=_WS_BARRIER_EPI, number_of_threads=self.num_mma_threads)
 
@@ -1337,9 +1306,7 @@ def compile_sm120_ws_dq_dr(
         mK = cute.runtime.make_fake_tensor(
             cutlass_dt, (sym_b, sym_hkv, sym_s, head_dim), stride=(_s32(), _s32(), _s32(), 1), assumed_align=16
         )
-        mP = cute.runtime.make_fake_tensor(
-            cutlass_dt, (d_rel, sym_e), stride=(sym_e, 1), assumed_align=16
-        )
+        mP = cute.runtime.make_fake_tensor(cutlass_dt, (d_rel, sym_e), stride=(sym_e, 1), assumed_align=16)
         mDQ = cute.runtime.make_fake_tensor(
             cutlass_dt, (sym_b, sym_h, sym_s, head_dim), stride=(_s32(), _s32(), head_dim, 1), assumed_align=16
         )
@@ -1572,9 +1539,7 @@ def _get_warpspec_dqdr_kernel_class() -> type:
             self.sP_chunks_layout = sm90_utils.make_smem_layout(
                 self.dtype, LayoutEnum.ROW_MAJOR, (self.d_rel, 32), stage=4 * self.num_stages
             )
-            self.sScratch_layout = sm90_utils.make_smem_layout(
-                self.dtype, LayoutEnum.ROW_MAJOR, (32, 128), stage=2
-            )
+            self.sScratch_layout = sm90_utils.make_smem_layout(self.dtype, LayoutEnum.ROW_MAJOR, (32, 128), stage=2)
 
         def _get_tiled_mma(self):
             mma_op = warp.MmaF16BF16Op(self.dtype, Float32, (16, 8, 16))
@@ -1586,9 +1551,7 @@ def _get_warpspec_dqdr_kernel_class() -> type:
 
         def _get_shared_storage_cls(self):
             cosize_sK_or_QdO = max(cute.cosize(self.sK_2s_layout), 2 * cute.cosize(self.sQ_layout))
-            sK_struct = cute.struct.Align[
-                cute.struct.MemRange[self.dtype, cosize_sK_or_QdO], self.buffer_align_bytes
-            ]
+            sK_struct = cute.struct.Align[cute.struct.MemRange[self.dtype, cosize_sK_or_QdO], self.buffer_align_bytes]
             sV_struct = cute.struct.Align[
                 cute.struct.MemRange[self.dtype, cute.cosize(self.sV_2s_layout)], self.buffer_align_bytes
             ]
@@ -1644,9 +1607,7 @@ def _get_warpspec_dqdr_kernel_class() -> type:
             SharedStorage = self._get_shared_storage_cls()
             tiled_mma_qk, tiled_mma_dq, tiled_mma_dr = self._get_tiled_mma()
 
-            mQ, mK, mV, mR, mP, mdO, mdQ, mdR = [
-                assume_tensor_aligned(t) for t in (mQ, mK, mV, mR, mP, mdO, mdQ, mdR)
-            ]
+            mQ, mK, mV, mR, mP, mdO, mdQ, mdR = [assume_tensor_aligned(t) for t in (mQ, mK, mV, mR, mP, mdO, mdQ, mdR)]
 
             mQ_t = cute.make_tensor(mQ.iterator, cute.select(mQ.layout, mode=[2, 3, 1, 0]))
             mK_t = cute.make_tensor(mK.iterator, cute.select(mK.layout, mode=[2, 3, 1, 0]))
@@ -1684,9 +1645,8 @@ def _get_warpspec_dqdr_kernel_class() -> type:
                 tma_op_s2g, mdR_t, self.sR_layout, (self.tile_m, self.d_rel), 1
             )
 
-            self.tma_bytes_QdO = (
-                2 * cute.size_in_bytes(self.dtype, self.sQ_layout)
-                + cute.size_in_bytes(self.dtype, self.sR_layout)
+            self.tma_bytes_QdO = 2 * cute.size_in_bytes(self.dtype, self.sQ_layout) + cute.size_in_bytes(
+                self.dtype, self.sR_layout
             )
             self.tma_bytes_K = cute.size_in_bytes(self.dtype, cute.select(self.sK_2s_layout, mode=[0, 1]))
             self.tma_bytes_V = cute.size_in_bytes(self.dtype, cute.select(self.sV_2s_layout, mode=[0, 1]))
@@ -1806,9 +1766,7 @@ def _get_warpspec_dqdr_kernel_class() -> type:
             storage = smem.allocate(SharedStorage)
 
             tma_group = cutlass.pipeline.CooperativeGroup(cutlass.pipeline.Agent.Thread, 1)
-            mma_group = cutlass.pipeline.CooperativeGroup(
-                cutlass.pipeline.Agent.Thread, self.num_mma_warps
-            )
+            mma_group = cutlass.pipeline.CooperativeGroup(cutlass.pipeline.Agent.Thread, self.num_mma_warps)
             pipeline_qdo = pipeline_custom.PipelineTmaAsync.create(
                 barrier_storage=storage.mbar_ptr_QdO.data_ptr(),
                 num_stages=1,
@@ -1851,9 +1809,7 @@ def _get_warpspec_dqdr_kernel_class() -> type:
             sdQ = sQ
             sR = storage.sR.get_tensor(sR_layout.outer, swizzle=sR_layout.inner)
             sdR = sR
-            sP_chunks = storage.sP_chunks.get_tensor(
-                sP_chunks_layout.outer, swizzle=sP_chunks_layout.inner
-            )
+            sP_chunks = storage.sP_chunks.get_tensor(sP_chunks_layout.outer, swizzle=sP_chunks_layout.inner)
             sP_chunks_t = layout_utils.transpose_view(sP_chunks)
 
             q_start = m_block * self.tile_m
@@ -1885,9 +1841,7 @@ def _get_warpspec_dqdr_kernel_class() -> type:
                         tma_atom_R, 0, cute.make_layout(1), gR, sR, single_stage=True
                     )
 
-                    qdo_prod_state = pipeline_custom.make_pipeline_state(
-                        cutlass.pipeline.PipelineUserType.Producer, 1
-                    )
+                    qdo_prod_state = pipeline_custom.make_pipeline_state(cutlass.pipeline.PipelineUserType.Producer, 1)
                     pipeline_qdo.producer_acquire(qdo_prod_state)
                     qdo_bar = pipeline_qdo.sync_object_full.get_barrier(0)
                     load_Q(tma_bar_ptr=qdo_bar)
@@ -1899,15 +1853,9 @@ def _get_warpspec_dqdr_kernel_class() -> type:
                     gK = cute.local_tile(mK_cur, (self.tile_n, self.tile_hdim), (None, 0))
                     gV = cute.local_tile(mV_cur, (self.tile_n, self.tile_hdim), (None, 0))
                     gP_all = cute.local_tile(mP, (self.d_rel, 32), (0, None))
-                    load_K, _, _ = copy_utils.tma_get_copy_fn(
-                        tma_atom_K, 0, cute.make_layout(1), gK, sK
-                    )
-                    load_V, _, _ = copy_utils.tma_get_copy_fn(
-                        tma_atom_V, 0, cute.make_layout(1), gV, sV
-                    )
-                    load_P, _, _ = copy_utils.tma_get_copy_fn(
-                        tma_atom_P, 0, cute.make_layout(1), gP_all, sP_chunks
-                    )
+                    load_K, _, _ = copy_utils.tma_get_copy_fn(tma_atom_K, 0, cute.make_layout(1), gK, sK)
+                    load_V, _, _ = copy_utils.tma_get_copy_fn(tma_atom_V, 0, cute.make_layout(1), gV, sV)
+                    load_P, _, _ = copy_utils.tma_get_copy_fn(tma_atom_P, 0, cute.make_layout(1), gP_all, sP_chunks)
                     max_p_chk = (extent // 32) - 1
 
                     k_prod_state = pipeline_custom.make_pipeline_state(
@@ -1931,17 +1879,13 @@ def _get_warpspec_dqdr_kernel_class() -> type:
                     )
                     v_prod_state.advance()
 
-                    if const_expr(self.window_fits_extent) or (
-                        q_start - (k0_start + self.tile_n - 1) < extent
-                    ):
+                    if const_expr(self.window_fits_extent) or (q_start - (k0_start + self.tile_n - 1) < extent):
                         pipeline_p.producer_acquire(p_prod_state)
                         p_bar_0 = pipeline_p.sync_object_full.get_barrier(p_prod_state.index)
                         p_chk_base_0 = (m_block - n0 - 1) * 2
                         dst_base_0 = p_prod_state.index * 4
                         for ci in cutlass.range_constexpr(4):
-                            safe_pc_0 = cutlass.max(
-                                Int32(0), cutlass.min(p_chk_base_0 + ci, max_p_chk)
-                            )
+                            safe_pc_0 = cutlass.max(Int32(0), cutlass.min(p_chk_base_0 + ci, max_p_chk))
                             load_P(src_idx=safe_pc_0, dst_idx=dst_base_0 + ci, tma_bar_ptr=p_bar_0)
                         p_prod_state.advance()
 
@@ -1968,17 +1912,13 @@ def _get_warpspec_dqdr_kernel_class() -> type:
                         )
                         k_prod_state.advance()
 
-                        if const_expr(self.window_fits_extent) or (
-                            q_start - (k_start + self.tile_n - 1) < extent
-                        ):
+                        if const_expr(self.window_fits_extent) or (q_start - (k_start + self.tile_n - 1) < extent):
                             pipeline_p.producer_acquire(p_prod_state)
                             p_bar_i = pipeline_p.sync_object_full.get_barrier(p_prod_state.index)
                             p_chk_base_i = (m_block - nb - 1) * 2
                             dst_base_i = p_prod_state.index * 4
                             for ci in cutlass.range_constexpr(4):
-                                safe_pc_i = cutlass.max(
-                                    Int32(0), cutlass.min(p_chk_base_i + ci, max_p_chk)
-                                )
+                                safe_pc_i = cutlass.max(Int32(0), cutlass.min(p_chk_base_i + ci, max_p_chk))
                                 load_P(src_idx=safe_pc_i, dst_idx=dst_base_i + ci, tma_bar_ptr=p_bar_i)
                             p_prod_state.advance()
 
@@ -2005,9 +1945,7 @@ def _get_warpspec_dqdr_kernel_class() -> type:
                 sdO_wg = cute.local_tile(sdO, (32, self.tile_hdim), (wg_idx, 0))
                 sR_wg = cute.local_tile(sR, (32, self.d_rel), (wg_idx, 0))
 
-                sScratch = storage.sScratch.get_tensor(
-                    sScratch_layout.outer, swizzle=sScratch_layout.inner
-                )
+                sScratch = storage.sScratch.get_tensor(sScratch_layout.outer, swizzle=sScratch_layout.inner)
                 sScr_wg = sScratch[None, None, wg_idx]
                 sdS_wg = cute.local_tile(sScr_wg, (32, self.tile_n), (0, 0))
 
@@ -2017,21 +1955,13 @@ def _get_warpspec_dqdr_kernel_class() -> type:
                 rK_qk = thr_mma_qk.make_fragment_B(thr_mma_qk.partition_B(sK[None, None, 0]))
                 rV_qk = thr_mma_qk.make_fragment_B(thr_mma_qk.partition_B(sV[None, None, 0]))
 
-                acc_dQ = cute.make_rmem_tensor(
-                    thr_mma_dq.partition_shape_C((32, self.tile_hdim)), Float32
-                )
-                acc_dR = cute.make_rmem_tensor(
-                    thr_mma_dr.partition_shape_C((32, self.d_rel)), Float32
-                )
+                acc_dQ = cute.make_rmem_tensor(thr_mma_dq.partition_shape_C((32, self.tile_hdim)), Float32)
+                acc_dR = cute.make_rmem_tensor(thr_mma_dr.partition_shape_C((32, self.d_rel)), Float32)
                 acc_dQ.fill(0.0)
                 acc_dR.fill(0.0)
 
-                acc_S = cute.make_rmem_tensor(
-                    thr_mma_qk.partition_shape_C((32, self.tile_n)), Float32
-                )
-                acc_dP = cute.make_rmem_tensor(
-                    thr_mma_qk.partition_shape_C((32, self.tile_n)), Float32
-                )
+                acc_S = cute.make_rmem_tensor(thr_mma_qk.partition_shape_C((32, self.tile_n)), Float32)
+                acc_dP = cute.make_rmem_tensor(thr_mma_qk.partition_shape_C((32, self.tile_n)), Float32)
                 rDS_bf16 = cute.make_rmem_tensor_like(acc_S, self.dtype)
 
                 smem_atom_Kmajor = cute.make_copy_atom(
@@ -2040,12 +1970,8 @@ def _get_warpspec_dqdr_kernel_class() -> type:
                 smem_atom_Mmajor = cute.make_copy_atom(
                     warp.LdMatrix8x8x16bOp(transpose=True, num_matrices=4), self.dtype
                 )
-                smem_atom_R = cute.make_copy_atom(
-                    warp.LdMatrix8x8x16bOp(transpose=False, num_matrices=2), self.dtype
-                )
-                smem_store_C = cute.make_copy_atom(
-                    warp.StMatrix8x8x16bOp(transpose=False, num_matrices=4), self.dtype
-                )
+                smem_atom_R = cute.make_copy_atom(warp.LdMatrix8x8x16bOp(transpose=False, num_matrices=2), self.dtype)
+                smem_store_C = cute.make_copy_atom(warp.StMatrix8x8x16bOp(transpose=False, num_matrices=4), self.dtype)
 
                 smem_thr_Q = utils.make_tiled_copy_A(smem_atom_Kmajor, tiled_mma_qk).get_slice(tidx_wg)
                 smem_thr_R = utils.make_tiled_copy_A(smem_atom_R, tiled_mma_qk).get_slice(tidx_wg)
@@ -2099,9 +2025,7 @@ def _get_warpspec_dqdr_kernel_class() -> type:
                         row_fk[rq] = seq_len
 
                 if n_tiles > 0:
-                    qdo_cons_state = pipeline_custom.make_pipeline_state(
-                        cutlass.pipeline.PipelineUserType.Consumer, 1
-                    )
+                    qdo_cons_state = pipeline_custom.make_pipeline_state(cutlass.pipeline.PipelineUserType.Consumer, 1)
                     pipeline_qdo.consumer_wait(qdo_cons_state)
                     cute.copy(smem_atom_Kmajor, smem_thr_Q.partition_S(sQ_wg), smem_thr_Q.retile(rQ))
                     cute.copy(smem_atom_Kmajor, smem_thr_Q.partition_S(sdO_wg), smem_thr_Q.retile(rdO))
@@ -2110,9 +2034,7 @@ def _get_warpspec_dqdr_kernel_class() -> type:
                     pipeline_qdo.consumer_release(qdo_cons_state)
 
                     if wg_idx == 1:
-                        cute.arch.barrier_arrive(
-                            barrier_id=_BARRIER_SCHED_WG0, number_of_threads=self.num_mma_threads
-                        )
+                        cute.arch.barrier_arrive(barrier_id=_BARRIER_SCHED_WG0, number_of_threads=self.num_mma_threads)
 
                 k_cons_state = pipeline_custom.make_pipeline_state(
                     cutlass.pipeline.PipelineUserType.Consumer, self.num_stages
@@ -2124,9 +2046,7 @@ def _get_warpspec_dqdr_kernel_class() -> type:
                     cutlass.pipeline.PipelineUserType.Consumer, self.num_stages
                 )
 
-                atom_s128 = cute.make_copy_atom(
-                    cute.nvgpu.CopyUniversalOp(), self.dtype, num_bits_per_copy=128
-                )
+                atom_s128 = cute.make_copy_atom(cute.nvgpu.CopyUniversalOp(), self.dtype, num_bits_per_copy=128)
                 sScr_8 = cute.logical_divide(sScr_wg, (None, 8))
                 zero_vec = cute.make_rmem_tensor((8,), self.dtype)
                 zero_vec.fill(self.dtype(0.0))
@@ -2134,9 +2054,7 @@ def _get_warpspec_dqdr_kernel_class() -> type:
                 for n_it in cutlass.range(n_tiles, unroll=1):
                     nb = n_block_min + n_it
                     k_start = nb * self.tile_n
-                    need_bias = const_expr(self.window_fits_extent) or (
-                        q_start - (k_start + self.tile_n - 1) < extent
-                    )
+                    need_bias = const_expr(self.window_fits_extent) or (q_start - (k_start + self.tile_n - 1) < extent)
 
                     # Ping-pong Tensor Core turn: S = Q @ K^T and dP = dO @ V^T.
                     cute.arch.barrier(
@@ -2175,9 +2093,7 @@ def _get_warpspec_dqdr_kernel_class() -> type:
                     acc_S.store(acc_S.load() * qk_scale_log2)
 
                     if need_bias:
-                        acc_B32 = cute.make_rmem_tensor(
-                            thr_mma_qk.partition_shape_C((32, 32)), Float32
-                        )
+                        acc_B32 = cute.make_rmem_tensor(thr_mma_qk.partition_shape_C((32, 32)), Float32)
                         rB32_bf16 = cute.make_rmem_tensor_like(acc_B32, self.dtype)
                         pipeline_p.consumer_wait(p_cons_state)
                         p_st_base_b = p_cons_state.index * 4
@@ -2206,11 +2122,18 @@ def _get_warpspec_dqdr_kernel_class() -> type:
                     acc_dP_mn = layout_utils.reshape_acc_to_mn(acc_dP)
 
                     interior = (
-                        (k_start + self.tile_n <= seq_len)
-                        and (q_start + self.tile_m <= seq_len)
-                        and (q_start >= k_start + self.tile_n - 1)
-                        and (Int32(mFirstK[batch_idx, cutlass.min(q_start + self.tile_m - 1, seq_len - 1)]) <= k_start)
-                    ) if const_expr(self.interior_fast and not self.has_valid_mask) else False
+                        (
+                            (k_start + self.tile_n <= seq_len)
+                            and (q_start + self.tile_m <= seq_len)
+                            and (q_start >= k_start + self.tile_n - 1)
+                            and (
+                                Int32(mFirstK[batch_idx, cutlass.min(q_start + self.tile_m - 1, seq_len - 1)])
+                                <= k_start
+                            )
+                        )
+                        if const_expr(self.interior_fast and not self.has_valid_mask)
+                        else False
+                    )
                     if interior:
                         for ck in cutlass.range_constexpr(num_k_cols):
                             k_loc = Int32(tScS_mn[0, ck][1])
@@ -2250,16 +2173,8 @@ def _get_warpspec_dqdr_kernel_class() -> type:
                                         d_off = row_q_loc[rq] + 64 - k_loc
                                         rel = Float32(sScr_wg[row_q_loc[rq], d_off])
                                         s_val = s_val + rel * Float32(_LOG2E)
-                                p_val = (
-                                    cute.math.exp2(s_val - row_lse[rq], fastmath=True)
-                                    if ok
-                                    else Float32(0.0)
-                                )
-                                ds_val = (
-                                    p_val * (acc_dP_mn[rq, ck] - row_delta[rq])
-                                    if ok
-                                    else Float32(0.0)
-                                )
+                                p_val = cute.math.exp2(s_val - row_lse[rq], fastmath=True) if ok else Float32(0.0)
+                                ds_val = p_val * (acc_dP_mn[rq, ck] - row_delta[rq]) if ok else Float32(0.0)
                                 acc_S_mn[rq, ck] = ds_val
 
                     if need_bias:
@@ -2313,13 +2228,9 @@ def _get_warpspec_dqdr_kernel_class() -> type:
                             for rq in cutlass.range_constexpr(num_q_rows):
                                 qr = row_q_idx[rq]
                                 if const_expr(self.window_fits_extent):  # noqa: SIM114
-                                    sScr_wg[row_q_loc[rq], row_q_loc[rq] + 64 - k_loc] = self.dtype(
-                                        acc_S_mn[rq, ck]
-                                    )
+                                    sScr_wg[row_q_loc[rq], row_q_loc[rq] + 64 - k_loc] = self.dtype(acc_S_mn[rq, ck])
                                 elif (qr - kc < extent) and (kc <= qr) and (kc >= row_fk[rq]) and (kc < seq_len):
-                                    sScr_wg[row_q_loc[rq], row_q_loc[rq] + 64 - k_loc] = self.dtype(
-                                        acc_S_mn[rq, ck]
-                                    )
+                                    sScr_wg[row_q_loc[rq], row_q_loc[rq] + 64 - k_loc] = self.dtype(acc_S_mn[rq, ck])
                         cute.arch.barrier(
                             barrier_id=_BARRIER_WG0_LOCAL + wg_idx,
                             number_of_threads=self.num_threads_per_wg,
@@ -2363,12 +2274,8 @@ def _get_warpspec_dqdr_kernel_class() -> type:
 
                 sdQ_wg = cute.local_tile(sdQ, (32, self.tile_hdim), (wg_idx, 0))
                 sdR_wg = cute.local_tile(sdR, (32, self.d_rel), (wg_idx, 0))
-                cute.copy(
-                    smem_store_C, smem_thr_st_dq.retile(rdQ), smem_thr_st_dq.partition_D(sdQ_wg)
-                )
-                cute.copy(
-                    smem_store_dr, smem_thr_st_dr.retile(rdR), smem_thr_st_dr.partition_D(sdR_wg)
-                )
+                cute.copy(smem_store_C, smem_thr_st_dq.retile(rdQ), smem_thr_st_dq.partition_D(sdQ_wg))
+                cute.copy(smem_store_dr, smem_thr_st_dr.retile(rdR), smem_thr_st_dr.partition_D(sdR_wg))
                 cute.arch.fence_view_async_shared()
                 cute.arch.barrier(barrier_id=_BARRIER_EPI, number_of_threads=self.num_mma_threads)
 
@@ -2526,8 +2433,7 @@ def can_use_sm120_warpspec_factored_dq_dr(
     if not _check_warpspec_dqdr_deps():
         return False
     if any(
-        t.device != query.device
-        for t in (key, value, rel_states, proj, grad_out, lse, delta, grad_q, grad_r, first_k)
+        t.device != query.device for t in (key, value, rel_states, proj, grad_out, lse, delta, grad_q, grad_r, first_k)
     ) or (valid is not None and valid.device != query.device):
         return False
     if query.dtype not in _SUPPORTED_DTYPES:

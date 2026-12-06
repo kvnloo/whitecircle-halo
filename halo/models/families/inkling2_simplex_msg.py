@@ -330,9 +330,9 @@ if _HAS_CUTE_SIMPLEX_BMM:
                 s_red: s_red_t
                 s_ir: s_ir_t
 
-            self.kernel(
-                mFG, mH, mU0, mU1, mA, mW, mY0, mY1, mY2, mIR, eps, Shared
-            ).launch(grid=(n_tok, 1, 1), block=(self.num_threads, 1, 1), stream=stream)
+            self.kernel(mFG, mH, mU0, mU1, mA, mW, mY0, mY1, mY2, mIR, eps, Shared).launch(
+                grid=(n_tok, 1, 1), block=(self.num_threads, 1, 1), stream=stream
+            )
 
         @_cute.kernel
         def kernel(
@@ -376,8 +376,12 @@ if _HAS_CUTE_SIMPLEX_BMM:
                 rMG = _cute.local_tile(mFG[g, n, None], (8,), (tid + 288,)).load().to(_CuteFloat32)
                 sq = _CuteFloat32(0.0)
                 for i in _cutlass.range_constexpr(8):
-                    fg = _CuteFloat32(2.0) / (_CuteFloat32(1.0) + _cute.math.exp(_CuteFloat32(-2.0) * rFG[i])) - _CuteFloat32(1.0)
-                    mg = _CuteFloat32(2.0) / (_CuteFloat32(1.0) + _cute.math.exp(_CuteFloat32(-2.0) * rMG[i])) - _CuteFloat32(1.0)
+                    fg = _CuteFloat32(2.0) / (
+                        _CuteFloat32(1.0) + _cute.math.exp(_CuteFloat32(-2.0) * rFG[i])
+                    ) - _CuteFloat32(1.0)
+                    mg = _CuteFloat32(2.0) / (
+                        _CuteFloat32(1.0) + _cute.math.exp(_CuteFloat32(-2.0) * rMG[i])
+                    ) - _CuteFloat32(1.0)
                     xv = (_CuteFloat32(1.0) - fg) * rH_cur[i] + mg * (oma * rU0[i] + a * rU1[i])
                     rX[g, i] = xv
                     sq = sq + xv * xv
@@ -551,8 +555,12 @@ if _HAS_CUTE_SIMPLEX_BMM:
                 rDYW = _cute.make_rmem_tensor((8,), _CuteFloat32)
                 dot = _CuteFloat32(0.0)
                 for i in _cutlass.range_constexpr(8):
-                    fg = _CuteFloat32(2.0) / (_CuteFloat32(1.0) + _cute.math.exp(_CuteFloat32(-2.0) * rFG_in[i])) - _CuteFloat32(1.0)
-                    mg = _CuteFloat32(2.0) / (_CuteFloat32(1.0) + _cute.math.exp(_CuteFloat32(-2.0) * rMG_in[i])) - _CuteFloat32(1.0)
+                    fg = _CuteFloat32(2.0) / (
+                        _CuteFloat32(1.0) + _cute.math.exp(_CuteFloat32(-2.0) * rFG_in[i])
+                    ) - _CuteFloat32(1.0)
+                    mg = _CuteFloat32(2.0) / (
+                        _CuteFloat32(1.0) + _cute.math.exp(_CuteFloat32(-2.0) * rMG_in[i])
+                    ) - _CuteFloat32(1.0)
                     mv = oma * rU0[i] + a * rU1[i]
                     xv = (_CuteFloat32(1.0) - fg) * rH[i] + mg * mv
                     dw = rDY[i] * rW[i]
@@ -677,7 +685,10 @@ def _get_simplex_msg_fwd_cute(
         gh = 1 if h_shared else g_count
         gw = 1 if rw_shared else g_count
         fg_t = _cute.runtime.make_fake_tensor(
-            _cutlass.BFloat16, (g_count, n_sym, 4608), stride=(_cute.sym_int(divisibility=8), 4608, 1), assumed_align=16
+            _cutlass.BFloat16,
+            (g_count, n_sym, 4608),
+            stride=(_cute.sym_int(divisibility=8), 4608, 1),
+            assumed_align=16,
         )
         h_t = _cute.runtime.make_fake_tensor(
             h_dt, (gh, n_sym, 2304), stride=(_cute.sym_int(divisibility=8), 2304, 1), assumed_align=16
@@ -687,13 +698,10 @@ def _get_simplex_msg_fwd_cute(
         a_t = _cute.runtime.make_fake_tensor(
             _CuteFloat32, (n_sym, g_count), stride=(_cute.sym_int(), _cute.sym_int()), assumed_align=4
         )
-        w_t = _cute.runtime.make_fake_tensor(
-            _cutlass.BFloat16, (gw, 2304), stride=(2304, 1), assumed_align=16
-        )
+        w_t = _cute.runtime.make_fake_tensor(_cutlass.BFloat16, (gw, 2304), stride=(2304, 1), assumed_align=16)
+
         def _make_y_t():
-            return _cute.runtime.make_fake_tensor(
-                _cutlass.BFloat16, (n_sym, 2304), stride=(2304, 1), assumed_align=16
-            )
+            return _cute.runtime.make_fake_tensor(_cutlass.BFloat16, (n_sym, 2304), stride=(2304, 1), assumed_align=16)
 
         ir_t = _cute.runtime.make_fake_tensor(
             _CuteFloat32, (g_count, n_sym), stride=(_cute.sym_int(), 1), assumed_align=4
@@ -749,7 +757,10 @@ def _get_simplex_msg_bwd_cute(
         gh = 1 if h_shared else g_count
         gw = 1 if rw_shared else g_count
         fg_t = _cute.runtime.make_fake_tensor(
-            _cutlass.BFloat16, (g_count, n_sym, 4608), stride=(_cute.sym_int(divisibility=8), 4608, 1), assumed_align=16
+            _cutlass.BFloat16,
+            (g_count, n_sym, 4608),
+            stride=(_cute.sym_int(divisibility=8), 4608, 1),
+            assumed_align=16,
         )
         h_t = _cute.runtime.make_fake_tensor(
             h_dt, (gh, n_sym, 2304), stride=(_cute.sym_int(divisibility=8), 2304, 1), assumed_align=16
@@ -759,16 +770,13 @@ def _get_simplex_msg_bwd_cute(
         a_t = _cute.runtime.make_fake_tensor(
             _CuteFloat32, (n_sym, g_count), stride=(_cute.sym_int(), _cute.sym_int()), assumed_align=4
         )
-        w_t = _cute.runtime.make_fake_tensor(
-            _cutlass.BFloat16, (gw, 2304), stride=(2304, 1), assumed_align=16
-        )
+        w_t = _cute.runtime.make_fake_tensor(_cutlass.BFloat16, (gw, 2304), stride=(2304, 1), assumed_align=16)
         ir_t = _cute.runtime.make_fake_tensor(
             _CuteFloat32, (g_count, n_sym), stride=(_cute.sym_int(), 1), assumed_align=4
         )
+
         def _make_dy_t():
-            return _cute.runtime.make_fake_tensor(
-                _cutlass.BFloat16, (n_sym, 2304), stride=(2304, 1), assumed_align=16
-            )
+            return _cute.runtime.make_fake_tensor(_cutlass.BFloat16, (n_sym, 2304), stride=(2304, 1), assumed_align=16)
 
         gu0_t = _cute.runtime.make_fake_tensor(
             gu_dt, (n_sym, 2304), stride=(_cute.sym_int(divisibility=8), 1), assumed_align=16
@@ -777,16 +785,17 @@ def _get_simplex_msg_bwd_cute(
             gu_dt, (n_sym, 2304), stride=(_cute.sym_int(divisibility=8), 1), assumed_align=16
         )
         dfg_t = _cute.runtime.make_fake_tensor(
-            _cutlass.BFloat16, (g_count, n_sym, 4608), stride=(_cute.sym_int(divisibility=8), 4608, 1), assumed_align=16
+            _cutlass.BFloat16,
+            (g_count, n_sym, 4608),
+            stride=(_cute.sym_int(divisibility=8), 4608, 1),
+            assumed_align=16,
         )
         dh_t = _cute.runtime.make_fake_tensor(
             _CuteFloat32, (gh, n_sym, 2304), stride=(_cute.sym_int(divisibility=8), 2304, 1), assumed_align=16
         )
 
         def _make_du_t():
-            return _cute.runtime.make_fake_tensor(
-                _CuteFloat32, (n_sym, 2304), stride=(2304, 1), assumed_align=16
-            )
+            return _cute.runtime.make_fake_tensor(_CuteFloat32, (n_sym, 2304), stride=(2304, 1), assumed_align=16)
 
         ga_t = _cute.runtime.make_fake_tensor(_CuteFloat32, (n_sym, g_count), stride=(g_count, 1), assumed_align=4)
         op = _SimplexMsgGateRmsnormBwdRoguSm120(
@@ -1656,7 +1665,9 @@ def _simplex_prep_bwd_stage2_kernel(
             tl.store(dh18_ptr + n * H + offs, dh1.to(dh18_ptr.dtype.element_ty), mask=mask)
 
 
-@triton.jit(do_not_specialize=["N", "stride_fg_g", "stride_fg_n", "stride_h_g", "stride_h_n", "stride_a_n", "stride_a_g"])
+@triton.jit(
+    do_not_specialize=["N", "stride_fg_g", "stride_fg_n", "stride_h_g", "stride_h_n", "stride_a_n", "stride_a_g"]
+)
 def _simplex_msg_gate_fwd_kernel(
     fg_mg_ptr,
     h_ptr,
@@ -2138,9 +2149,7 @@ def _unweighted_rms_norm_cast_kernel(
     out_row = out_ptr + row * H
     if SINGLE_TILE:
         offs = (
-            tl.max_contiguous(tl.multiple_of(tl.arange(0, BLOCK_H), 16), 16)
-            if (H % 8 == 0)
-            else tl.arange(0, BLOCK_H)
+            tl.max_contiguous(tl.multiple_of(tl.arange(0, BLOCK_H), 16), 16) if (H % 8 == 0) else tl.arange(0, BLOCK_H)
         )
         mask = offs < H
         x = tl.load(h_row + offs, mask=mask, other=0.0).to(acc_ty)
@@ -2814,14 +2823,18 @@ def _simplex_msg_gate_rmsnorm_bwd_rogu_kernel(
                 ir = tl.load(inv_r_ptr + g * sirg + n).to(acc_ty)
                 m_val = (1.0 - a) * u0 + a * u1
                 if not H_SHARED:
-                    h_val = tl.load(h_ptr + g * shg + nh + offs, mask=mask, other=0.0, eviction_policy="evict_first").to(
+                    h_val = tl.load(
+                        h_ptr + g * shg + nh + offs, mask=mask, other=0.0, eviction_policy="evict_first"
+                    ).to(acc_ty)
+                if not RW_SHARED:
+                    rw = tl.load(rms_w_ptr + g * H + offs, mask=mask, other=0.0, eviction_policy="evict_last").to(
                         acc_ty
                     )
-                if not RW_SHARED:
-                    rw = tl.load(rms_w_ptr + g * H + offs, mask=mask, other=0.0, eviction_policy="evict_last").to(acc_ty)
                 fg_b = fg_mg_ptr + (g * n64 + n) * (2 * H)
                 fg = _pure_tanh(tl.load(fg_b + offs, mask=mask, other=0.0, eviction_policy="evict_first").to(acc_ty))
-                mg = _pure_tanh(tl.load(fg_b + H + offs, mask=mask, other=0.0, eviction_policy="evict_first").to(acc_ty))
+                mg = _pure_tanh(
+                    tl.load(fg_b + H + offs, mask=mask, other=0.0, eviction_policy="evict_first").to(acc_ty)
+                )
                 x = (1.0 - fg) * h_val + mg * m_val
                 dy_ptr = dy0_ptr if g == 0 else (dy1_ptr if g == 1 else dy2_ptr)
                 dy = tl.load(dy_ptr + nh + offs, mask=mask, other=0.0, eviction_policy="evict_first").to(acc_ty)
@@ -2876,7 +2889,6 @@ def _simplex_msg_gate_rmsnorm_bwd_rogu_kernel(
         tl.store(du1_ptr + nh + offs, du1_acc, mask=mask, eviction_policy="evict_first")
 
 
-
 # ---------------------------------------------------------------------------
 # Pass-Level Simplex Prepare & Antisymmetric Backward Autograd Function
 # ---------------------------------------------------------------------------
@@ -2914,7 +2926,9 @@ class _SimplexMessagePrepFn(torch.autograd.Function):
 
         u0 = torch.empty((n_tok, h_dim), device=h0_2d.device, dtype=acc_dt)
         u1 = torch.empty((n_tok, h_dim), device=h0_2d.device, dtype=acc_dt)
-        u01_d = torch.empty((2 * n_tok, h_dim), device=h0_2d.device, dtype=w_dm_flat.dtype) if use_fused_zero_copy else u0
+        u01_d = (
+            torch.empty((2 * n_tok, h_dim), device=h0_2d.device, dtype=w_dm_flat.dtype) if use_fused_zero_copy else u0
+        )
         du = torch.empty((n_tok, h_dim), device=h0_2d.device, dtype=acc_dt)
         inv_r0 = torch.empty((n_tok,), device=h0_2d.device, dtype=acc_dt)
         inv_r1 = torch.empty((n_tok,), device=h0_2d.device, dtype=acc_dt)
@@ -2960,9 +2974,7 @@ class _SimplexMessagePrepFn(torch.autograd.Function):
             z01 = torch.mm(u01_d, w_dm_flat)
             alpha_layers_t = torch.empty((num_loop_layers, n_tok, 4), device=h0_2d.device, dtype=torch.float32)
             rho = torch.empty((n_tok, s_slots), device=h0_2d.device, dtype=torch.float32)
-            ghm_layers_t = torch.empty(
-                (num_loop_layers, n_tok, 4, rank), device=h0_2d.device, dtype=w_dm_flat.dtype
-            )
+            ghm_layers_t = torch.empty((num_loop_layers, n_tok, 4, rank), device=h0_2d.device, dtype=w_dm_flat.dtype)
             block_r = max(16, triton.next_power_of_2(rank))
             epi_warps = 1 if block_r <= 64 else 2
             _simplex_prep_epilogue_fwd_kernel[(n_tok, num_loop_layers)](
@@ -3062,7 +3074,9 @@ class _SimplexMessagePrepFn(torch.autograd.Function):
                 gg_mask = 0
                 ga_stack = torch.stack(
                     [
-                        g.to(torch.float32) if g is not None else torch.zeros((n_tok, 4), device=u0.device, dtype=torch.float32)
+                        g.to(torch.float32)
+                        if g is not None
+                        else torch.zeros((n_tok, 4), device=u0.device, dtype=torch.float32)
                         for g in ga_raw
                     ],
                     dim=0,
@@ -3168,7 +3182,9 @@ class _SimplexMessagePrepFn(torch.autograd.Function):
         dz1 = ((rho * alpha).unsqueeze(-1) * dgh).to(w_dm_flat.dtype)
 
         # ONE fat GEMM [2N, 4*L*R] @ [4*L*R, H] back to u0, u1!
-        dz01 = torch.mm(torch.cat([dz0.reshape(n_tok, s_slots * rank), dz1.reshape(n_tok, s_slots * rank)], dim=0), w_dm_flat.t())
+        dz01 = torch.mm(
+            torch.cat([dz0.reshape(n_tok, s_slots * rank), dz1.reshape(n_tok, s_slots * rank)], dim=0), w_dm_flat.t()
+        )
         gu0 = gu0 + dz01[:n_tok].to(acc_dt)
         gu1 = gu1 + dz01[n_tok:].to(acc_dt)
 
@@ -3264,7 +3280,9 @@ class _SimplexReentrantUnpackFn(torch.autograd.Function):
         return u0, u1, alpha_l, ghm_l
 
     @staticmethod
-    def backward(ctx, gu0: torch.Tensor | None, gu1: torch.Tensor | None, ga: torch.Tensor | None, gghm: torch.Tensor | None):
+    def backward(
+        ctx, gu0: torch.Tensor | None, gu1: torch.Tensor | None, ga: torch.Tensor | None, gghm: torch.Tensor | None
+    ):
         n_tok, h_dim, rank, p_dtype, device = ctx.meta
         total_w = 2 * h_dim + 4 + 4 * rank
         g_packed = torch.empty((1, n_tok * total_w), device=device, dtype=p_dtype)
@@ -3570,7 +3588,12 @@ class _SimplexMessageGateGroupFn(torch.autograd.Function):
                 )
         else:
             du0, du1, accum_du = _prepare_accum_du_buffers(
-                grad_u0_next, grad_u1_next, n_tok, h_dim, u0.device, acc_dt,
+                grad_u0_next,
+                grad_u1_next,
+                n_tok,
+                h_dim,
+                u0.device,
+                acc_dt,
                 read_tensors=(gate_h, h_c, h_inv_r, u0, u1, a_c, w_down_h, w_down_h_flat, w_fg, dout),
             )
             if n_tok > 0:
@@ -4086,7 +4109,9 @@ def simplex_msg_gate_rmsnorm_bwd_raw(
             d_ghm_ready = True
             d_gate_h_ready = True
         else:
-            dh_epi = torch.empty((n_tok, h_dim) if h_shared else (g_count, n_tok, h_dim), device=u0_c.device, dtype=acc_dt)
+            dh_epi = torch.empty(
+                (n_tok, h_dim) if h_shared else (g_count, n_tok, h_dim), device=u0_c.device, dtype=acc_dt
+            )
             fg_mg = torch.empty((g_count, n_tok, 2 * h_dim), device=u0_c.device, dtype=w_fg.dtype)
             if g_count == 1:
                 _bmm_fg_into(gate_h, w_fg.unsqueeze(0), fg_mg)
@@ -4173,10 +4198,27 @@ def simplex_msg_gate_rmsnorm_bwd_raw(
             fg_mg = fg_mg.contiguous()
         dfg_mg = torch.empty_like(fg_mg)
         du0, du1, accum_du = _prepare_accum_du_buffers(
-            grad_u0_next, grad_u1_next, n_tok, h_dim, u0_c.device, acc_dt,
+            grad_u0_next,
+            grad_u1_next,
+            n_tok,
+            h_dim,
+            u0_c.device,
+            acc_dt,
             read_tensors=(
-                gate_h, h_c, h_inv_r, inv_r, u0_c, u1_c, a_c,
-                w_down_h, w_down_h_flat, w_fg, rms_w_c, dy0, dy1, dy2,
+                gate_h,
+                h_c,
+                h_inv_r,
+                inv_r,
+                u0_c,
+                u1_c,
+                a_c,
+                w_down_h,
+                w_down_h_flat,
+                w_fg,
+                rms_w_c,
+                dy0,
+                dy1,
+                dy2,
             ),
         )
         bh_bwd = int(bwd_block_h) if bwd_block_h is not None else 1024
@@ -4338,9 +4380,7 @@ class _SimplexMessageGateRMSNormFn(torch.autograd.Function):
             1024
             if (g_count == 3 and n_tok >= 4096 and single_tile and not acc_fp64 and u0_c.is_cuda)
             else (
-                2048
-                if (g_count == 1 and n_tok >= 4096 and single_tile and not acc_fp64 and u0_c.is_cuda)
-                else n_tok
+                2048 if (g_count == 1 and n_tok >= 4096 and single_tile and not acc_fp64 and u0_c.is_cuda) else n_tok
             )
         )
         if chunk_n < n_tok:

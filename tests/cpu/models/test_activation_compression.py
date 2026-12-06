@@ -209,12 +209,20 @@ def test_stride_preservation_dedup_versioning_and_skips():
         @staticmethod
         def forward(ctx, x, y_view, w, b, lw):
             ctx.save_for_backward(x, y_view, w, b, lw)
-            return (x.sum() + y_view.sum())
+            return x.sum() + y_view.sum()
 
         @staticmethod
         def backward(ctx, grad_out):
             x_u, y_u, w_u, b_u, lw_u = ctx.saved_tensors
-            observed_strides.append((tuple(x_u.stride()), tuple(y_u.stride()), w_u.data_ptr() == lin.weight.data_ptr(), b_u.data_ptr() == buf.data_ptr(), lw_u.data_ptr() == lazy_w.data_ptr()))
+            observed_strides.append(
+                (
+                    tuple(x_u.stride()),
+                    tuple(y_u.stride()),
+                    w_u.data_ptr() == lin.weight.data_ptr(),
+                    b_u.data_ptr() == buf.data_ptr(),
+                    lw_u.data_ptr() == lazy_w.data_ptr(),
+                )
+            )
             return torch.ones_like(x_u), torch.ones_like(y_u), None, None, None
 
     x = torch.randn(2, 64, 128, dtype=torch.bfloat16, requires_grad=True)
@@ -457,9 +465,7 @@ def test_precomputed_compacted_ce_parity_and_fallbacks():
     assert pre is not None and pre[2] == int((labels[:, 1:] != -100).sum().item())
 
     h_ref = hidden.detach().clone().requires_grad_(True)
-    loss_ref, acc_ref = _compacted_chunked_softcap_ce(
-        h_ref, lm_head, labels, softcap=30.0, return_token_accuracy=True
-    )
+    loss_ref, acc_ref = _compacted_chunked_softcap_ce(h_ref, lm_head, labels, softcap=30.0, return_token_accuracy=True)
     loss_ref.backward()
 
     h_pre = hidden.detach().clone().requires_grad_(True)
@@ -474,7 +480,9 @@ def test_precomputed_compacted_ce_parity_and_fallbacks():
 
     # All-ignored labels edge case
     all_ign = torch.full_like(labels, -100)
-    pre_empty = _prepare_compacted_targets(all_ign, None, device=hidden.device, ignore_index=-100, num_items_in_batch=None)
+    pre_empty = _prepare_compacted_targets(
+        all_ign, None, device=hidden.device, ignore_index=-100, num_items_in_batch=None
+    )
     loss_e, acc_e = _compacted_chunked_softcap_ce(
         hidden.detach().clone().requires_grad_(True),
         lm_head,
@@ -786,6 +794,3 @@ assert torch.allclose(x.grad, x_ref.grad, rtol=1e-4, atol=1e-4), (x.grad - x_ref
 
 if __name__ == "__main__":
     raise SystemExit(pytest.main([__file__, "-v"]))
-
-
-

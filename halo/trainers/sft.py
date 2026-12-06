@@ -254,7 +254,9 @@ class DistributedSFTTrainer(DistributedTrainerMixin, SFTTrainer):
             # The CP loss is its own mean: HF's num_items_in_batch scaling would inflate it cp_size x.
             self.model_accepts_loss_kwargs = False
         args_obj = getattr(self, "args", None)
-        gc_enabled_initial = bool(getattr(args_obj, "gradient_checkpointing", False)) if args_obj is not None else False
+        gc_enabled_initial = (
+            bool(getattr(args_obj, "gradient_checkpointing", False)) if args_obj is not None else False
+        )
         gc_kwargs_initial = (
             dict(getattr(args_obj, "gradient_checkpointing_kwargs", None) or {}) if args_obj is not None else {}
         )
@@ -293,7 +295,10 @@ class DistributedSFTTrainer(DistributedTrainerMixin, SFTTrainer):
         if "every_n_layers" in gc_kwargs_initial or gc_kwargs_initial.get("offload", False):
             return None
         existing = getattr(self.callback_handler, "callbacks", ())
-        if any(isinstance(cb, (GradientCheckpointingPlanCallback, DynamicCheckpointingControllerCallback)) for cb in existing):
+        if any(
+            isinstance(cb, (GradientCheckpointingPlanCallback, DynamicCheckpointingControllerCallback))
+            for cb in existing
+        ):
             return None
         layers = plan_layers(self.model)
         if not layers:
@@ -499,9 +504,10 @@ class DistributedSFTTrainer(DistributedTrainerMixin, SFTTrainer):
         mask = inputs.get("attention_mask")
         mask_all_ones: bool | None = None
         if mask is not None and isinstance(mask, torch.Tensor) and not mask.is_cuda:
-            if mask.shape == inputs["input_ids"].shape and sum(
-                1 for k, v in inputs.items() if k.endswith("input_ids") and isinstance(v, torch.Tensor)
-            ) == 1:
+            if (
+                mask.shape == inputs["input_ids"].shape
+                and sum(1 for k, v in inputs.items() if k.endswith("input_ids") and isinstance(v, torch.Tensor)) == 1
+            ):
                 mask_attended = attended_tokens
                 mask_all_ones = bool((mask == 1).all().item())
             else:

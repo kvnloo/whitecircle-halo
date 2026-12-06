@@ -37,7 +37,11 @@ def _make_fake_cuda_tensors(
         k = torch.empty((B, H_KV, S, D), dtype=dtype)
         v = torch.empty((B, H_KV, S, D), dtype=dtype)
     bias_bsh = torch.empty((B, S, H, E), dtype=dtype)
-    sinks_3d = torch.empty((B, S, H), dtype=dtype).transpose(1, 2) if transposed_sinks else torch.empty((B, H, S), dtype=dtype)
+    sinks_3d = (
+        torch.empty((B, S, H), dtype=dtype).transpose(1, 2)
+        if transposed_sinks
+        else torch.empty((B, H, S), dtype=dtype)
+    )
     first_k = torch.zeros((B, S), dtype=torch.int32)
     valid = torch.ones((B, S), dtype=torch.int8) if with_valid else None
     out = torch.empty((B, S, H, D), dtype=dtype)
@@ -83,12 +87,24 @@ def test_warpspec_fwd_guard_accepts_transposed_qkv_and_sinks_and_rejects_invalid
         assert ws.can_use_sm120_warpspec_fwd(*tensors, use_ring=True, window_fits_extent=False) is True
 
         # Non-power-of-2 extent or extent < 64 rejected
-        assert ws.can_use_sm120_warpspec_fwd(*_make_fake_cuda_tensors(E=96), use_ring=True, window_fits_extent=True) is False
-        assert ws.can_use_sm120_warpspec_fwd(*_make_fake_cuda_tensors(E=32), use_ring=True, window_fits_extent=True) is False
+        assert (
+            ws.can_use_sm120_warpspec_fwd(*_make_fake_cuda_tensors(E=96), use_ring=True, window_fits_extent=True)
+            is False
+        )
+        assert (
+            ws.can_use_sm120_warpspec_fwd(*_make_fake_cuda_tensors(E=32), use_ring=True, window_fits_extent=True)
+            is False
+        )
 
         # Unsupported head_dim rejected
-        assert ws.can_use_sm120_warpspec_fwd(*_make_fake_cuda_tensors(D=64), use_ring=True, window_fits_extent=True) is False
-        assert ws.can_use_sm120_warpspec_fwd(*_make_fake_cuda_tensors(D=256), use_ring=True, window_fits_extent=True) is False
+        assert (
+            ws.can_use_sm120_warpspec_fwd(*_make_fake_cuda_tensors(D=64), use_ring=True, window_fits_extent=True)
+            is False
+        )
+        assert (
+            ws.can_use_sm120_warpspec_fwd(*_make_fake_cuda_tensors(D=256), use_ring=True, window_fits_extent=True)
+            is False
+        )
 
         # torch.compile active -> rejected
         with mock.patch.object(torch.compiler, "is_compiling", return_value=True):
@@ -153,9 +169,12 @@ def test_warpspec_factored_fwd_guard(monkeypatch):
     out = torch.empty((B, S, H, D), dtype=dtype)
     lse = torch.empty((B, H, S), dtype=torch.float32)
 
-    assert ws.can_use_sm120_warpspec_factored_fwd(
-        q, k, v, rel, proj, sinks_3d, fk, valid, out, lse, use_ring=True, window_fits_extent=True
-    ) is False
+    assert (
+        ws.can_use_sm120_warpspec_factored_fwd(
+            q, k, v, rel, proj, sinks_3d, fk, valid, out, lse, use_ring=True, window_fits_extent=True
+        )
+        is False
+    )
 
     with (
         mock.patch.object(torch.Tensor, "is_cuda", new_callable=mock.PropertyMock, return_value=True),
@@ -163,24 +182,49 @@ def test_warpspec_factored_fwd_guard(monkeypatch):
         mock.patch.object(ws, "_check_cute_deps", return_value=True),
         mock.patch.object(torch.cuda, "is_current_stream_capturing", return_value=False),
     ):
-        assert ws.can_use_sm120_warpspec_factored_fwd(
-            q, k, v, rel, proj, sinks_3d, fk, valid, out, lse, use_ring=True, window_fits_extent=True
-        ) is True
-        assert ws.can_use_sm120_warpspec_factored_fwd(
-            q, k, v, rel, proj, sinks_3d, fk, valid, out, lse, use_ring=False, window_fits_extent=True
-        ) is False
-        assert ws.can_use_sm120_warpspec_factored_fwd(
-            q[:2], k[:2], v[:2], rel[:2], proj, sinks_3d[:2], fk[:2], valid[:2], out[:2], lse[:2],
-            use_ring=True, window_fits_extent=True,
-        ) is False
+        assert (
+            ws.can_use_sm120_warpspec_factored_fwd(
+                q, k, v, rel, proj, sinks_3d, fk, valid, out, lse, use_ring=True, window_fits_extent=True
+            )
+            is True
+        )
+        assert (
+            ws.can_use_sm120_warpspec_factored_fwd(
+                q, k, v, rel, proj, sinks_3d, fk, valid, out, lse, use_ring=False, window_fits_extent=True
+            )
+            is False
+        )
+        assert (
+            ws.can_use_sm120_warpspec_factored_fwd(
+                q[:2],
+                k[:2],
+                v[:2],
+                rel[:2],
+                proj,
+                sinks_3d[:2],
+                fk[:2],
+                valid[:2],
+                out[:2],
+                lse[:2],
+                use_ring=True,
+                window_fits_extent=True,
+            )
+            is False
+        )
         monkeypatch.setenv("HALO_INKLING2_WARPSPEC_FACTORED_FWD", "on")
-        assert ws.can_use_sm120_warpspec_factored_fwd(
-            q, k, v, rel, proj, sinks_3d, fk, valid, out, lse, use_ring=False, window_fits_extent=True
-        ) is True
+        assert (
+            ws.can_use_sm120_warpspec_factored_fwd(
+                q, k, v, rel, proj, sinks_3d, fk, valid, out, lse, use_ring=False, window_fits_extent=True
+            )
+            is True
+        )
         monkeypatch.setenv("HALO_INKLING2_WARPSPEC_FACTORED_FWD", "off")
-        assert ws.can_use_sm120_warpspec_factored_fwd(
-            q, k, v, rel, proj, sinks_3d, fk, valid, out, lse, use_ring=True, window_fits_extent=True
-        ) is False
+        assert (
+            ws.can_use_sm120_warpspec_factored_fwd(
+                q, k, v, rel, proj, sinks_3d, fk, valid, out, lse, use_ring=True, window_fits_extent=True
+            )
+            is False
+        )
 
 
 def test_warpspec_factored_fwd_rejects_mismatched_devices_and_switches_cuda_device(monkeypatch):
@@ -208,13 +252,19 @@ def test_warpspec_factored_fwd_rejects_mismatched_devices_and_switches_cuda_devi
         mock.patch.object(ws, "_check_cute_deps", return_value=True),
         mock.patch.object(torch.cuda, "is_current_stream_capturing", return_value=False),
     ):
-        assert ws.can_use_sm120_warpspec_factored_fwd(
-            q_meta, k, v, rel, proj, sinks_3d, fk, valid, out, lse, use_ring=True, window_fits_extent=True
-        ) is False
+        assert (
+            ws.can_use_sm120_warpspec_factored_fwd(
+                q_meta, k, v, rel, proj, sinks_3d, fk, valid, out, lse, use_ring=True, window_fits_extent=True
+            )
+            is False
+        )
         valid_meta = torch.empty((B, S), dtype=torch.int8, device="meta")
-        assert ws.can_use_sm120_warpspec_factored_fwd(
-            q, k, v, rel, proj, sinks_3d, fk, valid_meta, out, lse, use_ring=True, window_fits_extent=True
-        ) is False
+        assert (
+            ws.can_use_sm120_warpspec_factored_fwd(
+                q, k, v, rel, proj, sinks_3d, fk, valid_meta, out, lse, use_ring=True, window_fits_extent=True
+            )
+            is False
+        )
 
     entered: list[torch.device] = []
     cuda1 = torch.device("cuda", 1)
@@ -233,15 +283,16 @@ def test_warpspec_factored_fwd_rejects_mismatched_devices_and_switches_cuda_devi
         mock.patch.object(ws, "_check_cute_deps", return_value=True),
         mock.patch.object(ws, "compile_sm120_warpspec_factored_fwd", return_value=lambda *args: None),
     ):
-        assert ws.can_use_sm120_warpspec_factored_fwd(
-            q, k, v, rel, proj, sinks_3d, fk, valid, out, lse, use_ring=True, window_fits_extent=True
-        ) is True
+        assert (
+            ws.can_use_sm120_warpspec_factored_fwd(
+                q, k, v, rel, proj, sinks_3d, fk, valid, out, lse, use_ring=True, window_fits_extent=True
+            )
+            is True
+        )
         ws.launch_sm120_warpspec_factored_fwd(
             q, k, v, rel, proj, sinks_3d, fk, valid, out, lse, D**-0.5, window_fits_extent=True
         )
-        ws.warm_sm120_warpspec_factored_fwd(
-            dtype=dtype, head_dim=D, d_rel=D_REL, gqa_groups=H // H_KV, device=cuda1
-        )
+        ws.warm_sm120_warpspec_factored_fwd(dtype=dtype, head_dim=D, d_rel=D_REL, gqa_groups=H // H_KV, device=cuda1)
     assert entered == [cuda1, cuda1, cuda1]
 
 
@@ -258,9 +309,7 @@ def test_warpspec_fwd_warmup_covers_sliding_full_and_valid_mask(monkeypatch):
         mock.patch.object(ws, "_check_cute_deps", return_value=True),
         mock.patch.object(ws, "compile_sm120_warpspec_fwd", side_effect=_fake_compile),
     ):
-        ws.warm_sm120_warpspec_fwd(
-            dtype=torch.bfloat16, head_dim=128, gqa_groups=3, device=torch.device("cpu")
-        )
+        ws.warm_sm120_warpspec_fwd(dtype=torch.bfloat16, head_dim=128, gqa_groups=3, device=torch.device("cpu"))
     assert compiled == [(True, False), (True, True), (False, False), (False, True)]
 
 

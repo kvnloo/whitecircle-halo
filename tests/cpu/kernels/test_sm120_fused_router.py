@@ -186,7 +186,11 @@ def test_fused_sm120_router_kernels_sm120_sass_zero_spill():
             ASTSource(
                 fn=fr._fused_scan_kernel,
                 signature={"hist_ptr": "*i32", "offs_ptr": "*i32", "shift_ptr": "*i32", "n_blocks": "i32"},
-                attrs={(0,): [["tt.divisibility", 16]], (1,): [["tt.divisibility", 16]], (2,): [["tt.divisibility", 16]]},
+                attrs={
+                    (0,): [["tt.divisibility", 16]],
+                    (1,): [["tt.divisibility", 16]],
+                    (2,): [["tt.divisibility", 16]],
+                },
                 constexprs={"E": 128, "E_PAD": 128, "CHUNK": 32},
             ),
             {"num_warps": 4, "num_stages": 2},
@@ -264,9 +268,7 @@ def test_fused_sm120_router_kernels_sm120_sass_zero_spill():
         assert len(re.findall(r"\bLDL\b", sass_out)) == 0, name
 
 
-def _router_fwd_cubin(
-    cuobjdump: str, fn, block_m: int, num_warps: int, num_stages: int
-) -> tuple[str, str, int]:
+def _router_fwd_cubin(cuobjdump: str, fn, block_m: int, num_warps: int, num_stages: int) -> tuple[str, str, int]:
     """Offline SM120 cubin of a fused-logits forward kernel: its resource-usage report, SASS text and dynamic shared
     memory in bytes."""
     src = ASTSource(
@@ -461,7 +463,9 @@ def test_fused_router_fwd_async_kernel_sm120_sass_vectorized_and_lean():
         assert len(re.findall(r"\bLDG\.E\.U16\b", legacy_sass)) > 32, (n_rows, "the scalar-load kernel changed")
         assert len(re.findall(r"\bLDGSTS\.E(?:\.[A-Z0-9]+)*\.128\b", async_sass)) > 0, n_rows
         leaner = _sass_instruction_count(async_sass) < 0.85 * _sass_instruction_count(legacy_sass)
-        fewer_barriers = len(re.findall(r"\bBAR\.SYNC\b", async_sass)) <= 0.8 * len(re.findall(r"\bBAR\.SYNC\b", legacy_sass))
+        fewer_barriers = len(re.findall(r"\bBAR\.SYNC\b", async_sass)) <= 0.8 * len(
+            re.findall(r"\bBAR\.SYNC\b", legacy_sass)
+        )
         assert leaner and fewer_barriers, n_rows
 
 
@@ -476,6 +480,7 @@ def test_router_fwd_tile_gives_both_forward_kernels_the_same_block_rows():
 
 def test_ep_inkling2_fused_router_dispatch_and_fallbacks(monkeypatch):
     """Verify EPInkling2MoELayer takes the fused router path when eligible and falls back on every safety guard."""
+
     class _StubLayer(EPInkling2MoELayer):
         def __init__(self):
             nn.Module.__init__(self)

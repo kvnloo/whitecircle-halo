@@ -66,7 +66,9 @@ def test_weighted_absmax_and_router_sm120_cuobjdump_zero_spill() -> None:
         )
         ptx = compiled.asm["ptx"]
         if check_no_approx:
-            assert not re.findall(r"rsqrt\.approx|sqrt\.approx|div\.approx", ptx), f"{tag}: unexpected approx instruction"
+            assert not re.findall(r"rsqrt\.approx|sqrt\.approx|div\.approx", ptx), (
+                f"{tag}: unexpected approx instruction"
+            )
         if require_ptx is not None:
             assert require_ptx in ptx, f"{tag}: missing expected Tensor Core PTX '{require_ptx}'"
         with tempfile.NamedTemporaryFile(suffix=".cubin") as f:

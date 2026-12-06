@@ -16,7 +16,9 @@ LOGIT_CHUNK_ELEMENTS = 128 * 1024 * 1024
 LABEL_IGNORE_INDEX = -100
 
 _CPU_PRECOMPACTED_MAX_ENTRIES = 16
-_cpu_precompacted_labels: dict[int, tuple[weakref.ref[torch.Tensor], tuple[int, ...], torch.Tensor | None, int, bool]] = {}
+_cpu_precompacted_labels: dict[
+    int, tuple[weakref.ref[torch.Tensor], tuple[int, ...], torch.Tensor | None, int, bool]
+] = {}
 _cpu_scalar_shadow: dict[int, tuple[weakref.ref[torch.Tensor], float]] = {}
 _cpu_mask_all_ones: dict[int, tuple[weakref.ref[torch.Tensor], tuple[int, ...], bool]] = {}
 
