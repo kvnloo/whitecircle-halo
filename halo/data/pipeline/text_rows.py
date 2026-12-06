@@ -152,6 +152,17 @@ def build_chat_row_processor(
     return process_row
 
 
+def _encode_text_batch(tokenizer: PreTrainedTokenizer, texts: list[str]) -> list[list[int]]:
+    """Batch-encode ``texts``, falling back to per-string calls for str-only tokenizers."""
+    try:
+        encoded = tokenizer(texts, add_special_tokens=False, truncation=False)["input_ids"]
+    except (AttributeError, TypeError):
+        return [tokenizer(text, add_special_tokens=False, truncation=False)["input_ids"] for text in texts]
+    if encoded and isinstance(encoded[0], int):
+        return [tokenizer(text, add_special_tokens=False, truncation=False)["input_ids"] for text in texts]
+    return encoded
+
+
 def build_text_batch_processor(
     tokenizer: PreTrainedTokenizer,
     max_length: int,
@@ -175,7 +186,7 @@ def build_text_batch_processor(
         # A missing field reads as every row rejected, so the bake fails its no-rows-left raise with the field hint.
         valid = [text for text in batch.get(text_field, []) if isinstance(text, str) and text]
         if valid:
-            for ids in tokenizer(valid, add_special_tokens=False, truncation=False)["input_ids"]:
+            for ids in _encode_text_batch(tokenizer, valid):
                 if truncate and len(ids) > cap:
                     ids = ids[:cap]
                 if add_eos:

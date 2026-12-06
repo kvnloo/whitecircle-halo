@@ -320,5 +320,22 @@ def test_fast_parquet_guard_respects_decoded_size_cgroup_and_ranks(tmp_path, mon
     assert loading._can_fast_read_parquet(str(path)) is True
 
 
+def test_batch_processor_supports_str_only_tokenizer():
+    """A str-only stub tokenizer that rejects list inputs falls back cleanly to per-string encoding."""
+
+    class _StrOnlyTokenizer:
+        eos_token_id = 7
+
+        def __call__(self, text, add_special_tokens=True, truncation=False, **kwargs):
+            ids = [10 + i for i, _ in enumerate(text.split())]
+            return {"input_ids": ids, "attention_mask": [1] * len(ids)}
+
+    tok = _StrOnlyTokenizer()
+    proc = build_text_batch_processor(tok, max_length=4, append_eos=True, truncate=True)
+    out = proc({"text": ["", "one two", None, "one two three four five"]})
+    assert out["input_ids"] == [[10, 11, 7], [10, 11, 12, 7]]
+    assert out["attention_mask"] == [[1, 1, 1], [1, 1, 1, 1]]
+
+
 if __name__ == "__main__":
     raise SystemExit(pytest.main([__file__, "-v"]))
