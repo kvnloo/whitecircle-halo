@@ -329,6 +329,12 @@ def coat_actcomp_mode() -> str:
     return "auto"
 
 
+def direct_fp8_swiglu_bwd_enabled() -> bool:
+    """Consume COAT-packed FP8 ``gate_up`` activations directly in packed SwiGLU backward instead of materializing an
+    unpacked BF16 copy in HBM."""
+    return env_flag("HALO_DIRECT_FP8_SWIGLU_BWD", default=True)
+
+
 def fullstep_cuda_graph_enabled() -> bool:
     """Whether single-GPU SFT captures one end-to-end full-step CUDA mega-graph including grad-norm and optimizer."""
     return env_flag("HALO_FULLSTEP_CUDA_GRAPH", default=True)

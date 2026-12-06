@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import contextlib
 import math
+import threading
 from collections.abc import Iterator
 from dataclasses import dataclass
 from typing import NamedTuple
@@ -56,6 +57,8 @@ _CAST_OR_VIEW_GRAD_FN_PREFIXES = (
 )
 _MAX_PARAM_TRACE_DEPTH = 8
 
+_coat_scope_local = threading.local()
+
 
 class PackedCoatActivation(NamedTuple):
     """Per-group FP8 activation storage returned by ``pack_hook`` and consumed by ``unpack_hook``."""
@@ -64,6 +67,18 @@ class PackedCoatActivation(NamedTuple):
     scales: torch.Tensor
     orig_shape: tuple[int, ...]
     group_size: int
+
+
+@dataclass(frozen=True)
+class _CoatActCompScope:
+    """Active thread-local COAT compression parameters exposed to direct FP8 backward consumers."""
+
+    group_size: int
+    min_numel: int
+    min_last_dim: int
+    protected_storage_ptrs: frozenset[int]
+    protected_cast_weight_shapes: frozenset[tuple[int, int]]
+    stats: CoatActCompStats | None = None
 
 
 @dataclass
@@ -380,6 +395,46 @@ def warm_coat_actcomp_kernels(
             _ = unpack_coat_fp8_to_bf16(packed)
 
 
+def is_coat_actcomp_context_active() -> bool:
+    """Whether an enabled :func:`coat_actcomp_context` scope is active on the current thread."""
+    return getattr(_coat_scope_local, "active", None) is not None
+
+
+def pack_active_coat_activation(
+    tensor: torch.Tensor,
+    *,
+    align_dim: int | None = None,
+) -> PackedCoatActivation | None:
+    """Pack ``tensor`` directly using the active :func:`coat_actcomp_context`'s exact FP8 format when eligible.
+
+    Returns ``None`` when no COAT scope is active, ``tensor`` bypasses COAT, or ``align_dim`` (when provided) is not
+    a positive multiple of the resolved group size.
+    """
+    scope: _CoatActCompScope | None = getattr(_coat_scope_local, "active", None)
+    if scope is None:
+        return None
+    active_gs = resolve_pack_group_size(
+        tensor,
+        protected_storage_ptrs=scope.protected_storage_ptrs,
+        protected_cast_weight_shapes=scope.protected_cast_weight_shapes,
+        min_numel=scope.min_numel,
+        min_last_dim=scope.min_last_dim,
+        group_size=scope.group_size,
+    )
+    if active_gs is None:
+        return None
+    if align_dim is not None and (align_dim <= 0 or align_dim % active_gs != 0):
+        return None
+    packed = pack_bf16_to_coat_fp8(tensor, group_size=active_gs)
+    if scope.stats is not None:
+        scope.stats.packed_count += 1
+        scope.stats.orig_bytes += tensor.numel() * tensor.element_size()
+        scope.stats.compressed_bytes += (
+            packed.q_data.numel() * packed.q_data.element_size() + packed.scales.numel() * packed.scales.element_size()
+        )
+    return packed
+
+
 @contextlib.contextmanager
 def coat_actcomp_context(
     model: nn.Module | None = None,
@@ -434,5 +489,18 @@ def coat_actcomp_context(
             return payload  # type: ignore[return-value]
         return unpack_coat_fp8_to_bf16(payload)  # type: ignore[arg-type]
 
-    with lora_x_drops_disabled_context(), torch.autograd.graph.saved_tensors_hooks(_pack_hook, _unpack_hook):
-        yield
+    scope = _CoatActCompScope(
+        group_size=group_size,
+        min_numel=min_numel,
+        min_last_dim=min_last_dim,
+        protected_storage_ptrs=protected,
+        protected_cast_weight_shapes=cast_shapes,
+        stats=stats,
+    )
+    prev_scope = getattr(_coat_scope_local, "active", None)
+    _coat_scope_local.active = scope
+    try:
+        with lora_x_drops_disabled_context(), torch.autograd.graph.saved_tensors_hooks(_pack_hook, _unpack_hook):
+            yield
+    finally:
+        _coat_scope_local.active = prev_scope

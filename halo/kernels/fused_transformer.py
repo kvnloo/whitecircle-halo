@@ -9,7 +9,17 @@ import torch
 import torch.nn.functional as F
 from torch.autograd.function import once_differentiable
 
-from halo.env import sm120_swiglu_bwd_amax_enabled
+from halo.env import direct_fp8_swiglu_bwd_enabled, sm120_swiglu_bwd_amax_enabled
+from halo.kernels.coat_actcomp import (
+    COAT_DEFAULT_GROUP_SIZE,
+    COAT_FALLBACK_GROUP_SIZE,
+    COAT_FP8_DTYPE,
+    PackedCoatActivation,
+    is_coat_actcomp_context_active,
+    pack_active_coat_activation,
+    pack_bf16_to_coat_fp8,
+    unpack_coat_fp8_to_bf16,
+)
 from halo.kernels.lora_triton import (
     fused_dropout_lora_a_fwd,
     fused_grouped_lora_b_add,
@@ -820,6 +830,76 @@ if _HAS_TRITON:
             cta_id = pid_m * tl.num_programs(1).to(tl.int64) + pid_n
             tl.store(partial_amax_ptr + cta_id, local_max)
 
+    @triton.jit(do_not_specialize=["n_rows"])
+    def _swiglu_bwd_recompute_coat_fp8_kernel(
+        q_ptr,
+        s_ptr,
+        dout_ptr,
+        dgate_ptr,
+        dup_ptr,
+        act_ptr,
+        partial_amax_ptr,
+        n_rows,
+        width,
+        groups_per_half,
+        stride_dgate,
+        stride_dup,
+        GROUP_SIZE: tl.constexpr,
+        BLOCK_GROUPS: tl.constexpr,
+        WRITE_ACT: tl.constexpr,
+        EMIT_AMAX: tl.constexpr,
+        ROWS: tl.constexpr,
+    ):
+        pid_m = tl.program_id(0).to(tl.int64)
+        pid_n = tl.program_id(1).to(tl.int64)
+        row0 = pid_m * ROWS
+        g_cols = pid_n * BLOCK_GROUPS + tl.arange(0, BLOCK_GROUPS).to(tl.int64)
+        g_col_mask = g_cols < groups_per_half
+        # width is divisible by GROUP_SIZE, so g_col_mask[:, None] matches cols < width exactly.
+        cols = g_cols[:, None] * GROUP_SIZE + tl.arange(0, GROUP_SIZE)[None, :]
+        stride_q = width.to(tl.int64) * 2
+        stride_s = groups_per_half.to(tl.int64) * 2
+        vec_max = tl.zeros((BLOCK_GROUPS, GROUP_SIZE), dtype=tl.float32)
+        vec_nan = tl.zeros((BLOCK_GROUPS, GROUP_SIZE), dtype=tl.int32)
+        for r in tl.static_range(ROWS):
+            row = row0 + r
+            g_mask = g_col_mask & (row < n_rows)
+            mask = g_mask[:, None]
+            q_row_base = row * stride_q
+            s_row_base = row * stride_s
+            # Match _coat_fp8_unpack_kernel's exact (q_fp32 * scale_fp32) -> bf16 rounding in registers.
+            q_gate = tl.load(q_ptr + q_row_base + cols, mask=mask, other=0.0).to(tl.float32)
+            s_gate = tl.load(s_ptr + s_row_base + g_cols, mask=g_mask, other=0.0)
+            gate = (q_gate * s_gate[:, None]).to(tl.bfloat16).to(tl.float32)
+            q_up = tl.load(q_ptr + q_row_base + width + cols, mask=mask, other=0.0).to(tl.float32)
+            s_up = tl.load(s_ptr + s_row_base + groups_per_half + g_cols, mask=g_mask, other=0.0)
+            up = (q_up * s_up[:, None]).to(tl.bfloat16).to(tl.float32)
+            dout = tl.load(dout_ptr + row * width + cols, mask=mask, other=0.0).to(tl.float32)
+            sig = tl.div_rn(1.0, 1.0 + tl.exp(-gate))
+            activated = gate * sig
+            dgate = dout * up * (sig * (1.0 + gate * (1.0 - sig)))
+            dup = dout * activated
+            dgate_out = dgate.to(dgate_ptr.dtype.element_ty)
+            dup_out = dup.to(dup_ptr.dtype.element_ty)
+            tl.store(dgate_ptr + row * stride_dgate + cols, dgate_out, mask=mask)
+            tl.store(dup_ptr + row * stride_dup + cols, dup_out, mask=mask)
+            if EMIT_AMAX:
+                # Collect maxima and NaN presence on the exact post-rounded values written to memory.
+                dg_f32 = tl.where(mask, dgate_out.to(tl.float32), 0.0)
+                du_f32 = tl.where(mask, dup_out.to(tl.float32), 0.0)
+                vec_nan = vec_nan | ((dg_f32 != dg_f32) | (du_f32 != du_f32)).to(tl.int32)
+                vec_max = tl.maximum(vec_max, tl.maximum(tl.abs(dg_f32), tl.abs(du_f32)))
+            if WRITE_ACT:
+                tl.store(act_ptr + row * width + cols, (activated * up).to(act_ptr.dtype.element_ty), mask=mask)
+        if EMIT_AMAX:
+            local_max = tl.max(tl.max(vec_max, axis=1), axis=0)
+            local_nan = (tl.sum(tl.sum(vec_nan, axis=1), axis=0) > 0).to(tl.int32)
+            if local_nan != 0:
+                zero = tl.zeros((), dtype=tl.float32)
+                local_max = zero / zero
+            cta_id = pid_m * tl.num_programs(1).to(tl.int64) + pid_n
+            tl.store(partial_amax_ptr + cta_id, local_max)
+
 
 def _rms_norm_bwd_cuda(
     dy_2d: torch.Tensor,
@@ -1494,6 +1574,95 @@ def _swiglu_backward_recompute_2d(
     return act, amax_partials
 
 
+def _swiglu_backward_recompute_coat_fp8_2d(
+    q_data: torch.Tensor,
+    scales: torch.Tensor,
+    d_act: torch.Tensor,
+    dgate: torch.Tensor,
+    dup: torch.Tensor,
+    *,
+    group_size: int,
+    need_act: bool,
+    emit_amax: bool = False,
+) -> tuple[torch.Tensor | None, torch.Tensor | None]:
+    """Direct COAT-FP8 SwiGLU backward matching ``unpack_coat_fp8_to_bf16`` + ``_swiglu_backward_recompute_2d``
+    bitwise without materializing unpacked BF16 ``gate_up`` in HBM."""
+    if q_data.dtype != COAT_FP8_DTYPE:
+        raise ValueError(f"Expected COAT FP8 q_data ({COAT_FP8_DTYPE}), got {q_data.dtype}.")
+    if scales.dtype != torch.float32:
+        raise ValueError(f"Expected float32 COAT scales, got {scales.dtype}.")
+    if dgate.dtype != torch.bfloat16 or dup.dtype != torch.bfloat16:
+        raise ValueError(f"Expected bfloat16 dgate/dup outputs, got {dgate.dtype} and {dup.dtype}.")
+    if dgate.shape != dup.shape or dgate.ndim != 2:
+        raise ValueError(f"Expected matching 2D dgate/dup shapes, got {tuple(dgate.shape)} and {tuple(dup.shape)}.")
+    n_rows, width = dgate.shape
+    if group_size <= 0 or group_size & (group_size - 1) or width % group_size != 0:
+        raise ValueError(
+            f"Direct COAT-FP8 SwiGLU backward requires power-of-two group_size dividing width, "
+            f"got width={width}, group_size={group_size}."
+        )
+    expected_groups = n_rows * (2 * width // group_size)
+    if q_data.numel() != n_rows * 2 * width or scales.numel() != expected_groups:
+        raise ValueError(
+            f"COAT FP8 packed storage mismatch for shape ({n_rows}, {2 * width}) with group_size={group_size}: "
+            f"q_data numel={q_data.numel()}, scales numel={scales.numel()} (expected {expected_groups})."
+        )
+    act = torch.empty((n_rows, width), device=dgate.device, dtype=dgate.dtype) if need_act else None
+    if n_rows == 0 or width == 0:
+        return act, None
+    d_act_2d = d_act.contiguous().view(n_rows, width)
+    q_flat = q_data.contiguous()
+    s_flat = scales.contiguous()
+    amax_partials: torch.Tensor | None = None
+    if _use_triton(dgate):
+        grid, block_m, rows = _swiglu_launch(n_rows, width)
+        if block_m % group_size != 0:
+            raise ValueError(f"SwiGLU tile width BLOCK_M={block_m} must be divisible by group_size={group_size}.")
+        block_groups = block_m // group_size
+        groups_per_half = width // group_size
+        act_arg = act if need_act else dgate
+        if emit_amax:
+            amax_partials = torch.empty((grid[0] * grid[1],), device=dgate.device, dtype=torch.float32)
+            partial_arg = amax_partials
+        else:
+            partial_arg = s_flat
+        _swiglu_bwd_recompute_coat_fp8_kernel[grid](
+            q_flat,
+            s_flat,
+            d_act_2d,
+            dgate,
+            dup,
+            act_arg,
+            partial_arg,
+            n_rows,
+            width,
+            groups_per_half,
+            dgate.stride(0),
+            dup.stride(0),
+            GROUP_SIZE=group_size,
+            BLOCK_GROUPS=block_groups,
+            WRITE_ACT=need_act,
+            EMIT_AMAX=emit_amax,
+            ROWS=rows,
+        )
+    else:
+        rows_bf16 = (
+            (q_flat.view(-1, group_size).float() * s_flat.view(-1, 1)).to(torch.bfloat16).view(n_rows, 2 * width)
+        )
+        g_f32 = rows_bf16[:, :width].float()
+        u_f32 = rows_bf16[:, width:].float()
+        d_f32 = d_act_2d.float()
+        sig = torch.sigmoid(g_f32)
+        activated = g_f32 * sig
+        dgate.copy_((d_f32 * u_f32 * (sig * (1.0 + g_f32 * (1.0 - sig)))).to(dgate.dtype))
+        dup.copy_((d_f32 * activated).to(dup.dtype))
+        if emit_amax:
+            amax_partials = _collect_swiglu_bwd_amax_partials_ref(dgate, dup)
+        if need_act:
+            act.copy_((activated * u_f32).to(act.dtype))
+    return act, amax_partials
+
+
 def _down_proj_forward_and_meta(
     act: torch.Tensor,
     down_weight: torch.Tensor,
@@ -1964,12 +2133,42 @@ class _FusedPackedSwiGLUDownProjFunction(torch.autograd.Function):
             dropout_p,
             need_w_a_fwd=need_w_a_fwd,
         )
-        if lora_a_weight is not None and lora_b_weight is not None:
-            ctx.save_for_backward(rows_2d, down_weight, h, lora_a_weight, lora_b_weight, seed_snap, cached_x_drop)
-            ctx.has_lora = True
+        packed_rows: PackedCoatActivation | None = None
+        if (
+            any(ctx.needs_input_grad)
+            and direct_fp8_swiglu_bwd_enabled()
+            and is_coat_actcomp_context_active()
+            and width > 0
+        ):
+            _, block_m, _ = _swiglu_launch(rows_2d.shape[0], width)
+            packed_rows = pack_active_coat_activation(rows_2d, align_dim=math.gcd(width, block_m))
+        has_lora = lora_a_weight is not None and lora_b_weight is not None
+        if packed_rows is not None:
+            # Save compact FP8/FP32 tensors through save_for_backward so COAT skips BF16 unpack while outer
+            # saved_tensors_hooks (e.g. host offload) still see the compressed payload.
+            ctx.rows_coat_group_size = packed_rows.group_size
+            ctx.rows_2d_shape = packed_rows.orig_shape
+            if has_lora:
+                ctx.save_for_backward(
+                    packed_rows.q_data,
+                    packed_rows.scales,
+                    down_weight,
+                    h,
+                    lora_a_weight,
+                    lora_b_weight,
+                    seed_snap,
+                    cached_x_drop,
+                )
+            else:
+                ctx.save_for_backward(packed_rows.q_data, packed_rows.scales, down_weight)
         else:
-            ctx.save_for_backward(rows_2d, down_weight)
-            ctx.has_lora = False
+            ctx.rows_coat_group_size = None
+            ctx.rows_2d_shape = rows_2d.shape
+            if has_lora:
+                ctx.save_for_backward(rows_2d, down_weight, h, lora_a_weight, lora_b_weight, seed_snap, cached_x_drop)
+            else:
+                ctx.save_for_backward(rows_2d, down_weight)
+        ctx.has_lora = has_lora
         ctx.leading_shape = leading_shape
         ctx.gate_up_shape = gate_up.shape
         ctx.base_dtype = base_dtype
@@ -1987,14 +2186,26 @@ class _FusedPackedSwiGLUDownProjFunction(torch.autograd.Function):
     @staticmethod
     @once_differentiable
     def backward(ctx, grad_out: torch.Tensor):
-        if ctx.has_lora:
-            rows_2d, down_weight, h, lora_a_weight, lora_b_weight, seed_snap, cached_x_drop = ctx.saved_tensors
+        rows_coat_group_size: int | None = ctx.rows_coat_group_size
+        if rows_coat_group_size is not None:
+            if ctx.has_lora:
+                q_rows, s_rows, down_weight, h, lora_a_weight, lora_b_weight, seed_snap, cached_x_drop = (
+                    ctx.saved_tensors
+                )
+            else:
+                q_rows, s_rows, down_weight = ctx.saved_tensors
+                h = lora_a_weight = lora_b_weight = seed_snap = cached_x_drop = None
+            rows_2d = None
         else:
-            rows_2d, down_weight = ctx.saved_tensors
-            h = lora_a_weight = lora_b_weight = seed_snap = cached_x_drop = None
+            if ctx.has_lora:
+                rows_2d, down_weight, h, lora_a_weight, lora_b_weight, seed_snap, cached_x_drop = ctx.saved_tensors
+            else:
+                rows_2d, down_weight = ctx.saved_tensors
+                h = lora_a_weight = lora_b_weight = seed_snap = cached_x_drop = None
+            q_rows = s_rows = None
         need_gate_up, need_w_base, need_b_base, need_w_a, need_w_b, need_b_b, _, _ = ctx.needs_input_grad
         grad_out_2d = grad_out.reshape(-1, grad_out.shape[-1])
-        width = rows_2d.shape[-1] // 2
+        width = ctx.rows_2d_shape[-1] // 2
         d_act, g_base, grad_h, grad_b_base, grad_w_b, grad_b_b = _down_proj_backward_dact(
             grad_out_2d,
             h,
@@ -2018,23 +2229,51 @@ class _FusedPackedSwiGLUDownProjFunction(torch.autograd.Function):
         )
         need_act = need_w_base or (need_w_a and cached_x_drop is None)
         if need_gate_up:
-            d_gate_up_2d = torch.empty(rows_2d.shape, device=rows_2d.device, dtype=rows_2d.dtype)
-            emit_amax = supports_swiglu_bwd_amax(d_gate_up_2d)
-            act, amax_partials = _swiglu_backward_recompute_2d(
-                rows_2d[:, :width],
-                rows_2d[:, width:],
-                d_act,
-                d_gate_up_2d[:, :width],
-                d_gate_up_2d[:, width:],
-                need_act=need_act,
-                emit_amax=emit_amax,
-            )
+            if rows_coat_group_size is not None:
+                d_gate_up_2d = torch.empty(ctx.rows_2d_shape, device=q_rows.device, dtype=torch.bfloat16)
+                emit_amax = supports_swiglu_bwd_amax(d_gate_up_2d)
+                act, amax_partials = _swiglu_backward_recompute_coat_fp8_2d(
+                    q_rows,
+                    s_rows,
+                    d_act,
+                    d_gate_up_2d[:, :width],
+                    d_gate_up_2d[:, width:],
+                    group_size=rows_coat_group_size,
+                    need_act=need_act,
+                    emit_amax=emit_amax,
+                )
+            else:
+                d_gate_up_2d = torch.empty(rows_2d.shape, device=rows_2d.device, dtype=rows_2d.dtype)
+                emit_amax = supports_swiglu_bwd_amax(d_gate_up_2d)
+                act, amax_partials = _swiglu_backward_recompute_2d(
+                    rows_2d[:, :width],
+                    rows_2d[:, width:],
+                    d_act,
+                    d_gate_up_2d[:, :width],
+                    d_gate_up_2d[:, width:],
+                    need_act=need_act,
+                    emit_amax=emit_amax,
+                )
             grad_gate_up = d_gate_up_2d.view(ctx.gate_up_shape)
             if amax_partials is not None:
                 attach_amax_partials(grad_gate_up, amax_partials)
         else:
             grad_gate_up = None
-            act = _swiglu_forward_2d(rows_2d[:, :width], rows_2d[:, width:]) if need_act else None
+            if need_act:
+                if rows_coat_group_size is not None:
+                    unpacked_rows = unpack_coat_fp8_to_bf16(
+                        PackedCoatActivation(
+                            q_data=q_rows,
+                            scales=s_rows,
+                            orig_shape=ctx.rows_2d_shape,
+                            group_size=rows_coat_group_size,
+                        )
+                    )
+                    act = _swiglu_forward_2d(unpacked_rows[:, :width], unpacked_rows[:, width:])
+                else:
+                    act = _swiglu_forward_2d(rows_2d[:, :width], rows_2d[:, width:])
+            else:
+                act = None
         grad_w_base, grad_w_a = _down_proj_backward_weight_grads(
             act,
             g_base,
@@ -2146,18 +2385,38 @@ def warm_fused_transformer_kernels(
         w_down.requires_grad_(w_grad)
         fused_swiglu_down_proj(gate, up, w_down).sum().backward()
         fused_packed_swiglu_down_proj(gate_up, w_down).sum().backward()
-    if dtype == torch.bfloat16 and sm120_swiglu_bwd_amax_enabled():
+    if dtype == torch.bfloat16:
         with torch.no_grad():
             rows_2d = gate_up.detach().reshape(seq_len, 2 * intermediate_size)
             d_act_warm = torch.zeros((seq_len, intermediate_size), device=device, dtype=dtype)
             d_gu_warm = torch.empty_like(rows_2d)
-            for need_act in (False, True):
-                _swiglu_backward_recompute_2d(
-                    rows_2d[:, :intermediate_size],
-                    rows_2d[:, intermediate_size:],
-                    d_act_warm,
-                    d_gu_warm[:, :intermediate_size],
-                    d_gu_warm[:, intermediate_size:],
-                    need_act=need_act,
-                    emit_amax=True,
-                )
+            if sm120_swiglu_bwd_amax_enabled():
+                for need_act in (False, True):
+                    _swiglu_backward_recompute_2d(
+                        rows_2d[:, :intermediate_size],
+                        rows_2d[:, intermediate_size:],
+                        d_act_warm,
+                        d_gu_warm[:, :intermediate_size],
+                        d_gu_warm[:, intermediate_size:],
+                        need_act=need_act,
+                        emit_amax=True,
+                    )
+            if direct_fp8_swiglu_bwd_enabled():
+                _, block_m, _ = _swiglu_launch(seq_len, intermediate_size)
+                emit_options = (False, True) if sm120_swiglu_bwd_amax_enabled() else (False,)
+                for gs in (COAT_DEFAULT_GROUP_SIZE, COAT_FALLBACK_GROUP_SIZE):
+                    if intermediate_size % gs != 0 or block_m % gs != 0:
+                        continue
+                    packed_warm = pack_bf16_to_coat_fp8(rows_2d, group_size=gs)
+                    for need_act in (False, True):
+                        for emit_amax in emit_options:
+                            _swiglu_backward_recompute_coat_fp8_2d(
+                                packed_warm.q_data,
+                                packed_warm.scales,
+                                d_act_warm,
+                                d_gu_warm[:, :intermediate_size],
+                                d_gu_warm[:, intermediate_size:],
+                                group_size=gs,
+                                need_act=need_act,
+                                emit_amax=emit_amax,
+                            )
