@@ -2511,10 +2511,12 @@ def test_sm120_dense_nvfp4_bwd_cap_projs_resolution():
         env_pinned("HALO_SM120_DENSE_NVFP4_BWD_MAX_TOKENS", "32768"),
         env_pinned("HALO_SM120_DENSE_NVFP4_BWD_CAP_PROJS", ""),
     ):
-        assert sm120_dense_nvfp4_bwd_cap_projs() == frozenset({"down_proj"})
+        assert sm120_dense_nvfp4_bwd_cap_projs() == frozenset({"down_proj", "o_proj"})
         assert resolve_sm120_dense_bwd_format(32768, proj_names=("down_proj",)) == "nvfp4"
+        assert resolve_sm120_dense_bwd_format(32768, proj_names=("o_proj",)) == "nvfp4"
         assert resolve_sm120_dense_bwd_format(32769, proj_names=("down_proj",)) == "mxfp8"
-        for names in registered_names[:-1]:
+        assert resolve_sm120_dense_bwd_format(32769, proj_names=("o_proj",)) == "mxfp8"
+        for names in (registered_names[0], registered_names[2]):
             assert resolve_sm120_dense_bwd_format(32769, proj_names=names) == "nvfp4"
         assert resolve_sm120_dense_bwd_format(32769) == "mxfp8"
         assert resolve_sm120_dense_bwd_format(32769, proj_names=()) == "mxfp8"
@@ -2565,7 +2567,7 @@ def test_sm120_dense_nvfp4_bwd_cap_projs_survive_mixed_dtype_casts(monkeypatch):
         with torch.autocast(device_type="cpu", dtype=torch.bfloat16):
             out = fused_lora.fused_lora_linear(x, base_weight, None, lora_a, lora_b, None, 1.0)
         out.sum().backward()
-        assert observed == [(torch.bfloat16, ("o_proj",), "nvfp4")]
+        assert observed == [(torch.bfloat16, ("o_proj",), "mxfp8")]
 
         class _Block(nn.Module):
             def __init__(self):
@@ -2587,7 +2589,7 @@ def test_sm120_dense_nvfp4_bwd_cap_projs_survive_mixed_dtype_casts(monkeypatch):
             assert grouped is not None
             grouped.sum().backward()
             assert observed == [
-                (torch.bfloat16, ("o_proj",), "nvfp4"),
+                (torch.bfloat16, ("o_proj",), "mxfp8"),
                 (torch.bfloat16, ("qkv", "q_proj", "k_proj", "v_proj"), "nvfp4"),
             ]
         finally:

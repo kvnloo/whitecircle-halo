@@ -248,7 +248,7 @@ def sm120_dense_nvfp4_bwd_max_tokens() -> int:
 
 def sm120_dense_nvfp4_bwd_cap_projs() -> frozenset[str]:
     """Canonical projection names switching to MXFP8 backward above the NVFP4 token cap; ``all`` selects every projection."""
-    raw = env_str("HALO_SM120_DENSE_NVFP4_BWD_CAP_PROJS", "down_proj") or "down_proj"
+    raw = env_str("HALO_SM120_DENSE_NVFP4_BWD_CAP_PROJS", "down_proj,o_proj") or "down_proj,o_proj"
     return frozenset(part.strip().lower() for part in raw.split(",") if part.strip())
 
 

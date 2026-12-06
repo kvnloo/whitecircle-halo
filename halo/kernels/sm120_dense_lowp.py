@@ -266,7 +266,8 @@ def resolve_sm120_dense_bwd_format(
     """Effective SM120 backward format for ``num_tokens`` and registered projection names.
 
     In ``hybrid`` mode, projections selected by ``HALO_SM120_DENSE_NVFP4_BWD_CAP_PROJS`` switch from NVFP4 to MXFP8
-    above ``HALO_SM120_DENSE_NVFP4_BWD_MAX_TOKENS``. Unregistered weights retain the all-projection fallback.
+    above ``HALO_SM120_DENSE_NVFP4_BWD_MAX_TOKENS``; the default selects ``down_proj`` and ``o_proj``. Unregistered
+    weights retain the all-projection fallback.
     """
     resolved_mode = sm120_dense_lowp_mode() if mode is None else mode
     formats = _MODE_FORMATS.get(resolved_mode)
