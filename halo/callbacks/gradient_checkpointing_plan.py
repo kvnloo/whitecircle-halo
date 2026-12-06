@@ -652,6 +652,7 @@ class DynamicCheckpointingControllerCallback(TrainerCallback):
                 new_replay_ov, new_comp_ov = resolve_step3_zero_ckpt_pareto(
                     self._reading,
                     step3_allocated_peak=step3_alloc,
+                    step3_reserved_peak=reserved_peak,
                     total_device_bytes=self.total_device_bytes,
                     current_comp_override=active_override,
                     compress_mode=compress_mode,

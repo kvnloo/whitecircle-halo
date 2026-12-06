@@ -510,6 +510,7 @@ def resolve_step3_zero_ckpt_pareto(
     step: StepMemory,
     *,
     step3_allocated_peak: int,
+    step3_reserved_peak: int | None = None,
     total_device_bytes: int,
     current_comp_override: str | None,
     compress_mode: str | None,
@@ -522,6 +523,9 @@ def resolve_step3_zero_ckpt_pareto(
     allocator allowance a ``bf16_skip`` budget leaves: the reserved peak moves with allocation timing between
     identical runs, the allocated peak does not.
 
+    ``step3_reserved_peak`` is the measured reading, and it only vetoes: a reserved peak above the allocated peak
+    plus the allowance means the allocator holds more than the allowance covers, so nothing is relaxed.
+
     Returns ``(new_replay_override, new_comp_override)`` where ``new_replay_override=False`` disables MoE
     expert-only replay (~6–15 ms/GiB, strictly ahead of BF16 COAT skip ~4.3 ms/GiB) and ``new_comp_override``
     relaxes COAT (e.g. ``fp32_only -> "off"`` once true Step-3 headroom confirms safety).
@@ -531,8 +535,8 @@ def resolve_step3_zero_ckpt_pareto(
         int(usable_dev * _DYNAMIC_ADDITIVE_BUDGET_FRACTION),
         usable_dev - _DYNAMIC_ADDITIVE_MIN_FREE_BYTES,
     )
-    step3_reserved_peak = step3_allocated_peak + _COAT_BF16_SKIP_HEADROOM_BYTES
-    if step3_reserved_peak >= safe_reserved:
+    reserved_estimate = step3_allocated_peak + _COAT_BF16_SKIP_HEADROOM_BYTES
+    if reserved_estimate >= safe_reserved or (step3_reserved_peak or 0) > reserved_estimate:
         return (None, current_comp_override)
 
     # 1. If Step 3 ran with expert_replay=True under auto mode, check if disabling replay beats current bf16_skip.
@@ -547,7 +551,7 @@ def resolve_step3_zero_ckpt_pareto(
         elif current_comp_override == "fp32_only":
             cur_skip_bytes = int(step.coat_bf16_saved_bytes * _COAT_MEASURED_PEAK_COINCIDENCE)
 
-        base_reserved = max(step3_reserved_peak - cur_skip_bytes, step.reserved_peak)
+        base_reserved = max(reserved_estimate - cur_skip_bytes, step.reserved_peak)
         replay_off_cost = total_calls * num_tokens * _REPLAY_OFF_BYTES_PER_TOKEN_CALL
         if base_reserved + replay_off_cost <= safe_reserved:
             rem = safe_reserved - (base_reserved + replay_off_cost)
@@ -571,7 +575,7 @@ def resolve_step3_zero_ckpt_pareto(
     # 2. Otherwise (e.g. 2048x5 on fp32_only), check if true Step-3 reserved peak comfortably fits COAT "off".
     if compress_mode is not None and current_comp_override == "fp32_only":
         extra_fp32 = int(step.coat_fp32_saved_bytes * _COAT_MEASURED_PEAK_COINCIDENCE)
-        if extra_fp32 > 0 and step3_reserved_peak + extra_fp32 <= safe_reserved:
+        if extra_fp32 > 0 and reserved_estimate + extra_fp32 <= safe_reserved:
             return (None, "off")
 
     return (None, current_comp_override)
