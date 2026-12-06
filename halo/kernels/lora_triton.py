@@ -1425,7 +1425,9 @@ def _reachable_lorafusion_bwd_specs(
         return dy_spec, ()
 
     r_tot = n_branches * rank
-    chunk_ranks = tuple(sorted({min(_LORAFUSION_MAX_RANK, r_tot - r0) for r0 in range(0, r_tot, _LORAFUSION_MAX_RANK)}))
+    chunk_ranks = tuple(
+        sorted({min(_LORAFUSION_MAX_RANK, r_tot - r0) for r0 in range(0, r_tot, _LORAFUSION_MAX_RANK)})
+    )
     max_tiles_lt_2048 = math.ceil(2047 / _LORAFUSION_BLOCK_M)
     da_variants_set: set[tuple[int, int, int, int]] = set()
     for r_chunk in chunk_ranks:
@@ -1480,9 +1482,7 @@ def _unpack_wb_runs_for_branches(
     return b_list
 
 
-def _equal_width_runs(
-    out_splits: Sequence[int], scalings: Sequence[float]
-) -> list[tuple[int, int, int, int, float]]:
+def _equal_width_runs(out_splits: Sequence[int], scalings: Sequence[float]) -> list[tuple[int, int, int, int, float]]:
     """Partition branches into maximal contiguous ``(start, count, width, out_offset, scaling)`` runs
     sharing width and scaling so grouped LoRA-B / dH / dW_B dispatch batched cuBLAS ``baddbmm_`` / ``bmm``."""
     runs: list[tuple[int, int, int, int, float]] = []
@@ -1825,7 +1825,11 @@ def fused_grouped_lora_bwd_dy_dh_db(
         return dh_fb, db_fb
 
     assert h_all is not None
-    dy_c = grad_out_2d if (grad_out_2d.dtype == lora_dtype and grad_out_2d.stride(-1) == 1) else grad_out_2d.to(lora_dtype).contiguous()
+    dy_c = (
+        grad_out_2d
+        if (grad_out_2d.dtype == lora_dtype and grad_out_2d.stride(-1) == 1)
+        else grad_out_2d.to(lora_dtype).contiguous()
+    )
     h_c = h_all if (h_all.dtype == lora_dtype and h_all.stride(-1) == 1) else h_all.to(lora_dtype).contiguous()
     b_list = _unpack_wb_runs_for_branches(lora_b_weights, out_splits, scalings, lora_dtype, packed_wb_runs)
     n_rows = dy_c.shape[0]
@@ -1864,8 +1868,12 @@ def fused_grouped_lora_bwd_dy_dh_db(
             return dh_fb, db_fb
 
         elem_ok = dy_c.element_size() in (2, 4)
-        aligned_dym = elem_ok and (dy_c.data_ptr() % 16 == 0) and (dy_c.stride(0) % 8 == 0) and (dy_c.stride(0) < (1 << 31))
-        aligned_bn = elem_ok and (b_c.data_ptr() % 16 == 0) and (b_c.stride(0) % 8 == 0) and (b_c.stride(0) < (1 << 31))
+        aligned_dym = (
+            elem_ok and (dy_c.data_ptr() % 16 == 0) and (dy_c.stride(0) % 8 == 0) and (dy_c.stride(0) < (1 << 31))
+        )
+        aligned_bn = (
+            elem_ok and (b_c.data_ptr() % 16 == 0) and (b_c.stride(0) % 8 == 0) and (b_c.stride(0) < (1 << 31))
+        )
         aligned_n8 = elem_ok and (n_out % 8 == 0) and (n_out < (1 << 31))
         aligned_r8 = (
             elem_ok
@@ -1982,7 +1990,9 @@ def fused_grouped_lora_bwd_dy_dh_db(
 
     elem_ok = dy_c.element_size() in (2, 4)
     aligned_cols = elem_ok and all((w % 8) == 0 for w in splits_t) and (n_db_total < (1 << 31))
-    aligned_dym = elem_ok and (dy_c.data_ptr() % 16 == 0) and (dy_c.stride(0) % 8 == 0) and (dy_c.stride(0) < (1 << 31))
+    aligned_dym = (
+        elem_ok and (dy_c.data_ptr() % 16 == 0) and (dy_c.stride(0) % 8 == 0) and (dy_c.stride(0) < (1 << 31))
+    )
     aligned_bn = elem_ok and all(
         (b.data_ptr() % 16 == 0) and (b.stride(0) % 8 == 0) and (b.stride(0) < (1 << 31)) for b in b_list
     )
@@ -2257,7 +2267,9 @@ def fused_lora_bwd_da_dx(
 
     if n_rows == 0:
         da_zero = torch.zeros((r_tot, k_dim), device=x_c.device, dtype=out_da_dtype) if compute_da else None
-        dx_empty = (dx_base_c if inplace else torch.empty_like(dx_base_c)) if (compute_dx and dx_base_c is not None) else None
+        dx_empty = (
+            (dx_base_c if inplace else torch.empty_like(dx_base_c)) if (compute_dx and dx_base_c is not None) else None
+        )
         return da_zero, dx_empty
 
     if not (qwen3_lorafusion_bwd_enabled() and _HAS_TRITON and x_c.is_cuda):
@@ -2394,11 +2406,7 @@ def fused_grouped_lora_bwd_db(
     result: list[torch.Tensor | None] = [None] * n_branches
 
     for start, count, width, out_offset, scaling in _equal_width_runs(out_splits, scalings):
-        if (
-            count >= 2
-            and all(need_w_b[start : start + count])
-            and len(set(lora_b_dtypes[start : start + count])) == 1
-        ):
+        if count >= 2 and all(need_w_b[start : start + count]) and len(set(lora_b_dtypes[start : start + count])) == 1:
             g_run = g_lora[:, out_offset : out_offset + count * width].unflatten(1, (count, width)).transpose(0, 1)
             dwb_run = torch.bmm(g_run.transpose(1, 2), h_work[start : start + count])
             if not same_scale and scaling != 1.0:
@@ -2446,11 +2454,7 @@ def fused_grouped_lora_bwd_da(
         if x_2d is None:
             raise ValueError("x_2d must be provided when LoRA dropout is inactive")
         x_lora = x_2d if x_2d.dtype == lora_dtype else x_2d.to(lora_dtype)
-        gh_2d = (
-            grad_h_all
-            if grad_h_all.ndim == 2
-            else grad_h_all.transpose(0, 1).reshape(grad_h_all.shape[1], -1)
-        )
+        gh_2d = grad_h_all if grad_h_all.ndim == 2 else grad_h_all.transpose(0, 1).reshape(grad_h_all.shape[1], -1)
         rank = gh_2d.shape[1] // n_branches
         dwa_cat = torch.mm(gh_2d.t(), x_lora)
         result: list[torch.Tensor | None] = [None] * n_branches
@@ -2524,11 +2528,7 @@ def fused_grouped_lora_bwd_dx_add(
         else:
             wa_cast = [w if w.dtype == lora_dtype else w.to(lora_dtype) for w in lora_a_weights]
             wa_cat = wa_cast[0] if n_branches == 1 else torch.cat(wa_cast, dim=0)
-        gh_2d = (
-            grad_h_all
-            if grad_h_all.ndim == 2
-            else grad_h_all.transpose(0, 1).reshape(m_rows, -1)
-        )
+        gh_2d = grad_h_all if grad_h_all.ndim == 2 else grad_h_all.transpose(0, 1).reshape(m_rows, -1)
         if grad_x_2d.dtype == lora_dtype:
             grad_x_2d.addmm_(gh_2d, wa_cat, beta=1.0, alpha=1.0)
         else:
@@ -2822,7 +2822,12 @@ def warm_fused_lora_triton_kernels(
                         _ = _warm_dy_splits(packed_wb_runs_out, batched_h=True, return_batched_dh=True)
                         # Pre-warm batched cuBLAS dH/dB fallback (used by wide equal-width gate_up above 64 MB dh_part).
                         _ = fused_grouped_lora_bwd_dh(
-                            out, wb_list, probe_splits, scalings, lora_dtype=lora_dtype, packed_wb_runs=packed_wb_runs_out
+                            out,
+                            wb_list,
+                            probe_splits,
+                            scalings,
+                            lora_dtype=lora_dtype,
+                            packed_wb_runs=packed_wb_runs_out,
                         )
                         _ = fused_grouped_lora_bwd_db(out, h_all, probe_splits, scalings, wb_dtypes, all_true)
                     dh_all, _ = fused_grouped_lora_bwd_dy_dh_db(

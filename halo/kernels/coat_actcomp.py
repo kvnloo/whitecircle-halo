@@ -36,8 +36,7 @@ COAT_FALLBACK_GROUP_SIZE = 16
 # Skip small activations and low-rank LoRA intermediates so only large BF16 activations pay pack/unpack bandwidth.
 COAT_DEFAULT_MIN_NUMEL = 65_536
 COAT_DEFAULT_MIN_LAST_DIM = 128
-# Conservative planner estimate: >98% of a dense decoder layer's saved activation bytes are large BF16 tensors;
-# using 92% + 2% safety pad yields a ~0.62x budget ratio (vs 0.5625x raw FP8+FP32-scale) so 16k unlocks 0/36 safely.
+# The planner counts only part of the saved activations as compressible and reserves space for packing overhead.
 COAT_CONSERVATIVE_COMPRESSIBLE_SHARE = 0.92
 COAT_PLAN_SAFETY_PAD = 0.02
 _TRITON_BLOCK_ELEMS = 1024
@@ -399,9 +398,7 @@ def coat_actcomp_context(
         yield
         return
 
-    protected = (
-        collect_protected_storage_ptrs(model) if protected_storage_ptrs is None else protected_storage_ptrs
-    )
+    protected = collect_protected_storage_ptrs(model) if protected_storage_ptrs is None else protected_storage_ptrs
     cast_shapes = (
         collect_protected_cast_weight_shapes(model)
         if protected_cast_weight_shapes is None

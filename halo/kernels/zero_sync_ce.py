@@ -955,9 +955,7 @@ class _ZeroSyncChunkedLinearCE(torch.autograd.Function):
             restore_offloaded_sm120_weight(weight)
         w_compute = None if use_mxfp8 else (weight if weight.dtype == compute_dtype else weight.to(compute_dtype))
 
-        grad_hidden = (
-            torch.zeros(flat_hidden.shape, device=device, dtype=compute_dtype) if need_hidden_grad else None
-        )
+        grad_hidden = torch.zeros(flat_hidden.shape, device=device, dtype=compute_dtype) if need_hidden_grad else None
         # Accumulate multi-chunk weight/bias grads in fp32 so repeated bf16 additions never drift.
         multi_chunk = num_tokens > chunk_rows
         acc_dtype = (
@@ -1081,7 +1079,9 @@ class _ZeroSyncChunkedLinearCE(torch.autograd.Function):
                     continue
 
                 loss_1d = torch.empty((m_rows,), device=device, dtype=torch.float32)
-                hit_1d = torch.empty((m_rows,), device=device, dtype=torch.float32) if return_token_accuracy else loss_1d
+                hit_1d = (
+                    torch.empty((m_rows,), device=device, dtype=torch.float32) if return_token_accuracy else loss_1d
+                )
 
                 _masked_ce_compacted_inplace_kernel[(m_rows,)](
                     raw,

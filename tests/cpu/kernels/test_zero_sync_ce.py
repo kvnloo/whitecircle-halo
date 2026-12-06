@@ -48,6 +48,7 @@ if "liger_kernel" not in sys.modules and importlib.util.find_spec("liger_kernel"
     _liger_tf.__path__ = []
     _liger_tf.LigerCrossEntropyLoss = object
     _liger_tf.LigerRMSNorm = type("LigerRMSNorm", (nn.Module,), {})
+
     def _shim_noop(*_a, **_k):
         return None
 
@@ -601,7 +602,7 @@ def test_lm_head_bf16_fwd_mxfp8_bwd_env_gating_and_frozen_only(monkeypatch):
         assert lm_head_bf16_fwd_mxfp8_bwd_min_tokens() == 2048
         assert lm_head_bf16_fwd_mxfp8_bwd_max_tokens() == 8192
         assert lowp_mod.is_sm120_lm_head_bf16_fwd_mxfp8_bwd_range_active() is True
-        # 1024x1 stays exact BF16; 2048/4096/8192 activate; 16384/32768 stay exact BF16 for long-context parity.
+        # The inclusive row window uses MXFP8 backward; rows outside it stay in BF16.
         assert lowp_mod.supports_sm120_lm_head_bf16_fwd_mxfp8_bwd(_FakeCudaTensor(1023), w_frozen) is False
         assert lowp_mod.supports_sm120_lm_head_bf16_fwd_mxfp8_bwd(_FakeCudaTensor(1024), w_frozen) is False
         assert lowp_mod.supports_sm120_lm_head_bf16_fwd_mxfp8_bwd(_FakeCudaTensor(2048), w_frozen) is True
@@ -980,9 +981,7 @@ def test_lm_head_distinct_parameter_shared_storage_with_trainable_embed_skips_pr
     assert model.lm_head.weight is not model.embed_tokens.weight
     assert model.lm_head.weight.requires_grad is False
     assert model.embed_tokens.weight.requires_grad is True
-    assert (
-        model.lm_head.weight.untyped_storage().data_ptr() == model.embed_tokens.weight.untyped_storage().data_ptr()
-    )
+    assert model.lm_head.weight.untyped_storage().data_ptr() == model.embed_tokens.weight.untyped_storage().data_ptr()
 
     lowp_mod.clear_sm120_dense_weight_cache()
     lowp_mod.clear_sm120_mutable_storage_alias()

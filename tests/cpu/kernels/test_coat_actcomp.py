@@ -71,9 +71,9 @@ class _MiniQwen3Block(nn.Module):
         h = self.norm1(x)
         qkv = self.qkv(h) + self.qkv_b(self.qkv_a(h))
         q, k, v = qkv.chunk(3, dim=-1)
-        attn = F.scaled_dot_product_attention(
-            q.unsqueeze(1), k.unsqueeze(1), v.unsqueeze(1), is_causal=True
-        ).squeeze(1)
+        attn = F.scaled_dot_product_attention(q.unsqueeze(1), k.unsqueeze(1), v.unsqueeze(1), is_causal=True).squeeze(
+            1
+        )
         x = x + self.o(attn) + self.o_b(self.o_a(attn))
         h2 = self.norm2(x)
         gu = self.gu(h2) + self.gu_b(self.gu_a(h2))
@@ -160,7 +160,9 @@ def test_resolve_pack_group_size_excludes_weights_buffers_packed_bases_small_and
         # Model parameter, view of parameter, buffer, and cached packed frozen base weight are all excluded.
         assert resolve_pack_group_size(model[0].weight, protected_storage_ptrs=protected, min_numel=1024) is None
         assert (
-            resolve_pack_group_size(model[0].weight.detach().view(-1, 256), protected_storage_ptrs=protected, min_numel=1024)
+            resolve_pack_group_size(
+                model[0].weight.detach().view(-1, 256), protected_storage_ptrs=protected, min_numel=1024
+            )
             is None
         )
         assert resolve_pack_group_size(model.cos_buf, protected_storage_ptrs=protected, min_numel=1024) is None
@@ -168,19 +170,27 @@ def test_resolve_pack_group_size_excludes_weights_buffers_packed_bases_small_and
 
         # Non-bf16, 1D, small numel, and low-rank LoRA h (last_dim=64 < 128) are excluded.
         assert (
-            resolve_pack_group_size(torch.randn(512, 256, dtype=torch.float32), protected_storage_ptrs=protected, min_numel=1024)
+            resolve_pack_group_size(
+                torch.randn(512, 256, dtype=torch.float32), protected_storage_ptrs=protected, min_numel=1024
+            )
             is None
         )
         assert (
-            resolve_pack_group_size(torch.randn(65536, dtype=torch.bfloat16), protected_storage_ptrs=protected, min_numel=1024)
+            resolve_pack_group_size(
+                torch.randn(65536, dtype=torch.bfloat16), protected_storage_ptrs=protected, min_numel=1024
+            )
             is None
         )
         assert (
-            resolve_pack_group_size(torch.randn(4, 128, dtype=torch.bfloat16), protected_storage_ptrs=protected, min_numel=1024)
+            resolve_pack_group_size(
+                torch.randn(4, 128, dtype=torch.bfloat16), protected_storage_ptrs=protected, min_numel=1024
+            )
             is None
         )
         assert (
-            resolve_pack_group_size(torch.randn(2048, 64, dtype=torch.bfloat16), protected_storage_ptrs=protected, min_numel=1024)
+            resolve_pack_group_size(
+                torch.randn(2048, 64, dtype=torch.bfloat16), protected_storage_ptrs=protected, min_numel=1024
+            )
             is None
         )
 
@@ -188,7 +198,10 @@ def test_resolve_pack_group_size_excludes_weights_buffers_packed_bases_small_and
         act_32 = torch.randn(256, 256, dtype=torch.bfloat16)
         assert resolve_pack_group_size(act_32, protected_storage_ptrs=protected, min_numel=1024) == 32
         act_16 = torch.randn(256, 144, dtype=torch.bfloat16)
-        assert resolve_pack_group_size(act_16, protected_storage_ptrs=protected, min_numel=1024) == COAT_FALLBACK_GROUP_SIZE
+        assert (
+            resolve_pack_group_size(act_16, protected_storage_ptrs=protected, min_numel=1024)
+            == COAT_FALLBACK_GROUP_SIZE
+        )
     finally:
         clear_packed_weight_cache(owner)
 
@@ -227,9 +240,7 @@ def test_four_step_qwen3_lora_loss_and_gradient_parity():
     assert stats_on.packed_count > 0
     assert stats_on.compression_ratio < 0.60
 
-    max_loss_rel_delta = max(
-        abs(a - b) / max(abs(b), 1e-9) for a, b in zip(losses_coat, losses_ref, strict=True)
-    )
+    max_loss_rel_delta = max(abs(a - b) / max(abs(b), 1e-9) for a, b in zip(losses_coat, losses_ref, strict=True))
     assert max_loss_rel_delta < 0.002, f"4-step loss delta {max_loss_rel_delta:.5f} >= 0.2%"
 
     # E4M3 has 3 mantissa bits (theoretical single-tensor rel_l2 floor ~0.022); verify tight gradient cosine
@@ -250,7 +261,7 @@ def test_env_toggle_and_dynamic_auto_gating():
     with env_pinned("HALO_COAT_ACTCOMP", "bogus_mode"):
         assert coat_actcomp_mode() == "auto"
 
-    # auto stays strictly OFF when 0/36 layers need checkpointing and peak <= budget.
+    # Auto stays off when uncompressed activations fit without checkpointing.
     assert not should_enable_coat_actcomp("auto", need_ckpt=0, predicted_peak_bytes=40_000, budget_bytes=80_000)
     # auto turns ON when need_ckpt > 0 or predicted peak > budget.
     assert should_enable_coat_actcomp("auto", need_ckpt=1, predicted_peak_bytes=70_000, budget_bytes=80_000)
@@ -260,9 +271,8 @@ def test_env_toggle_and_dynamic_auto_gating():
     assert not should_enable_coat_actcomp("off", need_ckpt=36, predicted_peak_bytes=99_000, budget_bytes=80_000)
 
 
-def test_checkpointing_plan_callback_auto_gates_coat_off_at_short_ctx_and_unlocks_zero_ckpt_at_16k(tmp_path):
-    """On a 36-layer Qwen3-4B 102.6 GB profile: 1k fitting at 0/36 keeps COAT strictly OFF; 16k needing >=10/36
-    uncompressed activates COAT and resolves to 0/36; 32k activates COAT and cuts recompute cleanly."""
+def test_checkpointing_plan_callback_auto_compresses_only_when_needed(tmp_path):
+    """Auto leaves fitting activations alone and removes or reduces checkpointing when compression helps."""
     gb = 1_000_000_000
     total_vram = int(102.6 * gb)
     passes = (1,) * 36
@@ -316,16 +326,20 @@ def test_checkpointing_plan_callback_auto_gates_coat_off_at_short_ctx_and_unlock
             )
             cb._probe = SimpleNamespace(close=lambda: reading, measured_tokens=tokens, static_bytes=int(16.0 * gb))
             with mock.patch.object(plan_callback, "apply_invocation_plan", return_value=0):
-                cb.on_step_end(SimpleNamespace(output_dir=str(tmp_path / name)), SimpleNamespace(global_step=2), None, model=mock.Mock())
+                cb.on_step_end(
+                    SimpleNamespace(output_dir=str(tmp_path / name)),
+                    SimpleNamespace(global_step=2),
+                    None,
+                    model=mock.Mock(),
+                )
         return cb
 
-    # 1k: 0/36 fits easily -> COAT stays strictly OFF.
-    cb_1k = _run_profile("1k", tokens=1024, peak_gb=18.5, recompute_gb=0.18)
+    # The uncompressed activations fit, so auto leaves compression off.
+    cb_1k = _run_profile("fits_uncompressed", tokens=1024, peak_gb=18.5, recompute_gb=0.18)
     assert cb_1k.plan.checkpointed_invocations == 0
     assert cb_1k.coat_actcomp_active is False
 
-    # 16k: uncompressed 36 * 2.85 GB + 18 GB = 120.6 GB > ~85 GB budget (needs ~13/36 ckpt).
-    # With COAT auto enabled: compressed activations fit -> unlocks 0/36 recompute!
+    # Uncompressed activations exceed the budget; compression brings them under it without recompute.
     cb_16k_off = _run_profile("16k_off", tokens=16384, peak_gb=21.0, recompute_gb=2.85, coat_env="off")
     assert cb_16k_off.coat_actcomp_active is False
     assert cb_16k_off.plan.checkpointed_invocations >= 10
@@ -334,7 +348,7 @@ def test_checkpointing_plan_callback_auto_gates_coat_off_at_short_ctx_and_unlock
     assert cb_16k_auto.coat_actcomp_active is True
     assert cb_16k_auto.plan.checkpointed_invocations == 0
 
-    # 32k: activates COAT and substantially reduces checkpointed layers compared to off.
+    # At higher activation pressure compression reduces the number of checkpointed layers.
     cb_32k_off = _run_profile("32k_off", tokens=32768, peak_gb=24.0, recompute_gb=5.70, coat_env="off")
     cb_32k_auto = _run_profile("32k_auto", tokens=32768, peak_gb=24.0, recompute_gb=5.70, coat_env="auto")
     assert cb_32k_auto.coat_actcomp_active is True

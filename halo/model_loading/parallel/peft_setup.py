@@ -22,7 +22,7 @@ from trl.trainer.utils import disable_dropout_in_model
 from halo.distributed.expert_parallel.moe_layer.expert_lora import model_has_expert_lora
 from halo.distributed.expert_parallel.moe_layer.layer import named_ep_layers
 from halo.env import sm120_dense_lowp_mode
-from halo.kernels.fused_lora import patch_peft_lora_linear, warm_sm120_dense_lora_model
+from halo.kernels.fused_lora import warm_sm120_dense_lora_model
 from halo.log import KEY_PREVIEW_COUNT
 from halo.model_loading.dtype import is_kbit_quantized
 from halo.model_loading.parallel.freeze_patterns import freeze_parameters_by_patterns, unfreeze_modules_by_patterns
@@ -31,7 +31,7 @@ from halo.models.attention.gpt_oss_sinks import SinksPolicy, stamped_sinks_polic
 from halo.models.introspection.param_roles import EMBEDDING_HEAD_MARKERS, is_normalization_module
 from halo.models.moe.config_fields import has_routed_experts
 from halo.models.moe.expert_lora_spec import ExpertLoraSpec, expert_target_projections
-from halo.models.peft_adapters import adapted_tied_embeddings
+from halo.models.peft_adapters import adapted_tied_embeddings, patch_peft_lora_linear
 from halo.models.peft_targets import lora_target_paths
 from halo.runtime.consensus import reject_across_ranks, reject_divergent_settings
 from halo.runtime.ranks import is_global_main_process

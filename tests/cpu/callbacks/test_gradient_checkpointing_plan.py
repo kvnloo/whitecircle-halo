@@ -997,14 +997,12 @@ def test_sft_hands_the_plan_the_rows_its_collator_builds(tmp_path, yaml_body, pr
         (71.61, 73.63, 2.852, 1024, 4, 5, 7),
         (90.37, 94.10, 5.712, 8192, 1, 0, 0),
     ],
-    ids=["1024x1", "1024x4", "8192x1"],
+    ids=["most-recompute-fits", "some-recompute-fits", "all-checkpointed"],
 )
 def test_callback_applies_calibrated_single_gpu_budget_and_keeps_multi_gpu_conservative(
     tmp_path, peak_gb, reserved_gb, recompute_gb, seq, batch, min_skip, max_skip
 ):
-    """``GradientCheckpointingPlanCallback`` threads ``context.world_size`` into ``plan_budget_bytes`` so a single
-    102.6 GB non-EP GPU resolves 45-48 skipped invocations at 1024x1, 5-7 at 1024x4, and 0 at 8192x1, while a
-    multi-GPU context stays on the conservative 80% unpacked cap."""
+    """A single non-EP GPU can keep more activations when memory permits; multi-GPU keeps the lower unpacked cap."""
     gb = 1_000_000_000
     total_vram = int(102.6 * gb)
     passes = (1,) * 6 + (3,) * 12 + (1,) * 6

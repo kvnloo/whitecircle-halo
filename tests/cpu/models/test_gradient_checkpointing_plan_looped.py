@@ -1,5 +1,5 @@
 """Per-invocation gradient-checkpointing planning for looped decoders and unpacked SFT rows: numerical parity,
-exact replay counts, per-invocation memory pricing, live-byte bounds, and unpacked 1k-32k budget scaling."""
+exact replay counts, live-byte bounds, and token-linear memory estimates."""
 
 from __future__ import annotations
 
@@ -610,15 +610,12 @@ def test_refusal_rules_reject_eager_unpacked_and_disabled_rng_preservation():
     assert refusal_reasons(_base_context(preserve_rng_state=True)) == []
 
 
-def test_unpacked_token_scaling_and_budget_safety_across_1k_to_32k_sweep():
-    """Test unpacked SFT budget accounting across all 12 judged SFT points (1k-32k, batch=1 and max-batch) on a
-    96 GB GPU: conservative safety margin, linear activation scaling on shorter measured batches, monotonic skipping,
-    and zero budget overruns."""
+def test_unpacked_token_scaling_and_budget_safety():
+    """The unpacked planner stays within budget as token counts and batch shapes grow."""
     gpu_bytes = 96 * GB
     static_bytes = 53 * GB
     non_torch_bytes = 2 * GB
-    # Synthetic Inkling-2-Mini post-fused-head footprint: ~160 MB/invocation delta per 1k tokens, ~1.5 GB base
-    # dynamic overhead per 1k tokens, 5% allocator fragmentation.
+    # Model temporary memory and per-invocation activation bytes separately, with allocator fragmentation.
     delta_per_1k = 160_000_000
     input_per_1k = 20_000_000
     base_dynamic_per_1k = 1_500_000_000
@@ -640,7 +637,7 @@ def test_unpacked_token_scaling_and_budget_safety_across_1k_to_32k_sweep():
             non_torch_bytes=non_torch_bytes,
         )
 
-    # Batch=1 sweep across 1k..32k: checkpointed invocations must increase monotonically as sequence grows.
+    # At fixed batch size, longer sequences must not reduce checkpointing.
     b1_checkpointed: list[int] = []
     for seq_len in (1024, 2048, 4096, 8192, 16384, 32768):
         step = _measure_point(batch_size=1, seq_len=seq_len)
@@ -660,11 +657,11 @@ def test_unpacked_token_scaling_and_budget_safety_across_1k_to_32k_sweep():
         b1_checkpointed.append(plan.checkpointed_invocations)
 
     assert b1_checkpointed == sorted(b1_checkpointed)
-    assert b1_checkpointed[0] == 0  # 1k x 1 skips all 48 invocations
-    assert b1_checkpointed[-1] == 48  # 32k x 1 stays safely at full checkpointing
+    assert b1_checkpointed[0] == 0
+    assert b1_checkpointed[-1] == 48
     assert any(0 < c < 48 for c in b1_checkpointed)  # mid lengths use partial-loop skipping
 
-    # Max-batch points across 1k..32k (total tokens near the card ceiling): never exceed budget or skip unsafely.
+    # Vary batch size as well as sequence length to cover equal token counts with different shapes.
     for seq_len, max_batch in ((1024, 16), (2048, 8), (4096, 4), (8192, 2), (16384, 1), (32768, 1)):
         step = _measure_point(batch_size=max_batch, seq_len=seq_len)
         budget = plan_budget_bytes(step, gpu_bytes, ep_group_size=1, packed_rows=False)
@@ -678,7 +675,7 @@ def test_unpacked_token_scaling_and_budget_safety_across_1k_to_32k_sweep():
         )
         assert plan.checkpointed_invocations == 48 or plan.predicted_peak_bytes <= budget
 
-    # Variable-length unpacked step measured on 2k tokens when max_tokens=8k must scale activations 4x conservatively.
+    # Extrapolate activation bytes from a shorter measurement while preserving fixed memory.
     short_step = _measure_point(batch_size=1, seq_len=2048)
     scaled_with_static = scale_step_memory_for_tokens(
         short_step, measured_tokens=2048, max_tokens=8192, static_bytes=static_bytes
@@ -698,9 +695,7 @@ def test_unpacked_token_scaling_and_budget_safety_across_1k_to_32k_sweep():
 
 
 def test_single_gpu_rtx_pro_6000_budget_calibration_and_multi_gpu_conservation():
-    """On a single 102.6 GB non-EP GPU (no NCCL/FSDP2/DeepEP overhead), unpacked planning reaches an ~88-90 GB
-    allocated budget while keeping >=10 GB unreserved headroom: 1024x1 skips 45-48/48 invocations, 1024x4 skips
-    5-7/48, and 8192x1 stays 48/48 checkpointed (0 skipped). Multi-GPU and EP keep their conservative caps."""
+    """A single non-EP GPU can retain more activations with reserved headroom; multi-GPU and EP keep lower caps."""
     assert (
         UNPACKED_EP_BUDGET_FRACTION
         < EP_BUDGET_FRACTION
@@ -712,11 +707,10 @@ def test_single_gpu_rtx_pro_6000_budget_calibration_and_multi_gpu_conservation()
 
     total_vram = int(102.6 * GB)
     non_torch = int(1.2 * GB)
-    # Inkling-2-Mini hidden_size=2304 in bf16 -> 4.72 MB per 1k tokens.
+    # BF16 layer inputs use two bytes per hidden element.
     inp_per_1k = 1024 * 2304 * 2
 
-    # Measured RTX PRO 6000 footprints: 1024x1 (57.53 GB base, 0.714 GB/invoc),
-    # 1024x4 (71.61 GB base, 2.852 GB/invoc), and 8192x1 (90.37 GB base, 94.1 GB reserved).
+    # Profiles span low, intermediate and high activation pressure with the same model.
     step_1024x1 = StepMemory(
         peak=int(57.53 * GB),
         head_phase_peak=int(57.53 * GB),

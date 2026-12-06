@@ -6,7 +6,7 @@ import pytest
 import torch
 import torch.distributed as dist
 
-from halo.trainers.parallelism.grad_clipping import local_grad_norm_sq
+from halo.trainers.parallelism.grad_norm import local_grad_norm_sq
 from tests.common.gloo import run_gloo_ranks
 
 WORLD_SIZE = 2

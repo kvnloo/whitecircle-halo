@@ -21,7 +21,8 @@ from halo.configs.script_arguments import CommonScriptArguments
 from halo.optimizers.adamw_bf16 import AdamWBF16
 from halo.trainers.loop.step_guard import NonFiniteStepGuardMixin
 from halo.trainers.metrics.token_metrics import TokenMetricsMixin
-from halo.trainers.parallelism.grad_clipping import GradientClippingMixin, is_clipping_enabled
+from halo.trainers.parallelism.grad_clipping import GradientClippingMixin
+from halo.trainers.parallelism.grad_norm import is_clipping_enabled
 from halo.trainers.sft import DistributedSFTTrainer
 from tests.common.offline_grpo import OFFLINE_VOCAB, make_offline_tokenizer
 from tests.common.parallelism import make_parallelism_config

@@ -363,7 +363,9 @@ def _release_pinned_slot(shape: tuple[int, ...], dtype: torch.dtype, ev: torch.c
 def _copy_to_device_pinned(host_tensor: Tensor, device: torch.device) -> Tensor:
     """Copy a small host metadata table to ``device`` asynchronously using an event-guarded reusable pinned buffer."""
     if device.type != "cuda" or not torch.cuda.is_available() or torch.cuda.is_current_stream_capturing():
-        return host_tensor.pin_memory().to(device, non_blocking=True) if device.type == "cuda" else host_tensor.to(device)
+        return (
+            host_tensor.pin_memory().to(device, non_blocking=True) if device.type == "cuda" else host_tensor.to(device)
+        )
     shape = tuple(host_tensor.shape)
     ev, buf = _acquire_pinned_slot(shape, host_tensor.dtype)
     buf.copy_(host_tensor)

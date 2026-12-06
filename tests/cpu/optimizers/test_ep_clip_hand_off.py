@@ -8,7 +8,8 @@ import torch
 import torch.nn as nn
 
 from halo.optimizers.adamw_bf16 import AdamWBF16
-from halo.trainers.parallelism.grad_clipping import GradientClippingMixin, clip_coefficient
+from halo.trainers.parallelism.grad_clipping import GradientClippingMixin
+from halo.trainers.parallelism.grad_norm import clip_coefficient
 
 MAX_NORM = 0.5
 

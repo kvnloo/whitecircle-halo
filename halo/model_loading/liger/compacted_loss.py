@@ -64,9 +64,7 @@ except ImportError:
 # Captured before any scoped CE override so CPU and DFT paths cannot recurse.
 _TORCH_CROSS_ENTROPY = F.cross_entropy
 
-# Target peak size for one chunk's materialized logits tensor: small enough to eliminate the
-# [N, V] logits bottleneck across 1k-128k sequences, large enough to keep cuBLAS Tensor Cores
-# saturated and avoid Liger FLCE's ~60x lm_head.weight HBM re-reads.
+# Bound the logits allocation while keeping chunks wide enough to amortize rereads of the head weights.
 COMPACTED_LOGIT_CHUNK_BYTES = 512 * 1024 * 1024
 _MIN_CHUNK_ROWS = 128
 _MAX_CHUNK_ROWS = 4096
@@ -310,7 +308,11 @@ class _CompactedChunkedLinearCE(torch.autograd.Function):
         if frozen_mxfp8 is None and weight.untyped_storage().nbytes() == 0:
             restore_offloaded_sm120_weight(weight)
 
-        w_compute = None if frozen_mxfp8 is not None else (weight if weight.dtype == compute_dtype else weight.to(compute_dtype))
+        w_compute = (
+            None
+            if frozen_mxfp8 is not None
+            else (weight if weight.dtype == compute_dtype else weight.to(compute_dtype))
+        )
         b_compute = None if bias is None else (bias if bias.dtype == compute_dtype else bias.to(compute_dtype))
         vocab_size = weight.shape[0]
         hidden_size = weight.shape[1]

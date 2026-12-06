@@ -16,15 +16,28 @@ from peft.tuners.lora.variants import (
 from peft.tuners.tuners_utils import BaseTunerLayer
 from peft.utils import ModulesToSaveWrapper
 
+from halo.kernels.fused_lora import build_fused_lora_forward
+from halo.models.gradient_checkpointing import patch_layer_forward
 from halo.models.introspection.module_tree import embedding_module, find_module_path
 
 # Exact types, as a subclass (torchao, Intel Neural Compressor) overrides the merge.
 _FOLDABLE_LORA_LAYERS = (Linear, Embedding, Conv1d, Conv2d, Conv3d, ParamWrapper)
 
 _CONV_LORA_LAYERS = (Conv1d, Conv2d, Conv3d)
+_FUSED_FORWARD_ATTR = "_halo_fused_lora_forward"
 
 # ``id`` of each base tensor a LoRA merge rewrites → the layers folding into it (:func:`lora_fold_targets`).
 LoraFolds = dict[int, list[LoraLayer]]
+
+
+def patch_peft_lora_linear() -> None:
+    """Install the fused PEFT linear forward once."""
+    original_forward = Linear.forward
+    if getattr(original_forward, _FUSED_FORWARD_ATTR, False):
+        return
+    forward = build_fused_lora_forward(original_forward)
+    setattr(forward, _FUSED_FORWARD_ATTR, True)
+    patch_layer_forward(Linear, forward)
 
 
 def has_adapter_layers(model: torch.nn.Module) -> bool:

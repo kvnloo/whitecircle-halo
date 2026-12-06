@@ -38,6 +38,7 @@ from halo.kernels.sm120_dense_lowp import (
     supports_swiglu_bwd_amax,
 )
 from halo.models.families.qwen3 import apply_qwen3_patches
+from halo.models.peft_adapters import patch_peft_lora_linear
 
 
 def _assert_pts_bitwise_equal(actual: torch.Tensor, expected: torch.Tensor) -> None:
@@ -627,9 +628,7 @@ def test_tiny_qwen3_lora_swiglu_amax_bitwise_parity(monkeypatch, use_sr: bool):
                 out = model(input_ids=input_ids, labels=input_ids)
                 out.loss.backward()
                 losses.append(out.loss.detach().clone())
-                step_grads.append(
-                    {n: p.grad.detach().clone() for n, p in model.named_parameters() if p.requires_grad}
-                )
+                step_grads.append({n: p.grad.detach().clone() for n, p in model.named_parameters() if p.requires_grad})
             return losses, step_grads, records, int(sr_counter.item())
 
     losses_on, grads_on, rec_on, cnt_on = _run_two_steps(m_on, "1")
@@ -703,7 +702,6 @@ def test_qwen3_swiglu_amax_composes_with_retained_x_drops_and_exact_ieee(monkeyp
     ``lora_dropout=0.05`` and default ``HALO_SM120_DENSE_LOWP_SKIP_EDGE_LAYERS=0``, producing bitwise-identical
     loss and gradients vs both toggles disabled."""
     from halo.kernels import lora_triton  # noqa: PLC0415
-    from halo.kernels.fused_lora import patch_peft_lora_linear  # noqa: PLC0415
 
     apply_qwen3_patches()
     patch_peft_lora_linear()

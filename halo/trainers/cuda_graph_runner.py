@@ -269,7 +269,9 @@ class DeferredScalarLogger:
         gn_t = _to_f64_scalar(grad_norm, device=device, zero=zero, present=has_grad_norm)
         acc_n_t = _to_f64_scalar(token_acc_num, device=device, zero=zero, present=has_token_acc)
         acc_d_t = _to_f64_scalar(token_acc_den, device=device, zero=zero, present=has_token_acc)
-        in_tok_t = zero if input_tokens_cpu is not None else _to_f64_scalar(input_tokens_delta, device=device, zero=zero)
+        in_tok_t = (
+            zero if input_tokens_cpu is not None else _to_f64_scalar(input_tokens_delta, device=device, zero=zero)
+        )
         out_tok_t = (
             zero if output_tokens_cpu is not None else _to_f64_scalar(output_tokens_delta, device=device, zero=zero)
         )
@@ -361,9 +363,7 @@ class DeferredScalarLogger:
             else None,
             "attended_tokens": entry.attended_tokens,
             "input_tokens_delta": (
-                int(entry.input_tokens_cpu)
-                if entry.input_tokens_cpu is not None
-                else round(float(input_tokens_delta))
+                int(entry.input_tokens_cpu) if entry.input_tokens_cpu is not None else round(float(input_tokens_delta))
             ),
             "output_tokens_delta": (
                 int(entry.output_tokens_cpu)
@@ -1097,7 +1097,10 @@ class CudaGraphSftRunner:
             )
             self._checkpoint_modules[model_id] = modules
         return tuple(
-            (bool(getattr(module, "gradient_checkpointing", False)), getattr(module, "_gradient_checkpointing_func", None))
+            (
+                bool(getattr(module, "gradient_checkpointing", False)),
+                getattr(module, "_gradient_checkpointing_func", None),
+            )
             for module in modules
         )
 

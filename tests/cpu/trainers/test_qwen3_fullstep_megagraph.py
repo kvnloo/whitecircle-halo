@@ -212,7 +212,9 @@ class _DummyGraph:
 
 
 def _make_adamw_bf16(model: nn.Module, lr: float = 1e-2, weight_decay: float = 0.01) -> AdamWBF16:
-    grouped = decay_groups(model.named_parameters(), decay_parameters=["lora_a.weight"], weight_decay=weight_decay, keep_empty=True)
+    grouped = decay_groups(
+        model.named_parameters(), decay_parameters=["lora_a.weight"], weight_decay=weight_decay, keep_empty=True
+    )
     return AdamWBF16(grouped, lr=lr, weight_decay=weight_decay, use_triton=False)
 
 
@@ -511,7 +513,9 @@ class _BaseMockTrainer:
     def log(self, logs: dict[str, float], start_time: float | None = None):
         self.emitted_logs.append((self.state.global_step, dict(logs)))
 
-    def _maybe_log_save_evaluate(self, tr_loss, grad_norm, model, trial, epoch, ignore_keys_for_eval, start_time, learning_rate=None):
+    def _maybe_log_save_evaluate(
+        self, tr_loss, grad_norm, model, trial, epoch, ignore_keys_for_eval, start_time, learning_rate=None
+    ):
         self.emitted_logs.append((self.state.global_step, {"sync_fallback": True}))
 
     def _finalize_training(self, *args, **kwargs):
@@ -881,9 +885,7 @@ def test_alternating_cached_shapes_share_monotonic_opt_step_and_match_eager():
         ("EAGER", 6, 5e-3),
         ("B", 12, 4e-3),
     ]
-    param_idx = torch.tensor(
-        [_u64_to_i64(sr_param_index(fp.name)) for fp in plan_a.fp32_params], dtype=torch.int64
-    )
+    param_idx = torch.tensor([_u64_to_i64(sr_param_index(fp.name)) for fp in plan_a.fp32_params], dtype=torch.int64)
 
     for expected_step, (kind, seq_len, lr) in enumerate(schedule, start=1):
         for g in opt_graph.param_groups:
@@ -1056,9 +1058,9 @@ def test_cuda_graph_runner_caches_checkpoint_modules_skips_redundant_train_and_d
     )
     runner = CudaGraphSftRunner(trainer, warmup_steps=0, max_cached_shapes=2)
     batch = {"input_ids": torch.randint(0, 32, (1, 8)), "labels": torch.randint(0, 32, (1, 8))}
-    key = runner.step.__globals__["resolve_batch_graph_key"](batch, num_items_in_batch=None, loss_is_scaled_for_ga=False)[
-        0
-    ]
+    key = runner.step.__globals__["resolve_batch_graph_key"](
+        batch, num_items_in_batch=None, loss_is_scaled_for_ga=False
+    )[0]
 
     entry = _CapturedGraph(
         key=key,

@@ -25,12 +25,7 @@ from transformers.models.qwen3.modeling_qwen3 import (
 )
 
 from halo.env import env_pinned
-from halo.kernels.fused_lora import (
-    _packed_weight_cache,
-    clear_packed_weight_cache,
-    fused_grouped_projection,
-    patch_peft_lora_linear,
-)
+from halo.kernels.fused_lora import _packed_weight_cache, clear_packed_weight_cache, fused_grouped_projection
 from halo.kernels.fused_transformer import (
     fused_add_rms_norm,
     fused_packed_swiglu_down_proj,
@@ -46,6 +41,7 @@ from halo.models.families.qwen3 import (
     patch_qwen3_fused_forwards,
     warm_qwen3_kernels,
 )
+from halo.models.peft_adapters import patch_peft_lora_linear
 
 _TINY_QWEN3_KWARGS = {
     "hidden_size": 64,
@@ -984,7 +980,7 @@ def test_cuda_qwen3_4b_layer_microbenchmark():
     stock_ms, stock_mb = _bench("0")
     fused_ms, fused_mb = _bench("1")
     print(
-        f"Qwen3-4B 1-layer LoRA 1024x1: stock={stock_ms:.2f}ms ({stock_mb:.0f}MB) vs fused={fused_ms:.2f}ms ({fused_mb:.0f}MB)"
+        f"Qwen3-4B LoRA, one layer: stock={stock_ms:.2f}ms ({stock_mb:.0f}MB) vs fused={fused_ms:.2f}ms ({fused_mb:.0f}MB)"
     )
     assert fused_ms > 0 and stock_ms > 0
 

@@ -69,7 +69,7 @@ if importlib.util.find_spec("liger_kernel") is None:
         sys.modules.setdefault(_name, _mod)
 
 from halo import hardware
-from halo.kernels.fused_lora import _can_use_fused_lora, fused_lora_linear, patch_peft_lora_linear
+from halo.kernels.fused_lora import _can_use_fused_lora, fused_lora_linear
 from halo.kernels.logprobs import LABEL_IGNORE_INDEX
 from halo.kernels.zero_sync_ce import zero_sync_ce_scope
 from halo.model_loading.liger import compacted_loss as compacted_loss_mod
@@ -84,6 +84,7 @@ from halo.model_loading.liger.cross_entropy import build_lce_forward
 from halo.model_loading.liger.family_specs import LIGER_FAMILY_SPECS
 from halo.models.attention.selection import workstation_blackwell_prefers_sdpa
 from halo.models.head_transform import IDENTITY_HEAD_TRANSFORM, HeadTransform
+from halo.models.peft_adapters import patch_peft_lora_linear
 
 _TINY_QWEN3_KWARGS = {
     "hidden_size": 64,
@@ -433,7 +434,7 @@ def test_compacted_loss_fp32_loss_sum_precision_at_1655_over_782_and_grad_parity
         head_ref.weight.mul_(0.4)
     hidden_base = torch.randn(1, seq_len, hidden_dim, dtype=torch.bfloat16)
     labels = torch.full((1, seq_len), LABEL_IGNORE_INDEX, dtype=torch.long)
-    # 782 valid shifted targets in labels[:, 1:] (matching Qwen3 1024x1 active-token count).
+    # Unmask shifted labels only, so the loss reduction sums exactly num_valid terms.
     labels[0, 1 : 1 + num_valid] = torch.randint(0, vocab, (num_valid,))
 
     # Adjust target logits slightly via a deterministic hidden offset so true fp32 loss_sum sits near ~1655.38
@@ -907,7 +908,7 @@ def test_gpu0_qwen3_compacted_loss_and_fused_lora_microbenchmark():
     dtype = torch.bfloat16
     seq_len, hidden_dim, vocab_size = 8192, 2560, 151_936
 
-    # 1. Compacted chunked linear CE vs unfused lm_head + fp32 CE on Qwen3-4B 8192x1 (50% masked).
+    # Compare compacted and dense head loss with half the targets masked.
     torch.manual_seed(0)
     head = nn.Linear(hidden_dim, vocab_size, bias=False, device=device, dtype=dtype)
     head.weight.requires_grad_(False)
@@ -957,12 +958,12 @@ def test_gpu0_qwen3_compacted_loss_and_fused_lora_microbenchmark():
     compacted_peak_gb = torch.cuda.max_memory_allocated(device) / 1e9
 
     print(
-        f"\n[GPU0 Qwen3-4B 8192x1 head] unfused={unfused_ms:.2f} ms ({unfused_peak_gb:.2f} GB) -> "
+        f"\n[Qwen3-4B head, {seq_len} rows] unfused={unfused_ms:.2f} ms ({unfused_peak_gb:.2f} GB) -> "
         f"compacted={compacted_ms:.2f} ms ({compacted_peak_gb:.2f} GB), speedup={unfused_ms / compacted_ms:.2f}x"
     )
     assert compacted_peak_gb < unfused_peak_gb
 
-    # 2. Fused LoRA linear vs stock PEFT LoRA linear on Qwen3-4B gate_proj (8192x2560 -> 9728, r=64).
+    # Compare the fused linear with PEFT on the Qwen3-4B gate projection.
     out_dim, rank, scaling = 9728, 64, 2.0
     base_w = torch.randn(out_dim, hidden_dim, device=device, dtype=dtype)
     lora_a = torch.randn(rank, hidden_dim, device=device, dtype=dtype) * 0.02
@@ -1007,7 +1008,7 @@ def test_gpu0_qwen3_compacted_loss_and_fused_lora_microbenchmark():
     fused_ms = (time.perf_counter() - t0) * 1000.0 / 10
 
     print(
-        f"[GPU0 Qwen3-4B 8192x1 LoRA gate_proj r64] stock={stock_ms:.2f} ms -> "
+        f"[Qwen3-4B LoRA gate_proj, {seq_len} rows, rank {rank}] stock={stock_ms:.2f} ms -> "
         f"fused={fused_ms:.2f} ms, speedup={stock_ms / fused_ms:.2f}x"
     )
 

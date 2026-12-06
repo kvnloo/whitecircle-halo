@@ -99,12 +99,12 @@ class _QuantizedMatrix:
 
     @property
     def nbytes(self) -> int:
-        extra = 0 if self.per_tensor_scale is None else self.per_tensor_scale.numel() * self.per_tensor_scale.element_size()
-        return (
-            self.qdata.numel() * self.qdata.element_size()
-            + self.scale.numel() * self.scale.element_size()
-            + extra
+        extra = (
+            0
+            if self.per_tensor_scale is None
+            else self.per_tensor_scale.numel() * self.per_tensor_scale.element_size()
         )
+        return self.qdata.numel() * self.qdata.element_size() + self.scale.numel() * self.scale.element_size() + extra
 
 
 @dataclass(frozen=True)
@@ -428,10 +428,7 @@ def supports_sm120_dense_lowp_weight(weight: torch.Tensor, *, mode: str | None =
         return True
     if out_features % _OUT_ALIGN != 0:
         return False
-    return (
-        in_features % _min_k_align(fwd_fmt) == 0
-        and out_features % _min_k_align(bwd_fmt) == 0
-    )
+    return in_features % _min_k_align(fwd_fmt) == 0 and out_features % _min_k_align(bwd_fmt) == 0
 
 
 def supports_sm120_dense_lowp(
@@ -562,7 +559,9 @@ def _sr_e2m1_f32_ref(x: torch.Tensor, rand_u: torch.Tensor) -> torch.Tensor:
     step = torch.where(ax < 2.0, 0.5, torch.where(ax < 4.0, 1.0, 2.0))
     lo = torch.floor(ax / step) * step
     prob = (ax - lo) / step
-    q_mag = torch.where(ax >= _FP4_E2M1_MAX, torch.full_like(ax, _FP4_E2M1_MAX), torch.where(rand_u < prob, lo + step, lo))
+    q_mag = torch.where(
+        ax >= _FP4_E2M1_MAX, torch.full_like(ax, _FP4_E2M1_MAX), torch.where(rand_u < prob, lo + step, lo)
+    )
     return torch.where(x < 0.0, -q_mag, q_mag)
 
 
@@ -682,14 +681,18 @@ def quantize_nvfp4_blocked_ref(
 
     if four_six:
         ax_norm = x_blk.abs() * inv_pts
-        sc6_fp8 = (amax * (inv_pts / _FP4_E2M1_MAX)).clamp(min=_NVFP4_MIN_SCALE, max=_FP8_E4M3_MAX).to(torch.float8_e4m3fn)
+        sc6_fp8 = (
+            (amax * (inv_pts / _FP4_E2M1_MAX)).clamp(min=_NVFP4_MIN_SCALE, max=_FP8_E4M3_MAX).to(torch.float8_e4m3fn)
+        )
         sc6_f32 = sc6_fp8.float()
         x_s6 = x_blk * (inv_pts / sc6_f32).unsqueeze(-1)
         d6 = ax_norm - _rtne_e2m1_mag_f32_ref(x_s6.abs()) * sc6_f32.unsqueeze(-1)
         err6 = (d6 * d6).sum(dim=-1)
 
-        sc4_fp8 = (amax * (inv_pts / _FP4_E2M1_ALT_MAX)).clamp(min=_NVFP4_MIN_SCALE, max=_FP8_E4M3_MAX).to(
-            torch.float8_e4m3fn
+        sc4_fp8 = (
+            (amax * (inv_pts / _FP4_E2M1_ALT_MAX))
+            .clamp(min=_NVFP4_MIN_SCALE, max=_FP8_E4M3_MAX)
+            .to(torch.float8_e4m3fn)
         )
         sc4_f32 = sc4_fp8.float()
         x_s4 = x_blk * (inv_pts / sc4_f32).unsqueeze(-1)
@@ -700,7 +703,9 @@ def quantize_nvfp4_blocked_ref(
         sc_fp8 = torch.where(pick4, sc4_fp8, sc6_fp8)
         x_scaled = torch.where(pick4.unsqueeze(-1), x_s4, x_s6).reshape(rows, cols_pad)
     else:
-        sc_fp8 = (amax * (inv_pts / _FP4_E2M1_MAX)).clamp(min=_NVFP4_MIN_SCALE, max=_FP8_E4M3_MAX).to(torch.float8_e4m3fn)
+        sc_fp8 = (
+            (amax * (inv_pts / _FP4_E2M1_MAX)).clamp(min=_NVFP4_MIN_SCALE, max=_FP8_E4M3_MAX).to(torch.float8_e4m3fn)
+        )
         inv_sc = inv_pts / sc_fp8.float()
         x_scaled = (x_blk * inv_sc.unsqueeze(-1)).reshape(rows, cols_pad)
         if use_sr:
@@ -1528,7 +1533,9 @@ def _estimated_cache_bytes(
 
     skip_fwd = exclude_fwd or fwd_fmt == "bf16"
     fwd_bytes = 0 if skip_fwd else _matrix_bytes(out_features, in_features, fwd_fmt)
-    bwd_cols = resolve_lm_head_mxfp8_vocab_pad(out_features) if (fwd_fmt == "bf16" and bwd_fmt == "mxfp8") else out_features
+    bwd_cols = (
+        resolve_lm_head_mxfp8_vocab_pad(out_features) if (fwd_fmt == "bf16" and bwd_fmt == "mxfp8") else out_features
+    )
     return fwd_bytes + _matrix_bytes(in_features, bwd_cols, bwd_fmt)
 
 
@@ -1572,9 +1579,7 @@ def get_or_build_sm120_dense_weight_cache(
 
     with torch.no_grad():
         w_fwd = (
-            None
-            if exclude_fwd
-            else _quantize_2d_cuda(weight.detach(), fwd_fmt, use_sr=False, use_four_six=four_six)
+            None if exclude_fwd else _quantize_2d_cuda(weight.detach(), fwd_fmt, use_sr=False, use_four_six=four_six)
         )
         wt_bf16 = weight.detach().t().contiguous()
         if bwd_fmt == "mxfp8" and (wt_bf16.shape[1] % _MXFP8_K_ALIGN) != 0:
@@ -1794,8 +1799,10 @@ def sm120_frozen_linear(
     bias: torch.Tensor | None = None,
 ) -> torch.Tensor:
     """Differentiable frozen-base linear ``x_2d @ weight.T [+ bias]`` accelerated on ``sm_120`` MXFP8/NVFP4."""
-    if not weight.requires_grad and (bias is None or not bias.requires_grad) and supports_sm120_dense_lowp(
-        x_2d, weight, bias
+    if (
+        not weight.requires_grad
+        and (bias is None or not bias.requires_grad)
+        and supports_sm120_dense_lowp(x_2d, weight, bias)
     ):
         return _SM120FrozenLinearFunction.apply(x_2d, weight, bias)
     return F.linear(x_2d, weight, bias)

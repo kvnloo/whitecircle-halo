@@ -641,7 +641,7 @@ def test_saved_x_drops_skips_backward_recompute_and_respects_row_budget(monkeypa
     assert saved_flags == [False], "torch.no_grad() must disable x_drops caching"
     assert multi_calls == 1
 
-    # 3. Non-checkpoint 8k (M=8192) caches; 8k+1 (M=8193) opts out and recomputes in backward (2 calls).
+    # At the retention limit the operand is cached; one more row forces recomputation in backward.
     multi_calls = 0
     saved_flags.clear()
     x_8k = torch.randn((1, 8192, k_dim), dtype=torch.float32, requires_grad=True)
@@ -992,7 +992,9 @@ def test_retained_vs_regenerated_preserves_pre_scaling_dtype_and_coat_or_trainab
 
 @pytest.mark.parametrize("out_splits", [(64, 32, 32), (64, 64)])
 @pytest.mark.parametrize("dropout_p", [0.0, 0.05, 1.0])
-def test_grouped_lora_retained_vs_regenerated_bf16_bitwise_parity_consecutive_steps(monkeypatch, out_splits, dropout_p):
+def test_grouped_lora_retained_vs_regenerated_bf16_bitwise_parity_consecutive_steps(
+    monkeypatch, out_splits, dropout_p
+):
     """Grouped QKV/Gate+Up projections must produce bit-identical BF16 dropped operands, outputs, ``dX``, ``dA``,
     ``dB``, and Philox seed snapshots across consecutive steps with partial tiles and signed zero."""
     torch.manual_seed(823 + len(out_splits))
@@ -1270,18 +1272,14 @@ def test_packed_lora_b_equal_width_runs_parity_state_dict_and_cached_weights(mon
         ),
     )
     keys_before = {k: (tuple(v.shape), v.dtype) for k, v in model.state_dict().items()}
-    lora_ptrs_before = {
-        n: p.data_ptr() for n, p in model.named_parameters() if "lora_A" in n or "lora_B" in n
-    }
+    lora_ptrs_before = {n: p.data_ptr() for n, p in model.named_parameters() if "lora_A" in n or "lora_B" in n}
     apply_qwen3_patches()
     inp = torch.randint(0, 192, (1, 16))
     with env_pinned("HALO_QWEN3_FUSED_OPS", "1"), env_pinned("HALO_QWEN3_FUSED_WEIGHTS", "1"):
         loss = model(input_ids=inp).logits.sum()
         loss.backward()
     keys_after = {k: (tuple(v.shape), v.dtype) for k, v in model.state_dict().items()}
-    lora_ptrs_after = {
-        n: p.data_ptr() for n, p in model.named_parameters() if "lora_A" in n or "lora_B" in n
-    }
+    lora_ptrs_after = {n: p.data_ptr() for n, p in model.named_parameters() if "lora_A" in n or "lora_B" in n}
     assert keys_after == keys_before
     assert lora_ptrs_after == lora_ptrs_before
 
@@ -1583,10 +1581,10 @@ def test_cuda_triton_fused_lora_and_graph_replay(out_splits, dropout_p):
 
     x = torch.randn((m_rows, k_dim), dtype=torch.bfloat16, device=device, requires_grad=True)
     packed_w = torch.randn((total_out, k_dim), dtype=torch.bfloat16, device=device)
-    wa = [torch.randn((rank, k_dim), dtype=torch.float32, device=device, requires_grad=True) for _ in range(n_branches)]
-    wb = [
-        torch.randn((w, rank), dtype=torch.float32, device=device, requires_grad=True) for w in out_splits
+    wa = [
+        torch.randn((rank, k_dim), dtype=torch.float32, device=device, requires_grad=True) for _ in range(n_branches)
     ]
+    wb = [torch.randn((w, rank), dtype=torch.float32, device=device, requires_grad=True) for w in out_splits]
 
     lora_triton.warm_fused_lora_triton_kernels(
         device=device,
@@ -1661,9 +1659,7 @@ def test_cuda_fused_2d_dx_gemm_matches_cpu_philox_reference(n_branches, rank, we
     wa_gpu = [w.to(device=device) for w in wa_list]
     packed_wa = lora_triton._pack_and_cast_weights(wa_gpu, torch.bfloat16)
     expected_packed = (
-        wa_gpu[0].to(torch.bfloat16)
-        if n_branches == 1
-        else torch.stack([w.to(torch.bfloat16) for w in wa_gpu], dim=0)
+        wa_gpu[0].to(torch.bfloat16) if n_branches == 1 else torch.stack([w.to(torch.bfloat16) for w in wa_gpu], dim=0)
     )
     assert torch.equal(packed_wa, expected_packed)
 
@@ -1857,7 +1853,7 @@ def test_lorafusion_bwd_da_dx_cpu_exact_parity(r_tot, inplace, dtype):
 def test_lorafusion_bwd_mock_cuda_dispatch_ldg128_block_c32_and_capture_safety(monkeypatch):
     """Mock-CUDA dispatch verification of vectorized LoRA backward kernels:
     - Single & packed wide-dY ``dY -> (dH, dW_B)`` with ``ALIGNED_DYM/BN/COLS/N8/R8``, zero ``W_B`` concat, capture
-      safety, and 512 MB ``dh_part`` VRAM cap at 32k;
+      safety, and the 512 MB cap on ``dh_part``;
     - Aligned ``dA/dX`` with ``BLOCK_K=64/128``, ``max_splits``, ``BLOCK_C=32`` split reduction, and ``R>64`` chunking;
     - 128-bit ``ALIGNED_N8/K8/R8`` Philox-dropout fwd/bwd kernels and 1-flag ``HALO_QWEN3_LORAFUSION_BWD=0`` A/B."""
     single_b2_calls: list[dict] = []
@@ -1927,7 +1923,9 @@ def test_lorafusion_bwd_mock_cuda_dispatch_ldg128_block_c32_and_capture_safety(m
     monkeypatch.setattr(
         lora_triton, "_philox_dropout_bwd_dx_fused_gemm_kernel", _FakeKernel(philox_dx_gemm_calls), raising=False
     )
-    monkeypatch.setattr(lora_triton, "_philox_dropout_bwd_dx_add_kernel", _FakeKernel(philox_dx_add_calls), raising=False)
+    monkeypatch.setattr(
+        lora_triton, "_philox_dropout_bwd_dx_add_kernel", _FakeKernel(philox_dx_add_calls), raising=False
+    )
     monkeypatch.setattr(torch.cuda, "is_current_stream_capturing", lambda: capturing["active"])
     lora_triton._packed_bwd_tile_meta_cache.clear()
 
@@ -2034,7 +2032,7 @@ def test_lorafusion_bwd_mock_cuda_dispatch_ldg128_block_c32_and_capture_safety(m
     assert dh_qkv is not None and dh_qkv.shape == (3, 1024, 64)
     assert [t.shape for t in db_qkv] == [(4096, 64), (1024, 64), (1024, 64)]
 
-    # 3. Capture safety + 32k dh_part VRAM cap + toggle OFF.
+    # Capture safety, temporary buffer cap and disabled fusion.
     lora_triton._packed_bwd_tile_meta_cache.clear()
     capturing["active"] = True
     with env_pinned("HALO_QWEN3_LORAFUSION_BWD", "1"):
@@ -2079,8 +2077,8 @@ def test_lorafusion_bwd_mock_cuda_dispatch_ldg128_block_c32_and_capture_safety(m
     wb_gu = _FakeCudaTensor(torch.empty((9728, 64), dtype=torch.bfloat16), ptr=16384)
     wb_gu_r16 = _FakeCudaTensor(torch.empty((9728, 16), dtype=torch.bfloat16), ptr=16384)
     with env_pinned("HALO_QWEN3_LORAFUSION_BWD", "1"):
-        # Equal-width gate_up=(9728, 9728) at r=64 stays on fused B2 at 1k/2k (dh_part <= 64 MB) and routes cleanly
-        # to batched cuBLAS at 4k/8k/16k/32k (dh_part >= 79.7 MB > 64 MB L2 budget).
+        # Equal-width gate/up uses fused B2 only when its partial gradients fit the L2 budget.
+        # Larger partial buffers use batched cuBLAS.
         for dy_ok in (dy_1k, dy_2k):
             assert (
                 lora_triton.supports_lorafusion_bwd_dy_dh_db(
@@ -2109,8 +2107,7 @@ def test_lorafusion_bwd_mock_cuda_dispatch_ldg128_block_c32_and_capture_safety(m
                 )
                 is False
             )
-        # Low-rank gate_up (r=16, 8k -> dh_part=39.8 MB <= 64 MB) and unequal-width QKV (r=64, 16k -> 100.7 MB <= 512 MB)
-        # stay on fused B2 cleanly.
+        # Lower rank reduces partial storage; unequal-width QKV uses the larger workspace cap.
         assert (
             lora_triton.supports_lorafusion_bwd_dy_dh_db(
                 dy_8k,
@@ -2397,15 +2394,21 @@ def test_warm_fused_lora_triton_kernels_covers_reachable_block_k_split_m_and_ran
         monkeypatch.setattr(torch, "cat", _fake_cat)
         monkeypatch.setattr(torch, "mm", _fake_mm)
         monkeypatch.setattr(torch, "bmm", _fake_bmm)
-        monkeypatch.setattr(lora_triton, "_lora_bwd_dy_dh_db_single_kernel", _FakeKernel(dy_single_calls), raising=False)
-        monkeypatch.setattr(lora_triton, "_lora_bwd_dy_dh_db_packed_kernel", _FakeKernel(dy_packed_calls), raising=False)
+        monkeypatch.setattr(
+            lora_triton, "_lora_bwd_dy_dh_db_single_kernel", _FakeKernel(dy_single_calls), raising=False
+        )
+        monkeypatch.setattr(
+            lora_triton, "_lora_bwd_dy_dh_db_packed_kernel", _FakeKernel(dy_packed_calls), raising=False
+        )
         monkeypatch.setattr(lora_triton, "_reduce_dh_db_fused_kernel", _FakeKernel(reduce_dy_calls), raising=False)
         monkeypatch.setattr(lora_triton, "_lora_bwd_da_dx_kernel", _FakeKernel(da_dx_calls), raising=False)
         monkeypatch.setattr(lora_triton, "_reduce_splits_2d_kernel", _FakeKernel(reduce_2d_calls), raising=False)
         monkeypatch.setattr(lora_triton, "_pack_cast_2d_kernel", _FakeKernel([]), raising=False)
         monkeypatch.setattr(lora_triton, "_philox_dropout_multi_fwd_kernel", _FakeKernel([]), raising=False)
         monkeypatch.setattr(lora_triton, "_philox_dropout_bwd_dx_fused_gemm_kernel", _FakeKernel([]), raising=False)
-        monkeypatch.setattr(lora_triton, "_get_lora_dropout_seed_counter", lambda dev: _fake_tensor([1], dtype=torch.int32))
+        monkeypatch.setattr(
+            lora_triton, "_get_lora_dropout_seed_counter", lambda dev: _fake_tensor([1], dtype=torch.int32)
+        )
 
         dev = fake_dev
         with env_pinned("HALO_QWEN3_FUSED_LORA_DROPOUT", "1"), env_pinned("HALO_QWEN3_LORAFUSION_BWD", "1"):
@@ -2438,9 +2441,7 @@ def test_warm_fused_lora_triton_kernels_covers_reachable_block_k_split_m_and_ran
             # Intermediate M=1920 produces split_m=12 for QKV (total_g=24, BLOCK_M=32); verify it is warmed at load time.
             assert dy_spec_64[6] == 32
             assert all(c["kwargs"]["BLOCK_M"] == 32 for c in dy_packed_calls)
-            sm_1920, _ = lora_triton._choose_split_m(
-                1920, dy_spec_64[6], 24, target_ctas=288, max_splits=24
-            )
+            sm_1920, _ = lora_triton._choose_split_m(1920, dy_spec_64[6], 24, target_ctas=288, max_splits=24)
             assert sm_1920 == 12 and sm_1920 in warmed_dy_splits
             warmed_da_specs = {
                 (c["kwargs"]["BLOCK_K"], c["args"][9], c["kwargs"]["R_PAD"], c["grid"][0]) for c in da_dx_calls
@@ -2483,7 +2484,9 @@ def test_warm_fused_lora_triton_kernels_covers_reachable_block_k_split_m_and_ran
                 use_dropout=False,
             )
             assert len(dy_packed_calls) > n_dy_before
-            assert any(c["kwargs"]["R_PAD"] == 16 and c["kwargs"]["BLOCK_M"] == 64 for c in dy_packed_calls[n_dy_before:])
+            assert any(
+                c["kwargs"]["R_PAD"] == 16 and c["kwargs"]["BLOCK_M"] == 64 for c in dy_packed_calls[n_dy_before:]
+            )
             assert any(c["args"][9] == 48 and c["kwargs"]["BLOCK_K"] == 128 for c in da_dx_calls[n_da_before:])
 
             # 4. Different in_features (down_proj K=9728 vs o_proj K=2560) changes reachable SPLIT_M and warms both!
@@ -2516,9 +2519,7 @@ def test_warm_fused_lora_triton_kernels_covers_reachable_block_k_split_m_and_ran
             assert len(dy_single_calls) > n_single_before
             assert len(da_dx_calls) > n_da_after_2560
             # in_features=9728 with BLOCK_K=128 gives n_k_blocks=76 -> SPLIT_M=4 (distinct from K=2560's SPLIT_M=8).
-            assert any(
-                c["kwargs"]["BLOCK_K"] == 128 and c["grid"][0] == 4 for c in da_dx_calls[n_da_after_2560:]
-            )
+            assert any(c["kwargs"]["BLOCK_K"] == 128 and c["grid"][0] == 4 for c in da_dx_calls[n_da_after_2560:])
 
             # 5. use_dropout=True must not collide with use_dropout=False and must warm wide-dY SPLIT_M variants.
             n_dy_before_drop = len(dy_packed_calls)
@@ -2602,10 +2603,10 @@ def test_reachable_lorafusion_bwd_specs_covers_every_m_1_to_32768():
     geometries = (
         (2560, (4096, 1024, 1024), 64),  # Qwen3-4B QKV
         (2560, (4096, 1024, 1024), 16),  # QKV low-rank
-        (2560, (9728, 9728), 64),        # Gate/Up
-        (4096, (2560,), 64),             # O_proj
-        (9728, (2560,), 64),             # Down_proj
-        (2560, (128,), 32),              # Single-group DIRECT_DH
+        (2560, (9728, 9728), 64),  # Gate/Up
+        (4096, (2560,), 64),  # O_proj
+        (9728, (2560,), 64),  # Down_proj
+        (2560, (128,), 32),  # Single-group DIRECT_DH
     )
     block_m = lora_triton._LORAFUSION_BLOCK_M
     for in_features, out_splits, rank in geometries:
@@ -2659,9 +2660,7 @@ def test_reachable_lorafusion_bwd_specs_covers_every_m_1_to_32768():
         assert not missing_dy, (
             f"Unwarmed wide-dY SPLIT_M for K={in_features}, splits={out_splits}, r={rank}: {missing_dy}"
         )
-        assert not missing_da, (
-            f"Unwarmed dA/dX specs for K={in_features}, splits={out_splits}, r={rank}: {missing_da}"
-        )
+        assert not missing_da, f"Unwarmed dA/dX specs for K={in_features}, splits={out_splits}, r={rank}: {missing_da}"
 
     # Confirm reduction loop bounds remain runtime (non-constexpr) and excluded from Triton integer specialization.
     src = pathlib.Path(lora_triton.__file__).read_text()

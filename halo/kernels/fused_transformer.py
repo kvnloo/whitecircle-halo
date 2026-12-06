@@ -1741,7 +1741,9 @@ def _down_proj_backward_dact(
     d_act = None
     if need_dact:
         w_base = down_weight if down_weight.dtype == base_dtype else down_weight.to(base_dtype)
-        d_act = sm120_dense_linear_bwd_dx(g_base, w_base) if not down_weight.requires_grad else torch.mm(g_base, w_base)
+        d_act = (
+            sm120_dense_linear_bwd_dx(g_base, w_base) if not down_weight.requires_grad else torch.mm(g_base, w_base)
+        )
         if has_lora and grad_h is not None:
             if use_fused_triton:
                 d_act = fused_grouped_lora_bwd_dx_add(
@@ -1791,9 +1793,7 @@ def _down_proj_backward_weight_grads(
         if use_fused_triton:
             if saved_x_drops is not None or act is not None:
                 act_bwd = (
-                    None
-                    if saved_x_drops is not None
-                    else (act if act.dtype == base_dtype else act.to(base_dtype))
+                    None if saved_x_drops is not None else (act if act.dtype == base_dtype else act.to(base_dtype))
                 )
                 grad_w_a = fused_grouped_lora_bwd_da(
                     grad_h,
@@ -1873,9 +1873,7 @@ class _FusedSwiGLUDownProjFunction(torch.autograd.Function):
     @once_differentiable
     def backward(ctx, grad_out: torch.Tensor):
         if ctx.has_lora:
-            gate_2d, up_2d, down_weight, h, lora_a_weight, lora_b_weight, seed_snap, cached_x_drop = (
-                ctx.saved_tensors
-            )
+            gate_2d, up_2d, down_weight, h, lora_a_weight, lora_b_weight, seed_snap, cached_x_drop = ctx.saved_tensors
         else:
             gate_2d, up_2d, down_weight = ctx.saved_tensors
             h = lora_a_weight = lora_b_weight = seed_snap = cached_x_drop = None

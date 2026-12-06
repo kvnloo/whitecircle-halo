@@ -32,7 +32,6 @@ from halo.kernels.fused_lora import (
     _packed_weight_cache,
     clear_packed_weight_cache,
     fused_grouped_projection,
-    patch_peft_lora_linear,
     warm_sm120_dense_lora_model,
 )
 from halo.kernels.sm120_dense_lowp import (
@@ -51,6 +50,7 @@ from halo.kernels.sm120_dense_lowp import (
     unpack_blocked_scales_2d,
 )
 from halo.models.families.qwen3 import apply_qwen3_patches, warm_qwen3_kernels
+from halo.models.peft_adapters import patch_peft_lora_linear
 
 
 def _cos_sim(a: torch.Tensor, b: torch.Tensor) -> float:
@@ -330,7 +330,9 @@ def test_single_lora_projection_sm120_parity_and_dropout_safety(monkeypatch, mod
     for (name, p_ref), (_, p_opt) in zip(m_ref.named_parameters(), m_opt.named_parameters(), strict=True):
         if p_ref.requires_grad:
             assert p_opt.grad is not None, f"missing grad on {name}"
-            torch.testing.assert_close(p_opt.grad, p_ref.grad, rtol=2e-2, atol=2e-2, msg=f"LoRA grad mismatch on {name}")
+            torch.testing.assert_close(
+                p_opt.grad, p_ref.grad, rtol=2e-2, atol=2e-2, msg=f"LoRA grad mismatch on {name}"
+            )
         else:
             assert p_opt.grad is None
 
@@ -497,15 +499,17 @@ def test_qwen3_lora_end_to_end_loss_and_checkpoint_parity(monkeypatch, mode, lor
     # Forward: 2 layers x 4 frozen base projections (QKV, O, Gate+Up, Down) x 4 steps = 32 calls.
     # Backward: layer 0's QKV skips dX because embed_tokens is frozen -> (8 - 1) x 4 = 28 dX calls!
     assert calls["fwd"] == 32, f"expected all 4 projections/layer across 2 layers x 4 steps, got {calls['fwd']}"
-    assert calls["bwd"] == 28, f"expected 28 dX calls (skipping layer-0 QKV onto frozen embeddings), got {calls['bwd']}"
+    assert calls["bwd"] == 28, (
+        f"expected 28 dX calls (skipping layer-0 QKV onto frozen embeddings), got {calls['bwd']}"
+    )
 
-    # Strict loss parity: step1_loss and loss_mean within Halo's 0.5% reference benchmark band!
+    # Compare both the initial loss and the mean across optimizer steps against BF16.
     step1_rel = abs(losses_opt[0] - losses_ref[0]) / max(abs(losses_ref[0]), 1e-6)
     mean_ref = sum(losses_ref) / len(losses_ref)
     mean_opt = sum(losses_opt) / len(losses_opt)
     mean_rel = abs(mean_opt - mean_ref) / max(abs(mean_ref), 1e-6)
-    assert step1_rel < 0.005, f"step1_loss drifted {step1_rel:.4%} ({losses_opt[0]} vs {losses_ref[0]})"
-    assert mean_rel < 0.005, f"loss_mean drifted {mean_rel:.4%} ({mean_opt} vs {mean_ref})"
+    assert step1_rel < 0.005, f"Initial loss drifted {step1_rel:.4%} ({losses_opt[0]} vs {losses_ref[0]})"
+    assert mean_rel < 0.005, f"Mean loss drifted {mean_rel:.4%} ({mean_opt} vs {mean_ref})"
 
     # state_dict keys and every frozen base weight remain bit-identical.
     assert list(m_opt.state_dict().keys()) == ref_state_keys
@@ -802,9 +806,7 @@ def _import_distributed_sft_trainer(monkeypatch):
         autotuner_mod = _ensure_stub_module(
             monkeypatch, "triton.runtime.autotuner", {"Autotuner": type("Autotuner", (), {})}
         )
-        runtime_mod = _ensure_stub_module(
-            monkeypatch, "triton.runtime", {"jit": jit_mod, "autotuner": autotuner_mod}
-        )
+        runtime_mod = _ensure_stub_module(monkeypatch, "triton.runtime", {"jit": jit_mod, "autotuner": autotuner_mod})
         errors_mod = _ensure_stub_module(
             monkeypatch, "triton.errors", {"TritonError": type("TritonError", (Exception,), {})}
         )
@@ -856,9 +858,13 @@ def _import_distributed_sft_trainer(monkeypatch):
             monkeypatch, "liger_kernel.transformers.auto_model", {"MODEL_TYPE_TO_APPLY_LIGER_FN": _LigerRegistry()}
         )
         _ensure_stub_module(
-            monkeypatch, "liger_kernel.transformers.functional", {"liger_fused_linear_cross_entropy": lambda *a, **k: None}
+            monkeypatch,
+            "liger_kernel.transformers.functional",
+            {"liger_fused_linear_cross_entropy": lambda *a, **k: None},
         )
-        _ensure_stub_module(monkeypatch, "liger_kernel.transformers.rope", {"liger_rotary_pos_emb": lambda *a, **k: None})
+        _ensure_stub_module(
+            monkeypatch, "liger_kernel.transformers.rope", {"liger_rotary_pos_emb": lambda *a, **k: None}
+        )
         smolvlm_mod = _ensure_stub_module(monkeypatch, "liger_kernel.transformers.model.smolvlm", {})
         _ensure_stub_module(
             monkeypatch,
@@ -1329,10 +1335,15 @@ def test_sm120_dense_lowp_skip_edge_layers_pins_edge_layers_to_bf16(monkeypatch)
             # Verify negative cache entries keep Layer 0 & Layer 3 on BF16 even under capture!
             layers = m4.base_model.model.model.layers
             for edge_idx in (0, 3):
-                assert get_or_build_sm120_dense_weight_cache(layers[edge_idx].self_attn.o_proj.base_layer.weight) is None
+                assert (
+                    get_or_build_sm120_dense_weight_cache(layers[edge_idx].self_attn.o_proj.base_layer.weight) is None
+                )
                 assert get_or_build_sm120_dense_weight_cache(layers[edge_idx].mlp.down_proj.base_layer.weight) is None
             for mid_idx in (1, 2):
-                assert get_or_build_sm120_dense_weight_cache(layers[mid_idx].self_attn.o_proj.base_layer.weight) is not None
+                assert (
+                    get_or_build_sm120_dense_weight_cache(layers[mid_idx].self_attn.o_proj.base_layer.weight)
+                    is not None
+                )
 
             capturing["active"] = True
             quack_calls["count"] = 0
@@ -1390,7 +1401,7 @@ def test_sm120_dense_lowp_skip_edge_layers_pins_edge_layers_to_bf16(monkeypatch)
         clear_packed_weight_cache()
 
 
-def test_sm120_edge_layer_bf16_skip_reduces_step1_loss_drift(monkeypatch):
+def test_sm120_edge_layer_bf16_reduces_initial_loss_drift(monkeypatch):
     """Keeping edge layers (0 and L-1) on exact BF16 reduces step-1 forward CE drift under MXFP8."""
     apply_qwen3_patches()
     patch_peft_lora_linear()
@@ -1478,9 +1489,7 @@ def test_sm120_edge_layer_bf16_skip_reduces_step1_loss_drift(monkeypatch):
                 warm_sm120_dense_lora_model(m)
                 out_k = m(input_ids=ids, labels=ids)
                 losses[skip_k] = out_k.loss.item()
-                logit_rel_l2[skip_k] = (
-                    (out_k.logits.float() - logits_bf16).norm().item() / logits_bf16.norm().item()
-                )
+                logit_rel_l2[skip_k] = (out_k.logits.float() - logits_bf16).norm().item() / logits_bf16.norm().item()
     finally:
         clear_sm120_dense_weight_cache()
         clear_packed_weight_cache()
@@ -1489,7 +1498,7 @@ def test_sm120_edge_layer_bf16_skip_reduces_step1_loss_drift(monkeypatch):
         f"Expected monotonic logit_rel_l2 drop across skip_edge=0,1,2, got {logit_rel_l2}"
     )
     err_skip1 = abs(losses[1] - loss_bf16) / loss_bf16
-    assert err_skip1 < 0.005, f"skip_edge=1 step1_loss rel error too large: {err_skip1:.6%}"
+    assert err_skip1 < 0.005, f"skip_edge=1 initial loss relative error too large: {err_skip1:.6%}"
 
 
 # ---------------------------------------------------------------------------
@@ -2308,7 +2317,7 @@ def test_sm120_dense_lowp_down_min_tokens_and_fwd_exclude_projs_dispatch(monkeyp
         clear_packed_weight_cache()
 
 
-def test_sm120_down_and_o_proj_bf16_gate_reduces_step1_loss_drift(monkeypatch):
+def test_sm120_down_and_o_proj_bf16_gate_reduces_initial_loss_drift(monkeypatch):
     """Keeping heavy-tailed ``down_proj`` (and optionally ``o_proj``) forward in exact BF16 reduces step-1 CE drift
     relative to full BF16 while leaving ``qkv``/``gate_up`` on MXFP8."""
     apply_qwen3_patches()

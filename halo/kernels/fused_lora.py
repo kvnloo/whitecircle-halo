@@ -57,7 +57,6 @@ from halo.kernels.sm120_dense_lowp import (
 )
 from halo.kernels.zero_sync_ce import warm_zero_sync_ce_kernels
 
-_PATCHED_ATTR = "_halo_fused_lora_forward"
 _GROUP_PROJ_NAMES: dict[str, tuple[str, ...]] = {
     "qkv": ("qkv", "q_proj", "k_proj", "v_proj"),
     "gate_up": ("gate_up", "gate_proj", "up_proj"),
@@ -69,10 +68,10 @@ _packed_weight_cache: weakref.WeakKeyDictionary[
 
 
 def _has_module_hooks(module: nn.Module) -> bool:
-    has_user_pre_hooks = any(not getattr(hook, RESTORE_HOOK_ATTR, False) for hook in module._forward_pre_hooks.values())
-    return bool(
-        has_user_pre_hooks or module._forward_hooks or module._backward_pre_hooks or module._backward_hooks
+    has_user_pre_hooks = any(
+        not getattr(hook, RESTORE_HOOK_ATTR, False) for hook in module._forward_pre_hooks.values()
     )
+    return bool(has_user_pre_hooks or module._forward_hooks or module._backward_pre_hooks or module._backward_hooks)
 
 
 def _dropout_is_inactive(dropout: nn.Module, *, training: bool) -> bool:
@@ -170,7 +169,9 @@ class _FusedLoraLinearFunction(torch.autograd.Function):
                 saved_x_drops_out=saved_x_drops,
                 packed_wa_out=packed_wa_out,
             )
-            out = sm120_dense_linear_fwd(x_base, w_base, b_base) if base_is_frozen else F.linear(x_base, w_base, b_base)
+            out = (
+                sm120_dense_linear_fwd(x_base, w_base, b_base) if base_is_frozen else F.linear(x_base, w_base, b_base)
+            )
             out = fused_grouped_lora_b_add(
                 out,
                 h,
@@ -195,7 +196,9 @@ class _FusedLoraLinearFunction(torch.autograd.Function):
             )
 
             h = torch.mm(x_lora, w_a.t())
-            out = sm120_dense_linear_fwd(x_base, w_base, b_base) if base_is_frozen else F.linear(x_base, w_base, b_base)
+            out = (
+                sm120_dense_linear_fwd(x_base, w_base, b_base) if base_is_frozen else F.linear(x_base, w_base, b_base)
+            )
             if base_dtype == lora_dtype:
                 out.addmm_(h, w_b.t(), beta=1.0, alpha=scaling)
                 if b_b is not None:
@@ -250,16 +253,20 @@ class _FusedLoraLinearFunction(torch.autograd.Function):
             grad_h: torch.Tensor | None = None
             grad_w_b: torch.Tensor | None = None
             need_dh = need_x or need_w_a
-            if need_dh and need_w_b and supports_lorafusion_bwd_dy_dh_db(
-                g_base,
-                h,
-                (lora_b_weight,),
-                (out_features,),
-                (scaling,),
-                (ctx.lora_b_dtype,),
-                (True,),
-                lora_dtype=lora_dtype,
-                compute_dh=True,
+            if (
+                need_dh
+                and need_w_b
+                and supports_lorafusion_bwd_dy_dh_db(
+                    g_base,
+                    h,
+                    (lora_b_weight,),
+                    (out_features,),
+                    (scaling,),
+                    (ctx.lora_b_dtype,),
+                    (True,),
+                    lora_dtype=lora_dtype,
+                    compute_dh=True,
+                )
             ):
                 grad_h, grad_w_b_pair = fused_grouped_lora_bwd_dy_dh_db(
                     g_base,
@@ -342,16 +349,20 @@ class _FusedLoraLinearFunction(torch.autograd.Function):
             grad_h = None
             grad_w_b = None
             need_dh = need_x or need_w_a
-            if need_dh and need_w_b and supports_lorafusion_bwd_dy_dh_db(
-                g_lora,
-                h,
-                (w_b,),
-                (out_features,),
-                (scaling,),
-                (ctx.lora_b_dtype,),
-                (True,),
-                lora_dtype=lora_dtype,
-                compute_dh=True,
+            if (
+                need_dh
+                and need_w_b
+                and supports_lorafusion_bwd_dy_dh_db(
+                    g_lora,
+                    h,
+                    (w_b,),
+                    (out_features,),
+                    (scaling,),
+                    (ctx.lora_b_dtype,),
+                    (True,),
+                    lora_dtype=lora_dtype,
+                    compute_dh=True,
+                )
             ):
                 grad_h, grad_w_b_pair = fused_grouped_lora_bwd_dy_dh_db(
                     g_lora,
@@ -565,12 +576,8 @@ def _resolved_layer_dtypes(
     return base_dtype, lora_dtype
 
 
-def patch_peft_lora_linear() -> None:
-    """Install the fused cuBLAS / Triton Philox-dropout / SM120 block-scaled fast path on
-    ``peft.tuners.lora.layer.Linear.forward``. Idempotent; non-vanilla layers run stock PEFT."""
-    if getattr(PeftLoraLinear.forward, _PATCHED_ATTR, False):
-        return
-    original_forward = PeftLoraLinear.forward
+def build_fused_lora_forward(original_forward: Callable[..., torch.Tensor]) -> Callable[..., torch.Tensor]:
+    """Build the fused forward for vanilla PEFT linears; other inputs run the original forward."""
 
     @functools.wraps(original_forward)
     def fast_forward(self: PeftLoraLinear, x: torch.Tensor, *args: Any, **kwargs: Any) -> torch.Tensor:
@@ -616,8 +623,7 @@ def patch_peft_lora_linear() -> None:
             0.0,
         )
 
-    setattr(fast_forward, _PATCHED_ATTR, True)
-    PeftLoraLinear.forward = fast_forward
+    return fast_forward
 
 
 def extract_vanilla_lora_parts(
@@ -995,9 +1001,7 @@ class _FusedGroupedLoraLinearFunction(torch.autograd.Function):
         count = len(out_splits)
         lora_a_weights = saved[6 : 6 + count]
         lora_b_weights = saved[6 + count : 6 + 2 * count]
-        cached_wb_runs = (
-            saved[6 + 2 * count : 6 + 2 * count + ctx.num_wb_runs] if ctx.num_wb_runs > 0 else None
-        )
+        cached_wb_runs = saved[6 + 2 * count : 6 + 2 * count + ctx.num_wb_runs] if ctx.num_wb_runs > 0 else None
 
         needs = ctx.needs_input_grad
         need_x = needs[0]
@@ -1014,16 +1018,20 @@ class _FusedGroupedLoraLinearFunction(torch.autograd.Function):
         if ctx.use_fused_triton:
             grad_h_all: torch.Tensor | None = None
             need_dh = need_x or any_need_w_a
-            if need_dh and all(need_w_b) and supports_lorafusion_bwd_dy_dh_db(
-                g_base,
-                h_all,
-                lora_b_weights,
-                out_splits,
-                scalings,
-                ctx.lora_b_dtypes,
-                need_w_b,
-                lora_dtype=lora_dtype,
-                compute_dh=True,
+            if (
+                need_dh
+                and all(need_w_b)
+                and supports_lorafusion_bwd_dy_dh_db(
+                    g_base,
+                    h_all,
+                    lora_b_weights,
+                    out_splits,
+                    scalings,
+                    ctx.lora_b_dtypes,
+                    need_w_b,
+                    lora_dtype=lora_dtype,
+                    compute_dh=True,
+                )
             ):
                 grad_h_all, grad_w_b_list = fused_grouped_lora_bwd_dy_dh_db(
                     g_base,
@@ -1090,9 +1098,7 @@ class _FusedGroupedLoraLinearFunction(torch.autograd.Function):
             grad_x: torch.Tensor | None = None
             if need_x:
                 w_base = (
-                    packed_base_weight
-                    if packed_base_weight.dtype == base_dtype
-                    else packed_base_weight.to(base_dtype)
+                    packed_base_weight if packed_base_weight.dtype == base_dtype else packed_base_weight.to(base_dtype)
                 )
                 amax_partials = (
                     find_verified_amax_partials(grad_out, expected_dtype=base_dtype)
@@ -1125,16 +1131,20 @@ class _FusedGroupedLoraLinearFunction(torch.autograd.Function):
 
             grad_b_b_list = [None] * count
             need_dh = need_x or any_need_w_a
-            if need_dh and all(need_w_b) and supports_lorafusion_bwd_dy_dh_db(
-                g_lora,
-                h_all,
-                lora_b_weights,
-                out_splits,
-                scalings,
-                ctx.lora_b_dtypes,
-                need_w_b,
-                lora_dtype=lora_dtype,
-                compute_dh=True,
+            if (
+                need_dh
+                and all(need_w_b)
+                and supports_lorafusion_bwd_dy_dh_db(
+                    g_lora,
+                    h_all,
+                    lora_b_weights,
+                    out_splits,
+                    scalings,
+                    ctx.lora_b_dtypes,
+                    need_w_b,
+                    lora_dtype=lora_dtype,
+                    compute_dh=True,
+                )
             ):
                 grad_h_all, grad_w_b_list = fused_grouped_lora_bwd_dy_dh_db(
                     g_lora,
@@ -1201,9 +1211,7 @@ class _FusedGroupedLoraLinearFunction(torch.autograd.Function):
             grad_x_2d = None
             if need_x:
                 w_base = (
-                    packed_base_weight
-                    if packed_base_weight.dtype == base_dtype
-                    else packed_base_weight.to(base_dtype)
+                    packed_base_weight if packed_base_weight.dtype == base_dtype else packed_base_weight.to(base_dtype)
                 )
                 amax_partials = (
                     find_verified_amax_partials(grad_out, expected_dtype=base_dtype)
@@ -1230,7 +1238,9 @@ class _FusedGroupedLoraLinearFunction(torch.autograd.Function):
                 and grad_x_2d is not None
                 and w_a_cat is not None
                 and base_dtype == lora_dtype
-                and supports_lorafusion_bwd_da_dx(x_lora, grad_x_2d, grad_h_all, w_a_cat, compute_da=True, compute_dx=True)
+                and supports_lorafusion_bwd_da_dx(
+                    x_lora, grad_x_2d, grad_h_all, w_a_cat, compute_da=True, compute_dx=True
+                )
             ):
                 uniform_a_dtype = ctx.lora_a_dtypes[0] if len(set(ctx.lora_a_dtypes)) == 1 else lora_dtype
                 grad_w_a_all, grad_x_2d = fused_lora_bwd_da_dx(
@@ -1550,8 +1560,7 @@ def warm_sm120_dense_lora_model(model: nn.Module) -> tuple[int, int]:
         if dev.type != "cuda":
             return
         has_drop = any(
-            not _dropout_is_inactive(c.lora_dropout[a], training=True)
-            for c, a in zip(children, adapters, strict=True)
+            not _dropout_is_inactive(c.lora_dropout[a], training=True) for c, a in zip(children, adapters, strict=True)
         )
         lora_triton_geoms.append(
             (
@@ -1649,7 +1658,7 @@ def warm_sm120_dense_lora_model(model: nn.Module) -> tuple[int, int]:
         if cuda_bf16_supported and (torch.bfloat16, torch.bfloat16) not in dtype_pairs:
             dtype_pairs.append((torch.bfloat16, torch.bfloat16))
         for eff_base_dtype, lora_dtype in dtype_pairs:
-            for use_drop in ((False, True) if has_drop else (False,)):
+            for use_drop in (False, True) if has_drop else (False,):
                 warm_fused_lora_triton_kernels(
                     device=dev,
                     base_dtype=eff_base_dtype,
@@ -1683,12 +1692,9 @@ def warm_sm120_dense_lora_model(model: nn.Module) -> tuple[int, int]:
     )
 
     if (
-        (
-            zero_sync_ce_mxfp8_lm_head_enabled()
-            or (lm_head_bf16_fwd_mxfp8_bwd_enabled() and is_sm120_lm_head_bf16_fwd_mxfp8_bwd_range_active())
-        )
-        and sm120_dense_lowp_mode() != "off"
-    ):
+        zero_sync_ce_mxfp8_lm_head_enabled()
+        or (lm_head_bf16_fwd_mxfp8_bwd_enabled() and is_sm120_lm_head_bf16_fwd_mxfp8_bwd_range_active())
+    ) and sm120_dense_lowp_mode() != "off":
         lm_head = _find_frozen_lm_head_linear(model)
         if lm_head is not None and id(lm_head.weight) not in grouped_weight_ids:
             # Refuse pre-packing if any trainable parameter (e.g. tied embed_tokens) shares lm_head's storage.

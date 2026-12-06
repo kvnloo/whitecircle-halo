@@ -24,7 +24,7 @@ from halo.distributed.parallelism_rules import (
 )
 from halo.distributed.rank_uniform_env import agree_rank_uniform_env
 from halo.env import sm120_dense_lowp_mode
-from halo.kernels.fused_lora import patch_peft_lora_linear, warm_sm120_dense_lora_model
+from halo.kernels.fused_lora import warm_sm120_dense_lora_model
 from halo.kernels.sm120_dense_lowp import sm120_dense_weight_cache_stats
 from halo.model_loading.liger.dispatch import (
     sanitize_liger_config,
@@ -54,6 +54,7 @@ from halo.models.introspection.context_window import bounded_row_length
 from halo.models.introspection.unwrapping import find_peft_model, unwrap_framework_wrappers
 from halo.models.moe.config_fields import resolve_active_router_aux_loss_coef
 from halo.models.moe.router_logits import mark_router_logits_forced_off
+from halo.models.peft_adapters import patch_peft_lora_linear
 from halo.optimizers.registry import (
     NAMED_OPTIMIZER_BUILDERS,
     optim_name,
@@ -727,7 +728,9 @@ class DistributedTrainerMixin(
             self._window_loss_scale = 1.0
             self._window_steps_skipped = 0
 
-    def _flush_deferred_logs(self, *, ready_only: bool = False, if_full: bool = False, all_pending: bool = False) -> int:
+    def _flush_deferred_logs(
+        self, *, ready_only: bool = False, if_full: bool = False, all_pending: bool = False
+    ) -> int:
         deferred = getattr(self, "_deferred_scalar_logger", None)
         if deferred is None or deferred.pending_count == 0:
             return 0

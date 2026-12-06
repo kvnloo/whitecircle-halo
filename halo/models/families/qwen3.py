@@ -62,10 +62,10 @@ _silu_mlp_cache: weakref.WeakKeyDictionary[nn.Module, bool] = weakref.WeakKeyDic
 
 
 def _has_hooks(module: nn.Module) -> bool:
-    has_user_pre_hooks = any(not getattr(hook, RESTORE_HOOK_ATTR, False) for hook in module._forward_pre_hooks.values())
-    return bool(
-        has_user_pre_hooks or module._forward_hooks or module._backward_pre_hooks or module._backward_hooks
+    has_user_pre_hooks = any(
+        not getattr(hook, RESTORE_HOOK_ATTR, False) for hook in module._forward_pre_hooks.values()
     )
+    return bool(has_user_pre_hooks or module._forward_hooks or module._backward_pre_hooks or module._backward_hooks)
 
 
 def _is_plain_tensor(param: torch.Tensor | None) -> bool:
@@ -244,13 +244,9 @@ def warm_qwen3_kernels(model: nn.Module) -> None:
         else:
             clear_sm120_mutable_storage_alias(lm_head.weight)
         head_trainable = (
-            lm_head.weight.requires_grad
-            or head_aliased
-            or (lm_head.bias is not None and lm_head.bias.requires_grad)
+            lm_head.weight.requires_grad or head_aliased or (lm_head.bias is not None and lm_head.bias.requires_grad)
         )
-        use_full_mxfp8 = (
-            not lm_head.weight.requires_grad and not head_aliased and zero_sync_ce_mxfp8_lm_head_enabled()
-        )
+        use_full_mxfp8 = not lm_head.weight.requires_grad and not head_aliased and zero_sync_ce_mxfp8_lm_head_enabled()
         use_bwd_mxfp8 = (
             not use_full_mxfp8
             and not head_trainable

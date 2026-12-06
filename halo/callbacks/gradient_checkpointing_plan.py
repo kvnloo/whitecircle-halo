@@ -419,7 +419,9 @@ class GradientCheckpointingPlanCallback(TrainerCallback):
                     layer_recompute_bytes=comp_recompute,
                     head_phase_peak=world.head_phase_peak + transient_margin,
                 )
-                every_n, predicted = resolve_policy(compressed_world, self.context.num_layers, budget, self.floor_index)
+                every_n, predicted = resolve_policy(
+                    compressed_world, self.context.num_layers, budget, self.floor_index
+                )
         self.plan = GradientCheckpointingPlan(every_n_layers=every_n, fingerprint=self.context.fingerprint)
         agree_plan(self.plan)
         apply_checkpointing_policy(model, every_n)
@@ -464,11 +466,15 @@ class GradientCheckpointingPlanCallback(TrainerCallback):
             budget,
             min_checkpointed_invocations=self.floor_index,
         )
-        if self.allow_coat_actcomp and not self.coat_actcomp_active and should_enable_coat_actcomp(
-            coat_actcomp_mode(),
-            need_ckpt=inv_plan.checkpointed_invocations,
-            predicted_peak_bytes=inv_plan.predicted_peak_bytes,
-            budget_bytes=budget,
+        if (
+            self.allow_coat_actcomp
+            and not self.coat_actcomp_active
+            and should_enable_coat_actcomp(
+                coat_actcomp_mode(),
+                need_ckpt=inv_plan.checkpointed_invocations,
+                predicted_peak_bytes=inv_plan.predicted_peak_bytes,
+                budget_bytes=budget,
+            )
         ):
             self.coat_actcomp_active = True
             if torch.cuda.is_available():
