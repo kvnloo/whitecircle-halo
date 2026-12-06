@@ -5349,7 +5349,7 @@ def _packed_attention_forward(upstream, *, is_full: bool):
 
             rel_states = rpb.norm(r_raw.view(*input_shape, rpb.num_heads, -1), position_ids)
             # Materialize the tiny [B, H, S, 1] sink tensor so saving it for attention backward does not pin the entire
-            # 8600/6552-wide packed QKVRO projection output across all 48 layers (-5.09 GiB @ 8k, -20.4 GiB @ 32k).
+            # 8600/6552-wide packed QKVRO projection output across all 48 layers (a cost that grows linearly with tokens).
             sinks = sink_raw.transpose(1, 2).unsqueeze(-1).contiguous()
 
         if can_use_factored_position_bias(rel_states, rpb.proj):

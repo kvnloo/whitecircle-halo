@@ -732,7 +732,7 @@ def test_frozen_short_conv_fused_residual_add_parity():
 
 
 def test_short_conv_v2_runs_from_1024_tokens_by_default(monkeypatch):
-    """The sliding-window short convolution runs from 1024 tokens (1k..32k); `HALO_INKLING_SHORT_CONV_V2_MIN_TOKENS`
+    """The sliding-window short convolution runs from 1024 tokens on; `HALO_INKLING_SHORT_CONV_V2_MIN_TOKENS`
     raises the floor, and another kernel size or an empty input never takes it."""
     monkeypatch.delenv("HALO_INKLING_SHORT_CONV_V2_MIN_TOKENS", raising=False)
     assert not ea._use_short_conv_v2(4, 1, 1023, 64)

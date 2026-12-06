@@ -868,7 +868,7 @@ def _get_kernel_class() -> type:
                     k_cons_state.advance()
 
                     # Fused exact dR via bank-conflict-free SMEM accumulator (in-extent tiles only:
-                    # <=12.5% at 8k, 6.25% at 16k, 3.1% at 32k). Reuses dead sScr0 (32x64) in two passes.
+                    # a share of at most E / S of all key tiles). Reuses dead sScr0 (32x64) in two passes.
                     if const_expr(self.compute_dr and mdR is not None):  # noqa: SIM102
                         if need_bias:
                             c0_dr = rp_cons_state.index * Int32(4) + wg_idx

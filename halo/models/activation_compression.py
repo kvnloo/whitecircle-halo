@@ -852,7 +852,7 @@ def activation_compression_context_from_config(
                 )
             # Chunk-aligned sub-range inside a larger contiguous base (e.g. layer-major hoisted all_messages[l]):
             # sibling slices of the same layer chunk (qkv_messages [..., :3, :] and mlp_message [..., 3, :]) map to
-            # ONE deduplicated payload and release the full multi-layer buffer (-5.0 GiB @ 8k, -20.0 GiB @ 32k).
+            # ONE deduplicated payload and release the full multi-layer buffer (its size grows linearly with tokens).
             t_stride = tuple(tensor.stride())
             chunk_elems = tensor.shape[0] * t_stride[0]
             if chunk_elems > 0 and chunk_elems <= 4 * t_numel and all(st >= 0 for st in t_stride):

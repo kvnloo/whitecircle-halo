@@ -168,7 +168,7 @@ def can_use_factored_position_bias(rel_states: torch.Tensor, proj: torch.Tensor)
     """Whether ``(rel_states, proj)`` can bypass ``[B, H, S, EXTENT]`` materialization on SM120.
 
     Default ``HALO_INKLING2_FACTORED_BIAS="auto"`` activates for ``B * S >= 1024`` (enabling causal-panel
-    bias production, zero-memset in-place ``dBias`` reuse, and masked ``dR`` contraction across 1k..32k);
+    bias production, zero-memset in-place ``dBias`` reuse, and masked ``dR`` contraction at any sequence length);
     ``"1"``/``"0"`` force on/off.
     """
     mode = _factored_bias_mode()
@@ -262,7 +262,7 @@ DEFAULT_SM120_FACTORED_BWD_DKDV_DS_CFG = (32, 32, 4, 2)
 DEFAULT_SM120_BWD_DKDV_CFG = (32, 32, 4, 2)
 # 1.5x occupancy (12 warps/SM, REG<=146, STACK:0, bit-exact) when the 32x32 grid underfills the 188 SMs (the 32x16 tile doubles its CTAs).
 DEFAULT_SM120_BWD_DKDV_SMALL_GRID_CFG = (32, 16, 4, 2)
-# Larger 64x64_8w2s ring dKdV tile for S>=4096 when 64-col grid still saturates 188 SMs (+5..12% on 4k/8k/16k/32k).
+# Larger 64x64_8w2s ring dKdV tile for S>=4096 when 64-col grid still saturates 188 SMs (+5..12% on such layers).
 DEFAULT_SM120_BWD_DKDV_LONG_SEQ_CFG = (64, 64, 8, 2)
 _SM120_DKDV_SMALL_GRID_SM_THRESHOLD = 188
 

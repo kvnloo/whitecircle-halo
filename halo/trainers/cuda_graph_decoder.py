@@ -878,7 +878,7 @@ def _clear_capture_batch_caches() -> None:
 class _FusedLoraLinearFn(torch.autograd.Function):
     """Exact fused cuBLAS ``addmm`` epilogue for frozen-base, bias-free, zero-dropout PEFT LoRA,
     automatically upgrading the frozen base GEMM to native ``sm_120`` ``quack`` MXFP8 when
-    ``M >= HALO_DENSE_MXFP8_MIN_TOKENS`` (2048 default; keeps BF16 at 1k):
+    ``M >= HALO_DENSE_MXFP8_MIN_TOKENS`` (2048 by default; smaller ``M`` stays BF16):
       - Forward:  ``out = addmm(base_mm(x, W_base), x @ A^T, B^T, beta=1, alpha=scaling)``
       - Backward: ``dB = addmm(0, dY^T, h, beta=0, alpha=scaling)``,
                   ``dA = addmm(0, dH^T, x, beta=0, alpha=scaling)``,
@@ -1219,7 +1219,7 @@ def _packed_base_and_lora_mxfp8_bwd_from_dy(
 class _FusedPackedBaseAndLoraMXFP8Fn(torch.autograd.Function):
     """Drop-in replacement for ``inkling2._FusedPackedBaseAndLoraFn`` that upgrades the fat 4/6-way frozen base
     GEMM to native ``sm_120`` ``quack`` MXFP8 when ``M >= HALO_DENSE_MXFP8_MIN_TOKENS`` (2048 default), keeping
-    BF16 at 1k and using LoRAFusion single-read Triton kernels for packed LoRA backward + MXFP8 forward."""
+    BF16 below that floor and using LoRAFusion single-read Triton kernels for packed LoRA backward + MXFP8 forward."""
 
     @staticmethod
     def forward(
@@ -1652,7 +1652,7 @@ def install_inkling2_regional_optimizations(backbone: nn.Module) -> dict[str, in
                     )
                     num_loop_layers, num_msgs, hidden_size = self_mod.query.shape
                     # Emit layer-major [L, B, S, num_msgs, H] directly (zero copy!) so COAT compresses each layer's
-                    # 288 MiB chunk independently and releases the full 3.375 GiB hoisted buffer (-5.0 GiB @ 8k).
+                    # 288 MiB chunk independently and releases the full 3.375 GiB hoisted buffer.
                     mixed = _FusedSmallKBatchMixFn.apply(weights, stacked_3d, num_msgs).view(
                         num_loop_layers, *partial_block_states.shape[:-1], num_msgs, hidden_size
                     )

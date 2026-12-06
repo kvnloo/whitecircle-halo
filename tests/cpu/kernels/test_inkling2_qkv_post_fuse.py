@@ -1010,7 +1010,7 @@ print("LOOP_LORA_PARITY_OK")
 
 
 def test_fused_qkv_post_token_threshold_gate(monkeypatch) -> None:
-    """Fused post-QKV runs from 1024 tokens (1k..32k); `HALO_FUSED_QKV_POST_MIN_TOKENS` raises the floor to 2048."""
+    """Fused post-QKV runs from 1024 tokens on; `HALO_FUSED_QKV_POST_MIN_TOKENS` raises the floor to 2048."""
     monkeypatch.delenv("HALO_FUSED_QKV_POST_MIN_TOKENS", raising=False)
     assert not ink2._should_use_fused_qkv_post(1023)
     assert ink2._should_use_fused_qkv_post(1024)
