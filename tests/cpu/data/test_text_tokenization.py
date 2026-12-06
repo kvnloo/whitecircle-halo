@@ -4,18 +4,23 @@ local Parquet loading."""
 from __future__ import annotations
 
 import hashlib
+import os
+from concurrent.futures.process import BrokenProcessPool
 
 import pyarrow as pa
 import pyarrow.parquet as pq
 import pytest
 from datasets import Dataset, load_dataset
+from tokenizers import AddedToken
 
+from halo.data.pipeline import text_tokenization
 from halo.data.pipeline.coordinated_map import coordinated_pack, scratch_dataset_maps
 from halo.data.pipeline.rejected_rows import is_valid_example
 from halo.data.pipeline.text_rows import build_text_batch_processor
 from halo.data.pipeline.text_tokenization import _resolve_piece_plan
 from halo.data.preprocessed.metadata import PreprocessingConfig
 from halo.data.preprocessed.tokenization import tokenize_dataset
+from halo.data.sources import loading
 from halo.data.sources.loading import load_dataset_from_source
 from tests.common.tokenizers import load_cached_tokenizer
 
@@ -222,6 +227,97 @@ def test_fast_local_parquet_load_matches_datasets_builder(tmp_path):
     reference = load_dataset("parquet", data_files=str(path), keep_in_memory=False)
     assert list(fast.keys()) == list(reference.keys()) == ["train"]
     assert fast["train"][:] == reference["train"][:]
+
+
+def _abort_worker(_task):
+    os._exit(137)
+
+
+def test_indices_sliced_split_tokenization_and_packing(tmp_path, monkeypatch):
+    """Logical _indices splits (train_test_split / .select) tokenize and pack only their split rows."""
+    monkeypatch.setenv("HF_DATASETS_CACHE", str(tmp_path / "cache"))
+    monkeypatch.setenv("HALO_FAST_TEXT_TOKENIZATION", "1")
+    tokenizer = load_cached_tokenizer(MODEL)
+    full = Dataset.from_dict({"text": [f"unique row {i} payload alpha beta" for i in range(600)]})
+    splits = full.train_test_split(test_size=0.2, seed=42)
+    assert splits["train"]._indices is not None and splits["test"]._indices is not None
+    cfg = PreprocessingConfig(model_name_or_path=MODEL, mode="text", max_length=64, pack_sequences=True, num_proc=2)
+    with scratch_dataset_maps(str(tmp_path / "scratch")):
+        for name in ("train", "test"):
+            split_ds = splits[name]
+            tok = tokenize_dataset(split_ds, tokenizer, cfg, name)
+            ref = _reference_rows(split_ds["text"], tokenizer, max_length=64, append_eos=True, truncate=False)
+            assert len(tok) == len(split_ds)
+            assert tok["input_ids"] == [r["input_ids"] for r in ref]
+        # Also verify scratch fork packing respects logical _indices on a >1000-row .select() slice.
+        big = Dataset.from_dict({"input_ids": [[(i % 97) + 1] * (10 + (i % 25)) for i in range(3_000)]})
+        sliced = big.select(list(range(0, 2_600, 2)))
+        assert sliced._indices is not None
+        single = coordinated_pack(sliced, seq_length=64, strategy="bfd", split="train", num_proc=1)
+        multi = coordinated_pack(sliced, seq_length=64, strategy="bfd", split="train", num_proc=2)
+        assert multi.with_format(None)[:] == single.with_format(None)[:]
+
+
+def test_normalized_added_token_matches_nfd_input(tmp_path, monkeypatch):
+    """An NFC normalized=True added token matches NFD decomposed input identically to stock HF."""
+    monkeypatch.setenv("HF_DATASETS_CACHE", str(tmp_path / "cache"))
+    monkeypatch.setenv("HALO_FAST_TEXT_TOKENIZATION", "1")
+    tokenizer = load_cached_tokenizer(MODEL)
+    tokenizer.add_tokens([AddedToken("left \u00e9 right", normalized=True)])
+    plan = _resolve_piece_plan(tokenizer.backend_tokenizer)
+    assert plan.fallback_non_ascii is True
+    nfd_text = "left e\u0301 right"
+    expected = tokenizer(nfd_text, add_special_tokens=False, truncation=False)["input_ids"] + [tokenizer.eos_token_id]
+    assert len(expected) == 2
+    ds = Dataset.from_dict({"text": [nfd_text, "plain ascii row"] * 150})
+    cfg = PreprocessingConfig(model_name_or_path=MODEL, mode="text", max_length=32, pack_sequences=True, num_proc=2)
+    with scratch_dataset_maps(str(tmp_path / "scratch")):
+        out = tokenize_dataset(ds, tokenizer, cfg, "train")
+    assert out[0]["input_ids"] == expected
+    assert out[1]["input_ids"] == tokenizer("plain ascii row", add_special_tokens=False)["input_ids"] + [
+        tokenizer.eos_token_id
+    ]
+
+
+def test_aborted_fork_worker_raises_and_cleans_shards(tmp_path, monkeypatch):
+    """An abruptly dead fork worker raises BrokenProcessPool promptly and leaves no orphan shard dirs."""
+    cache_dir = tmp_path / "cache"
+    monkeypatch.setenv("HF_DATASETS_CACHE", str(cache_dir))
+    monkeypatch.setenv("HALO_FAST_TEXT_TOKENIZATION", "1")
+    monkeypatch.setattr(text_tokenization, "_encode_chunk_to_shard", _abort_worker)
+    tokenizer = load_cached_tokenizer(MODEL)
+    ds = Dataset.from_dict({"text": [f"row {i}" for i in range(300)]})
+    cfg = PreprocessingConfig(model_name_or_path=MODEL, mode="text", max_length=32, num_proc=2)
+    with pytest.raises(BrokenProcessPool):
+        tokenize_dataset(ds, tokenizer, cfg, "train")
+    assert not list(cache_dir.glob("text-tok-*"))
+
+
+def test_all_rejected_outside_scratch_leaves_no_orphan_shard_dir(tmp_path, monkeypatch):
+    cache_dir = tmp_path / "cache"
+    monkeypatch.setenv("HF_DATASETS_CACHE", str(cache_dir))
+    monkeypatch.setenv("HALO_FAST_TEXT_TOKENIZATION", "1")
+    tokenizer = load_cached_tokenizer(MODEL)
+    cfg = PreprocessingConfig(model_name_or_path=MODEL, mode="text", max_length=32, num_proc=2)
+    with pytest.raises(ValueError, match="Every example in the 'train' split was dropped"):
+        tokenize_dataset(Dataset.from_dict({"text": ["", None, ""]}), tokenizer, cfg, "train")
+    assert not list(cache_dir.glob("text-tok-*"))
+
+
+def test_fast_parquet_guard_respects_decoded_size_cgroup_and_ranks(tmp_path, monkeypatch):
+    """Decoded size vs min(host, cgroup) / local_world_size gates direct in-memory Parquet reads."""
+    path = tmp_path / "compressible.parquet"
+    pq.write_table(pa.table({"text": [f"{i:06d}" + "a" * 4090 for i in range(512)]}), str(path), compression="zstd")
+    # Decoded payload is ~2.1 MB while compressed file is ~19 KB.
+    monkeypatch.setattr(loading, "available_host_ram_bytes", lambda: 64 << 30)
+    monkeypatch.setattr(loading, "_cgroup_available_ram_bytes", lambda: 4 << 20)
+    monkeypatch.setattr(loading, "get_local_world_size", lambda: 1)
+    assert loading._can_fast_read_parquet(str(path)) is False
+    monkeypatch.setattr(loading, "_cgroup_available_ram_bytes", lambda: 32 << 20)
+    monkeypatch.setattr(loading, "get_local_world_size", lambda: 8)
+    assert loading._can_fast_read_parquet(str(path)) is False
+    monkeypatch.setattr(loading, "get_local_world_size", lambda: 1)
+    assert loading._can_fast_read_parquet(str(path)) is True
 
 
 if __name__ == "__main__":

@@ -11,6 +11,7 @@ import shutil
 import types
 import uuid
 from collections.abc import Callable
+from concurrent.futures import ProcessPoolExecutor
 from typing import Any
 
 import datasets
@@ -439,8 +440,19 @@ def _pack_shard_worker(task: tuple[int, list[int]]) -> str:
     state = _pack_worker_state
     packer = _TRL_PACKERS[state["strategy"]]
     table: pa.Table = state["table"]
+    indices: pa.ChunkedArray | None = state["indices"]
     seq_length: int = state["seq_length"]
-    packed = pa.concat_tables([packer(table.slice(start, _PACK_BATCH_ROWS), seq_length) for start in starts])
+    packed = pa.concat_tables(
+        [
+            packer(
+                table.take(indices.slice(start, _PACK_BATCH_ROWS))
+                if indices is not None
+                else table.slice(start, _PACK_BATCH_ROWS),
+                seq_length,
+            )
+            for start in starts
+        ]
+    )
     shard_path = os.path.join(state["shard_dir"], f"pack_{shard_idx:04d}.arrow")
     with pa.OSFile(shard_path, "wb") as sink, pa.ipc.new_stream(sink, packed.schema) as writer:
         for batch in packed.to_batches():
@@ -465,23 +477,31 @@ def _pack_scratch_fork(
     tasks = [(i, starts[i * step : (i + 1) * step]) for i in range(workers) if i * step < len(starts)]
 
     def _run() -> Dataset:
-        _pack_worker_state.clear()
-        _pack_worker_state.update(
-            {
-                "table": documents.with_format(None).data.table,
-                "seq_length": seq_length,
-                "strategy": strategy,
-                "shard_dir": shard_dir,
-            }
-        )
+        keep_shards = False
         try:
-            ctx = mp.get_context("fork")
-            with ctx.Pool(len(tasks)) as pool:
-                shard_paths = pool.map(_pack_shard_worker, tasks, chunksize=1)
-        finally:
             _pack_worker_state.clear()
-        tables = [MemoryMappedTable.from_file(path) for path in shard_paths]
-        return Dataset(concat_tables(tables) if len(tables) > 1 else tables[0])
+            _pack_worker_state.update(
+                {
+                    "table": documents.with_format(None).data.table,
+                    "indices": documents._indices.column(0) if documents._indices is not None else None,
+                    "seq_length": seq_length,
+                    "strategy": strategy,
+                    "shard_dir": shard_dir,
+                }
+            )
+            try:
+                ctx = mp.get_context("fork")
+                with ProcessPoolExecutor(max_workers=len(tasks), mp_context=ctx) as pool:
+                    shard_paths = list(pool.map(_pack_shard_worker, tasks))
+            finally:
+                _pack_worker_state.clear()
+            tables = [MemoryMappedTable.from_file(path) for path in shard_paths]
+            result = Dataset(concat_tables(tables) if len(tables) > 1 else tables[0])
+            keep_shards = True
+            return result
+        finally:
+            if not keep_shards:
+                shutil.rmtree(shard_dir, ignore_errors=True)
 
     packed = run_load_rank_first(_run, operation_name)
     stamp_cache_key(packed, cache_file_name)

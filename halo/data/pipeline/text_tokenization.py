@@ -7,8 +7,10 @@ import logging
 import multiprocessing as mp
 import os
 import re
+import shutil
 import struct
 import uuid
+from concurrent.futures import ProcessPoolExecutor
 from dataclasses import dataclass
 from typing import Any
 
@@ -141,6 +143,7 @@ class _PiecePlan:
     mode: str  # "ascii_split" | "space_nl_split" | "space_nl_ascii_split" | "direct_batch"
     piece_re: re.Pattern[str] | None
     added_re: re.Pattern[str] | None
+    fallback_non_ascii: bool = False
 
 
 def fast_text_tokenization_enabled() -> bool:
@@ -344,6 +347,8 @@ def _encode_probe_with_plan(
             for piece in plan.piece_re.findall(text):
                 out.extend(backend.encode(piece, add_special_tokens=False).ids)
             return out
+        if plan.fallback_non_ascii:
+            return backend.encode(text, add_special_tokens=False).ids
         for is_ascii, seg in _split_non_ascii_segments(text):
             if is_ascii:
                 for piece in plan.piece_re.findall(seg):
@@ -367,12 +372,16 @@ def _resolve_piece_plan(backend: tokenizers.Tokenizer) -> _PiecePlan:
     if model.get("continuing_subword_prefix") or model.get("end_of_word_suffix"):
         return fallback
 
-    added_words = [
-        entry["content"]
+    added_entries = [
+        entry
         for entry in cfg.get("added_tokens", [])
         if isinstance(entry, dict) and isinstance(entry.get("content"), str) and entry["content"]
     ]
+    added_words = [entry["content"] for entry in added_entries]
     added_re = _build_trie_regex(added_words)
+    has_non_ascii_normalized_added = any(
+        entry.get("normalized", False) and not entry["content"].isascii() for entry in added_entries
+    )
 
     candidate: _PiecePlan | None = None
     normalizer = cfg.get("normalizer")
@@ -383,15 +392,21 @@ def _resolve_piece_plan(backend: tokenizers.Tokenizer) -> _PiecePlan:
                 mode="ascii_split",
                 piece_re=_ASCII_REGEX_BY_PATTERN[regex_pattern],
                 added_re=added_re,
+                fallback_non_ascii=normalizer is not None and has_non_ascii_normalized_added,
             )
     else:
         space_plan = _resolve_space_nl_plan(cfg)
         if space_plan is not None:
             space_mode, extra_guards = space_plan
+            norm_guards = [
+                entry["content"].replace(_SPIECE_SPACE, " ")
+                for entry in added_entries
+                if entry.get("normalized", False) and _SPIECE_SPACE in entry["content"]
+            ]
+            all_guards = extra_guards + norm_guards
             piece_re = _SPACE_NL_ASCII_PIECE_RE if space_mode == "space_nl_ascii_split" else _SPACE_NL_PIECE_RE
-            plan_added_re = _build_trie_regex(added_words + extra_guards) if extra_guards else added_re
+            plan_added_re = _build_trie_regex(added_words + all_guards) if all_guards else added_re
             candidate = _PiecePlan(mode=space_mode, piece_re=piece_re, added_re=plan_added_re)
-
     if candidate is None:
         return fallback
 
@@ -404,14 +419,21 @@ def _resolve_piece_plan(backend: tokenizers.Tokenizer) -> _PiecePlan:
     return candidate
 
 
-def _prewarm_piece_cache(column: pa.ChunkedArray, backend: tokenizers.Tokenizer, plan: _PiecePlan) -> dict[str, bytes]:
+def _prewarm_piece_cache(
+    column: pa.ChunkedArray,
+    indices: pa.ChunkedArray | None,
+    backend: tokenizers.Tokenizer,
+    plan: _PiecePlan,
+) -> dict[str, bytes]:
     """Encode frequent pieces from a strided sample before ``fork()`` so workers share them copy-on-write."""
-    if plan.mode == "direct_batch" or plan.piece_re is None or len(column) == 0:
+    logical_len = len(indices) if indices is not None else len(column)
+    if plan.mode == "direct_batch" or plan.piece_re is None or logical_len == 0:
         return {}
-    sample_n = min(_PREWARM_SAMPLE_ROWS, len(column))
-    stride = max(1, len(column) // sample_n)
-    indices = list(range(0, len(column), stride))[:sample_n]
-    texts = column.take(indices).to_pylist()
+    sample_n = min(_PREWARM_SAMPLE_ROWS, logical_len)
+    stride = max(1, logical_len // sample_n)
+    sample_pos = list(range(0, logical_len, stride))[:sample_n]
+    take_idx = indices.take(sample_pos) if indices is not None else sample_pos
+    texts = column.take(take_idx).to_pylist()
     findall = plan.piece_re.findall
     sp_search = plan.added_re.search if plan.added_re is not None else None
     unique_pieces: set[str] = set()
@@ -437,10 +459,12 @@ def _prewarm_piece_cache(column: pa.ChunkedArray, backend: tokenizers.Tokenizer,
     return cache
 
 
-def _byte_balanced_ranges(column: pa.ChunkedArray, n_chunks: int) -> list[tuple[int, int, int]]:
-    """Partition ``column`` into up to ``n_chunks`` contiguous ``(chunk_idx, start, length)`` slices of near-equal
+def _byte_balanced_ranges(
+    column: pa.ChunkedArray, indices: pa.ChunkedArray | None, n_chunks: int
+) -> list[tuple[int, int, int]]:
+    """Partition logical rows into up to ``n_chunks`` contiguous ``(chunk_idx, start, length)`` slices of near-equal
     UTF-8 byte volume."""
-    total_rows = len(column)
+    total_rows = len(indices) if indices is not None else len(column)
     if total_rows == 0:
         return []
     n_chunks = max(1, min(n_chunks, total_rows))
@@ -448,6 +472,8 @@ def _byte_balanced_ranges(column: pa.ChunkedArray, n_chunks: int) -> list[tuple[
         return [(0, 0, total_rows)]
     if pa.types.is_string(column.type) or pa.types.is_large_string(column.type):
         lengths = pc.fill_null(pc.binary_length(column), 0).to_numpy(zero_copy_only=False)
+        if indices is not None:
+            lengths = lengths[indices.to_numpy(zero_copy_only=False)]
         cumulative = np.cumsum(lengths, dtype=np.int64)
         total_bytes = int(cumulative[-1])
         if total_bytes > 0:
@@ -568,6 +594,10 @@ def _encode_chunk_to_batches(
                 pieces = findall(text)
                 row_plan.append(pieces)
                 update_seen(pieces)
+            elif plan.fallback_non_ascii:
+                fb_slots.append((doc_idx, -1))
+                fb_strs.append(text)
+                row_plan.append(None)
             else:
                 parts: list[Any] = []
                 for is_ascii, seg in _split_non_ascii_segments(text):
@@ -653,7 +683,13 @@ def _encode_chunk_to_shard(task: tuple[int, int, int]) -> str | None:
     """Worker entry point: tokenize one slice from ``_worker_state`` into an Arrow IPC stream shard."""
     chunk_idx, start, length = task
     state = _worker_state
-    texts = state["column"].slice(start, length).to_pylist()
+    indices: pa.ChunkedArray | None = state["indices"]
+    col = state["column"]
+    texts = (
+        col.take(indices.slice(start, length)).to_pylist()
+        if indices is not None
+        else col.slice(start, length).to_pylist()
+    )
     batches = _encode_chunk_to_batches(
         texts,
         state["backend"],
@@ -722,73 +758,79 @@ def _run_text_tokenization(
 
     shard_dir = os.path.join(cache_dir, f"text-tok-{uuid.uuid4().hex}")
     os.makedirs(shard_dir, exist_ok=True)
+    keep_shards = False
     try:
-        backend.no_padding()
-        backend.no_truncation()
-        if backend.encode_special_tokens != split_special:
-            backend.encode_special_tokens = split_special
+        try:
+            backend.no_padding()
+            backend.no_truncation()
+            if backend.encode_special_tokens != split_special:
+                backend.encode_special_tokens = split_special
 
-        # Pin TOKENIZERS_PARALLELISM=false before any backend call so Rayon never spawns threads prior to fork().
-        with env_pinned("TOKENIZERS_PARALLELISM", "false"):
-            plan = _resolve_piece_plan(backend)
-            column = dataset.with_format(None).data.table.column(text_field)
-            use_fork = num_proc > 1 and len(dataset) >= _MIN_FORK_ROWS and "fork" in mp.get_all_start_methods()
-            workers = min(num_proc, len(dataset)) if use_fork else 1
-            n_chunks = workers * _CHUNKS_PER_WORKER if use_fork else 1
-            ranges = _byte_balanced_ranges(column, n_chunks)
-            cache = _prewarm_piece_cache(column, backend, plan) if use_fork else {}
+            # Pin TOKENIZERS_PARALLELISM=false before any backend call so Rayon never spawns threads prior to fork().
+            with env_pinned("TOKENIZERS_PARALLELISM", "false"):
+                plan = _resolve_piece_plan(backend)
+                column = dataset.with_format(None).data.table.column(text_field)
+                indices = dataset._indices.column(0) if dataset._indices is not None else None
+                use_fork = num_proc > 1 and len(dataset) >= _MIN_FORK_ROWS and "fork" in mp.get_all_start_methods()
+                workers = min(num_proc, len(dataset)) if use_fork else 1
+                n_chunks = workers * _CHUNKS_PER_WORKER if use_fork else 1
+                ranges = _byte_balanced_ranges(column, indices, n_chunks)
+                cache = _prewarm_piece_cache(column, indices, backend, plan) if use_fork else {}
 
-            _worker_state.clear()
-            _worker_state.update(
-                {
-                    "column": column,
-                    "backend": backend,
-                    "plan": plan,
-                    "cache": cache,
-                    "cap_bytes": cap_bytes,
-                    "eos_bytes": eos_bytes,
-                    "emit_mask": emit_mask,
-                    "shard_dir": shard_dir,
-                    "schema": schema,
-                }
-            )
-            try:
-                if use_fork and len(ranges) > 1:
-                    ctx = mp.get_context("fork")
-                    with ctx.Pool(min(workers, len(ranges))) as pool:
-                        shard_paths = [p for p in pool.map(_encode_chunk_to_shard, ranges, chunksize=1) if p]
-                else:
-                    shard_paths = [p for p in (_encode_chunk_to_shard(r) for r in ranges) if p]
-            finally:
                 _worker_state.clear()
-    finally:
-        if saved_padding is not None:
-            backend.enable_padding(**saved_padding)
-        if saved_truncation is not None:
-            backend.enable_truncation(**saved_truncation)
-        if backend.encode_special_tokens != saved_encode_special:
-            backend.encode_special_tokens = saved_encode_special
+                _worker_state.update(
+                    {
+                        "column": column,
+                        "indices": indices,
+                        "backend": backend,
+                        "plan": plan,
+                        "cache": cache,
+                        "cap_bytes": cap_bytes,
+                        "eos_bytes": eos_bytes,
+                        "emit_mask": emit_mask,
+                        "shard_dir": shard_dir,
+                        "schema": schema,
+                    }
+                )
+                try:
+                    if use_fork and len(ranges) > 1:
+                        ctx = mp.get_context("fork")
+                        with ProcessPoolExecutor(max_workers=min(workers, len(ranges)), mp_context=ctx) as pool:
+                            shard_paths = [p for p in pool.map(_encode_chunk_to_shard, ranges) if p]
+                    else:
+                        shard_paths = [p for p in (_encode_chunk_to_shard(r) for r in ranges) if p]
+                finally:
+                    _worker_state.clear()
+        finally:
+            if saved_padding is not None:
+                backend.enable_padding(**saved_padding)
+            if saved_truncation is not None:
+                backend.enable_truncation(**saved_truncation)
+            if backend.encode_special_tokens != saved_encode_special:
+                backend.encode_special_tokens = saved_encode_special
 
-    info = datasets.DatasetInfo(features=features)
-    if not shard_paths:
-        empty_cols = {"input_ids": pa.array([], type=pa.list_(pa.int32()))}
-        if emit_mask:
-            empty_cols["attention_mask"] = pa.array([], type=pa.list_(pa.int8()))
+        info = datasets.DatasetInfo(features=features)
+        if not shard_paths:
+            empty_cols = {"input_ids": pa.array([], type=pa.list_(pa.int32()))}
+            if emit_mask:
+                empty_cols["attention_mask"] = pa.array([], type=pa.list_(pa.int8()))
+            if target_cache_file is not None:
+                with pa.OSFile(target_cache_file, "wb") as sink, pa.ipc.new_stream(sink, schema) as writer:
+                    writer.write_batch(pa.record_batch(list(empty_cols.values()), names=list(empty_cols)))
+                return Dataset(MemoryMappedTable.from_file(target_cache_file), info=info)
+            return Dataset(pa.table(empty_cols), info=info)
+
         if target_cache_file is not None:
-            with pa.OSFile(target_cache_file, "wb") as sink, pa.ipc.new_stream(sink, schema) as writer:
-                writer.write_batch(pa.record_batch(list(empty_cols.values()), names=list(empty_cols)))
+            _write_single_arrow_file(shard_paths, target_cache_file, schema)
             return Dataset(MemoryMappedTable.from_file(target_cache_file), info=info)
-        return Dataset(pa.table(empty_cols), info=info)
 
-    if target_cache_file is not None:
-        _write_single_arrow_file(shard_paths, target_cache_file, schema)
-        for path in shard_paths:
-            os.unlink(path)
-        os.rmdir(shard_dir)
-        return Dataset(MemoryMappedTable.from_file(target_cache_file), info=info)
-
-    tables = [MemoryMappedTable.from_file(path) for path in shard_paths]
-    return Dataset(concat_tables(tables) if len(tables) > 1 else tables[0], info=info)
+        tables = [MemoryMappedTable.from_file(path) for path in shard_paths]
+        result = Dataset(concat_tables(tables) if len(tables) > 1 else tables[0], info=info)
+        keep_shards = True
+        return result
+    finally:
+        if not keep_shards:
+            shutil.rmtree(shard_dir, ignore_errors=True)
 
 
 def tokenize_text_dataset_fast(
