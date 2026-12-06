@@ -6,9 +6,9 @@ from __future__ import annotations
 import contextlib
 import math
 import threading
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator
 from dataclasses import dataclass
-from typing import NamedTuple
+from typing import Any, NamedTuple
 
 import torch
 import torch.nn as nn
@@ -78,6 +78,8 @@ class _CoatActCompScope:
     min_last_dim: int
     protected_storage_ptrs: frozenset[int]
     protected_cast_weight_shapes: frozenset[tuple[int, int]]
+    pack_hook: Callable[[torch.Tensor], Any]
+    unpack_hook: Callable[[Any], torch.Tensor]
     stats: CoatActCompStats | None = None
 
 
@@ -395,9 +397,18 @@ def warm_coat_actcomp_kernels(
             _ = unpack_coat_fp8_to_bf16(packed)
 
 
+def _is_coat_innermost_saved_tensors_hook(scope: _CoatActCompScope) -> bool:
+    """True only when ``scope`` owns the active innermost ``saved_tensors_hooks`` on this thread."""
+    if not torch._C._autograd._saved_tensors_hooks_is_enabled():
+        return False
+    top = torch._C._autograd._top_saved_tensors_default_hooks(True)
+    return top is not None and top[0] is scope.pack_hook and top[1] is scope.unpack_hook
+
+
 def is_coat_actcomp_context_active() -> bool:
-    """Whether an enabled :func:`coat_actcomp_context` scope is active on the current thread."""
-    return getattr(_coat_scope_local, "active", None) is not None
+    """Whether an enabled :func:`coat_actcomp_context` owns the innermost active ``saved_tensors_hooks``."""
+    scope: _CoatActCompScope | None = getattr(_coat_scope_local, "active", None)
+    return scope is not None and _is_coat_innermost_saved_tensors_hook(scope)
 
 
 def pack_active_coat_activation(
@@ -407,11 +418,11 @@ def pack_active_coat_activation(
 ) -> PackedCoatActivation | None:
     """Pack ``tensor`` directly using the active :func:`coat_actcomp_context`'s exact FP8 format when eligible.
 
-    Returns ``None`` when no COAT scope is active, ``tensor`` bypasses COAT, or ``align_dim`` (when provided) is not
-    a positive multiple of the resolved group size.
+    Returns ``None`` when COAT is not the active innermost ``saved_tensors_hooks`` owner, ``tensor`` bypasses COAT,
+    or ``align_dim`` (when provided) is not a positive multiple of the resolved group size.
     """
     scope: _CoatActCompScope | None = getattr(_coat_scope_local, "active", None)
-    if scope is None:
+    if scope is None or not _is_coat_innermost_saved_tensors_hook(scope):
         return None
     active_gs = resolve_pack_group_size(
         tensor,
@@ -495,6 +506,8 @@ def coat_actcomp_context(
         min_last_dim=min_last_dim,
         protected_storage_ptrs=protected,
         protected_cast_weight_shapes=cast_shapes,
+        pack_hook=_pack_hook,
+        unpack_hook=_unpack_hook,
         stats=stats,
     )
     prev_scope = getattr(_coat_scope_local, "active", None)

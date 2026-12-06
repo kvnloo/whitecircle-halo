@@ -2144,8 +2144,7 @@ class _FusedPackedSwiGLUDownProjFunction(torch.autograd.Function):
             packed_rows = pack_active_coat_activation(rows_2d, align_dim=math.gcd(width, block_m))
         has_lora = lora_a_weight is not None and lora_b_weight is not None
         if packed_rows is not None:
-            # Save compact FP8/FP32 tensors through save_for_backward so COAT skips BF16 unpack while outer
-            # saved_tensors_hooks (e.g. host offload) still see the compressed payload.
+            # Save compact FP8/FP32 tensors through save_for_backward so COAT's own hook bypasses BF16 unpack.
             ctx.rows_coat_group_size = packed_rows.group_size
             ctx.rows_2d_shape = packed_rows.orig_shape
             if has_lora:

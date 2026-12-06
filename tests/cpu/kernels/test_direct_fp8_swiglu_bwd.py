@@ -350,34 +350,86 @@ def test_need_gate_up_false_with_and_without_need_act_matches_baseline():
     _assert_bits_equal(gw_on, gw_off, "need_gate_up=False grad_w_down")
 
 
-def test_direct_fp8_saved_tensors_stay_compatible_with_outer_offload_hooks():
-    """Compact ``(float8_e4m3fn, float32)`` pair travels through ``save_for_backward`` so offload hooks see it."""
-    torch.manual_seed(91)
+@pytest.mark.parametrize("backward_inside_coat", [True, False])
+def test_non_reentrant_checkpoint_under_coat_avoids_checkpoint_error_and_matches_baseline(
+    backward_inside_coat: bool,
+):
+    """Non-reentrant checkpointing pushes its own saved-tensor hooks; direct FP8 must fall back to BF16 in both
+    capture and recompute so no ``CheckpointError`` occurs and gradients match baseline bitwise."""
+    torch.manual_seed(83)
     width = 128
-    x = torch.randn(2, 8, 2 * width, dtype=torch.bfloat16, requires_grad=True)
-    w_down = torch.randn(32, width, dtype=torch.bfloat16, requires_grad=True)
+    x_init = torch.randn(2, 8, 2 * width, dtype=torch.bfloat16)
+    w_down_init = torch.randn(32, width, dtype=torch.bfloat16) * 0.1
     g_out = torch.randn(2, 8, 32, dtype=torch.bfloat16)
 
-    seen_saved: list[tuple[torch.dtype, tuple[int, ...]]] = []
+    def _run(direct_flag: str):
+        x = x_init.clone().requires_grad_(True)
+        w_down = torch.nn.Parameter(w_down_init.clone(), requires_grad=True)
 
-    def _offload_pack(t: torch.Tensor):
-        seen_saved.append((t.dtype, tuple(t.shape)))
-        return t.detach().clone()
+        def _ckpt_fn(inp: torch.Tensor, weight: torch.Tensor) -> torch.Tensor:
+            assert not is_coat_actcomp_context_active()
+            return fused_packed_swiglu_down_proj(inp, weight)
 
-    def _offload_unpack(buf: torch.Tensor):
-        return buf
+        with env_pinned("HALO_DIRECT_FP8_SWIGLU_BWD", direct_flag):
+            if backward_inside_coat:
+                with coat_actcomp_context(enabled=True, group_size=32, min_numel=1, min_last_dim=16):
+                    out = torch.utils.checkpoint.checkpoint(_ckpt_fn, x, w_down, use_reentrant=False)
+                    out.backward(g_out)
+            else:
+                with coat_actcomp_context(enabled=True, group_size=32, min_numel=1, min_last_dim=16):
+                    out = torch.utils.checkpoint.checkpoint(_ckpt_fn, x, w_down, use_reentrant=False)
+                out.backward(g_out)
+        return out.detach(), x.grad, w_down.grad
 
-    with (
-        env_pinned("HALO_DIRECT_FP8_SWIGLU_BWD", "1"),
-        coat_actcomp_context(enabled=True, group_size=32, min_numel=1, min_last_dim=16),
-        torch.autograd.graph.saved_tensors_hooks(_offload_pack, _offload_unpack),
-    ):
-        out = fused_packed_swiglu_down_proj(x, w_down)
-        out.backward(g_out)
+    out_off, gx_off, gw_off = _run("0")
+    out_on, gx_on, gw_on = _run("1")
 
-    assert any(dtype == torch.float8_e4m3fn and shape == (128, 32) for dtype, shape in seen_saved), seen_saved
-    assert any(dtype == torch.float32 and shape == (128,) for dtype, shape in seen_saved), seen_saved
-    assert not any(dtype == torch.bfloat16 and shape == (16, 256) for dtype, shape in seen_saved), seen_saved
+    _assert_bits_equal(out_on, out_off, "ckpt out vs coat off")
+    _assert_bits_equal(gx_on, gx_off, "ckpt gx vs coat off")
+    _assert_bits_equal(gw_on, gw_off, "ckpt gw vs coat off")
+
+
+def test_inner_saved_tensors_hook_inside_coat_receives_exact_bf16_and_matches_baseline():
+    """An inner ``saved_tensors_hooks`` nested inside COAT owns saved tensors and must receive exact BF16, not FP8."""
+    torch.manual_seed(91)
+    width = 128
+    x_init = torch.randn(2, 8, 2 * width, dtype=torch.bfloat16)
+    w_down_init = torch.randn(32, width, dtype=torch.bfloat16) * 0.1
+    g_out = torch.randn(2, 8, 32, dtype=torch.bfloat16)
+
+    def _run(direct_flag: str):
+        x = x_init.clone().requires_grad_(True)
+        w_down = torch.nn.Parameter(w_down_init.clone(), requires_grad=True)
+        seen_saved: list[tuple[torch.dtype, tuple[int, ...]]] = []
+
+        def _inner_pack(t: torch.Tensor):
+            seen_saved.append((t.dtype, tuple(t.shape)))
+            return t.detach().clone()
+
+        def _inner_unpack(buf: torch.Tensor):
+            return buf
+
+        with (
+            env_pinned("HALO_DIRECT_FP8_SWIGLU_BWD", direct_flag),
+            coat_actcomp_context(enabled=True, group_size=32, min_numel=1, min_last_dim=16),
+        ):
+            assert is_coat_actcomp_context_active()
+            with torch.autograd.graph.saved_tensors_hooks(_inner_pack, _inner_unpack):
+                assert not is_coat_actcomp_context_active()
+                out = fused_packed_swiglu_down_proj(x, w_down)
+                out.backward(g_out)
+            assert is_coat_actcomp_context_active()
+        return out.detach(), x.grad, w_down.grad, seen_saved
+
+    out_off, gx_off, gw_off, saved_off = _run("0")
+    out_on, gx_on, gw_on, saved_on = _run("1")
+
+    assert saved_on == saved_off
+    assert any(dtype == torch.bfloat16 and shape == (16, 256) for dtype, shape in saved_on), saved_on
+    assert not any(dtype == torch.float8_e4m3fn for dtype, _ in saved_on), saved_on
+    _assert_bits_equal(out_on, out_off, "inner hook out")
+    _assert_bits_equal(gx_on, gx_off, "inner hook gx")
+    _assert_bits_equal(gw_on, gw_off, "inner hook gw")
 
 
 def test_direct_fp8_triton_kernel_static_guardrails():
