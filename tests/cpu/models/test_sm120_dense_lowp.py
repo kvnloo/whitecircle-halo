@@ -2159,6 +2159,19 @@ def test_sm120_dense_lowp_down_min_tokens_and_fwd_exclude_projs_dispatch(monkeyp
             assert sm120_dense_lowp.get_sm120_weight_proj_names(layers[0].self_attn.o_proj.base_layer.weight) == (
                 "o_proj",
             )
+            qkv_weight = _packed_weight_cache[layers[0].self_attn]["qkv"][1]
+            gate_up_weight = _packed_weight_cache[layers[0].mlp]["gate_up"][1]
+            assert sm120_dense_lowp.get_sm120_weight_proj_names(qkv_weight) == (
+                "qkv",
+                "q_proj",
+                "k_proj",
+                "v_proj",
+            )
+            assert sm120_dense_lowp.get_sm120_weight_proj_names(gate_up_weight) == (
+                "gate_up",
+                "gate_proj",
+                "up_proj",
+            )
 
             # M=32 (< 64): down_proj forward stays BF16 (6 fwd MXFP8 instead of 8), all 7 active bwd stay SR NVFP4
             # (2 layers x 4 bwd minus layer-0 QKV onto frozen embeddings = 7).
@@ -2460,8 +2473,17 @@ def test_sm120_dense_nvfp4_bwd_max_tokens_env_and_format_resolution():
         env_pinned("HALO_SM120_DENSE_LOWP", "hybrid"),
         env_pinned("HALO_SM120_SWIGLU_BWD_AMAX", "1"),
         env_pinned("HALO_SM120_DENSE_NVFP4_BWD_MAX_TOKENS", "64"),
+        env_pinned("HALO_SM120_DENSE_NVFP4_BWD_CAP_PROJS", ""),
     ):
         assert supports_swiglu_bwd_amax(torch.empty((64, 256), dtype=torch.bfloat16)) is True
+        assert supports_swiglu_bwd_amax(torch.empty((65, 256), dtype=torch.bfloat16)) is True
+
+    with (
+        env_pinned("HALO_SM120_DENSE_LOWP", "hybrid"),
+        env_pinned("HALO_SM120_SWIGLU_BWD_AMAX", "1"),
+        env_pinned("HALO_SM120_DENSE_NVFP4_BWD_MAX_TOKENS", "64"),
+        env_pinned("HALO_SM120_DENSE_NVFP4_BWD_CAP_PROJS", "gate_up"),
+    ):
         assert supports_swiglu_bwd_amax(torch.empty((65, 256), dtype=torch.bfloat16)) is False
 
     with (
@@ -2470,6 +2492,53 @@ def test_sm120_dense_nvfp4_bwd_max_tokens_env_and_format_resolution():
         env_pinned("HALO_SM120_DENSE_NVFP4_BWD_MAX_TOKENS", "0"),
     ):
         assert supports_swiglu_bwd_amax(torch.empty((65, 256), dtype=torch.bfloat16)) is True
+
+
+def test_sm120_dense_nvfp4_bwd_cap_projs_resolution():
+    """Only selected registered projections switch to MXFP8 above the token cap."""
+    from halo.env import sm120_dense_nvfp4_bwd_cap_projs  # noqa: PLC0415
+    from halo.kernels.sm120_dense_lowp import resolve_sm120_dense_bwd_format  # noqa: PLC0415
+
+    weight = torch.empty(1)
+    registered_names = (
+        ("qkv", "q_proj", "k_proj", "v_proj"),
+        ("o_proj",),
+        ("gate_up", "gate_proj", "up_proj"),
+        ("down_proj",),
+    )
+    with (
+        env_pinned("HALO_SM120_DENSE_LOWP", "hybrid"),
+        env_pinned("HALO_SM120_DENSE_NVFP4_BWD_MAX_TOKENS", "32768"),
+        env_pinned("HALO_SM120_DENSE_NVFP4_BWD_CAP_PROJS", ""),
+    ):
+        assert sm120_dense_nvfp4_bwd_cap_projs() == frozenset({"down_proj"})
+        assert resolve_sm120_dense_bwd_format(32768, proj_names=("down_proj",)) == "nvfp4"
+        assert resolve_sm120_dense_bwd_format(32769, proj_names=("down_proj",)) == "mxfp8"
+        for names in registered_names[:-1]:
+            assert resolve_sm120_dense_bwd_format(32769, proj_names=names) == "nvfp4"
+        assert resolve_sm120_dense_bwd_format(32769) == "mxfp8"
+        assert resolve_sm120_dense_bwd_format(32769, proj_names=()) == "mxfp8"
+
+    with (
+        env_pinned("HALO_SM120_DENSE_LOWP", "hybrid"),
+        env_pinned("HALO_SM120_DENSE_NVFP4_BWD_MAX_TOKENS", "32768"),
+        env_pinned("HALO_SM120_DENSE_NVFP4_BWD_CAP_PROJS", "all"),
+    ):
+        for names in registered_names:
+            sm120_dense_lowp.register_sm120_weight_proj_names(weight, names)
+            resolved_names = sm120_dense_lowp.get_sm120_weight_proj_names(weight)
+            assert resolve_sm120_dense_bwd_format(65536, proj_names=resolved_names) == "mxfp8"
+
+    with (
+        env_pinned("HALO_SM120_DENSE_LOWP", "hybrid"),
+        env_pinned("HALO_SM120_DENSE_NVFP4_BWD_MAX_TOKENS", "32768"),
+        env_pinned("HALO_SM120_DENSE_NVFP4_BWD_CAP_PROJS", "down_proj, o_proj"),
+    ):
+        assert sm120_dense_nvfp4_bwd_cap_projs() == frozenset({"down_proj", "o_proj"})
+        assert resolve_sm120_dense_bwd_format(65536, proj_names=("down_proj",)) == "mxfp8"
+        assert resolve_sm120_dense_bwd_format(65536, proj_names=("o_proj",)) == "mxfp8"
+        assert resolve_sm120_dense_bwd_format(65536, proj_names=("qkv", "q_proj")) == "nvfp4"
+        assert resolve_sm120_dense_bwd_format(65536, proj_names=("gate_up", "up_proj")) == "nvfp4"
 
 
 def test_sm120_dense_nvfp4_bwd_max_tokens_dispatch_offload_and_capture(monkeypatch):

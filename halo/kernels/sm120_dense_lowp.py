@@ -27,6 +27,7 @@ from halo.env import (
     sm120_dense_lowp_mode,
     sm120_dense_lowp_offload_bf16_enabled,
     sm120_dense_lowp_skip_edge_layers,
+    sm120_dense_nvfp4_bwd_cap_projs,
     sm120_dense_nvfp4_bwd_max_tokens,
     sm120_fused_nvfp4_amax_enabled,
     sm120_nvfp4_philox4x_ldg128_enabled,
@@ -152,7 +153,7 @@ def supports_swiglu_bwd_amax(tensor: torch.Tensor) -> bool:
         return False
     if tensor.ndim != 2 or tensor.dtype != torch.bfloat16 or tensor.numel() == 0:
         return False
-    if resolve_sm120_dense_bwd_format(tensor.shape[0]) != "nvfp4":
+    if resolve_sm120_dense_bwd_format(tensor.shape[0], proj_names=("gate_up",)) != "nvfp4":
         return False
     if tensor.is_cuda:
         if not _HAS_TRITON or not is_sm120_cuda_device(tensor.device):
@@ -256,12 +257,16 @@ def _resolve_formats(mode: str | None = None) -> tuple[str, str] | None:
     return _MODE_FORMATS.get(resolved)
 
 
-def resolve_sm120_dense_bwd_format(num_tokens: int, *, mode: str | None = None) -> str | None:
-    """Effective SM120 backward quantization format for ``num_tokens`` rows.
+def resolve_sm120_dense_bwd_format(
+    num_tokens: int,
+    *,
+    proj_names: Sequence[str] | None = None,
+    mode: str | None = None,
+) -> str | None:
+    """Effective SM120 backward format for ``num_tokens`` and registered projection names.
 
-    In ``hybrid`` mode, switches backward from NVFP4 to MXFP8 once ``num_tokens`` exceeds
-    ``HALO_SM120_DENSE_NVFP4_BWD_MAX_TOKENS`` (when positive) so large-batch, attention-dominated steps avoid
-    4-bit stochastic-rounding quantization variance while keeping MXFP8 forward unchanged.
+    In ``hybrid`` mode, projections selected by ``HALO_SM120_DENSE_NVFP4_BWD_CAP_PROJS`` switch from NVFP4 to MXFP8
+    above ``HALO_SM120_DENSE_NVFP4_BWD_MAX_TOKENS``. Unregistered weights retain the all-projection fallback.
     """
     resolved_mode = sm120_dense_lowp_mode() if mode is None else mode
     formats = _MODE_FORMATS.get(resolved_mode)
@@ -271,7 +276,9 @@ def resolve_sm120_dense_bwd_format(num_tokens: int, *, mode: str | None = None) 
     if resolved_mode == "hybrid" and bwd_fmt == "nvfp4":
         max_tokens = sm120_dense_nvfp4_bwd_max_tokens()
         if max_tokens > 0 and num_tokens > max_tokens:
-            return "mxfp8"
+            cap_projs = sm120_dense_nvfp4_bwd_cap_projs()
+            if "all" in cap_projs or not proj_names or any(name in cap_projs for name in proj_names):
+                return "mxfp8"
     return bwd_fmt
 
 
@@ -1829,7 +1836,9 @@ def sm120_dense_linear_bwd_dx(
 ) -> torch.Tensor:
     """Compute ``grad_out_2d @ weight`` on ``sm_120`` SR NVFP4/MXFP8 Tensor Cores when eligible, else BF16."""
     if supports_sm120_dense_lowp(grad_out_2d, weight):
-        target_bwd_fmt = resolve_sm120_dense_bwd_format(grad_out_2d.shape[0])
+        target_bwd_fmt = resolve_sm120_dense_bwd_format(
+            grad_out_2d.shape[0], proj_names=get_sm120_weight_proj_names(weight)
+        )
         cached = get_or_build_sm120_dense_weight_cache(weight, bwd_fmt_override=target_bwd_fmt)
         if cached is not None and target_bwd_fmt is not None:
             bwd_pack = _get_or_build_cached_bwd_pack(weight, cached, target_bwd_fmt)

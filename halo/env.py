@@ -246,6 +246,12 @@ def sm120_dense_nvfp4_bwd_max_tokens() -> int:
     return max(0, env_int("HALO_SM120_DENSE_NVFP4_BWD_MAX_TOKENS", 32768))
 
 
+def sm120_dense_nvfp4_bwd_cap_projs() -> frozenset[str]:
+    """Canonical projection names switching to MXFP8 backward above the NVFP4 token cap; ``all`` selects every projection."""
+    raw = env_str("HALO_SM120_DENSE_NVFP4_BWD_CAP_PROJS", "down_proj") or "down_proj"
+    return frozenset(part.strip().lower() for part in raw.split(",") if part.strip())
+
+
 def zero_sync_ce_mxfp8_lm_head_enabled() -> bool:
     """Opt-in ``SWIZZLE_32_4_4`` MXFP8 W8A16 ``lm_head`` weight cache for zero-sync CE on ``sm_120``.
 
