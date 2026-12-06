@@ -2541,6 +2541,59 @@ def test_sm120_dense_nvfp4_bwd_cap_projs_resolution():
         assert resolve_sm120_dense_bwd_format(65536, proj_names=("gate_up", "up_proj")) == "nvfp4"
 
 
+def test_sm120_dense_nvfp4_bwd_cap_projs_survive_mixed_dtype_casts(monkeypatch):
+    """FP32-to-BF16 backward casts retain projection names for unpacked and packed LoRA weights."""
+    observed: list[tuple[torch.dtype, tuple[str, ...], str | None]] = []
+
+    def record_bwd(grad_out_2d, weight, *, amax_partials=None):
+        names = sm120_dense_lowp.get_sm120_weight_proj_names(weight)
+        fmt = sm120_dense_lowp.resolve_sm120_dense_bwd_format(grad_out_2d.shape[0], proj_names=names)
+        observed.append((weight.dtype, names, fmt))
+        return torch.mm(grad_out_2d, weight)
+
+    monkeypatch.setattr(fused_lora, "sm120_dense_linear_bwd_dx", record_bwd)
+    with (
+        env_pinned("HALO_SM120_DENSE_LOWP", "hybrid"),
+        env_pinned("HALO_SM120_DENSE_NVFP4_BWD_MAX_TOKENS", "64"),
+        env_pinned("HALO_SM120_DENSE_NVFP4_BWD_CAP_PROJS", ""),
+    ):
+        base_weight = torch.randn(128, 128, requires_grad=False)
+        sm120_dense_lowp.register_sm120_weight_proj_names(base_weight, "o_proj")
+        x = torch.randn(65, 128, requires_grad=True)
+        lora_a = torch.randn(8, 128, requires_grad=True)
+        lora_b = torch.randn(128, 8, requires_grad=True)
+        with torch.autocast(device_type="cpu", dtype=torch.bfloat16):
+            out = fused_lora.fused_lora_linear(x, base_weight, None, lora_a, lora_b, None, 1.0)
+        out.sum().backward()
+        assert observed == [(torch.bfloat16, ("o_proj",), "nvfp4")]
+
+        class _Block(nn.Module):
+            def __init__(self):
+                super().__init__()
+                self.q_proj = nn.Linear(128, 128, bias=False)
+                self.k_proj = nn.Linear(128, 128, bias=False)
+                self.v_proj = nn.Linear(128, 128, bias=False)
+
+        clear_packed_weight_cache()
+        try:
+            model = get_peft_model(
+                _Block(),
+                LoraConfig(r=8, lora_alpha=16, target_modules=["q_proj", "k_proj", "v_proj"]),
+            )
+            block = model.base_model.model
+            x_grouped = torch.randn(65, 128, requires_grad=True)
+            with torch.autocast(device_type="cpu", dtype=torch.bfloat16):
+                grouped = fused_grouped_projection(block, "qkv", (block.q_proj, block.k_proj, block.v_proj), x_grouped)
+            assert grouped is not None
+            grouped.sum().backward()
+            assert observed == [
+                (torch.bfloat16, ("o_proj",), "nvfp4"),
+                (torch.bfloat16, ("qkv", "q_proj", "k_proj", "v_proj"), "nvfp4"),
+            ]
+        finally:
+            clear_packed_weight_cache()
+
+
 def test_sm120_dense_nvfp4_bwd_max_tokens_dispatch_offload_and_capture(monkeypatch):
     """Verify ``hybrid`` backward switches cleanly from SR NVFP4 (``M <= cap``) to MXFP8 (``M > cap``) while keeping
     MXFP8 forward, CPU BF16 offload, and static CUDA Graph capture intact."""

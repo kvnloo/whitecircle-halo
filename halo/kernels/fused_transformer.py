@@ -1741,6 +1741,8 @@ def _down_proj_backward_dact(
     d_act = None
     if need_dact:
         w_base = down_weight if down_weight.dtype == base_dtype else down_weight.to(base_dtype)
+        if w_base is not down_weight:
+            register_sm120_weight_proj_names(w_base, get_sm120_weight_proj_names(down_weight))
         d_act = (
             sm120_dense_linear_bwd_dx(g_base, w_base) if not down_weight.requires_grad else torch.mm(g_base, w_base)
         )

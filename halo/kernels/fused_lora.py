@@ -326,6 +326,8 @@ class _FusedLoraLinearFunction(torch.autograd.Function):
             grad_x: torch.Tensor | None = None
             if need_x:
                 w_base = base_weight if base_weight.dtype == base_dtype else base_weight.to(base_dtype)
+                if w_base is not base_weight:
+                    register_sm120_weight_proj_names(w_base, get_sm120_weight_proj_names(base_weight))
                 grad_x_2d = (
                     sm120_dense_linear_bwd_dx(g_base, w_base) if ctx.base_is_frozen else torch.mm(g_base, w_base)
                 )
@@ -403,6 +405,8 @@ class _FusedLoraLinearFunction(torch.autograd.Function):
             grad_x_2d: torch.Tensor | None = None
             if need_x:
                 w_base = base_weight if base_weight.dtype == base_dtype else base_weight.to(base_dtype)
+                if w_base is not base_weight:
+                    register_sm120_weight_proj_names(w_base, get_sm120_weight_proj_names(base_weight))
                 grad_x_2d = (
                     sm120_dense_linear_bwd_dx(g_base, w_base) if ctx.base_is_frozen else torch.mm(g_base, w_base)
                 )
@@ -1100,6 +1104,8 @@ class _FusedGroupedLoraLinearFunction(torch.autograd.Function):
                 w_base = (
                     packed_base_weight if packed_base_weight.dtype == base_dtype else packed_base_weight.to(base_dtype)
                 )
+                if w_base is not packed_base_weight:
+                    register_sm120_weight_proj_names(w_base, get_sm120_weight_proj_names(packed_base_weight))
                 amax_partials = (
                     find_verified_amax_partials(grad_out, expected_dtype=base_dtype)
                     if grad_out_2d.dtype == base_dtype
@@ -1213,6 +1219,8 @@ class _FusedGroupedLoraLinearFunction(torch.autograd.Function):
                 w_base = (
                     packed_base_weight if packed_base_weight.dtype == base_dtype else packed_base_weight.to(base_dtype)
                 )
+                if w_base is not packed_base_weight:
+                    register_sm120_weight_proj_names(w_base, get_sm120_weight_proj_names(packed_base_weight))
                 amax_partials = (
                     find_verified_amax_partials(grad_out, expected_dtype=base_dtype)
                     if grad_out_2d.dtype == base_dtype
