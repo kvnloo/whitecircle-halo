@@ -77,22 +77,34 @@ def _grads(
     return tokens.grad, sorted_weights.grad
 
 
+_FUSED_GATE_UP_BACKWARD = {
+    "sm120_sonicmoe_bwd_glu_gate_up_dw": "deterministic",
+    "sm120_sonicmoe_bwd_glu_gate_up_dw_scatter": "scatter-add",
+}
+
+
 @contextlib.contextmanager
-def _fused_gate_up_backward_results(ran: list[bool]) -> Iterator[None]:
-    """Append to ``ran`` whether each call of the fused ``gate_up`` backward returned gradients or ``None``, which
-    leaves its caller on the unfused path."""
-    fused = frozen_bank.sm120_sonicmoe_bwd_glu_gate_up_dw
+def _fused_gate_up_backward_variants(ran: list[str]) -> Iterator[None]:
+    """Append to ``ran`` the variant of each fused ``gate_up`` backward call that returned gradients; one that
+    returns ``None`` leaves its caller on another path."""
+    fused = {name: getattr(frozen_bank, name) for name in _FUSED_GATE_UP_BACKWARD}
 
-    def recording(*args, **kwargs):
-        result = fused(*args, **kwargs)
-        ran.append(result is not None)
-        return result
+    def recording(name: str):
+        def call(*args, **kwargs):
+            result = fused[name](*args, **kwargs)
+            if result is not None:
+                ran.append(_FUSED_GATE_UP_BACKWARD[name])
+            return result
 
-    frozen_bank.sm120_sonicmoe_bwd_glu_gate_up_dw = recording
+        return call
+
+    for name in fused:
+        setattr(frozen_bank, name, recording(name))
     try:
         yield
     finally:
-        frozen_bank.sm120_sonicmoe_bwd_glu_gate_up_dw = fused
+        for name, real in fused.items():
+            setattr(frozen_bank, name, real)
 
 
 def check_default_backward_replays_bitwise() -> None:
@@ -103,13 +115,13 @@ def check_default_backward_replays_bitwise() -> None:
     batch = _batch(ROWS // TOP_K, generator)
     # The first pass compiles the kernels; the two compared below both run the compiled path.
     _grads(batch, gate_up_bank, down_bank)
-    ran: list[bool] = []
-    with _fused_gate_up_backward_results(ran):
+    ran: list[str] = []
+    with _fused_gate_up_backward_variants(ran):
         first = _grads(batch, gate_up_bank, down_bank)
         second = _grads(batch, gate_up_bank, down_bank)
-    assert ran == [True, True], f"the fused gate_up backward produced gradients in {sum(ran)} of 2 passes"
     for name, a, b in zip(("grad_tokens", "grad_weights"), first, second, strict=True):
         assert torch.equal(a, b), f"{name} differs between two passes over one batch"
+    assert ran == ["deterministic"] * 2, f"the fused gate_up backward variants that ran: {ran}"
     log(f"  {ROWS} routed rows: grad_tokens and grad_weights bit-identical across two passes")
 
 
