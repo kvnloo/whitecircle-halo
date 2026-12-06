@@ -125,8 +125,6 @@ _W8A8_ALIGN = 128
 _SONICMOE_FFN_MIN_M = 8192
 _SONICMOE_SERIALIZE_ONCE_MIN_M = 32768
 _ALGEBRAIC_DW_AUTO_MIN_M = 8192
-_SCATTER_EPILOGUE_AUTO_BWD_MIN_M = 16384
-_SCATTER_EPILOGUE_AUTO_FWD_MIN_M = 131072
 _MXFP8_W8A8_DOWN_AUTO_MIN_M = 16384
 _GLU_FWD_HW_TANH_MIN_M = 16384
 _GLU_SAVE_NONE = 0
@@ -322,7 +320,8 @@ def _is_sm120_cuda_device(device: torch.device | int | None = None) -> bool:
 
 
 def moe_scatter_epilogue_mode() -> str:
-    """Mode for direct 8-way ``REDG.E.ADD.BF16x2`` MoE scatter-add epilogue: ``off``, ``bwd``, ``both``, ``auto``."""
+    """Mode of the direct 8-way ``REDG.E.ADD.BF16x2`` MoE scatter-add epilogue: ``off``, ``bwd``, ``both`` or
+    ``auto``, which never takes it because its BF16 atomic adds land in a run-dependent order."""
     raw = (env_str("HALO_MOE_SCATTER_EPILOGUE") or "auto").strip().lower()
     if raw in ("0", "false", "off", "no", "none"):
         return "off"
@@ -336,22 +335,14 @@ def moe_scatter_epilogue_mode() -> str:
 def moe_scatter_epilogue_fwd_enabled(device: torch.device | int | None, total_m: int) -> bool:
     """Whether ``down_proj`` forward fuses weighted 8-way BF16x2 scatter-add into its SM120 epilogue."""
     mode = moe_scatter_epilogue_mode()
-    if mode == "off" or mode == "bwd" or total_m <= 0:
-        return False
-    if mode == "auto" and total_m < _SCATTER_EPILOGUE_AUTO_FWD_MIN_M:
+    if mode != "both" or total_m <= 0:
         return False
     return _is_sm120_cuda_device(device)
 
 
-def moe_scatter_epilogue_bwd_enabled(
-    device: torch.device | int | None = None,
-    total_m: int | None = None,
-) -> bool:
+def moe_scatter_epilogue_bwd_enabled(device: torch.device | int | None = None) -> bool:
     """Whether ``gate_up^T`` backward fuses unweighted 8-way BF16x2 scatter-add into its SM120 epilogue."""
-    mode = moe_scatter_epilogue_mode()
-    if mode == "off":
-        return False
-    if mode == "auto" and total_m is not None and total_m < _SCATTER_EPILOGUE_AUTO_BWD_MIN_M:
+    if moe_scatter_epilogue_mode() not in ("bwd", "both"):
         return False
     return _is_sm120_cuda_device(device)
 
@@ -7459,7 +7450,7 @@ def sm120_sonicmoe_bwd_glu_gate_up_scatter(
     """Reverse SonicMoE ``glu_bwd`` + ``gate_up^T`` direct 8-way BF16x2 scatter-add; returns None if unavailable."""
     if bank is None or not _sonicmoe_epilogue_enabled() or d_mid.dtype != torch.bfloat16:
         return None
-    if not moe_scatter_epilogue_bwd_enabled(d_mid.device, d_mid.shape[0]):
+    if not moe_scatter_epilogue_bwd_enabled(d_mid.device):
         return None
     is_dynamic = env_flag("HALO_SM120_NVFP4_DYNAMIC_PERSISTENT", True)
     if _get_or_compile_scatter_bf16_nvfp4_sm120(False, d_mid.shape[0], is_dynamic) is None:
@@ -7515,7 +7506,7 @@ def sm120_sonicmoe_bwd_glu_gate_up_dw_scatter(
     """Reverse SonicMoE + algebraic ``dw`` + ``gate_up^T`` direct 8-way BF16x2 scatter-add."""
     if bank is None or not _sonicmoe_epilogue_enabled() or d_mid.dtype != torch.bfloat16:
         return None
-    if not moe_scatter_epilogue_bwd_enabled(d_mid.device, d_mid.shape[0]):
+    if not moe_scatter_epilogue_bwd_enabled(d_mid.device):
         return None
     is_dynamic = env_flag("HALO_SM120_NVFP4_DYNAMIC_PERSISTENT", True)
     if _get_or_compile_scatter_bf16_nvfp4_sm120(False, d_mid.shape[0], is_dynamic) is None:

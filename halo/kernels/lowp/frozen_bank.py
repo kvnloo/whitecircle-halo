@@ -692,9 +692,7 @@ class _FrozenBankSonicMoEFFN(Function):
         grad_tokens: torch.Tensor | None = None
         d_tokens_sorted: torch.Tensor | None = None
         use_bwd_scatter = (
-            needs_tokens
-            and grad_out.dtype == torch.bfloat16
-            and moe_scatter_epilogue_bwd_enabled(grad_out.device, d_mid.shape[0])
+            needs_tokens and grad_out.dtype == torch.bfloat16 and moe_scatter_epilogue_bwd_enabled(grad_out.device)
         )
         if ctx.algebraic_dw and needs_weights and row_weights is not None:
             if use_bwd_scatter:
