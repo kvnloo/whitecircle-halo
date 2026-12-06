@@ -231,9 +231,9 @@ def offs_to_cu_seqlens(offs: torch.Tensor) -> torch.Tensor:
 def _select_varlen_m_tile(total_m: int, num_experts: int) -> tuple[int, int, bool]:
     """Choose SM120 ``(tile_m, tile_n, pingpong)`` without runtime autotuning.
 
-    - Small/skewed MoE batches (mean tokens/expert <= 128, e.g. 1024x1..2048x1): ``(64, 128)`` pingpong
+    - Small/skewed MoE batches (mean tokens/expert <= 128): ``(64, 128)`` pingpong
       halves wasted M-tile work on small active experts while preserving 128-wide TMA weight loads.
-    - Large MoE batches (mean tokens/expert > 128, e.g. 4096x1..16384x1 / max-batch): ``(128, 128)`` pingpong
+    - Large MoE batches (mean tokens/expert > 128): ``(128, 128)`` pingpong
       saturates Blackwell Tensor Cores (~180+ TFLOPS).
     """
     if total_m <= _SMALL_TILE_MEAN_M * num_experts:

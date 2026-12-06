@@ -713,7 +713,7 @@ def test_is_plain_rms_norm_accepts_liger_native_subclass_and_gates_tokens():
     finally:
         handle.remove()
 
-    # CUDA token threshold gate: < 2048 skips BAR+RMSNorm fusion to preserve exact 1024x1 s1 margin, >= 2048 enables it.
+    # CUDA token floor: below 2048 tokens BAR+RMSNorm stay separate kernels, from 2048 they fuse.
     class _FakeCudaTensor(torch.Tensor):
         @property
         def is_cuda(self):

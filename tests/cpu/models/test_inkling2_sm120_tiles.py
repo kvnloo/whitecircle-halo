@@ -58,17 +58,17 @@ def _run_triton_interpret(script: str) -> None:
 
 
 def test_sm120_ring_tile_selection_policy() -> None:
-    """Verify ring-aware Exact BF16 SM120 tile selection protects 1024x1 and scales across 2k..32k."""
-    # Non-ring (e.g. 1024x1 under HALO_INKLING2_RING_BIAS=auto) stays 100% untouched (0-ULP bit-exact!)
+    """Ring-aware exact BF16 SM120 tile selection: non-ring layers keep their tiles, ring layers pick tiles by S."""
+    # Non-ring layers (the linear-bias layout that RING_BIAS=auto keeps below 2048 tokens) keep the non-ring tiles.
     assert _resolve_sm120_fwd_cfg(DEFAULT_SM120_FWD_CFG, 128, True, ring_bias=False, seq_len=1024, extent=1024) == DEFAULT_SM120_FWD_SLIDING_CFG
     assert _resolve_sm120_fwd_cfg(DEFAULT_SM120_FWD_CFG, 128, False, ring_bias=False, seq_len=1024, extent=1024) == DEFAULT_SM120_FWD_CFG
 
-    # Ring S <= 2048 (2048x1, 1024x8, 2048x5): 32x32_4w2s on BOTH sliding and full
+    # Ring S <= 2048: 32x32_4w2s on both sliding and full layers
     assert _resolve_sm120_fwd_cfg(DEFAULT_SM120_FWD_CFG, 128, True, ring_bias=True, seq_len=1024, extent=1024) == DEFAULT_SM120_FWD_RING_32X32_CFG
     assert _resolve_sm120_fwd_cfg(DEFAULT_SM120_FWD_CFG, 128, True, ring_bias=True, seq_len=2048, extent=1024) == DEFAULT_SM120_FWD_RING_32X32_CFG
     assert _resolve_sm120_fwd_cfg(DEFAULT_SM120_FWD_CFG, 128, False, ring_bias=True, seq_len=2048, extent=1024) == DEFAULT_SM120_FWD_RING_32X32_CFG
 
-    # Ring S >= 4096 (4096x1, 4096x2, 8192x1, 16384x1, 32768x1): 32x64_4w2s on sliding, 32x32_4w2s on full
+    # Ring S >= 4096: 32x64_4w2s on sliding, 32x32_4w2s on full layers
     assert _resolve_sm120_fwd_cfg(DEFAULT_SM120_FWD_CFG, 128, True, ring_bias=True, seq_len=4096, extent=1024) == DEFAULT_SM120_FWD_RING_32X64_CFG
     assert _resolve_sm120_fwd_cfg(DEFAULT_SM120_FWD_CFG, 128, True, ring_bias=True, seq_len=8192, extent=1024) == DEFAULT_SM120_FWD_RING_32X64_CFG
     assert _resolve_sm120_fwd_cfg(DEFAULT_SM120_FWD_CFG, 128, False, ring_bias=True, seq_len=8192, extent=1024) == DEFAULT_SM120_FWD_RING_32X32_CFG
@@ -78,7 +78,8 @@ def test_sm120_ring_tile_selection_policy() -> None:
     assert _resolve_sm120_fwd_cfg(DEFAULT_SM120_FWD_CFG, 128, True, ring_bias=True, seq_len=4096, extent=16) == DEFAULT_SM120_FWD_SLIDING_CFG
     assert _resolve_sm120_fwd_cfg(DEFAULT_SM120_FWD_CFG, 256, True, ring_bias=True, seq_len=4096, extent=1024) == DEFAULT_SM120_FWD_CFG
 
-    # dKdV policy: small-grid 32x16 when < 188 CTAs, 32x32 for 1024x1/1024x8/2048x5, 64x64_8w2s for ring S >= 4096
+    # dKdV policy: small-grid 32x16 when the 32-row grid has fewer than 188 CTAs, 64x64_8w2s for ring S >= 4096 when
+    # the 64-row grid still has 188 CTAs or more, and the default 32x32 otherwise
     assert _resolve_sm120_dkdv_cfg(DEFAULT_SM120_BWD_DKDV_CFG, 1, 4, 1024, 128, ring_bias=False, extent=1024) == DEFAULT_SM120_BWD_DKDV_SMALL_GRID_CFG
     assert _resolve_sm120_dkdv_cfg(DEFAULT_SM120_BWD_DKDV_CFG, 1, 8, 1024, 128, ring_bias=False, extent=1024) == DEFAULT_SM120_BWD_DKDV_CFG
     assert _resolve_sm120_dkdv_cfg(DEFAULT_SM120_BWD_DKDV_CFG, 8, 8, 1024, 128, ring_bias=True, extent=1024) == DEFAULT_SM120_BWD_DKDV_CFG
@@ -339,7 +340,7 @@ def test_factored_dkdv_ds_env_and_dq_full_ring_policy(monkeypatch: pytest.Monkey
         monkeypatch.setenv("HALO_INKLING2_FACTORED_DKDV_DS", on_val)
         assert _factored_dkdv_ds_enabled() is True
 
-    # S > E full ring layers (2048x1, 2048x5, 4096x1, 4096x2, 8192x1, 16k, 32k) -> 64x64_8w2s
+    # Full ring layers with S > E -> 64x64_8w2s
     for B, S in [(1, 2048), (5, 2048), (1, 4096), (2, 4096), (1, 8192)]:
         assert (
             _resolve_sm120_dq_cfg(
@@ -347,7 +348,7 @@ def test_factored_dkdv_ds_env_and_dq_full_ring_policy(monkeypatch: pytest.Monkey
             )
             == DEFAULT_SM120_BWD_DQ_FULL_RING_CFG
         )
-    # Guards: non-ring (1024x1), sliding/S<=E (window_fits_extent=True), small extent, D>128, small grid -> 32x32
+    # Guards: non-ring, sliding/S<=E (window_fits_extent=True), small extent, D>128, small grid -> 32x32
     assert _resolve_sm120_dq_cfg(DEFAULT_SM120_BWD_DQ_CFG, 1, 24, 1024, 128, ring_bias=False, window_fits_extent=False, extent=1024) == DEFAULT_SM120_BWD_DQ_CFG
     assert _resolve_sm120_dq_cfg(DEFAULT_SM120_BWD_DQ_CFG, 5, 24, 2048, 128, ring_bias=True, window_fits_extent=True, extent=1024) == DEFAULT_SM120_BWD_DQ_CFG
     assert _resolve_sm120_dq_cfg(DEFAULT_SM120_BWD_DQ_CFG, 5, 24, 2048, 128, ring_bias=True, window_fits_extent=False, extent=32) == DEFAULT_SM120_BWD_DQ_CFG

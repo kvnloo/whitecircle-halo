@@ -557,7 +557,7 @@ def test_ep_inkling2_fused_router_dispatch_and_fallbacks(monkeypatch):
 
 
 def test_sm120_fused_router_min_tokens_default(monkeypatch):
-    """Default min-token threshold is 2048 (protects 1024x1 BF16-MMA tie parity) and respects env override."""
+    """Default min-token floor is 2048 (below it, FP32 logits keep exact top-8 tie order); the env var overrides it."""
     monkeypatch.delenv("HALO_SM120_FUSED_ROUTER_MIN_TOKENS", raising=False)
     assert fr.sm120_fused_router_min_tokens() == 2048
     monkeypatch.setenv("HALO_SM120_FUSED_ROUTER_MIN_TOKENS", "1024")

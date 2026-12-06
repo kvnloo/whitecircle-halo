@@ -1882,9 +1882,9 @@ def _resolve_glu_bwd_dw_rkloop_schedule(total_m: int, num_experts: int, num_sms:
     """Select ``(mode, grid_x, rk_num_stages)`` for algebraic-``dw`` glu_bwd.
 
     Matches RTX PRO 6000 Blackwell silicon winners:
-    - ``total_m <= 16384`` (``1024x1``/``2048x1``): 1-tile-per-CTA, ``RK_NUM_STAGES=3``
-    - ``16384 < total_m < 49152`` (``4096x1``): 1-tile-per-CTA, ``RK_NUM_STAGES=2``
-    - ``total_m >= 49152`` (``1024x8``/``2048x5``/``16k``/``32k``): persistent ``min(564, 3 * num_sms)``, ``RK_NUM_STAGES=1``
+    - ``total_m <= 16384``: 1-tile-per-CTA, ``RK_NUM_STAGES=3``
+    - ``16384 < total_m < 49152``: 1-tile-per-CTA, ``RK_NUM_STAGES=2``
+    - ``total_m >= 49152``: persistent ``min(564, 3 * num_sms)``, ``RK_NUM_STAGES=1``
     """
     if total_m <= 16384:
         return ("1tile", triton.cdiv(total_m, 32) + num_experts, 3)

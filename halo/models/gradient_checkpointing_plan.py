@@ -572,7 +572,7 @@ def resolve_step3_zero_ckpt_pareto(
                     new_comp = f"bf16_skip:{skip_b}"
             return (False, new_comp)
 
-    # 2. Otherwise (e.g. 2048x5 on fp32_only), check if true Step-3 reserved peak comfortably fits COAT "off".
+    # 2. Otherwise (for example a run already on fp32_only), check if true Step-3 reserved peak comfortably fits COAT "off".
     if compress_mode is not None and current_comp_override == "fp32_only":
         extra_fp32 = int(step.coat_fp32_saved_bytes * _COAT_MEASURED_PEAK_COINCIDENCE)
         if extra_fp32 > 0 and reserved_estimate + extra_fp32 <= safe_reserved:

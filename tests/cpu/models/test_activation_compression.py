@@ -339,7 +339,7 @@ def test_inkling2_loop_step_memory_probe_and_gradient_parity(mode: str):
     )
     comp_reading, comp_loss, comp_grads = _run_probe(comp_cfg)
 
-    # 1. Forward loss MUST be bit-exact (0.0% step1_loss drift!).
+    # 1. The first forward's loss is bit-exact (zero drift).
     assert comp_loss == raw_loss
 
     # 2. StepMemoryProbe MUST measure substantially reduced compressed activation bytes!
@@ -380,7 +380,7 @@ def test_inkling2_loop_step_memory_probe_and_gradient_parity(mode: str):
 
 
 def test_inkling2_loop_multistep_loss_mean_parity():
-    """Verify multi-step AdamW training loss_mean stays well within ±0.5% under COAT FP8 compression."""
+    """Multi-step AdamW loss under COAT FP8 compression stays within 0.05% of the uncompressed run."""
     model_ref = _tiny_inkling2_loop()
     model_fp8 = copy.deepcopy(model_ref)
     torch.manual_seed(99)
@@ -418,7 +418,7 @@ def test_inkling2_loop_multistep_loss_mean_parity():
 
     l_ref = _train(model_ref, False)
     l_fp8 = _train(model_fp8, True)
-    assert l_fp8[0] == l_ref[0]  # Exact step1_loss parity!
+    assert l_fp8[0] == l_ref[0]  # first-step loss is bit-exact
     rel_mean_diff = abs(sum(l_fp8) - sum(l_ref)) / sum(l_ref)
     assert rel_mean_diff < 5e-4, (rel_mean_diff, l_ref, l_fp8)
 

@@ -201,7 +201,7 @@ class _Sm120ExactRouterLinearFn(torch.autograd.Function):
         elif n_rows <= 4096 or not both_bf16:
             bm, bn, bk, nw, ns = 32, min(32, max(16, triton.next_power_of_2(e_dim))), 64, 4, 3
         else:
-            # 64x64x64 8w3s: REG=166 STACK=0, 256 CTAs @ 8k / 320 CTAs @ 2k5 (>188 SMs, 2x weight reuse).
+            # 64x64x64 8w3s: REG=166 STACK=0; 256 CTAs at 8,192 rows and 320 at 10,240, above the 188 SMs (2x weight reuse).
             bm, bn, bk, nw, ns = 64, min(64, max(16, triton.next_power_of_2(e_dim))), 64, 8, 3
 
         _router_exact_fwd_kernel[(triton.cdiv(n_rows, bm), triton.cdiv(e_dim, bn))](

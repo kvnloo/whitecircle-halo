@@ -53,7 +53,7 @@ def test_parse_and_build_bf16_skip_override(monkeypatch):
 
 
 def test_resolve_runtime_compression_override_bf16_skip_across_gpu_sizes():
-    # 95.59 GiB RTX PRO 6000 on 2048x5: full fp32_only overflows, partial bf16_skip:<bytes> fits cleanly!
+    # On a 95.59 GiB GPU with this activation budget, full fp32_only overflows and partial bf16_skip:<bytes> fits.
     step_2048x5 = StepMemory(
         peak=int(42.77 * _GIB),
         head_phase_peak=int(42.77 * _GIB),
@@ -270,11 +270,11 @@ def test_two_stage_tightening_for_bf16_skip_and_batch_growth():
 def test_resolve_lm_head_chunk_rows_2048_selection():
     """lm_head selects chunk_rows=2048 when n_active >= 2048 and free_bytes >= 6 GiB, else falls back cleanly."""
     resolve = dense_mod._resolve_lm_head_chunk_rows
-    # 1024x1 (n_active ~ 773 < 2048): stays at 1024 when >= 4 GiB free.
+    # n_active < 2048 (773, 1024 and 2047 rows): the chunk stays at 1024 when >= 4 GiB free.
     assert resolve(773, 512, 80 * _GIB) == 1024
     assert resolve(1024, 512, 80 * _GIB) == 1024
     assert resolve(2047, 512, 80 * _GIB) == 1024
-    # 4096x1 / 1024x8 / 2048x5 (n_active >= 2048 and >= 6 GiB free): upgrades to 2048 (288 CTAs on 188 SMs!).
+    # n_active >= 2048 and >= 6 GiB free: the chunk grows to 2048 (288 CTAs on 188 SMs).
     assert resolve(2048, 512, 6 * _GIB) == 2048
     assert resolve(8192, 512, 10 * _GIB) == 2048
     assert resolve(10240, 512, 9 * _GIB) == 2048
@@ -291,7 +291,7 @@ def test_resolve_lm_head_chunk_rows_2048_selection():
 
 def test_resolve_runtime_compression_override_auto_off_general_across_gpus():
     """Device-aware auto-COAT 'off' fits cleanly across 24/48/80/96 GiB GPUs while guarding tight shapes & fragmentation."""
-    # Iter 40/41 1024x8 / 4096x2 / 8192x1 on 95.59 GiB RTX PRO 6000:
+    # Measured budgets on a 95.59 GiB GPU, three plans that fit without compression:
     # pred=63.91, B=12.78, F=10.56 -> raw=83.75 GiB <= off_ceiling (0.93*93.79 - 1.01 = 86.21 GiB) -> "off".
     step_8k = StepMemory(
         peak=int(42.17 * _GIB),
@@ -316,7 +316,7 @@ def test_resolve_runtime_compression_override_auto_off_general_across_gpus():
         == "off"
     )
 
-    # Iter 40/41 2048x5 on 95.59 GiB: raw=70.61 + 13.58 + 11.22 = 95.41 > 85.97 -> stays "fp32_only"!
+    # Measured plan on a 95.59 GiB GPU: raw=70.61 + 13.58 + 11.22 = 95.41 > 85.97 -> stays "fp32_only".
     step_10k = StepMemory(
         peak=int(43.44 * _GIB),
         head_phase_peak=int(43.44 * _GIB),

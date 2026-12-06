@@ -110,12 +110,12 @@ def test_mxfp8_w8a8_fwd_auto_gate_thresholds(gmm_module, monkeypatch: pytest.Mon
     # Inkling-2-Mini shapes: gate_up (out=2304, in=2304, has_a_idx=True), down_proj (out=2304, in=1152, has_a_idx=False).
     assert gmm_module._MXFP8_W8A8_DOWN_AUTO_MIN_M == 16384
 
-    # 1024x1 (total_m=8192) and below threshold: gate_up uses W8A8, down_proj stays on exact W8A16.
+    # Below the down_proj floor (total_m=8192 and smaller): gate_up uses W8A8, down_proj stays on exact W8A16.
     for small_m in (0, 1024, 8192, 16383):
         assert gmm_module._mxfp8_w8a8_fwd_allows(2304, 2304, True, total_m=small_m)
         assert not gmm_module._mxfp8_w8a8_fwd_allows(2304, 1152, False, total_m=small_m)
 
-    # 2048x1 (16384), 4096x1 (32768), 1024x8 / 8192x1 (65536), 2048x5 (81920), 16k (131072), 32k (262144).
+    # From the floor up: total_m = 16384, 32768, 65536, 81920, 131072, 262144.
     for large_m in (16384, 32768, 65536, 81920, 131072, 262144):
         assert gmm_module._mxfp8_w8a8_fwd_allows(2304, 2304, True, total_m=large_m)
         assert gmm_module._mxfp8_w8a8_fwd_allows(2304, 1152, False, total_m=large_m)
@@ -162,7 +162,7 @@ def test_sm120_frozen_grouped_mm_fwd_routes_down_proj_by_total_m(
         w_gu = torch.empty((1, 2304, 2304), dtype=torch.uint8)
         scales = torch.empty((1, 2304, 1), dtype=torch.uint8)
 
-        # 1024x1: total_m = 8192 -> gate_up uses W8A8, down_proj falls back to exact W8A16.
+        # total_m = 8192 -> gate_up uses W8A8, down_proj stays on exact W8A16.
         a_idx_8k = torch.zeros(8192, dtype=torch.int32)
         gmm_module.sm120_frozen_grouped_mm_fwd(
             torch.empty((1024, 2304), dtype=torch.bfloat16), w_gu, scales, None, offs, "mxfp8", a_idx=a_idx_8k
@@ -172,7 +172,7 @@ def test_sm120_frozen_grouped_mm_fwd_routes_down_proj_by_total_m(
         )
         assert calls == ["w8a8", "w8a16"]
 
-        # 2048x1: total_m = 16384 -> both gate_up and down_proj use W8A8.
+        # total_m = 16384 -> both gate_up and down_proj use W8A8.
         calls.clear()
         a_idx_16k = torch.zeros(16384, dtype=torch.int32)
         gmm_module.sm120_frozen_grouped_mm_fwd(

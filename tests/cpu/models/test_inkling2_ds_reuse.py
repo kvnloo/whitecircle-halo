@@ -58,7 +58,7 @@ def test_ds_reuse_auto_default_and_env_toggle(monkeypatch: pytest.MonkeyPatch) -
     monkeypatch.delenv("HALO_INKLING2_REUSE_DS", raising=False)
     monkeypatch.delenv("HALO_INKLING2_RING_BIAS", raising=False)
     assert _reuse_ds_enabled() is True
-    # Under default RING_BIAS="auto", < 2048 tokens (1024x1) stays off (0-ULP bit-exact), >= 2048 uses ring + dS reuse.
+    # Under the default RING_BIAS="auto", fewer than 2048 tokens keep the linear-bias path; from 2048 it uses ring + dS reuse.
     assert resolve_ring_bias_mode(1024, 1024, 64) == "off"
     assert resolve_ring_bias_mode(2048, 1024, 64) == "slot"
     assert resolve_ring_bias_mode(8192, 1024, 64) == "slot"

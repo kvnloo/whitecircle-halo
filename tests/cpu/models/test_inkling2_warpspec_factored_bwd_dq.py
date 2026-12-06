@@ -91,7 +91,7 @@ def test_bwd_dq_guards_threshold_layouts_and_capture(monkeypatch: pytest.MonkeyP
         t_full = _make_tensors(B=1, S=2048, E=1024, transposed_qkv=True, with_valid=False)
         t_full_contig = _make_tensors(B=1, S=2049, E=1024, transposed_qkv=False, with_valid=True)
 
-        # Auto mode protects 1024x1 (B*S < 2048), enables >= 2048 including non-multiple-of-64 S
+        # Auto mode is off for B*S < 2048 and on from 2048, including S that is not a multiple of 64
         assert (
             bwd_dq.can_use_sm120_warpspec_factored_bwd_dq(
                 *_make_tensors(B=1, S=1024, E=1024),

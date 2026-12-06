@@ -95,8 +95,8 @@ def test_dispatch_gating_keeps_mxfp8_fwd_exact_and_enables_nvfp4_bwd(monkeypatch
     assert not gmm.supports_sm120_sonicmoe_ffn(tokens, offs, gu_banks[0], dn_banks[0], total_m=65536)
     assert not gmm.can_use_sm120_algebraic_dw(tokens, offs, gu_banks[0], dn_banks[0], 65536)
 
-    # Default (unset -> "16384_exclude_last"): keeps 1024x1 (M=8192) and final L23 exact MXFP8 backward while
-    # enabling 2048x1+ (M>=16384) non-final MXFP8 layers for NVFP4 bwd + Reverse SonicMoE + algebraic_dw.
+    # Default (unset -> "16384_exclude_last"): M < 16384 and the final MXFP8 layer keep the exact MXFP8 backward, while
+    # M >= 16384 enables NVFP4 bwd + Reverse SonicMoE + algebraic_dw on the non-final MXFP8 layers.
     monkeypatch.delenv("HALO_MOE_MXFP8_BWD_NVFP4", raising=False)
     assert not gmm.supports_sm120_w4a4_fwd(tokens, offs, "mxfp8", 2304, 2304, has_a_idx=True)
     assert not gmm.supports_sm120_sonicmoe_glu_down_fwd(
@@ -117,7 +117,7 @@ def test_dispatch_gating_keeps_mxfp8_fwd_exact_and_enables_nvfp4_bwd(monkeypatch
     assert not gmm.supports_sm120_sonicmoe_ffn(tokens, offs, gu_banks[3], dn_banks[3], total_m=65536)
     assert not gmm.can_use_sm120_algebraic_dw(tokens, offs, gu_banks[3], dn_banks[3], 65536)
 
-    # Numeric threshold "32768": skips 1024x1 (M=8192) and 2048x1 (M=16384), activates at 4096x1 (M=32768)+.
+    # Numeric threshold "32768": off at M=8192 and M=16384, on from M=32768.
     monkeypatch.setenv("HALO_MOE_MXFP8_BWD_NVFP4", "32768")
     assert not gmm.supports_sm120_sonicmoe_ffn(tokens, offs, gu_banks[0], dn_banks[0], total_m=8192)
     assert not gmm.supports_sm120_sonicmoe_ffn(tokens, offs, gu_banks[0], dn_banks[0], total_m=16384)

@@ -1447,7 +1447,7 @@ def _can_fuse_bar_v1(
     if num_q not in (1, 3):
         return False
     if rms_norms is not None:
-        # Gate fused RMSNorm on >= 2048 tokens on CUDA (matches _apply_rms_norm_to_dtype; preserves 1024x1 s1 parity).
+        # From 2048 tokens on CUDA, the same floor as _apply_rms_norm_to_dtype; below it BAR and the RMSNorms stay separate kernels.
         if partial.is_cuda and (partial.numel() // h) < _FUSED_BLOCK_RES_MIN_TOKENS:
             return False
         if len(rms_norms) != num_q:

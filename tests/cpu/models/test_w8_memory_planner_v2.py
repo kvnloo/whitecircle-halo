@@ -143,7 +143,7 @@ def test_step3_closed_loop_calibration_and_pareto_knapsack(monkeypatch: pytest.M
     try:
         total_dev = int(94.97 * _GIB)
 
-        # 1. Empirical Step-3 scale calibration (32768x1: pred 82.98G vs actual 74.54G -> ~0.721)
+        # 1. Empirical Step-3 scale calibration (one long-sequence plan: predicted 82.98G, measured 74.54G -> ~0.721)
         scale_32k = calibrate_step3_activation_scale(
             full_ckpt_peak=int(57.33 * _GIB),
             step2_predicted_peak=int(82.98 * _GIB),
@@ -155,7 +155,7 @@ def test_step3_closed_loop_calibration_and_pareto_knapsack(monkeypatch: pytest.M
             full_ckpt_peak=50 * _GIB, step2_predicted_peak=80 * _GIB, step3_actual_alloc_peak=79 * _GIB
         ) == 1.0
 
-        # 2. 2048x5 (0/48 ckpt, fp32_only COAT -> Step-3 actual reserved 74.6 GiB unlocks COAT "off"!)
+        # 2. 0/48 ckpt with fp32_only COAT: a measured Step-3 allocated peak of 72.60 GiB allows COAT "off".
         step_2k5 = StepMemory(
             peak=int(43.44 * _GIB),
             head_phase_peak=int(43.44 * _GIB),
@@ -180,7 +180,7 @@ def test_step3_closed_loop_calibration_and_pareto_knapsack(monkeypatch: pytest.M
         )
         assert rep_ov is None and comp_ov == "off"
 
-        # 3. 16384x1 (0/48 ckpt, bf16_skip(9.62G) + expert_replay=True -> disables replay & adjusts bf16_skip!)
+        # 3. 0/48 ckpt, bf16_skip(9.62G) + expert_replay=True -> replay is disabled and bf16_skip adjusted.
         step_16k = StepMemory(
             peak=int(47.23 * _GIB),
             head_phase_peak=int(47.23 * _GIB),

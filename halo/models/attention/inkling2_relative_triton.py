@@ -79,15 +79,16 @@ _valid_mask_cache: dict[tuple, tuple[weakref.ref, torch.Tensor]] = {}
 _capture_valid_mask_cache: dict[tuple, tuple[weakref.ref, torch.Tensor]] = {}
 # Max transient bias tensor size (bytes) for hybrid recompute-bias in factored attention (2 GiB covers <= 32k).
 _FACTORED_RECOMPUTE_BWD_MAX_BIAS_BYTES = 2 * (1024**3)
-# Save forward causal-panel bias directly when small (<= 64 MiB, e.g. 1024x1 = 48 MiB) to skip backward rebuild
-# while larger batches (2k..32k, 96 MiB..1.5 GiB) stay strictly transient to preserve full VRAM savings.
+# Save the forward causal-panel bias when it is at most 64 MiB, which skips the backward rebuild. Its size grows
+# linearly with tokens (96 MiB at 2,048 tokens and 1.5 GiB at 32,768, at batch 1 and extent 1,024), and a larger
+# one stays strictly transient to preserve the full VRAM saving.
 _FACTORED_SAVE_BIAS_MAX_BYTES = 64 * (1024**2)
 
 
 class FactoredPositionBias(NamedTuple):
     """Unmaterialized rank-16 relative position bias ``(rel_states [B, S, H, D_rel], proj [D_rel, EXTENT])``.
 
-    Eliminates ``[B, H, S, EXTENT]`` bias/d_bias HBM materialization (-2.3 GiB @ 1k, -18.4 GiB @ 1024x8)
+    Eliminates the ``[B, H, S, EXTENT]`` bias/d_bias HBM materialization (``B*H*S*EXTENT`` elements each)
     and replaces dense bias/d_bias GEMMs + ``zeros_like`` with causal-panel in-place kernels.
     """
 
@@ -117,7 +118,7 @@ def _reuse_ds_enabled() -> bool:
 
     ``auto``/``on``/``1``/``true``/``yes`` activates whenever circular-slot ``RING_BIAS`` and
     ``WINDOW_FITS_EXTENT`` are active (automatically off below ``2048`` tokens under default
-    ``HALO_INKLING2_RING_BIAS="auto"`` so ``1024x1`` stays bit-exact); ``0``/``off``/``false``/``no`` disables.
+    ``HALO_INKLING2_RING_BIAS="auto"``, where the linear-bias path is used); ``0``/``off``/``false``/``no`` disables.
     """
     return _reuse_ds_mode() != "off"
 
@@ -240,16 +241,16 @@ def get_valid_mask(attention_mask: torch.Tensor | None) -> torch.Tensor | None:
 
 # Zero-spill SM120 (99 KiB SMEM, 188 SMs) tile configs: (BLOCK_M, BLOCK_N, num_warps, num_stages)
 DEFAULT_SM120_FWD_CFG = (64, 32, 8, 2)
-# 1.5x occupancy (12 warps/SM, REG<=156, STACK:0) on non-ring sliding layers (D<=128, e.g. 1024x1 bit-exact).
+# 1.5x occupancy (12 warps/SM, REG<=156, STACK:0, bit-exact) on non-ring sliding layers (D<=128).
 DEFAULT_SM120_FWD_SLIDING_CFG = (32, 16, 4, 2)
 # Coalesced-ring SM120 forward tiles (STACK:0, 100% LDGSTS):
-# - 32x32_4w2s (REG=148, 3 CTAs/SM): +30..43% on 1024x8, 2048x5 (sliding+full), and 8192x1 full!
-# - 32x64_4w2s (REG=176, 2 CTAs/SM): +56..70% on S>=4096 sliding (4096x1, 4096x2, 8192x1, 16384x1, 32768x1)!
+# - 32x32_4w2s (REG=148, 3 CTAs/SM): +30..43% on ring layers with S <= 2048 (sliding and full) and on full layers at longer S.
+# - 32x64_4w2s (REG=176, 2 CTAs/SM): +56..70% on ring sliding layers with S >= 4096.
 DEFAULT_SM120_FWD_RING_32X32_CFG = (32, 32, 4, 2)
 DEFAULT_SM120_FWD_RING_32X64_CFG = (32, 64, 4, 2)
 _SM120_RING_LONG_SEQ_THRESHOLD = 4096
 DEFAULT_SM120_BWD_DQ_CFG = (32, 32, 4, 2)
-# Larger 64x64_8w2s ring bwd_dq tile (REG=248, STACK:0, bit-exact) for S > E full attention (+8..12% on 2k5/4k/8k/16k/32k).
+# Larger 64x64_8w2s ring bwd_dq tile (REG=248, STACK:0, bit-exact) for S > E full attention (+8..12% on such layers).
 DEFAULT_SM120_BWD_DQ_FULL_RING_CFG = (64, 64, 8, 2)
 # 2x occupancy (16 warps/SM, REG=98, STACK:0, 100% LDGSTS.E.BYPASS.128 dS+K) pure ring dQ = scale * dS @ K kernel.
 DEFAULT_SM120_BWD_DQ_FROM_DS_CFG = (32, 64, 4, 2)
@@ -258,7 +259,7 @@ DEFAULT_SM120_BWD_DQ_FROM_DS_D256_CFG = (32, 32, 8, 2)
 # Zero-spill on-the-fly rank-16 R @ P ring bwd_dkdv(WRITE_DS=True) tile (REG=255, STACK:0, LDG.E.U16=0).
 DEFAULT_SM120_FACTORED_BWD_DKDV_DS_CFG = (32, 32, 4, 2)
 DEFAULT_SM120_BWD_DKDV_CFG = (32, 32, 4, 2)
-# 1.5x occupancy (12 warps/SM, REG<=146, STACK:0, bit-exact) when 32x32 grid underfills 188 SMs (e.g. 1024x1: 128->256).
+# 1.5x occupancy (12 warps/SM, REG<=146, STACK:0, bit-exact) when the 32x32 grid underfills the 188 SMs (the 32x16 tile doubles its CTAs).
 DEFAULT_SM120_BWD_DKDV_SMALL_GRID_CFG = (32, 16, 4, 2)
 # Larger 64x64_8w2s ring dKdV tile for S>=4096 when 64-col grid still saturates 188 SMs (+5..12% on 4k/8k/16k/32k).
 DEFAULT_SM120_BWD_DKDV_LONG_SEQ_CFG = (64, 64, 8, 2)
@@ -2546,7 +2547,7 @@ class _Inkling2RelativeTritonFactoredFn(torch.autograd.Function):
 
         # Causal-panel transient-bias forward: computes only reachable bias columns (0..max_d) in a single
         # zero-spill Triton kernel, runs the fast non-factored forward kernel, and drops bias for large batches
-        # (> 64 MiB) so ONLY rank-16 rel_states is saved across all 48 layers (small <= 64 MiB e.g. 1024x1
+        # (> 64 MiB), so only rank-16 rel_states is saved across all 48 layers (a bias of at most 64 MiB
         # keeps bias_bsh to skip backward rebuild while still getting zero-memset in-place dBias + masked dR!).
         bias_bytes = B * H * S * E * rel_states.element_size()
         use_recompute = (
@@ -2906,9 +2907,9 @@ class _Inkling2RelativeTritonFactoredFn(torch.autograd.Function):
         if use_recompute_bwd:
             active_ring = ctx.ring_mode
             use_ring = active_ring != "off"
-            # When S <= E under RING_BIAS="auto" (e.g. 1024x1), ring slot == linear key index (k % E == k),
+            # When S <= E under RING_BIAS="auto", ring slot == linear key index (k % E == k),
             # so if forward omitted saved_bias for SM120 linear dS-reuse, backward runs factored dkdv -> CuTe dQ+dR
-            # while keeping 1024x1 forward 100% on the exact Triton path.
+            # while the forward stays on the linear-bias Triton path.
             effective_ring = use_ring or (
                 (not ctx.has_saved_bias)
                 and ring_bias_mode() == "auto"

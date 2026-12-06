@@ -226,7 +226,7 @@ def test_auto_skip_coat_and_fp32_only_relaxation_and_runtime_tighten(monkeypatch
     monkeypatch.delenv("HALO_PASS_AWARE_CKPT", raising=False)
 
     budget = 85 * _GIB
-    # Case 1 (post-W3-A 1024x8): 0/48 fits at 56 GiB, raw expansion is +9 GiB -> 65 + 4 <= 85 -> "off"!
+    # Case 1: 0/48 fits at 56 GiB; raw expansion is +9 GiB -> 65 + 4 <= 85 -> "off".
     step_post_w3a = StepMemory(
         peak=46 * _GIB,
         head_phase_peak=46 * _GIB,
@@ -264,7 +264,7 @@ def test_auto_skip_coat_and_fp32_only_relaxation_and_runtime_tighten(monkeypatch
         == "fp32_only"
     )
 
-    # Case 2b (calibrated Iter 26 1024x8 & 2048x5 on 96 GiB GPU): 1024x8 -> "fp32_only", 2048x5 -> "bf16_skip:<bytes>"!
+    # Case 2b (96 GiB GPU, two calibrated plans): the smaller plan -> "fp32_only", the larger -> "bf16_skip:<bytes>".
     step_1024x8 = StepMemory(
         peak=int(41.46 * _GIB),
         head_phase_peak=int(41.46 * _GIB),
@@ -470,7 +470,7 @@ def test_sm120_attention_reg_recycle_tile_dispatch() -> None:
     assert _resolve_sm120_fwd_cfg(DEFAULT_SM120_FWD_CFG, 256, True) == DEFAULT_SM120_FWD_CFG
     assert _resolve_sm120_fwd_cfg((32, 32, 4, 2), 128, True) == (32, 32, 4, 2)
 
-    # Small-grid dKdV (1024x1: 32*1*4 = 128 < 188 SMs) selects 32x16 4w2s; saturated 4k/8k keeps 32x32 4w2s.
+    # Small-grid dKdV (32*1*4 = 128 CTAs < 188 SMs) selects 32x16 4w2s; a saturated grid keeps 32x32 4w2s.
     assert _resolve_sm120_dkdv_cfg(DEFAULT_SM120_BWD_DKDV_CFG, 1, 4, 1024, 128) == DEFAULT_SM120_BWD_DKDV_SMALL_GRID_CFG
     assert _resolve_sm120_dkdv_cfg(DEFAULT_SM120_BWD_DKDV_CFG, 1, 4, 4096, 128) == DEFAULT_SM120_BWD_DKDV_CFG
     assert _resolve_sm120_dkdv_cfg(DEFAULT_SM120_BWD_DKDV_CFG, 8, 4, 1024, 128) == DEFAULT_SM120_BWD_DKDV_CFG
