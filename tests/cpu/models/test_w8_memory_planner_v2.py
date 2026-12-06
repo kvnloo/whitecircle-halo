@@ -167,7 +167,7 @@ def test_step3_closed_loop_calibration_and_pareto_knapsack(monkeypatch: pytest.M
         )
         rep_ov, comp_ov = resolve_step3_zero_ckpt_pareto(
             step_2k5,
-            step3_reserved_peak=int(74.60 * _GIB),
+            step3_allocated_peak=int(72.60 * _GIB),
             total_device_bytes=total_dev,
             current_comp_override="fp32_only",
             compress_mode="fp8",
@@ -192,7 +192,7 @@ def test_step3_closed_loop_calibration_and_pareto_knapsack(monkeypatch: pytest.M
         )
         rep_16k, comp_16k = resolve_step3_zero_ckpt_pareto(
             step_16k,
-            step3_reserved_peak=int(82.90 * _GIB),
+            step3_allocated_peak=int(80.90 * _GIB),
             total_device_bytes=total_dev,
             current_comp_override=f"bf16_skip:{int(9.62 * _GIB)}",
             compress_mode="fp8",
@@ -263,6 +263,65 @@ def test_step3_closed_loop_calibration_and_pareto_knapsack(monkeypatch: pytest.M
         set_runtime_moe_expert_replay_override(False)
         cb.on_train_end(SimpleNamespace(), SimpleNamespace(global_step=6), SimpleNamespace(), model=model)
         assert get_runtime_moe_expert_replay_override() is None
+    finally:
+        set_runtime_moe_expert_replay_override(None)
+
+
+def test_step3_pareto_budget_ignores_the_reserved_reading(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Two Step-3 readings with one allocated peak and different reserved peaks (the allocator's cached free blocks
+    depend on allocation timing) relax to the same ``bf16_skip`` budget, so both runs compress alike."""
+    monkeypatch.delenv("HALO_ACT_COMPRESS", raising=False)
+    monkeypatch.delenv("HALO_MOE_EXPERT_REPLAY", raising=False)
+    set_runtime_moe_expert_replay_override(None)
+    try:
+        total_dev = int(94.97 * _GIB)
+        # Only the reserved peak, the bytes outside the allocator and the COAT savings price the Step-3 budget.
+        reading = StepMemory(
+            peak=0,
+            head_phase_peak=0,
+            backward_peak=0,
+            layer_recompute_bytes=0,
+            layer_input_bytes=0,
+            reserved_peak=int(48.78 * _GIB),
+            non_torch_bytes=int(0.75 * _GIB),
+            coat_bf16_saved_bytes=int(25.39 * _GIB),
+            coat_fp32_saved_bytes=int(21.12 * _GIB),
+        )
+        step2_override = f"bf16_skip:{int(9.62 * _GIB)}"
+
+        def plan_at(reserved_peak: int) -> str | None:
+            """The COAT override the Step-3 calibration leaves after a step that allocated 79.47 GiB and reserved
+            ``reserved_peak``."""
+            set_runtime_moe_expert_replay_override(None)
+            model = _MockBackbone([_MockLayer() for _ in range(4)])
+            reader = MemoryReader(
+                allocated=lambda: int(79.47 * _GIB),
+                peak=lambda: int(79.47 * _GIB),
+                reserved_peak=lambda: reserved_peak,
+                reset_peak=lambda: None,
+                non_torch=lambda: int(0.75 * _GIB),
+            )
+            cb = DynamicCheckpointingControllerCallback(
+                num_layers=4,
+                layer_passes_tuple=(1, 3, 3, 1),
+                total_device_bytes=total_dev,
+                reader=reader,
+            )
+            cb._steps_begun = MEASURE_STEP
+            cb._measured_tokens = 16384
+            cb._reading = reading
+            cb._pass_mask = ((False,), (False, False, False), (False, False, False), (False,))
+            cb._mask = (False, False, False, False)
+            ac.set_runtime_compression_override(model, step2_override)
+            cb.on_step_begin(SimpleNamespace(), SimpleNamespace(global_step=3), SimpleNamespace(), model=model)
+            cb.on_step_end(SimpleNamespace(), SimpleNamespace(global_step=3), SimpleNamespace(), model=model)
+            return getattr(model, "_halo_act_compress_override", None)
+
+        first = plan_at(int(79.95 * _GIB))
+        second = plan_at(int(80.22 * _GIB))
+        assert get_runtime_moe_expert_replay_override() is False
+        assert ac.parse_bf16_skip_override(first) is not None and first != step2_override
+        assert first == second
     finally:
         set_runtime_moe_expert_replay_override(None)
 

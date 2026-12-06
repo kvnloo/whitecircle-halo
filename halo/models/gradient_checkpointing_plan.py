@@ -509,7 +509,7 @@ def calibrate_step3_activation_scale(
 def resolve_step3_zero_ckpt_pareto(
     step: StepMemory,
     *,
-    step3_reserved_peak: int,
+    step3_allocated_peak: int,
     total_device_bytes: int,
     current_comp_override: str | None,
     compress_mode: str | None,
@@ -518,7 +518,9 @@ def resolve_step3_zero_ckpt_pareto(
     replay_active: bool,
     replay_auto: bool,
 ) -> tuple[bool | None, str | None]:
-    """Closed-loop Step-3 Pareto refinement for ``0/N`` ckpt using measured Step-3 reserved VRAM.
+    """Closed-loop Step-3 Pareto refinement for ``0/N`` ckpt, from the measured Step-3 allocated VRAM plus the
+    allocator allowance a ``bf16_skip`` budget leaves: the reserved peak moves with allocation timing between
+    identical runs, the allocated peak does not.
 
     Returns ``(new_replay_override, new_comp_override)`` where ``new_replay_override=False`` disables MoE
     expert-only replay (~6–15 ms/GiB, strictly ahead of BF16 COAT skip ~4.3 ms/GiB) and ``new_comp_override``
@@ -529,6 +531,7 @@ def resolve_step3_zero_ckpt_pareto(
         int(usable_dev * _DYNAMIC_ADDITIVE_BUDGET_FRACTION),
         usable_dev - _DYNAMIC_ADDITIVE_MIN_FREE_BYTES,
     )
+    step3_reserved_peak = step3_allocated_peak + _COAT_BF16_SKIP_HEADROOM_BYTES
     if step3_reserved_peak >= safe_reserved:
         return (None, current_comp_override)
 
