@@ -241,6 +241,11 @@ def sm120_dense_lowp_four_six() -> bool:
     return env_flag("HALO_SM120_DENSE_LOWP_FOUR_SIX", default=True)
 
 
+def sm120_dense_nvfp4_bwd_max_tokens() -> int:
+    """Maximum flattened token rows ``M`` using NVFP4 backward in ``hybrid`` mode; ``0`` or negative is unlimited."""
+    return max(0, env_int("HALO_SM120_DENSE_NVFP4_BWD_MAX_TOKENS", 32768))
+
+
 def zero_sync_ce_mxfp8_lm_head_enabled() -> bool:
     """Opt-in ``SWIZZLE_32_4_4`` MXFP8 W8A16 ``lm_head`` weight cache for zero-sync CE on ``sm_120``.
 

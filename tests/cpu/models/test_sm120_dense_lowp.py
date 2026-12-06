@@ -2418,5 +2418,216 @@ def test_sm120_down_and_o_proj_bf16_gate_reduces_initial_loss_drift(monkeypatch)
     )
 
 
+def test_sm120_dense_nvfp4_bwd_max_tokens_env_and_format_resolution():
+    """Verify ``HALO_SM120_DENSE_NVFP4_BWD_MAX_TOKENS`` default, env overrides, format resolution, and SwiGLU
+    amax gating across token counts and modes."""
+    from halo.env import sm120_dense_nvfp4_bwd_max_tokens  # noqa: PLC0415
+    from halo.kernels.sm120_dense_lowp import resolve_sm120_dense_bwd_format, supports_swiglu_bwd_amax  # noqa: PLC0415
+
+    with env_pinned("HALO_SM120_DENSE_NVFP4_BWD_MAX_TOKENS", ""):
+        assert sm120_dense_nvfp4_bwd_max_tokens() == 32768
+    with env_pinned("HALO_SM120_DENSE_NVFP4_BWD_MAX_TOKENS", "16384"):
+        assert sm120_dense_nvfp4_bwd_max_tokens() == 16384
+    with env_pinned("HALO_SM120_DENSE_NVFP4_BWD_MAX_TOKENS", "0"):
+        assert sm120_dense_nvfp4_bwd_max_tokens() == 0
+    with env_pinned("HALO_SM120_DENSE_NVFP4_BWD_MAX_TOKENS", "-64"):
+        assert sm120_dense_nvfp4_bwd_max_tokens() == 0
+    with env_pinned("HALO_SM120_DENSE_NVFP4_BWD_MAX_TOKENS", "bogus"):
+        assert sm120_dense_nvfp4_bwd_max_tokens() == 32768
+
+    with env_pinned("HALO_SM120_DENSE_LOWP", "hybrid"), env_pinned("HALO_SM120_DENSE_NVFP4_BWD_MAX_TOKENS", ""):
+        assert resolve_sm120_dense_bwd_format(128) == "nvfp4"
+        assert resolve_sm120_dense_bwd_format(32768) == "nvfp4"
+        assert resolve_sm120_dense_bwd_format(32769) == "mxfp8"
+        assert resolve_sm120_dense_bwd_format(65536) == "mxfp8"
+
+    with env_pinned("HALO_SM120_DENSE_LOWP", "hybrid"), env_pinned("HALO_SM120_DENSE_NVFP4_BWD_MAX_TOKENS", "0"):
+        assert resolve_sm120_dense_bwd_format(65536) == "nvfp4"
+
+    with env_pinned("HALO_SM120_DENSE_LOWP", "hybrid"), env_pinned("HALO_SM120_DENSE_NVFP4_BWD_MAX_TOKENS", "-1"):
+        assert resolve_sm120_dense_bwd_format(65536) == "nvfp4"
+
+    with env_pinned("HALO_SM120_DENSE_LOWP", "nvfp4"), env_pinned("HALO_SM120_DENSE_NVFP4_BWD_MAX_TOKENS", "64"):
+        assert resolve_sm120_dense_bwd_format(128) == "nvfp4"
+
+    with env_pinned("HALO_SM120_DENSE_LOWP", "mxfp8"), env_pinned("HALO_SM120_DENSE_NVFP4_BWD_MAX_TOKENS", "0"):
+        assert resolve_sm120_dense_bwd_format(128) == "mxfp8"
+
+    with env_pinned("HALO_SM120_DENSE_LOWP", "off"):
+        assert resolve_sm120_dense_bwd_format(128) is None
+
+    with (
+        env_pinned("HALO_SM120_DENSE_LOWP", "hybrid"),
+        env_pinned("HALO_SM120_SWIGLU_BWD_AMAX", "1"),
+        env_pinned("HALO_SM120_DENSE_NVFP4_BWD_MAX_TOKENS", "64"),
+    ):
+        assert supports_swiglu_bwd_amax(torch.empty((64, 256), dtype=torch.bfloat16)) is True
+        assert supports_swiglu_bwd_amax(torch.empty((65, 256), dtype=torch.bfloat16)) is False
+
+    with (
+        env_pinned("HALO_SM120_DENSE_LOWP", "hybrid"),
+        env_pinned("HALO_SM120_SWIGLU_BWD_AMAX", "1"),
+        env_pinned("HALO_SM120_DENSE_NVFP4_BWD_MAX_TOKENS", "0"),
+    ):
+        assert supports_swiglu_bwd_amax(torch.empty((65, 256), dtype=torch.bfloat16)) is True
+
+
+def test_sm120_dense_nvfp4_bwd_max_tokens_dispatch_offload_and_capture(monkeypatch):
+    """Verify ``hybrid`` backward switches cleanly from SR NVFP4 (``M <= cap``) to MXFP8 (``M > cap``) while keeping
+    MXFP8 forward, CPU BF16 offload, and static CUDA Graph capture intact."""
+    capturing = {"active": False}
+    quant_events: list[tuple[str, bool, int]] = []
+    mm_events: list[tuple[str, str, int]] = []
+    warm_calls: list[tuple[str, str, bool]] = []
+
+    def fake_supports_weight(weight, *, mode=None):
+        return (
+            weight.ndim == 2
+            and not weight.requires_grad
+            and weight.dtype == torch.bfloat16
+            and weight.shape[0] % 128 == 0
+            and weight.shape[1] % 128 == 0
+        )
+
+    def fake_supports_op(x_2d, weight, bias=None, *, mode=None):
+        return x_2d.ndim == 2 and x_2d.shape[0] >= 1 and fake_supports_weight(weight)
+
+    def fake_quant_cuda(x_2d, fmt, *, use_sr=False, use_four_six=None, amax_partials=None):
+        quant_events.append((fmt, bool(use_sr), int(x_2d.shape[0])))
+        if fmt == "mxfp8":
+            q, sf = quantize_mxfp8_blocked_ref(x_2d)
+            return sm120_dense_lowp._QuantizedMatrix(qdata=q, scale=sf, quant_format="mxfp8")
+        q, sf, pts = quantize_nvfp4_blocked_ref(
+            x_2d, use_sr=use_sr, use_four_six=use_four_six, amax_partials=amax_partials
+        )
+        return sm120_dense_lowp._QuantizedMatrix(qdata=q, scale=sf, quant_format="nvfp4", per_tensor_scale=pts)
+
+    def fake_quack_mm(a_q, b_q, *, out_dtype, bias=None):
+        mm_events.append((a_q.quant_format, b_q.quant_format, int(a_q.qdata.shape[0])))
+        if a_q.quant_format == "mxfp8":
+            a_f = dequantize_mxfp8_blocked_ref(a_q.qdata, a_q.scale)
+            b_f = dequantize_mxfp8_blocked_ref(b_q.qdata, b_q.scale)
+        else:
+            a_f = dequantize_nvfp4_blocked_ref(a_q.qdata, a_q.scale, a_q.per_tensor_scale)
+            b_f = dequantize_nvfp4_blocked_ref(b_q.qdata, b_q.scale, b_q.per_tensor_scale)
+        out = torch.mm(a_f, b_f.t())
+        if bias is not None:
+            out = out + bias.float()
+        return out.to(out_dtype)
+
+    def guarded_mem_get_info(_device):
+        if capturing["active"]:
+            raise AssertionError("CUDA Graph capture must never query mem_get_info")
+        return (80_000_000_000, 96_000_000_000)
+
+    monkeypatch.setattr(sm120_dense_lowp, "_HAS_TRITON", True)
+    monkeypatch.setattr(sm120_dense_lowp, "_has_quack_blockscaled", lambda: True)
+    monkeypatch.setattr(sm120_dense_lowp, "supports_sm120_dense_lowp_weight", fake_supports_weight)
+    monkeypatch.setattr(sm120_dense_lowp, "supports_sm120_dense_lowp", fake_supports_op)
+    monkeypatch.setattr(sm120_dense_lowp, "_quantize_2d_cuda", fake_quant_cuda)
+    monkeypatch.setattr(sm120_dense_lowp, "_quack_blockscaled_mm", fake_quack_mm)
+    monkeypatch.setattr(
+        sm120_dense_lowp,
+        "_warm_sm120_dense_kernels",
+        lambda _dev, fwd_fmt, bwd_fmt, *, has_bias: warm_calls.append((fwd_fmt, bwd_fmt, has_bias)),
+    )
+    monkeypatch.setattr(torch.cuda, "is_current_stream_capturing", lambda: capturing["active"])
+    monkeypatch.setattr(torch.cuda, "mem_get_info", guarded_mem_get_info)
+    monkeypatch.setattr(torch.cuda, "memory_reserved", lambda _d: 0)
+    monkeypatch.setattr(torch.cuda, "memory_allocated", lambda _d: 0)
+
+    try:
+        clear_sm120_dense_weight_cache()
+        lin = nn.Linear(128, 128, bias=False, dtype=torch.bfloat16)
+        lin.weight.requires_grad_(False)
+        w = lin.weight
+
+        with (
+            env_pinned("HALO_SM120_DENSE_LOWP", "hybrid"),
+            env_pinned("HALO_SM120_DENSE_LOWP_BWD_SR", "1"),
+            env_pinned("HALO_SM120_DENSE_LOWP_MIN_ROWS", "1"),
+            env_pinned("HALO_SM120_DENSE_LOWP_OFFLOAD_BF16", "1"),
+            env_pinned("HALO_SM120_DENSE_NVFP4_BWD_MAX_TOKENS", "64"),
+        ):
+            count, _ = sm120_dense_lowp.warm_sm120_dense_lowp_weights([(w, True)])
+            assert count == 1
+            assert ("mxfp8", "nvfp4", True) in warm_calls
+            assert ("bf16", "mxfp8", False) in warm_calls
+            warm_calls.clear()
+            sm120_dense_lowp.warm_sm120_dense_lowp_weights([(w, False)])
+            assert warm_calls == [("mxfp8", "nvfp4", False)]
+
+            # Offload GPU BF16 storage to CPU backup; subsequent format swaps must keep it offloaded.
+            refcounts = sm120_dense_lowp.compute_storage_refcounts(lin)
+            assert sm120_dense_lowp.offload_frozen_bf16_weight(w, [(lin, 0, 128)], refcounts, allow_cpu=True)
+            assert w.untyped_storage().nbytes() == 0
+
+            # 1. M=64 (<= cap): forward MXFP8, backward SR NVFP4, zero cache mutation during capture.
+            x_small = torch.randn(64, 128, dtype=torch.bfloat16)
+            dy_small = torch.randn(64, 128, dtype=torch.bfloat16)
+            capturing["active"] = True
+            mm_events.clear()
+            quant_events.clear()
+            out_small = sm120_dense_lowp.sm120_dense_linear_fwd(x_small, w)
+            dx_small = sm120_dense_lowp.sm120_dense_linear_bwd_dx(dy_small, w)
+            capturing["active"] = False
+            assert out_small.shape == (64, 128) and dx_small.shape == (64, 128)
+            assert mm_events == [("mxfp8", "mxfp8", 64), ("nvfp4", "nvfp4", 64)]
+            assert quant_events == [("mxfp8", False, 64), ("nvfp4", True, 64)]
+
+            # 2. Attempting to switch backward format mid-capture without eager warmup fails loud.
+            dy_large = torch.randn(128, 128, dtype=torch.bfloat16)
+            capturing["active"] = True
+            with pytest.raises(RuntimeError, match="CUDA Graph capture"):
+                sm120_dense_lowp.sm120_dense_linear_bwd_dx(dy_large, w)
+            capturing["active"] = False
+
+            # 3. Eager warmup at M=128 (> cap): forward stays MXFP8, backward swaps cached bwd_t to MXFP8
+            #    without un-offloading the BF16 storage.
+            x_large = torch.randn(128, 128, dtype=torch.bfloat16)
+            mm_events.clear()
+            quant_events.clear()
+            cached_before = get_or_build_sm120_dense_weight_cache(w)
+            assert cached_before is not None and cached_before.bwd_t.quant_format == "nvfp4"
+            out_large = sm120_dense_lowp.sm120_dense_linear_fwd(x_large, w)
+            dx_large = sm120_dense_lowp.sm120_dense_linear_bwd_dx(dy_large, w)
+            assert out_large.shape == (128, 128) and dx_large.shape == (128, 128)
+            assert w.untyped_storage().nbytes() == 0
+            cached_after = get_or_build_sm120_dense_weight_cache(w)
+            assert cached_after is not None and cached_after.fwd is cached_before.fwd
+            assert cached_after.bwd_t.quant_format == "mxfp8"
+            assert mm_events == [("mxfp8", "mxfp8", 128), ("mxfp8", "mxfp8", 128)]
+            assert quant_events[-1] == ("mxfp8", False, 128)
+
+            # 4. Subsequent CUDA Graph capture at M=128 hits cache in O(1) with zero weight re-quantization.
+            capturing["active"] = True
+            mm_events.clear()
+            quant_events.clear()
+            sm120_dense_lowp.sm120_dense_linear_fwd(x_large, w)
+            sm120_dense_lowp.sm120_dense_linear_bwd_dx(dy_large, w)
+            capturing["active"] = False
+            assert mm_events == [("mxfp8", "mxfp8", 128), ("mxfp8", "mxfp8", 128)]
+            assert quant_events == [("mxfp8", False, 128), ("mxfp8", False, 128)]
+            assert get_or_build_sm120_dense_weight_cache(w) is cached_after
+
+        # 5. Env override to 0 (unlimited) keeps M=128 on SR NVFP4 backward.
+        with (
+            env_pinned("HALO_SM120_DENSE_LOWP", "hybrid"),
+            env_pinned("HALO_SM120_DENSE_LOWP_BWD_SR", "1"),
+            env_pinned("HALO_SM120_DENSE_LOWP_MIN_ROWS", "1"),
+            env_pinned("HALO_SM120_DENSE_NVFP4_BWD_MAX_TOKENS", "0"),
+        ):
+            mm_events.clear()
+            quant_events.clear()
+            sm120_dense_lowp.sm120_dense_linear_bwd_dx(dy_large, w)
+            assert mm_events == [("nvfp4", "nvfp4", 128)]
+            assert quant_events[-1] == ("nvfp4", True, 128)
+            assert w.untyped_storage().nbytes() == 0
+    finally:
+        clear_sm120_dense_weight_cache()
+        sm120_dense_lowp._offloaded_bf16_backups.clear()
+        sm120_dense_lowp._packed_member_offloads.clear()
+
+
 if __name__ == "__main__":
     raise SystemExit(pytest.main([__file__, "-v"]))

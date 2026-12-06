@@ -27,6 +27,7 @@ from halo.env import (
     sm120_dense_lowp_mode,
     sm120_dense_lowp_offload_bf16_enabled,
     sm120_dense_lowp_skip_edge_layers,
+    sm120_dense_nvfp4_bwd_max_tokens,
     sm120_fused_nvfp4_amax_enabled,
     sm120_nvfp4_philox4x_ldg128_enabled,
     sm120_swiglu_bwd_amax_enabled,
@@ -140,9 +141,9 @@ def supports_swiglu_bwd_amax(tensor: torch.Tensor) -> bool:
     """Whether a packed SwiGLU backward ``dY [M, 2*H]`` should emit per-CTA post-BF16 amax partials for NVFP4."""
     if not sm120_swiglu_bwd_amax_enabled():
         return False
-    if sm120_dense_lowp_mode() not in ("hybrid", "nvfp4"):
-        return False
     if tensor.ndim != 2 or tensor.dtype != torch.bfloat16 or tensor.numel() == 0:
+        return False
+    if resolve_sm120_dense_bwd_format(tensor.shape[0]) != "nvfp4":
         return False
     if tensor.is_cuda:
         if not _HAS_TRITON or not is_sm120_cuda_device(tensor.device):
@@ -244,6 +245,25 @@ def is_sm120_cuda_device(device: torch.device | int | None = None) -> bool:
 def _resolve_formats(mode: str | None = None) -> tuple[str, str] | None:
     resolved = sm120_dense_lowp_mode() if mode is None else mode
     return _MODE_FORMATS.get(resolved)
+
+
+def resolve_sm120_dense_bwd_format(num_tokens: int, *, mode: str | None = None) -> str | None:
+    """Effective SM120 backward quantization format for ``num_tokens`` rows.
+
+    In ``hybrid`` mode, switches backward from NVFP4 to MXFP8 once ``num_tokens`` exceeds
+    ``HALO_SM120_DENSE_NVFP4_BWD_MAX_TOKENS`` (when positive) so large-batch, attention-dominated steps avoid
+    4-bit stochastic-rounding quantization variance while keeping MXFP8 forward unchanged.
+    """
+    resolved_mode = sm120_dense_lowp_mode() if mode is None else mode
+    formats = _MODE_FORMATS.get(resolved_mode)
+    if formats is None:
+        return None
+    _, bwd_fmt = formats
+    if resolved_mode == "hybrid" and bwd_fmt == "nvfp4":
+        max_tokens = sm120_dense_nvfp4_bwd_max_tokens()
+        if max_tokens > 0 and num_tokens > max_tokens:
+            return "mxfp8"
+    return bwd_fmt
 
 
 def _min_k_align(quant_format: str) -> int:
@@ -1540,7 +1560,10 @@ def _estimated_cache_bytes(
 
 
 def get_or_build_sm120_dense_weight_cache(
-    weight: torch.Tensor, *, mode: str | None = None
+    weight: torch.Tensor,
+    *,
+    mode: str | None = None,
+    bwd_fmt_override: str | None = None,
 ) -> _CachedDenseWeight | None:
     """Return cached ``sm_120`` quantized forward+backward weights for frozen ``weight [N, K]``.
 
@@ -1552,6 +1575,7 @@ def get_or_build_sm120_dense_weight_cache(
     if formats is None or weight.requires_grad or is_sm120_weight_mutable_alias(weight):
         return None
     fwd_fmt, bwd_fmt = formats
+    eff_bwd_fmt = bwd_fmt if bwd_fmt_override is None else bwd_fmt_override
     four_six = sm120_dense_lowp_four_six()
     exclude_fwd = (fwd_fmt == "bf16") or (mode is None and _is_weight_fwd_excluded(weight))
     key = id(weight)
@@ -1568,7 +1592,7 @@ def get_or_build_sm120_dense_weight_cache(
             return None
         fp = _weight_fingerprint(weight, fwd_fmt, bwd_fmt, four_six, exclude_fwd=exclude_fwd)
 
-    needed = _estimated_cache_bytes(weight.shape[0], weight.shape[1], fwd_fmt, bwd_fmt, exclude_fwd=exclude_fwd)
+    needed = _estimated_cache_bytes(weight.shape[0], weight.shape[1], fwd_fmt, eff_bwd_fmt, exclude_fwd=exclude_fwd)
     min_free = int(sm120_dense_lowp_min_free_gb() * _DECIMAL_GB)
     driver_free, _ = torch.cuda.mem_get_info(weight.device)
     allocator_free = max(0, torch.cuda.memory_reserved(weight.device) - torch.cuda.memory_allocated(weight.device))
@@ -1582,15 +1606,52 @@ def get_or_build_sm120_dense_weight_cache(
             None if exclude_fwd else _quantize_2d_cuda(weight.detach(), fwd_fmt, use_sr=False, use_four_six=four_six)
         )
         wt_bf16 = weight.detach().t().contiguous()
-        if bwd_fmt == "mxfp8" and (wt_bf16.shape[1] % _MXFP8_K_ALIGN) != 0:
+        if eff_bwd_fmt == "mxfp8" and (wt_bf16.shape[1] % _MXFP8_K_ALIGN) != 0:
             v_pad = resolve_lm_head_mxfp8_vocab_pad(wt_bf16.shape[1])
             wt_bf16 = F.pad(wt_bf16, (0, v_pad - wt_bf16.shape[1]))
-        w_bwd_t = _quantize_2d_cuda(wt_bf16, bwd_fmt, use_sr=False, use_four_six=four_six)
+        w_bwd_t = _quantize_2d_cuda(wt_bf16, eff_bwd_fmt, use_sr=False, use_four_six=four_six)
         del wt_bf16
     entry = _CachedDenseWeight(fingerprint=fp, fwd=w_fwd, bwd_t=w_bwd_t)
     _dense_weight_cache[key] = (fp, entry)
     weakref.finalize(weight, _dense_weight_cache.pop, key, None)
     return entry
+
+
+def _swap_cached_bwd_format(
+    weight: torch.Tensor,
+    cached: _CachedDenseWeight,
+    target_bwd_fmt: str,
+) -> _CachedDenseWeight | None:
+    """Replace ``cached.bwd_t`` with ``target_bwd_fmt`` while preserving ``cached.fwd`` and any CPU BF16 offload.
+
+    Runs once on eager warmup when ``M`` crosses ``HALO_SM120_DENSE_NVFP4_BWD_MAX_TOKENS``; raises loudly during
+    CUDA Graph capture so callers never silently allocate or change precision inside a captured graph.
+    """
+    if cached.bwd_t.quant_format == target_bwd_fmt:
+        return cached
+    if torch.cuda.is_current_stream_capturing():
+        raise RuntimeError(
+            "Cannot switch SM120 dense backward weight cache format during CUDA Graph capture; "
+            "run at least one eager warmup step at the capture shape before capturing."
+        )
+    four_six = sm120_dense_lowp_four_six()
+    with torch.no_grad():
+        if weight.untyped_storage().nbytes() == 0:
+            resolved = _resolve_offloaded_owner(weight)
+            if resolved is None:
+                return None
+            _, cpu_backup, row_start, row_end = resolved
+            wt_bf16 = cpu_backup[row_start:row_end].to(device=weight.device, non_blocking=False).t().contiguous()
+        else:
+            wt_bf16 = weight.detach().t().contiguous()
+        if target_bwd_fmt == "mxfp8" and (wt_bf16.shape[1] % _MXFP8_K_ALIGN) != 0:
+            v_pad = resolve_lm_head_mxfp8_vocab_pad(wt_bf16.shape[1])
+            wt_bf16 = F.pad(wt_bf16, (0, v_pad - wt_bf16.shape[1]))
+        new_bwd_t = _quantize_2d_cuda(wt_bf16, target_bwd_fmt, use_sr=False, use_four_six=four_six)
+        del wt_bf16
+    updated = _CachedDenseWeight(fingerprint=cached.fingerprint, fwd=cached.fwd, bwd_t=new_bwd_t)
+    _dense_weight_cache[id(weight)] = (cached.fingerprint, updated)
+    return updated
 
 
 def supports_sm120_mxfp8_lm_head(x_2d: torch.Tensor, weight: torch.Tensor) -> bool:
@@ -1745,17 +1806,21 @@ def sm120_dense_linear_bwd_dx(
 ) -> torch.Tensor:
     """Compute ``grad_out_2d @ weight`` on ``sm_120`` SR NVFP4/MXFP8 Tensor Cores when eligible, else BF16."""
     if supports_sm120_dense_lowp(grad_out_2d, weight):
-        cached = get_or_build_sm120_dense_weight_cache(weight)
-        if cached is not None:
-            use_sr = cached.bwd_t.quant_format == "nvfp4" and sm120_dense_lowp_bwd_sr()
-            dy_q = _quantize_2d_cuda(
-                grad_out_2d,
-                cached.bwd_t.quant_format,
-                use_sr=use_sr,
-                use_four_six=(not use_sr and sm120_dense_lowp_four_six()),
-                amax_partials=amax_partials,
-            )
-            return _quack_blockscaled_mm(dy_q, cached.bwd_t, out_dtype=grad_out_2d.dtype)
+        target_bwd_fmt = resolve_sm120_dense_bwd_format(grad_out_2d.shape[0])
+        cached = get_or_build_sm120_dense_weight_cache(weight, bwd_fmt_override=target_bwd_fmt)
+        if cached is not None and target_bwd_fmt is not None:
+            if cached.bwd_t.quant_format != target_bwd_fmt:
+                cached = _swap_cached_bwd_format(weight, cached, target_bwd_fmt)
+            if cached is not None:
+                use_sr = cached.bwd_t.quant_format == "nvfp4" and sm120_dense_lowp_bwd_sr()
+                dy_q = _quantize_2d_cuda(
+                    grad_out_2d,
+                    cached.bwd_t.quant_format,
+                    use_sr=use_sr,
+                    use_four_six=(not use_sr and sm120_dense_lowp_four_six()),
+                    amax_partials=amax_partials if cached.bwd_t.quant_format == "nvfp4" else None,
+                )
+                return _quack_blockscaled_mm(dy_q, cached.bwd_t, out_dtype=grad_out_2d.dtype)
     if weight.untyped_storage().nbytes() == 0:
         restore_offloaded_sm120_weight(weight)
     return torch.mm(grad_out_2d, weight)
@@ -1934,7 +1999,10 @@ def warm_sm120_dense_lowp_weights(
                     on_offloaded[wid]()
     if offloaded_any and torch.cuda.is_available() and not torch.cuda.is_current_stream_capturing():
         torch.cuda.empty_cache()
+    resolved_mode = sm120_dense_lowp_mode() if mode is None else mode
     for device, bias_flags in devices_with_bias.items():
         for flag in bias_flags:
             _warm_sm120_dense_kernels(device, fwd_fmt, bwd_fmt, has_bias=flag)
+        if resolved_mode == "hybrid" and sm120_dense_nvfp4_bwd_max_tokens() > 0 and False not in bias_flags:
+            _warm_sm120_dense_kernels(device, "bf16", "mxfp8", has_bias=False)
     return cached_count, cached_bytes
