@@ -771,7 +771,7 @@ for mode in ("none", "non_reentrant", "reentrant"):
     assert torch.allclose(u1_c.grad, u1_r.grad, atol=1e-5, rtol=1e-5), f"mode={mode} u1 diff"
     assert torch.allclose(h_c.grad, h_r.grad, atol=1e-5, rtol=1e-5), f"mode={mode} h diff"
 
-# 2) Non-RMSNorm group path (1024x1): chain_u exact parity
+# 2) Non-RMSNorm group path: chain_u exact parity
 u0_gr = u0_base.clone().requires_grad_(True)
 u1_gr = u1_base.clone().requires_grad_(True)
 h_gr = h_base.clone().requires_grad_(True)

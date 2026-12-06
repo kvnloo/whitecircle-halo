@@ -387,7 +387,7 @@ def test_inkling2_loop_step_memory_probe_and_gradient_parity(mode: str):
     assert min(coses_unckpt) > min_thresh and sum(coses_unckpt) / len(coses_unckpt) > mean_thresh, (mode, coses_unckpt)
 
 
-def test_inkling2_loop_multistep_loss_mean_parity():
+def test_inkling2_loop_multistep_loss_close_to_uncompressed():
     """Multi-step AdamW loss under COAT FP8 compression stays within 0.05% of the uncompressed run."""
     model_ref = _tiny_inkling2_loop()
     model_fp8 = copy.deepcopy(model_ref)
