@@ -816,7 +816,7 @@ def _import_distributed_sft_trainer(monkeypatch):
             {
                 "__version__": "0.0.0",
                 "jit": lambda fn=None, **_kw: fn if fn is not None else (lambda f: f),
-                "autotune": lambda **_kw: (lambda f: f),
+                "autotune": lambda **_kw: lambda f: f,
                 "constexpr_function": lambda f: f,
                 "Config": lambda *args, **kw: (args, kw),
                 "language": tl_mod,

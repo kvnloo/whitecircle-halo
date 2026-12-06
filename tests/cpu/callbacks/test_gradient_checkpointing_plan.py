@@ -932,9 +932,8 @@ def _sft_main_rows(tmp_path, yaml_body: str, *, preprocessed_packed: bool | None
         captured.update(packed_rows=kwargs["packed_rows"], multimodal_rows=kwargs["multimodal_rows"])
         raise _Stop
 
-    no_op = {
-        name: mock.DEFAULT
-        for name in (
+    no_op = dict.fromkeys(
+        (
             "reject_multi_document_rows",
             "reject_unsupported_vlm_sft_options",
             "install_resolved_tokenizer",
@@ -942,8 +941,9 @@ def _sft_main_rows(tmp_path, yaml_body: str, *, preprocessed_packed: bool | None
             "apply_vision_options",
             "log_model_info",
             "log_script_dataset_examples",
-        )
-    }
+        ),
+        mock.DEFAULT,
+    )
     data = (dataset["train"], dataset["test"], None, mock.Mock())
     with (
         mock.patch.multiple(module, **no_op),

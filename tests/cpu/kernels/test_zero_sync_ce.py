@@ -903,7 +903,7 @@ def test_compacted_and_zero_sync_bf16_fwd_mxfp8_bwd_dispatch_exact_fwd_and_prequ
     monkeypatch.setattr(torch.cuda, "is_current_stream_capturing", lambda: True)
     mem_calls = {"n": 0}
     monkeypatch.setattr(
-        torch.cuda, "mem_get_info", lambda *_a, **_k: (mem_calls.__setitem__("n", mem_calls["n"] + 1) or (0, 0))
+        torch.cuda, "mem_get_info", lambda *_a, **_k: mem_calls.__setitem__("n", mem_calls["n"] + 1) or (0, 0)
     )
     with env_pinned("HALO_LM_HEAD_BF16_FWD_MXFP8_BWD", "1"), env_pinned("HALO_SM120_DENSE_LOWP", "hybrid"):
         assert lowp_mod.get_or_build_sm120_lm_head_bwd_mxfp8_weight(w) is None
@@ -937,7 +937,7 @@ def test_compacted_and_zero_sync_bf16_fwd_mxfp8_bwd_dispatch_exact_fwd_and_prequ
     monkeypatch.setattr(
         lowp_mod,
         "offload_frozen_bf16_weight",
-        lambda *_a, **_k: (offload_called.__setitem__("n", offload_called["n"] + 1) or False),
+        lambda *_a, **_k: offload_called.__setitem__("n", offload_called["n"] + 1) or False,
     )
 
     with env_pinned("HALO_LM_HEAD_BF16_FWD_MXFP8_BWD", "1"), env_pinned("HALO_SM120_DENSE_LOWP", "hybrid"):
