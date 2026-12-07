@@ -30,6 +30,7 @@ from halo.env import (
 )
 from halo.kernels.coat_actcomp import coat_actcomp_context, warm_coat_actcomp_kernels
 from halo.kernels.logprobs import LABEL_IGNORE_INDEX
+from halo.kernels.sm120_dense_lowp import preserve_sm120_sr_seed_counter
 from halo.models.introspection.module_tree import media_module_names
 from halo.models.moe.balancing import BALANCING_BIASES_ATTR
 from halo.models.upstream.muse_glimmer import static_muse_chunked_loss
@@ -1533,7 +1534,11 @@ class CudaGraphSftRunner:
                 coat_actcomp_context(model, enabled=coat_active),
                 torch.random.fork_rng(devices=[device]),
             ):
-                with torch.cuda.stream(capture_stream), _preserve_moe_router_counters(trainer):
+                with (
+                    torch.cuda.stream(capture_stream),
+                    _preserve_moe_router_counters(trainer),
+                    preserve_sm120_sr_seed_counter(device),
+                ):
                     # Pass 1 on side stream discovers active trainable parameters receiving gradients (e.g. text LoRA
                     # adapters on a VLM composite while frozen vision weights stay untouched).
                     loss, _ = self._forward_and_scale(

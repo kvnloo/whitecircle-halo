@@ -11,13 +11,20 @@ from peft import LoraConfig, get_peft_model
 from transformers.models.muse_glimmer.configuration_muse_glimmer import MuseGlimmerConfig
 from transformers.models.muse_glimmer.modeling_muse_glimmer import MuseGlimmerForConditionalGeneration
 
+import halo.kernels.fused_lora as fused_lora_mod
+import halo.kernels.sm120_dense_lowp as lowp_mod
 from halo.callbacks.gradient_checkpointing_plan import (
     GradientCheckpointingPlanCallback,
     MemoryReader,
 )
 from halo.kernels.coat_actcomp import CoatActCompStats, coat_actcomp_context
-from halo.kernels.fused_lora import discover_sm120_dense_lora_modules
-from halo.kernels.sm120_dense_lowp import _get_sr_seed_counter, _sr_seed_counters
+from halo.kernels.fused_lora import discover_sm120_dense_lora_modules, fused_lora_linear
+from halo.kernels.sm120_dense_lowp import (
+    _get_sr_seed_counter,
+    _SM120FrozenLinearFunction,
+    _sr_seed_counters,
+    preserve_sm120_sr_seed_counter,
+)
 from halo.models.families.muse_glimmer import apply_muse_glimmer_pointwise
 from halo.models.gradient_checkpointing_plan import (
     PlanContext,
@@ -433,6 +440,71 @@ def test_ws4_step2_step3_to_ws5_cuda_graph_handoff_on_muse_glimmer_lora_dropout(
     assert len(capture_calls) == 2
     assert capture_calls[1]["coat_active"] is False
     assert replays == 3
+
+
+def test_ws3_fused_and_frozen_backward_preserve_owner_id_under_coat_bypass(monkeypatch):
+    """Both _FusedLoraLinearFunction and _SM120FrozenLinearFunction must pass the original registered frozen weight
+    owner (exact id) to sm120_dense_linear_bwd_dx under COAT saved_tensors_hooks, avoiding detach() cache misses."""
+    base_weight = torch.nn.Parameter(torch.randn(16, 16, dtype=torch.bfloat16), requires_grad=False)
+    lora_a = torch.nn.Parameter(torch.randn(4, 16, dtype=torch.bfloat16), requires_grad=True)
+    lora_b = torch.nn.Parameter(torch.randn(16, 4, dtype=torch.bfloat16), requires_grad=True)
+
+    seen_ids_fused: list[int] = []
+    seen_ids_frozen: list[int] = []
+
+    def _spy_fused_bwd(grad_out, weight):
+        seen_ids_fused.append(id(weight))
+        assert weight is base_weight, "COAT detach() changed frozen base_weight identity in _FusedLoraLinearFunction"
+        return torch.mm(grad_out, weight)
+
+    def _spy_frozen_bwd(grad_out, weight):
+        seen_ids_frozen.append(id(weight))
+        assert weight is base_weight, "COAT detach() changed frozen weight identity in _SM120FrozenLinearFunction"
+        return torch.mm(grad_out, weight)
+
+    monkeypatch.setattr(
+        fused_lora_mod, "sm120_dense_linear_fwd", lambda x, w, b=None: torch.nn.functional.linear(x, w, b)
+    )
+    monkeypatch.setattr(fused_lora_mod, "sm120_dense_linear_bwd_dx", _spy_fused_bwd)
+    monkeypatch.setattr(lowp_mod, "sm120_dense_linear_fwd", lambda x, w, b=None: torch.nn.functional.linear(x, w, b))
+    monkeypatch.setattr(lowp_mod, "sm120_dense_linear_bwd_dx", _spy_frozen_bwd)
+
+    with coat_actcomp_context(None, enabled=True, min_numel=1, min_last_dim=16):
+        x1 = torch.randn(4, 16, dtype=torch.bfloat16, requires_grad=True)
+        fused_lora_linear(x1, base_weight, None, lora_a, lora_b, None, 2.0).sum().backward()
+
+        x2 = torch.randn(4, 16, dtype=torch.bfloat16, requires_grad=True)
+        _SM120FrozenLinearFunction.apply(x2, base_weight, None).sum().backward()
+
+    assert seen_ids_fused == [id(base_weight)]
+    assert seen_ids_frozen == [id(base_weight)]
+
+
+def test_ws3_preserve_sr_seed_counter_restores_across_warmup():
+    """preserve_sm120_sr_seed_counter restores pre-existing and lazily-created SR counters after side-stream warmup."""
+    fake_cuda = SimpleNamespace(type="cuda", index=7)
+    _sr_seed_counters.pop(7, None)
+    try:
+        # 1) Pre-existing counter mutated during warmup (including on exception) is restored identically.
+        counter = torch.tensor([42], dtype=torch.int32)
+        _sr_seed_counters[7] = counter
+        with preserve_sm120_sr_seed_counter(fake_cuda):  # type: ignore[arg-type]
+            _sr_seed_counters[7].add_(9)
+            assert int(_sr_seed_counters[7].item()) == 51
+        assert int(_sr_seed_counters[7].item()) == 42
+
+        with pytest.raises(RuntimeError), preserve_sm120_sr_seed_counter(fake_cuda):  # type: ignore[arg-type]
+            _sr_seed_counters[7].add_(3)
+            raise RuntimeError("boom")
+        assert int(_sr_seed_counters[7].item()) == 42
+
+        # 2) Lazily created counter inside warmup resets back to initial seed 1.
+        _sr_seed_counters.pop(7, None)
+        with preserve_sm120_sr_seed_counter(fake_cuda):  # type: ignore[arg-type]
+            _sr_seed_counters[7] = torch.tensor([7], dtype=torch.int32)
+        assert int(_sr_seed_counters[7].item()) == 1
+    finally:
+        _sr_seed_counters.pop(7, None)
 
 
 def test_sft_trainer_preserves_mixin_training_step_for_benchmark_recording():

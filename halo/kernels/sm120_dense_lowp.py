@@ -4,10 +4,11 @@ precision policy across all shapes, and streams layer-by-layer quantization with
 
 from __future__ import annotations
 
+import contextlib
 import functools
 import logging
 import weakref
-from collections.abc import Callable, Sequence
+from collections.abc import Callable, Iterator, Sequence
 from dataclasses import dataclass
 
 import torch
@@ -965,6 +966,27 @@ def _get_sr_seed_counter(device: torch.device) -> torch.Tensor:
     return counter
 
 
+@contextlib.contextmanager
+def preserve_sm120_sr_seed_counter(device: torch.device) -> Iterator[None]:
+    """Snapshot and restore the device-resident SM120 NVFP4 SR seed counter on the current stream so
+    graph-capture warm-up backwards never shift the live stochastic-rounding seed sequence."""
+    if device.type != "cuda":
+        yield
+        return
+    idx = device.index if device.index is not None else torch.cuda.current_device()
+    counter = _sr_seed_counters.get(idx)
+    snapshot = counter.clone() if counter is not None else None
+    try:
+        yield
+    finally:
+        live = _sr_seed_counters.get(idx)
+        if live is not None:
+            if snapshot is not None:
+                live.copy_(snapshot)
+            else:
+                live.fill_(1)
+
+
 def _get_nvfp4_amax_scratch(device: torch.device) -> tuple[torch.Tensor, torch.Tensor]:
     idx = device.index if device.index is not None else torch.cuda.current_device()
     stream_id = int(torch.cuda.current_stream(device).cuda_stream)
@@ -1534,13 +1556,14 @@ class _SM120FrozenLinearFunction(torch.autograd.Function):
         weight: torch.Tensor,
         bias: torch.Tensor | None,
     ) -> torch.Tensor:
-        ctx.save_for_backward(weight)
+        # Preserve the registered frozen owner outside saved_tensors_hooks so COAT bypass detach() keeps id(weight).
+        ctx.frozen_weight = weight
         ctx.has_bias = bias is not None
         return sm120_dense_linear_fwd(x_2d, weight, bias)
 
     @staticmethod
     def backward(ctx, grad_out: torch.Tensor):
-        (weight,) = ctx.saved_tensors
+        weight = ctx.frozen_weight
         need_x, _, need_b = ctx.needs_input_grad
         grad_x = sm120_dense_linear_bwd_dx(grad_out, weight) if need_x else None
         grad_b = grad_out.sum(dim=0) if (ctx.has_bias and need_b) else None

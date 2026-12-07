@@ -114,7 +114,10 @@ class _FusedLoraLinearFunction(torch.autograd.Function):
                 out_lora.add_(b_b, alpha=scaling)
             out = out_lora.to(base_dtype)
 
-        ctx.save_for_backward(x_2d, h, base_weight, lora_a_weight, lora_b_weight)
+        # Preserve the registered frozen owner outside saved_tensors_hooks so outer bypass hooks (e.g. COAT
+        # tensor.detach()) never change id(base_weight) and miss the SM120 cache or CPU-offload registry in backward.
+        ctx.save_for_backward(x_2d, h, None if base_is_frozen else base_weight, lora_a_weight, lora_b_weight)
+        ctx.frozen_base_weight = base_weight if base_is_frozen else None
         ctx.leading_shape = leading_shape
         ctx.scaling = scaling
         ctx.base_dtype = base_dtype
@@ -172,7 +175,8 @@ class _FusedLoraLinearFunction(torch.autograd.Function):
 
         grad_x_2d: torch.Tensor | None = None
         if need_x:
-            w_base = _cast_base_weight(base_weight, base_dtype)
+            raw_base = ctx.frozen_base_weight if ctx.frozen_base_weight is not None else base_weight
+            w_base = _cast_base_weight(raw_base, base_dtype)
             grad_x_2d = sm120_dense_linear_bwd_dx(g_base, w_base) if ctx.base_is_frozen else torch.mm(g_base, w_base)
 
         grad_w_a: torch.Tensor | None = None
