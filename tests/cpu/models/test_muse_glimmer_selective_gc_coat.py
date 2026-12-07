@@ -419,21 +419,28 @@ def test_shared_checkpoint_boundary_protects_bf16_inputs_under_packed_and_forced
     ids = torch.randint(0, 256, (2, 32), generator=torch.Generator().manual_seed(5))
 
     packed_ptrs: set[int] = set()
+    # Pin recorded storages across each forward so CUDA's caching allocator cannot recycle freed temporary addresses.
+    packed_storages: list[torch.UntypedStorage] = []
     orig_pack = coat_mod.pack_bf16_to_coat_fp8
 
     def _spy_pack(tensor: torch.Tensor, **kwargs):
-        packed_ptrs.add(tensor.untyped_storage().data_ptr())
+        storage = tensor.untyped_storage()
+        packed_storages.append(storage)
+        packed_ptrs.add(storage.data_ptr())
         return orig_pack(tensor, **kwargs)
 
     monkeypatch.setattr(coat_mod, "pack_bf16_to_coat_fp8", _spy_pack)
 
     ckpt_in_ptrs: set[int] = set()
-    handles = [
-        layer.register_forward_pre_hook(
-            lambda m, a: ckpt_in_ptrs.add(a[0].untyped_storage().data_ptr()) if m.gradient_checkpointing else None
-        )
-        for layer in plan_layers(peft_model)
-    ]
+    ckpt_in_storages: list[torch.UntypedStorage] = []
+
+    def _record_ckpt_input(module, args):
+        if module.gradient_checkpointing:
+            storage = args[0].untyped_storage()
+            ckpt_in_storages.append(storage)
+            ckpt_in_ptrs.add(storage.data_ptr())
+
+    handles = [layer.register_forward_pre_hook(_record_ckpt_input) for layer in plan_layers(peft_model)]
     try:
         # 1. Forced COAT with planner never called: all 4 decoder layers checkpointed -> zero layer inputs packed.
         with coat_actcomp_context(peft_model, enabled=True, min_numel=1024):
@@ -444,7 +451,9 @@ def test_shared_checkpoint_boundary_protects_bf16_inputs_under_packed_and_forced
         # 2. Packed ``apply_checkpointing_policy(..., every_n_layers=2)``: checkpointed layers keep lossless inputs.
         peft_model.zero_grad(set_to_none=True)
         packed_ptrs.clear()
+        packed_storages.clear()
         ckpt_in_ptrs.clear()
+        ckpt_in_storages.clear()
         assert apply_checkpointing_policy(peft_model, every_n_layers=2) == 2
         with coat_actcomp_context(peft_model, enabled=True, min_numel=1024):
             out2 = peft_model(input_ids=ids, labels=ids, use_cache=False)
@@ -452,6 +461,8 @@ def test_shared_checkpoint_boundary_protects_bf16_inputs_under_packed_and_forced
             out2.loss.backward()
         assert packed_ptrs  # Uncheckpointed layers still packed.
     finally:
+        packed_storages.clear()
+        ckpt_in_storages.clear()
         for handle in handles:
             handle.remove()
 
