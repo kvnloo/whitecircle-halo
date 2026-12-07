@@ -6,7 +6,7 @@ from __future__ import annotations
 
 import contextlib
 import math
-from collections.abc import Callable, Iterator
+from collections.abc import Callable, Iterator, Mapping
 from typing import Any
 
 import torch
@@ -108,6 +108,40 @@ def reset_lora_dropout_seed_counter(device: torch.device, value: int | None = No
         counter.fill_(int(value))
     _lora_dropout_seed_origins[key] = _active_initial_seed(device)
     return counter
+
+
+def lora_dropout_rng_state() -> dict[str, int]:
+    """Snapshot every live per-device LoRA dropout Philox counter as plain ``{device_key: int}`` for checkpointing."""
+    return {
+        f"{dev_type}:{idx}": int(counter.item()) for (dev_type, idx), counter in _lora_dropout_seed_counters.items()
+    }
+
+
+def load_lora_dropout_rng_state(state: Mapping[str, int] | None) -> None:
+    """Restore per-device LoRA dropout Philox counters in place after checkpoint RNG restore so resumed runs continue
+    the exact uninterrupted dropout mask stream without reseeding."""
+    if not state:
+        return
+    cuda_ok = torch.cuda.is_available()
+    cuda_count = torch.cuda.device_count() if cuda_ok else 0
+    for raw_key, raw_value in state.items():
+        if not isinstance(raw_key, str) or ":" not in raw_key:
+            continue
+        dev_type, idx_str = raw_key.rsplit(":", 1)
+        try:
+            idx = int(idx_str)
+            value = int(raw_value)
+        except (TypeError, ValueError):
+            continue
+        if dev_type == "cuda":
+            if not cuda_ok or not (0 <= idx < cuda_count):
+                continue
+            device = torch.device("cuda", idx)
+        elif dev_type == "cpu":
+            device = torch.device("cpu")
+        else:
+            continue
+        reset_lora_dropout_seed_counter(device, value)
 
 
 @contextlib.contextmanager

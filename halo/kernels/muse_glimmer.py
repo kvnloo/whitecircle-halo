@@ -23,6 +23,7 @@ from halo.kernels.sm120_dense_lowp import (
     register_sm120_weight_proj_names,
     sm120_dense_linear_bwd_dx,
     sm120_dense_linear_fwd,
+    temporary_offloaded_linear,
 )
 
 _NORM_COLUMNS = 128
@@ -761,6 +762,7 @@ class _DownProjOutputPlan(NamedTuple):
     base_dtype: torch.dtype
     lora_dtype: torch.dtype
     leading_shape: tuple[int, ...]
+    allow_sm120_base: bool = True
 
 
 def _output_anchor(device: torch.device, dtype: torch.dtype, shape: tuple[int, ...]) -> torch.Tensor:
@@ -783,6 +785,7 @@ def _down_proj_prepare_forward(
     *,
     leading_shape: tuple[int, ...],
     grad_active: bool,
+    allow_sm120_base: bool = True,
 ) -> tuple[_DownProjOutputPlan, torch.Tensor | None, torch.Tensor | None, bool, torch.dtype, torch.dtype]:
     autocast_enabled = torch.is_autocast_enabled(gate_2d.device.type)
     autocast_dtype = torch.get_autocast_dtype(gate_2d.device.type) if autocast_enabled else None
@@ -802,6 +805,7 @@ def _down_proj_prepare_forward(
             base_dtype=base_dtype,
             lora_dtype=base_dtype,
             leading_shape=leading_shape,
+            allow_sm120_base=allow_sm120_base,
         )
         return plan, None, None, False, base_dtype, base_dtype
 
@@ -836,6 +840,7 @@ def _down_proj_prepare_forward(
         base_dtype=base_dtype,
         lora_dtype=lora_dtype,
         leading_shape=leading_shape,
+        allow_sm120_base=allow_sm120_base,
     )
     return plan, h, seed_snap, use_philox_dropout, base_dtype, lora_dtype
 
@@ -856,7 +861,12 @@ def _down_proj_compute_output(plan: _DownProjOutputPlan) -> torch.Tensor:
     base_is_frozen = not plan.down_weight.requires_grad and (
         plan.down_bias is None or not plan.down_bias.requires_grad
     )
-    out = sm120_dense_linear_fwd(act_base, w_base, b_base) if base_is_frozen else F.linear(act_base, w_base, b_base)
+    if base_is_frozen and plan.allow_sm120_base:
+        out = sm120_dense_linear_fwd(act_base, w_base, b_base)
+    elif w_base.device != act_base.device:
+        out = temporary_offloaded_linear(act_base, w_base, b_base)
+    else:
+        out = F.linear(act_base, w_base, b_base)
     out_features = int(plan.down_weight.shape[0])
     if plan.h is None or plan.lora_b_weight is None:
         return out.view(*plan.leading_shape, out_features)
@@ -913,6 +923,7 @@ class _FusedSwiGLUDownProjFunction(torch.autograd.Function):
         scaling: float,
         dropout_p: float = 0.0,
         output_plan_out: list[_DownProjOutputPlan] | None = None,
+        allow_sm120_base: bool = True,
     ) -> torch.Tensor:
         leading_shape = gate.shape[:-1]
         gate_2d = _as_contiguous_2d(gate)
@@ -930,6 +941,7 @@ class _FusedSwiGLUDownProjFunction(torch.autograd.Function):
             dropout_p,
             leading_shape=leading_shape,
             grad_active=bool(ctx.next_functions),
+            allow_sm120_base=allow_sm120_base,
         )
         has_lora = lora_a_weight is not None and lora_b_weight is not None
         # Keep frozen down_weight outside saved_tensors_hooks so COAT bypass detach() preserves id(weight) for SM120.
@@ -941,6 +953,7 @@ class _FusedSwiGLUDownProjFunction(torch.autograd.Function):
         ctx.frozen_down_weight = down_weight if base_is_frozen else None
         ctx.has_lora = has_lora
         ctx.base_is_frozen = base_is_frozen
+        ctx.allow_sm120_base = allow_sm120_base
         ctx.leading_shape = leading_shape
         ctx.base_dtype = base_dtype
         ctx.lora_dtype = lora_dtype
@@ -966,7 +979,7 @@ class _FusedSwiGLUDownProjFunction(torch.autograd.Function):
             gate_2d, up_2d, saved_down = ctx.saved_tensors
             h = lora_a_weight = lora_b_weight = seed_snap = None
         down_weight = ctx.frozen_down_weight if ctx.frozen_down_weight is not None else saved_down
-        need_gate, need_up, need_w_base, need_b_base, need_w_a, need_w_b, need_b_b, _, _, _ = ctx.needs_input_grad
+        need_gate, need_up, need_w_base, need_b_base, need_w_a, need_w_b, need_b_b, _, _, _, _ = ctx.needs_input_grad
         base_dtype = ctx.base_dtype
         lora_dtype = ctx.lora_dtype
         scaling = ctx.scaling
@@ -1005,7 +1018,14 @@ class _FusedSwiGLUDownProjFunction(torch.autograd.Function):
         d_act: torch.Tensor | None = None
         if need_dact:
             w_base = _cast_down_weight(down_weight, base_dtype)
-            d_act = sm120_dense_linear_bwd_dx(g_base, w_base) if ctx.base_is_frozen else torch.mm(g_base, w_base)
+            if ctx.base_is_frozen and ctx.allow_sm120_base:
+                d_act = sm120_dense_linear_bwd_dx(g_base, w_base)
+            elif w_base.device != g_base.device:
+                w_tmp = w_base.detach().to(device=g_base.device, dtype=g_base.dtype, non_blocking=False)
+                d_act = torch.mm(g_base, w_tmp)
+                del w_tmp
+            else:
+                d_act = torch.mm(g_base, w_base)
             if ctx.has_lora and grad_h is not None:
                 assert lora_a_weight is not None
                 w_a = lora_a_weight if lora_a_weight.dtype == lora_dtype else lora_a_weight.to(lora_dtype)
@@ -1069,7 +1089,7 @@ class _FusedSwiGLUDownProjFunction(torch.autograd.Function):
                 if grad_w_a.dtype != ctx.lora_a_dtype:
                     grad_w_a = grad_w_a.to(ctx.lora_a_dtype)
 
-        return grad_gate, grad_up, grad_w_base, grad_b_base, grad_w_a, grad_w_b, grad_b_b, None, None, None
+        return grad_gate, grad_up, grad_w_base, grad_b_base, grad_w_a, grad_w_b, grad_b_b, None, None, None, None
 
 
 def fused_swiglu_down_proj(
@@ -1082,6 +1102,8 @@ def fused_swiglu_down_proj(
     lora_b_bias: torch.Tensor | None = None,
     scaling: float = 1.0,
     dropout_p: float = 0.0,
+    *,
+    allow_sm120_base: bool = True,
 ) -> torch.Tensor:
     """Fused ``down_proj(silu(gate) * up)`` (plain linear or vanilla LoRA with optional Philox dropout) that drops
     the activated intermediate in forward and splits the final output contraction across a zero-save boundary when
@@ -1099,10 +1121,21 @@ def fused_swiglu_down_proj(
             scaling,
             dropout_p,
             output_plan_out,
+            allow_sm120_base,
         )
         return _FusedDownProjOutputFunction.apply(anchor, output_plan_out.pop())
     return _FusedSwiGLUDownProjFunction.apply(
-        gate, up, down_weight, down_bias, lora_a_weight, lora_b_weight, lora_b_bias, scaling, dropout_p, None
+        gate,
+        up,
+        down_weight,
+        down_bias,
+        lora_a_weight,
+        lora_b_weight,
+        lora_b_bias,
+        scaling,
+        dropout_p,
+        None,
+        allow_sm120_base,
     )
 
 

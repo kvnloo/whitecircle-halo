@@ -6,6 +6,7 @@ import contextlib
 import functools
 import inspect
 import logging
+import os
 import traceback
 from collections import deque
 from collections.abc import Callable, Iterator, Mapping
@@ -18,6 +19,7 @@ import torch.utils.checkpoint as torch_checkpoint
 import transformers.masking_utils as masking_utils
 from peft.tuners.lora.layer import Linear as PeftLoraLinear
 from torch.distributed.tensor import DTensor
+from transformers import Trainer
 from transformers.modeling_layers import GradientCheckpointingLayer
 from transformers.trainer_callback import TrainerCallback
 from trl.trainer.utils import entropy_from_logits
@@ -33,7 +35,12 @@ from halo.env import (
 from halo.kernels.coat_actcomp import coat_actcomp_context, warm_coat_actcomp_kernels
 from halo.kernels.fused_lora import is_capture_safe_lora_dropout_module
 from halo.kernels.logprobs import LABEL_IGNORE_INDEX
-from halo.kernels.lora_dropout import preserve_lora_dropout_seed_counter, warm_lora_dropout_kernels
+from halo.kernels.lora_dropout import (
+    load_lora_dropout_rng_state,
+    lora_dropout_rng_state,
+    preserve_lora_dropout_seed_counter,
+    warm_lora_dropout_kernels,
+)
 from halo.kernels.sm120_dense_lowp import preserve_sm120_sr_seed_counter
 from halo.models.gradient_checkpointing import scoped_checkpoint_func
 from halo.models.introspection.module_tree import media_module_names
@@ -1901,3 +1908,48 @@ def build_cuda_graph_runner(
         side_stream_warmup_steps=side_stream_warmup_steps,
         max_cached_shapes=max_cached_shapes,
     )
+
+
+_LORA_DROPOUT_RNG_HOOK_ATTR = "_halo_lora_dropout_rng_hook"
+
+
+def _lora_dropout_rng_sidecar_path(trainer: Any, directory: str) -> str:
+    world_size = int(getattr(getattr(trainer, "args", None), "world_size", 1) or 1)
+    if world_size <= 1:
+        return os.path.join(directory, "rng_state_lora_dropout.pth")
+    process_index = int(getattr(getattr(trainer, "args", None), "process_index", 0) or 0)
+    return os.path.join(directory, f"rng_state_lora_dropout_{process_index}.pth")
+
+
+def install_lora_dropout_rng_checkpoint_hooks() -> None:
+    """Idempotently wrap ``Trainer._save_rng_state`` / ``_load_rng_state`` to persist and restore per-device Philox
+    LoRA dropout seed counters alongside rank-local RNG sidecars (``rng_state_lora_dropout*.pth``)."""
+    orig_save = Trainer._save_rng_state
+    orig_load = Trainer._load_rng_state
+    if getattr(orig_save, _LORA_DROPOUT_RNG_HOOK_ATTR, False):
+        return
+
+    @functools.wraps(orig_save)
+    def _save_with_lora_dropout(self, output_dir: str) -> None:
+        orig_save(self, output_dir)
+        state = lora_dropout_rng_state()
+        if state:
+            os.makedirs(output_dir, exist_ok=True)
+            torch.save(state, _lora_dropout_rng_sidecar_path(self, output_dir))
+
+    @functools.wraps(orig_load)
+    def _load_with_lora_dropout(self, checkpoint: str | None) -> None:
+        orig_load(self, checkpoint)
+        if not checkpoint:
+            return
+        sidecar = _lora_dropout_rng_sidecar_path(self, checkpoint)
+        if os.path.isfile(sidecar):
+            load_lora_dropout_rng_state(torch.load(sidecar, weights_only=True))
+
+    setattr(_save_with_lora_dropout, _LORA_DROPOUT_RNG_HOOK_ATTR, True)
+    setattr(_load_with_lora_dropout, _LORA_DROPOUT_RNG_HOOK_ATTR, True)
+    Trainer._save_rng_state = _save_with_lora_dropout
+    Trainer._load_rng_state = _load_with_lora_dropout
+
+
+install_lora_dropout_rng_checkpoint_hooks()

@@ -379,9 +379,7 @@ def _resolve_piece_plan(backend: tokenizers.Tokenizer) -> _PiecePlan:
     ]
     added_words = [entry["content"] for entry in added_entries]
     added_re = _build_trie_regex(added_words)
-    has_non_ascii_normalized_added = any(
-        entry.get("normalized", False) and not entry["content"].isascii() for entry in added_entries
-    )
+    has_normalized_added = any(entry.get("normalized", False) for entry in added_entries)
 
     candidate: _PiecePlan | None = None
     normalizer = cfg.get("normalizer")
@@ -392,7 +390,7 @@ def _resolve_piece_plan(backend: tokenizers.Tokenizer) -> _PiecePlan:
                 mode="ascii_split",
                 piece_re=_ASCII_REGEX_BY_PATTERN[regex_pattern],
                 added_re=added_re,
-                fallback_non_ascii=normalizer is not None and has_non_ascii_normalized_added,
+                fallback_non_ascii=normalizer is not None and has_normalized_added,
             )
     else:
         space_plan = _resolve_space_nl_plan(cfg)

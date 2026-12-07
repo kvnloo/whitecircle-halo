@@ -8,6 +8,7 @@ from types import SimpleNamespace
 import pytest
 import torch
 from peft import LoraConfig, get_peft_model
+from transformers import Trainer
 from transformers.models.muse_glimmer.configuration_muse_glimmer import MuseGlimmerConfig
 from transformers.models.muse_glimmer.modeling_muse_glimmer import MuseGlimmerForConditionalGeneration
 
@@ -27,6 +28,7 @@ from halo.kernels.fused_lora import (
 )
 from halo.kernels.lora_dropout import (
     _lora_dropout_seed_counters,
+    philox_dropout_lora_a_fwd,
     preserve_lora_dropout_seed_counter,
     reset_lora_dropout_seed_counter,
 )
@@ -679,6 +681,80 @@ def test_ws6_ws7_ws5_combined_312proj_philox_swiglu_down_proj_and_graph_capture_
 
     lora_params = [p for n, p in model.named_parameters() if p.requires_grad and "lora_" in n]
     assert lora_params and all(p.grad is not None and torch.isfinite(p.grad).all() for p in lora_params)
+
+
+def test_plain_down_proj_respects_ws7_plain_linear_opt_out_and_wrapping(monkeypatch):
+    """Fused plain down_proj only routes to SM120 when approved/wrapped by WS7 and HALO_SM120_DENSE_LOWP_PLAIN_LINEAR
+    is enabled; an unwrapped plain down_proj or opt-out stays exact BF16 with zero lazy SM120 packing."""
+    base = _tiny_muse_model(num_layers=1).to(torch.bfloat16).train()
+    apply_muse_glimmer_pointwise(base)
+    mlp = base.model.language_model.layers[0].mlp
+    mlp.down_proj.weight.requires_grad_(False)
+
+    sm120_calls = 0
+
+    def _spy_fwd(x_2d, weight, bias=None):
+        nonlocal sm120_calls
+        sm120_calls += 1
+        return torch.nn.functional.linear(x_2d, weight, bias)
+
+    def _spy_bwd(grad_out, weight):
+        nonlocal sm120_calls
+        sm120_calls += 1
+        return torch.mm(grad_out, weight)
+
+    monkeypatch.setattr(muse_kernels_mod, "sm120_dense_linear_fwd", _spy_fwd)
+    monkeypatch.setattr(muse_kernels_mod, "sm120_dense_linear_bwd_dx", _spy_bwd)
+
+    hidden_size = base.config.text_config.hidden_size
+    x = torch.randn(2, 8, hidden_size, dtype=torch.bfloat16, requires_grad=True)
+
+    # 1) Unwrapped plain down_proj (not approved by WS7): zero SM120 calls.
+    monkeypatch.setenv("HALO_SM120_DENSE_LOWP_PLAIN_LINEAR", "1")
+    mlp(x).sum().backward()
+    assert sm120_calls == 0
+
+    # 2) Wrapped by WS7 with plain linear enabled: SM120 fwd + bwd both run.
+    install_sm120_plain_linear_forward(mlp.down_proj)
+    x2 = x.detach().clone().requires_grad_(True)
+    mlp(x2).sum().backward()
+    assert sm120_calls == 2
+
+    # 3) Wrapped by WS7, then opted out via HALO_SM120_DENSE_LOWP_PLAIN_LINEAR=0: zero SM120 calls.
+    sm120_calls = 0
+    monkeypatch.setenv("HALO_SM120_DENSE_LOWP_PLAIN_LINEAR", "0")
+    x3 = x.detach().clone().requires_grad_(True)
+    mlp(x3).sum().backward()
+    assert sm120_calls == 0
+
+
+def test_lora_dropout_rng_state_persists_and_restores_across_trainer_checkpoint(tmp_path):
+    """Trainer._save_rng_state / _load_rng_state persist and restore the LoRA dropout Philox counter sidecar so a
+    resumed run continues the exact uninterrupted dropout mask stream."""
+    dev = torch.device("cpu")
+    x = torch.randn(4, 16, dtype=torch.bfloat16)
+    w_a = torch.randn(4, 16, dtype=torch.bfloat16)
+
+    # Uninterrupted reference: seed=123, draw 2 steps, snapshot at step 1, continue to step 2.
+    torch.manual_seed(123)
+    reset_lora_dropout_seed_counter(dev, 777)
+    _h1, _ = philox_dropout_lora_a_fwd(x, w_a, 0.25, lora_dtype=torch.bfloat16, grad_enabled=True)
+
+    fake_trainer = SimpleNamespace(args=SimpleNamespace(world_size=1, process_index=0, parallel_mode=None))
+    ckpt_dir = str(tmp_path / "checkpoint-1")
+    Trainer._save_rng_state(fake_trainer, ckpt_dir)
+    assert (tmp_path / "checkpoint-1" / "rng_state_lora_dropout.pth").is_file()
+
+    h2_ref, snap_ref = philox_dropout_lora_a_fwd(x, w_a, 0.25, lora_dtype=torch.bfloat16, grad_enabled=True)
+
+    # Simulate fresh resumed process with a different seed, then restore RNG state from checkpoint-1.
+    torch.manual_seed(9999)
+    reset_lora_dropout_seed_counter(dev, 11)
+    Trainer._load_rng_state(fake_trainer, ckpt_dir)
+
+    h2_resumed, snap_resumed = philox_dropout_lora_a_fwd(x, w_a, 0.25, lora_dtype=torch.bfloat16, grad_enabled=True)
+    torch.testing.assert_close(snap_resumed, snap_ref, atol=0, rtol=0)
+    torch.testing.assert_close(h2_resumed, h2_ref, atol=0, rtol=0)
 
 
 def test_sft_trainer_preserves_mixin_training_step_for_benchmark_recording():

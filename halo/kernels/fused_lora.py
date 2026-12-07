@@ -645,6 +645,11 @@ def _strip_restore_forward_pre_hooks(linear: nn.Linear) -> None:
         del linear._forward_pre_hooks[key]
 
 
+def is_sm120_plain_linear_wrapped(module: nn.Module) -> bool:
+    """Whether ``module`` is an unadapted frozen ``nn.Linear`` approved and wrapped by SM120 plain-linear warmup."""
+    return bool(getattr(getattr(module, "forward", None), _PLAIN_LINEAR_FORWARD_ATTR, False))
+
+
 def install_sm120_plain_linear_forward(linear: nn.Linear) -> None:
     """Idempotently wrap a plain frozen ``nn.Linear`` to run through :func:`sm120_frozen_linear` and remove any
     eager BF16 restore pre-hook so CPU-offloaded weights stay on the SM120 cache path."""

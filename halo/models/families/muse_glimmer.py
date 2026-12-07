@@ -10,9 +10,14 @@ import torch
 from torch import nn
 from transformers.models.muse_glimmer import modeling_muse_glimmer
 
-from halo.env import muse_glimmer_pointwise_enabled
+from halo.env import muse_glimmer_pointwise_enabled, sm120_dense_lowp_plain_linear_enabled
 from halo.kernels.fused_glu import is_silu_activation
-from halo.kernels.fused_lora import _has_module_hooks, _is_plain_tensor_param, extract_vanilla_lora_parts_with_dropout
+from halo.kernels.fused_lora import (
+    _has_module_hooks,
+    _is_plain_tensor_param,
+    extract_vanilla_lora_parts_with_dropout,
+    is_sm120_plain_linear_wrapped,
+)
 from halo.kernels.lora_dropout import warm_lora_dropout_kernels
 from halo.kernels.muse_glimmer import (
     _launch_swiglu_backward_recompute,
@@ -67,7 +72,8 @@ def _build_mlp_forward(original):
             if lora_parts is not None:
                 return fused_swiglu_down_proj(gate, up, *lora_parts)
             if _is_plain_linear(down):
-                return fused_swiglu_down_proj(gate, up, down.weight, down.bias)
+                allow_sm120 = is_sm120_plain_linear_wrapped(down) and sm120_dense_lowp_plain_linear_enabled()
+                return fused_swiglu_down_proj(gate, up, down.weight, down.bias, allow_sm120_base=allow_sm120)
         return self.down_proj(swiglu(gate, up))
 
     return forward

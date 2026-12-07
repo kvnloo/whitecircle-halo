@@ -279,6 +279,36 @@ def test_normalized_added_token_matches_nfd_input(tmp_path, monkeypatch):
     ]
 
 
+def test_nfc_ascii_normalized_added_token_falls_back_only_on_non_ascii_rows():
+    """With NFC + an ASCII normalized=True added token, non-ASCII rows fall back to whole-row encoding while
+    pure-ASCII rows stay on the fast ascii_split piece cache."""
+    tokenizer = load_cached_tokenizer(MODEL)
+    tokenizer.add_tokens([AddedToken("ascii_norm_tok", normalized=True)])
+    backend = tokenizer.backend_tokenizer
+    plan = _resolve_piece_plan(backend)
+    assert plan.mode == "ascii_split"
+    assert plan.fallback_non_ascii is True
+
+    cache: dict[str, bytes] = {}
+    ascii_row = "plain ascii words stay fast"
+    non_ascii_row = "caf\u0065\u0301 words stay exact"
+    batches = text_tokenization._encode_chunk_to_batches(
+        [ascii_row, non_ascii_row],
+        backend,
+        plan,
+        cache,
+        cap_bytes=None,
+        eos_bytes=b"",
+        emit_mask=False,
+    )
+    assert len(batches) == 1
+    ids_out = batches[0].column("input_ids").to_pylist()
+    assert ids_out[0] == backend.encode(ascii_row, add_special_tokens=False).ids
+    assert ids_out[1] == backend.encode(non_ascii_row, add_special_tokens=False).ids
+    # Pure-ASCII row used piece splitting (populated piece cache); non-ASCII row bypassed it.
+    assert "plain" in cache and " words" in cache and non_ascii_row not in cache
+
+
 def test_aborted_fork_worker_raises_and_cleans_shards(tmp_path, monkeypatch):
     """An abruptly dead fork worker raises BrokenProcessPool promptly and leaves no orphan shard dirs."""
     cache_dir = tmp_path / "cache"
