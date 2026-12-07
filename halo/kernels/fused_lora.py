@@ -34,6 +34,7 @@ from halo.kernels.sm120_dense_lowp import (
     clear_sm120_mutable_storage_alias,
     compute_storage_refcounts,
     compute_trainable_storage_keys,
+    find_verified_nvfp4_amax_bits,
     get_sm120_weight_proj_names,
     has_trainable_storage_alias,
     is_offloaded_sm120_weight,
@@ -236,7 +237,19 @@ class _FusedLoraLinearFunction(torch.autograd.Function):
         if need_x:
             raw_base = ctx.frozen_base_weight if ctx.frozen_base_weight is not None else base_weight
             w_base = _cast_base_weight(raw_base, base_dtype)
-            grad_x_2d = sm120_dense_linear_bwd_dx(g_base, w_base) if ctx.base_is_frozen else torch.mm(g_base, w_base)
+            if ctx.base_is_frozen:
+                amax_bits = (
+                    find_verified_nvfp4_amax_bits(grad_out, expected_dtype=base_dtype)
+                    if grad_out_2d.dtype == base_dtype
+                    else None
+                )
+                grad_x_2d = (
+                    sm120_dense_linear_bwd_dx(g_base, w_base, amax_bits=amax_bits)
+                    if amax_bits is not None
+                    else sm120_dense_linear_bwd_dx(g_base, w_base)
+                )
+            else:
+                grad_x_2d = torch.mm(g_base, w_base)
 
         grad_w_a: torch.Tensor | None = None
         if need_w_a and grad_h is not None:
@@ -620,19 +633,16 @@ def _sm120_plain_linear_forward(self: nn.Linear, input: torch.Tensor) -> torch.T
         or weight.numel() < sm120_dense_lowp_min_params()
     ):
         return temporary_offloaded_linear(input, weight, bias)
-    leading_shape = input.shape[:-1]
-    x_2d = input.reshape(-1, input.shape[-1])
     if torch.is_autocast_enabled(input.device.type):
         base_dtype = torch.get_autocast_dtype(input.device.type)
-        x_base = x_2d if x_2d.dtype == base_dtype else x_2d.to(base_dtype)
+        x_base = input if input.dtype == base_dtype else input.to(base_dtype)
         w_base = _cast_base_weight(weight, base_dtype)
         b_base = None if bias is None else (bias if bias.dtype == base_dtype else bias.to(base_dtype))
     else:
-        x_base = x_2d
+        x_base = input
         w_base = weight
         b_base = bias
-    out = sm120_frozen_linear(x_base, w_base, b_base)
-    return out.view(*leading_shape, weight.shape[0])
+    return sm120_frozen_linear(x_base, w_base, b_base)
 
 
 setattr(_sm120_plain_linear_forward, _PLAIN_LINEAR_FORWARD_ATTR, True)

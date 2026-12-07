@@ -444,16 +444,13 @@ def preserve_coat_checkpoint_input(tensor: torch.Tensor) -> Iterator[None]:
         yield
 
 
-def pack_active_coat_activation(
+def resolve_active_coat_group_size(
     tensor: torch.Tensor,
     *,
     align_dim: int | None = None,
-) -> PackedCoatActivation | None:
-    """Pack ``tensor`` directly using the active :func:`coat_actcomp_context`'s exact FP8 format when eligible.
-
-    Returns ``None`` when COAT is not the active innermost ``saved_tensors_hooks`` owner, ``tensor`` bypasses COAT,
-    or ``align_dim`` (when provided) is not a positive multiple of the resolved group size.
-    """
+) -> int | None:
+    """Return the active COAT FP8 group size for ``tensor`` when COAT owns the innermost ``saved_tensors_hooks`` and
+    ``tensor`` is eligible (plus ``align_dim``, when given, is a positive multiple of that group size), else ``None``."""
     scope: _CoatActCompScope | None = getattr(_coat_scope_local, "active", None)
     if scope is None or not _is_coat_innermost_saved_tensors_hook(scope):
         return None
@@ -469,13 +466,35 @@ def pack_active_coat_activation(
         return None
     if align_dim is not None and (align_dim <= 0 or align_dim % active_gs != 0):
         return None
-    packed = pack_bf16_to_coat_fp8(tensor, group_size=active_gs)
-    if scope.stats is not None:
+    return active_gs
+
+
+def record_active_coat_packed(tensor: torch.Tensor, packed: PackedCoatActivation) -> None:
+    """Record one producer-fused direct-COAT packed activation in the active scope's diagnostics, if attached."""
+    scope: _CoatActCompScope | None = getattr(_coat_scope_local, "active", None)
+    if scope is not None and scope.stats is not None:
         scope.stats.packed_count += 1
         scope.stats.orig_bytes += tensor.numel() * tensor.element_size()
         scope.stats.compressed_bytes += (
             packed.q_data.numel() * packed.q_data.element_size() + packed.scales.numel() * packed.scales.element_size()
         )
+
+
+def pack_active_coat_activation(
+    tensor: torch.Tensor,
+    *,
+    align_dim: int | None = None,
+) -> PackedCoatActivation | None:
+    """Pack ``tensor`` directly using the active :func:`coat_actcomp_context`'s exact FP8 format when eligible.
+
+    Returns ``None`` when COAT is not the active innermost ``saved_tensors_hooks`` owner, ``tensor`` bypasses COAT,
+    or ``align_dim`` (when provided) is not a positive multiple of the resolved group size.
+    """
+    active_gs = resolve_active_coat_group_size(tensor, align_dim=align_dim)
+    if active_gs is None:
+        return None
+    packed = pack_bf16_to_coat_fp8(tensor, group_size=active_gs)
+    record_active_coat_packed(tensor, packed)
     return packed
 
 

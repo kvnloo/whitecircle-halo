@@ -218,6 +218,18 @@ def sm120_dense_lowp_plain_linear_enabled() -> bool:
     return env_flag("HALO_SM120_DENSE_LOWP_PLAIN_LINEAR", default=True)
 
 
+def sm120_norm_quant_fusion_enabled() -> bool:
+    """Emit pre-quantized MXFP8 activations directly from fused centered RMSNorm and share them across sibling
+    projections without launching separate MXFP8 input quantizers."""
+    return env_flag("HALO_SM120_NORM_QUANT_FUSION", default=True)
+
+
+def sm120_bwd_amax_fusion_enabled() -> bool:
+    """Fold post-BF16 NVFP4 global-amax collection into fused Muse backward producers so downstream SM120 NVFP4
+    backward projections skip rescanning ``dY``."""
+    return env_flag("HALO_SM120_BWD_AMAX_FUSION", default=True)
+
+
 def nccl_timeout() -> timedelta:
     return timedelta(minutes=env_positive_int("DIST_NCCL_TIMEOUT_MINUTES", DEFAULT_NCCL_TIMEOUT_MINUTES))
 
@@ -238,6 +250,12 @@ def muse_vision_cpu_offload_enabled() -> bool:
 def muse_glimmer_pointwise_enabled() -> bool:
     """Whether Muse Glimmer's stock training forward uses the fused pointwise kernels."""
     return env_flag("HALO_MUSE_GLIMMER_POINTWISE", True)
+
+
+def muse_direct_coat_enabled() -> bool:
+    """Fuse COAT FP8 activation packing into Muse Glimmer forward kernels and consume packed FP8 activations directly
+    in their backward kernels without materializing unpacked BF16 tensors in HBM."""
+    return env_flag("HALO_MUSE_DIRECT_COAT", default=True)
 
 
 def gradient_checkpointing_plan_auto() -> bool:

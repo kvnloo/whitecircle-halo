@@ -765,5 +765,299 @@ def test_sft_trainer_preserves_mixin_training_step_for_benchmark_recording():
     assert DistributedSFTTrainer.SUPPORTS_CUDA_GRAPH_SFT is True
 
 
+def test_ws8_ws9_combined_direct_coat_mxfp8_and_bwd_amax_parity_cpu(monkeypatch):
+    """End-to-end Muse-WS8 (direct-COAT FP8) + Muse-WS9 (norm->MXFP8 sibling dedup + backward NVFP4 amax fusion)
+    compose simultaneously on a 2-layer MuseGlimmer LoRA + plain-gate decoder with bit-exact logits and grads."""
+    monkeypatch.setenv("HALO_SM120_DENSE_LOWP", "hybrid")
+    monkeypatch.setenv("HALO_SM120_DENSE_LOWP_MIN_PARAMS", "0")
+    monkeypatch.setenv("HALO_SM120_DENSE_LOWP_PLAIN_LINEAR", "1")
+    monkeypatch.setenv("HALO_FUSED_LORA_DROPOUT", "1")
+
+    def _build_aligned_model():
+        text_cfg = {
+            **TINY_MUSE_GLIMMER_TEXT_CONFIG,
+            "num_hidden_layers": 2,
+            "hidden_size": 128,
+            "intermediate_size": 256,
+            "num_attention_heads": 2,
+            "num_key_value_heads": 1,
+            "head_dim": 64,
+            "layer_types": ["sliding_attention", "full_attention"],
+            "layer_rope_theta": [10000.0, 0],
+        }
+        cfg = MuseGlimmerConfig(
+            text_config=text_cfg,
+            vision_config=TINY_MUSE_GLIMMER_VISION_CONFIG,
+            **TINY_MUSE_GLIMMER_WRAPPER_CONFIG,
+        )
+        cfg._attn_implementation = cfg.text_config._attn_implementation = "sdpa"
+        torch.manual_seed(41)
+        base = MuseGlimmerForConditionalGeneration(cfg).to(torch.bfloat16)
+        apply_muse_glimmer_pointwise(base)
+        model = get_peft_model(
+            base,
+            LoraConfig(r=4, lora_alpha=8, lora_dropout=0.05, target_modules=_LORA_TEXT_REGEX),
+        ).train()
+        patch_peft_lora_linear()
+        lora_mods = discover_sm120_dense_lora_modules(model, respect_min_params=False)
+        lora_wids = {id(b.weight) for _, _, b in lora_mods}
+        plain_mods = discover_sm120_dense_plain_linear_modules(
+            model, respect_min_params=False, exclude_weight_ids=lora_wids
+        )
+        for _, _, lin in plain_mods:
+            install_sm120_plain_linear_forward(lin)
+        return model
+
+    def _run(*, direct_coat: bool, ws9_fusion: bool):
+        monkeypatch.setenv("HALO_MUSE_DIRECT_COAT", "1" if direct_coat else "0")
+        monkeypatch.setenv("HALO_SM120_NORM_QUANT_FUSION", "1" if ws9_fusion else "0")
+        monkeypatch.setenv("HALO_SM120_BWD_AMAX_FUSION", "1" if ws9_fusion else "0")
+
+        model = _build_aligned_model()
+        torch.manual_seed(99)
+        reset_lora_dropout_seed_counter(torch.device("cpu"), 1234)
+        ids = torch.randint(0, model.config.text_config.vocab_size, (2, 8))
+
+        mxfp8_hits = 0
+        mxfp8_misses = 0
+        bwd_amax_hits: list[tuple[str, ...]] = []
+        direct_pack_calls = 0
+        direct_dequant_calls = 0
+
+        orig_pack = muse_kernels_mod._pack_coat_fp8_cpu
+        orig_dequant = muse_kernels_mod._dequant_coat_fp8_cpu
+
+        def _spy_pack(tensor, group_size):
+            nonlocal direct_pack_calls
+            direct_pack_calls += 1
+            return orig_pack(tensor, group_size)
+
+        def _spy_dequant(q_data, scales, orig_shape, group_size):
+            nonlocal direct_dequant_calls
+            direct_dequant_calls += 1
+            return orig_dequant(q_data, scales, orig_shape, group_size)
+
+        def _spy_fwd(x_2d, weight, bias=None):
+            nonlocal mxfp8_hits, mxfp8_misses
+            proj = lowp_mod.get_sm120_weight_proj_names(weight)
+            formats = resolve_sm120_dense_formats(proj_names=proj)
+            if formats is not None and formats[0] == "mxfp8" and x_2d.shape[-1] % 128 == 0:
+                hit = lowp_mod.find_prequantized_mxfp8(x_2d)
+                if hit is not None:
+                    mxfp8_hits += 1
+                    q_ref, sf_ref = lowp_mod.quantize_mxfp8_blocked_ref(x_2d)
+                    torch.testing.assert_close(hit.qdata.view(torch.uint8), q_ref.view(torch.uint8), atol=0, rtol=0)
+                    torch.testing.assert_close(hit.scale.view(torch.uint8), sf_ref, atol=0, rtol=0)
+                else:
+                    mxfp8_misses += 1
+                    q_ref, sf_ref = lowp_mod.quantize_mxfp8_blocked_ref(x_2d)
+                    lowp_mod._store_shared_mxfp8(
+                        x_2d,
+                        lowp_mod._QuantizedMatrix(
+                            qdata=q_ref, scale=sf_ref.view(torch.float8_e8m0fnu), quant_format="mxfp8"
+                        ),
+                    )
+            return torch.nn.functional.linear(x_2d, weight, bias)
+
+        def _spy_bwd(grad_out_2d, weight, *, amax_bits=None):
+            if amax_bits is not None:
+                expected_bits = lowp_mod.encode_nvfp4_amax_bits_ref(grad_out_2d)
+                torch.testing.assert_close(amax_bits, expected_bits, atol=0, rtol=0)
+                bwd_amax_hits.append(lowp_mod.get_sm120_weight_proj_names(weight))
+            return torch.mm(grad_out_2d, weight)
+
+        stats = CoatActCompStats()
+        with monkeypatch.context() as mp:
+            mp.setattr(muse_kernels_mod, "_pack_coat_fp8_cpu", _spy_pack)
+            mp.setattr(muse_kernels_mod, "_dequant_coat_fp8_cpu", _spy_dequant)
+            mp.setattr(lowp_mod, "sm120_dense_linear_fwd", _spy_fwd)
+            mp.setattr(lowp_mod, "sm120_dense_linear_bwd_dx", _spy_bwd)
+            mp.setattr(fused_lora_mod, "sm120_dense_linear_fwd", _spy_fwd)
+            mp.setattr(fused_lora_mod, "sm120_dense_linear_bwd_dx", _spy_bwd)
+            mp.setattr(muse_kernels_mod, "sm120_dense_linear_fwd", _spy_fwd)
+            mp.setattr(muse_kernels_mod, "sm120_dense_linear_bwd_dx", _spy_bwd)
+            mp.setattr(lowp_mod, "supports_sm120_dense_lowp", lambda *a, **kw: True)
+            mp.setattr(fused_lora_mod, "is_sm120_dense_lowp_active", lambda _dev: True)
+            mp.setattr("halo.models.families.muse_glimmer.is_sm120_dense_lowp_active", lambda _dev: True)
+            with coat_actcomp_context(model, enabled=True, min_numel=1, min_last_dim=16, stats=stats):
+                out = model(input_ids=ids, use_cache=False)
+                assert getattr(lowp_mod._prequant_mxfp8_local, "slot", None) is None
+                loss = out.logits.float().pow(2).mean()
+            loss.backward()
+
+        grads = {n: p.grad.detach().clone() for n, p in model.named_parameters() if p.requires_grad}
+        return (
+            out.logits.detach().clone(),
+            grads,
+            stats,
+            direct_pack_calls,
+            direct_dequant_calls,
+            mxfp8_hits,
+            mxfp8_misses,
+            bwd_amax_hits,
+        )
+
+    ref_logits, ref_grads, _, ref_pack, ref_deq, ref_mx_hits, _, ref_amax = _run(direct_coat=False, ws9_fusion=False)
+    comb_logits, comb_grads, comb_stats, comb_pack, comb_deq, comb_mx_hits, comb_mx_misses, comb_amax = _run(
+        direct_coat=True, ws9_fusion=True
+    )
+
+    # Baseline had neither WS8 direct-COAT nor WS9 fusion active.
+    assert ref_pack == 0 and ref_deq == 0 and ref_mx_hits == 0 and ref_amax == []
+
+    # Combined WS8 + WS9 fired BOTH direct-COAT AND Norm->MXFP8 sibling dedup AND all 5/layer backward amax edges!
+    assert comb_pack > 0 and comb_deq > 0 and comb_stats.packed_count >= comb_pack
+    # 2 layers x (q_proj, k_proj, v_proj, self_attn.gate_proj, mlp.gate_proj, mlp.up_proj) all hit pre-quantized MXFP8.
+    assert comb_mx_hits >= 12
+    # Only o_proj and down_proj (not norm-preceded) miss the norm MXFP8 cache -> 2 layers x 2 = 4 misses.
+    assert comb_mx_misses == 4
+    # Layer 1 fires all 5 backward NVFP4 amax edges (o_proj, down_proj, self_attn.gate_proj, mlp.gate_proj,
+    # mlp.up_proj); layer 0 fires 4 (frozen embedding input means layer-0 plain self_attn.gate_proj has need_x=False).
+    assert len(comb_amax) == 9
+
+    # Bit-exact parity across logits and every trainable LoRA gradient!
+    torch.testing.assert_close(comb_logits, ref_logits, atol=0, rtol=0)
+    assert comb_grads.keys() == ref_grads.keys()
+    for name in sorted(ref_grads):
+        torch.testing.assert_close(comb_grads[name], ref_grads[name], atol=0, rtol=0, msg=f"grad mismatch on {name}")
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required")
+@pytest.mark.parametrize("group_size", [16, 32])
+def test_ws8_ws9_combined_cuda_composed_kernels_bit_exact(monkeypatch, group_size: int):
+    """CUDA-conditional check verifying all 4 composed WS8+WS9 Triton kernels (centered_rms_norm fwd COAT+MXFP8,
+    centered_rms_norm bwd COAT+amax, sigmoid_gate bwd COAT+amax, swiglu/fused_swiglu_down_proj bwd COAT+amax)
+    match generic COAT + reference MXFP8/amax bit-for-bit."""
+    monkeypatch.setenv("HALO_SM120_NORM_QUANT_FUSION", "1")
+    monkeypatch.setenv("HALO_SM120_BWD_AMAX_FUSION", "1")
+    device = torch.device("cuda")
+    torch.manual_seed(77 + group_size)
+
+    # 1) CenteredRMSNorm: forward COAT+MXFP8 AND backward COAT+amax simultaneously.
+    x = torch.randn(130, 256, device=device, dtype=torch.bfloat16)
+    w = torch.randn(256, device=device, dtype=torch.bfloat16)
+    gy = torch.randn_like(x)
+
+    x_ref = x.clone().requires_grad_(True)
+    w_ref = w.clone().requires_grad_(True)
+    monkeypatch.setenv("HALO_MUSE_DIRECT_COAT", "0")
+    with coat_actcomp_context(None, enabled=True, group_size=group_size, min_numel=1, min_last_dim=16):
+        y_ref = muse_kernels_mod.centered_rms_norm(x_ref, w_ref, 1e-6)
+        y_ref.backward(gy)
+
+    x_comb = x.clone().requires_grad_(True)
+    w_comb = w.clone().requires_grad_(True)
+    captured_dx: list[torch.Tensor] = []
+    x_comb.register_hook(lambda g: captured_dx.append(g))
+    monkeypatch.setenv("HALO_MUSE_DIRECT_COAT", "1")
+    with coat_actcomp_context(None, enabled=True, group_size=group_size, min_numel=1, min_last_dim=16):
+        y_comb = muse_kernels_mod.centered_rms_norm(x_comb, w_comb, 1e-6, emit_mxfp8=True, emit_bwd_amax=True)
+        hit = lowp_mod.find_prequantized_mxfp8(y_comb)
+        assert hit is not None
+        q_ref, sf_ref = lowp_mod.quantize_mxfp8_blocked_ref(y_comb)
+        torch.testing.assert_close(hit.qdata.view(torch.uint8), q_ref.view(torch.uint8), atol=0, rtol=0)
+        torch.testing.assert_close(hit.scale.view(torch.uint8), sf_ref, atol=0, rtol=0)
+        lowp_mod.clear_prequantized_mxfp8()
+        y_comb.backward(gy)
+
+    torch.testing.assert_close(y_comb, y_ref, atol=0, rtol=0)
+    torch.testing.assert_close(x_comb.grad, x_ref.grad, atol=0, rtol=0)
+    torch.testing.assert_close(w_comb.grad, w_ref.grad, atol=0, rtol=0)
+    dx_bits = lowp_mod.find_verified_nvfp4_amax_bits(captured_dx[0], expected_dtype=torch.bfloat16)
+    assert dx_bits is not None
+    torch.testing.assert_close(dx_bits, lowp_mod.encode_nvfp4_amax_bits_ref(captured_dx[0]), atol=0, rtol=0)
+
+    # 2) SigmoidGate: direct-COAT + backward dgate amax simultaneously.
+    a = torch.randn(3, 7, 128, device=device, dtype=torch.bfloat16)
+    g = torch.randn(3, 7, 128, device=device, dtype=torch.bfloat16)
+    go = torch.randn_like(a)
+
+    a_ref, g_ref = a.clone().requires_grad_(True), g.clone().requires_grad_(True)
+    monkeypatch.setenv("HALO_MUSE_DIRECT_COAT", "0")
+    with coat_actcomp_context(None, enabled=True, group_size=group_size, min_numel=1, min_last_dim=16):
+        o_ref = muse_kernels_mod.sigmoid_gate(a_ref, g_ref)
+        o_ref.backward(go)
+
+    a_comb, g_comb = a.clone().requires_grad_(True), g.clone().requires_grad_(True)
+    captured_dg: list[torch.Tensor] = []
+    g_comb.register_hook(lambda grad: captured_dg.append(grad))
+    monkeypatch.setenv("HALO_MUSE_DIRECT_COAT", "1")
+    with coat_actcomp_context(None, enabled=True, group_size=group_size, min_numel=1, min_last_dim=16):
+        o_comb = muse_kernels_mod.sigmoid_gate(a_comb, g_comb, emit_gate_bwd_amax=True)
+        o_comb.backward(go)
+
+    torch.testing.assert_close(o_comb, o_ref, atol=0, rtol=0)
+    torch.testing.assert_close(a_comb.grad, a_ref.grad, atol=0, rtol=0)
+    torch.testing.assert_close(g_comb.grad, g_ref.grad, atol=0, rtol=0)
+    dg_bits = lowp_mod.find_verified_nvfp4_amax_bits(captured_dg[0], expected_dtype=torch.bfloat16)
+    assert dg_bits is not None
+    torch.testing.assert_close(dg_bits, lowp_mod.encode_nvfp4_amax_bits_ref(captured_dg[0]), atol=0, rtol=0)
+
+    # 3) SwiGLU & FusedSwiGLUDownProj (LoRA): direct-COAT + backward dgate/dup amax simultaneously.
+    gate = torch.randn(2, 5, 256, device=device, dtype=torch.bfloat16)
+    up = torch.randn(2, 5, 256, device=device, dtype=torch.bfloat16)
+    w_down = torch.randn(128, 256, device=device, dtype=torch.bfloat16)
+    w_a = torch.randn(4, 256, device=device, dtype=torch.bfloat16)
+    w_b = torch.randn(128, 4, device=device, dtype=torch.bfloat16)
+    g_out = torch.randn(2, 5, 128, device=device, dtype=torch.bfloat16)
+
+    gt_ref, up_ref = gate.clone().requires_grad_(True), up.clone().requires_grad_(True)
+    wa_ref, wb_ref = w_a.clone().requires_grad_(True), w_b.clone().requires_grad_(True)
+    monkeypatch.setenv("HALO_MUSE_DIRECT_COAT", "0")
+    with coat_actcomp_context(None, enabled=True, group_size=group_size, min_numel=1, min_last_dim=16):
+        dp_ref = muse_kernels_mod.fused_swiglu_down_proj(gt_ref, up_ref, w_down, None, wa_ref, wb_ref, None, 2.0, 0.0)
+        dp_ref.backward(g_out)
+
+    gt_comb, up_comb = gate.clone().requires_grad_(True), up.clone().requires_grad_(True)
+    wa_comb, wb_comb = w_a.clone().requires_grad_(True), w_b.clone().requires_grad_(True)
+    cap_gt, cap_up = [], []
+    gt_comb.register_hook(lambda grad: cap_gt.append(grad))
+    up_comb.register_hook(lambda grad: cap_up.append(grad))
+    monkeypatch.setenv("HALO_MUSE_DIRECT_COAT", "1")
+    with coat_actcomp_context(None, enabled=True, group_size=group_size, min_numel=1, min_last_dim=16):
+        dp_comb = muse_kernels_mod.fused_swiglu_down_proj(
+            gt_comb, up_comb, w_down, None, wa_comb, wb_comb, None, 2.0, 0.0, emit_bwd_amax=True
+        )
+        dp_comb.backward(g_out)
+
+    torch.testing.assert_close(dp_comb, dp_ref, atol=0, rtol=0)
+    torch.testing.assert_close(gt_comb.grad, gt_ref.grad, atol=0, rtol=0)
+    torch.testing.assert_close(up_comb.grad, up_ref.grad, atol=0, rtol=0)
+    torch.testing.assert_close(wa_comb.grad, wa_ref.grad, atol=0, rtol=0)
+    torch.testing.assert_close(wb_comb.grad, wb_ref.grad, atol=0, rtol=0)
+    gt_bits = lowp_mod.find_verified_nvfp4_amax_bits(cap_gt[0], expected_dtype=torch.bfloat16)
+    up_bits = lowp_mod.find_verified_nvfp4_amax_bits(cap_up[0], expected_dtype=torch.bfloat16)
+    assert gt_bits is not None and up_bits is not None
+    assert up_bits.storage_offset() == 1
+    torch.testing.assert_close(gt_bits, lowp_mod.encode_nvfp4_amax_bits_ref(cap_gt[0]), atol=0, rtol=0)
+    torch.testing.assert_close(up_bits, lowp_mod.encode_nvfp4_amax_bits_ref(cap_up[0]), atol=0, rtol=0)
+
+    # 4) Standalone SwiGLU (WRITE_ACT=False): direct-COAT + backward dgate/dup amax simultaneously.
+    sg_ref, su_ref = gate.clone().requires_grad_(True), up.clone().requires_grad_(True)
+    g_sw = torch.randn_like(gate)
+    monkeypatch.setenv("HALO_MUSE_DIRECT_COAT", "0")
+    with coat_actcomp_context(None, enabled=True, group_size=group_size, min_numel=1, min_last_dim=16):
+        sw_ref = muse_kernels_mod.swiglu(sg_ref, su_ref)
+        sw_ref.backward(g_sw)
+
+    sg_comb, su_comb = gate.clone().requires_grad_(True), up.clone().requires_grad_(True)
+    cap_sg, cap_su = [], []
+    sg_comb.register_hook(lambda grad: cap_sg.append(grad))
+    su_comb.register_hook(lambda grad: cap_su.append(grad))
+    monkeypatch.setenv("HALO_MUSE_DIRECT_COAT", "1")
+    with coat_actcomp_context(None, enabled=True, group_size=group_size, min_numel=1, min_last_dim=16):
+        sw_comb = muse_kernels_mod.swiglu(sg_comb, su_comb, emit_bwd_amax=True)
+        sw_comb.backward(g_sw)
+
+    torch.testing.assert_close(sw_comb, sw_ref, atol=0, rtol=0)
+    torch.testing.assert_close(sg_comb.grad, sg_ref.grad, atol=0, rtol=0)
+    torch.testing.assert_close(su_comb.grad, su_ref.grad, atol=0, rtol=0)
+    sg_bits = lowp_mod.find_verified_nvfp4_amax_bits(cap_sg[0], expected_dtype=torch.bfloat16)
+    su_bits = lowp_mod.find_verified_nvfp4_amax_bits(cap_su[0], expected_dtype=torch.bfloat16)
+    assert sg_bits is not None and su_bits is not None
+    torch.testing.assert_close(sg_bits, lowp_mod.encode_nvfp4_amax_bits_ref(cap_sg[0]), atol=0, rtol=0)
+    torch.testing.assert_close(su_bits, lowp_mod.encode_nvfp4_amax_bits_ref(cap_su[0]), atol=0, rtol=0)
+
+
 if __name__ == "__main__":
     raise SystemExit(pytest.main([__file__, "-v"]))

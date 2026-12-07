@@ -7,6 +7,7 @@ from __future__ import annotations
 import contextlib
 import functools
 import logging
+import threading
 import weakref
 from collections.abc import Callable, Iterator, Sequence
 from dataclasses import dataclass
@@ -16,6 +17,7 @@ import torch.nn as nn
 import torch.nn.functional as F
 
 from halo.env import (
+    sm120_bwd_amax_fusion_enabled,
     sm120_dense_lowp_bwd_sr,
     sm120_dense_lowp_four_six,
     sm120_dense_lowp_min_free_gb,
@@ -23,6 +25,7 @@ from halo.env import (
     sm120_dense_lowp_mode,
     sm120_dense_lowp_mxfp8_bwd_projs,
     sm120_dense_lowp_offload_bf16_enabled,
+    sm120_norm_quant_fusion_enabled,
 )
 
 try:
@@ -55,7 +58,9 @@ _NVFP4_PHILOX_ROUNDS = 7
 _DECIMAL_GB = 1_000_000_000
 _NVFP4_MAG_LEVELS = (0.0, 0.5, 1.0, 1.5, 2.0, 3.0, 4.0, 6.0)
 _NVFP4_RN_THRESHOLDS = (0.25, 0.75, 1.25, 1.75, 2.5, 3.5, 5.0)
+_NVFP4_AMAX_NAN_BITS = 0x7FC00000
 RESTORE_HOOK_ATTR = "_halo_sm120_restore_hook"
+_AMAX_BITS_ATTR = "_halo_sm120_amax_bits"
 _MODE_FORMATS: dict[str, tuple[str, str]] = {
     "hybrid": ("mxfp8", "nvfp4"),
     "mxfp8": ("mxfp8", "mxfp8"),
@@ -75,7 +80,9 @@ _packed_member_offloads: dict[int, tuple[weakref.ReferenceType[torch.Tensor], in
 _sr_seed_counters: dict[int, torch.Tensor] = {}
 # Per-(device, stream) static L2-coherent reduction scratch: (device_idx, stream_id) -> (partial_amax[256], done[1]).
 _nvfp4_amax_scratch: dict[tuple[int, int], tuple[torch.Tensor, torch.Tensor]] = {}
-_warmed_gemm_variants: set[tuple[int, str, str, bool, bool, bool]] = set()
+_warmed_gemm_variants: set[tuple[int, str, str, bool, bool, bool, bool]] = set()
+# Single-slot per-thread handoff for fused norm->MXFP8 and sibling-input MXFP8 deduplication (zero dynamic dicts).
+_prequant_mxfp8_local = threading.local()
 
 
 @dataclass(frozen=True)
@@ -108,6 +115,265 @@ class _CachedDenseWeight:
     @property
     def nbytes(self) -> int:
         return self.fwd.nbytes + self.bwd_t.nbytes
+
+
+@dataclass(frozen=True)
+class _PreQuantizedMXFP8Slot:
+    """Single-slot verified descriptor binding a pre-quantized MXFP8 activation to its BF16 source tensor."""
+
+    source_ref: weakref.ReferenceType[torch.Tensor]
+    data_ptr: int
+    version: int
+    storage_offset: int
+    rows: int
+    cols: int
+    dtype: torch.dtype
+    device: torch.device
+    qmat: _QuantizedMatrix | None
+
+
+@dataclass(frozen=True)
+class _AmaxBitsMetadata:
+    """Verified autograd-edge descriptor binding a 1-element ordered-int32 global amax tensor to one ``dY``."""
+
+    amax_bits: torch.Tensor
+    version: int
+    data_ptr: int
+    storage_offset: int
+    shape: tuple[int, ...]
+    stride: tuple[int, ...]
+    numel: int
+    dtype: torch.dtype
+    device: torch.device
+
+
+def _slot_matches_tensor(slot: _PreQuantizedMXFP8Slot, tensor: torch.Tensor) -> bool:
+    if tensor.is_inference() or torch.is_inference_mode_enabled():
+        return False
+    src = slot.source_ref()
+    if src is None or src.is_inference() or src._version != slot.version or src.data_ptr() != slot.data_ptr:
+        return False
+    return (
+        tensor.is_contiguous()
+        and tensor.ndim >= 2
+        and tensor.data_ptr() == slot.data_ptr
+        and tensor.storage_offset() == slot.storage_offset
+        and tensor._version == slot.version
+        and tensor.dtype == slot.dtype
+        and tensor.device == slot.device
+        and tensor.numel() == slot.rows * slot.cols
+        and int(tensor.shape[-1]) == slot.cols
+    )
+
+
+def publish_prequantized_mxfp8(tensor: torch.Tensor, q_f8: torch.Tensor, sf_u8: torch.Tensor) -> None:
+    """Publish a pre-quantized MXFP8 pair for contiguous BF16 ``tensor`` into the single thread-local slot."""
+    if not sm120_norm_quant_fusion_enabled() or torch.is_inference_mode_enabled() or tensor.is_inference():
+        return
+    if (
+        not tensor.is_contiguous()
+        or tensor.ndim < 2
+        or tensor.numel() == 0
+        or tensor.dtype != torch.bfloat16
+        or int(tensor.shape[-1]) % _MXFP8_K_ALIGN != 0
+    ):
+        return
+    cols = int(tensor.shape[-1])
+    rows = tensor.numel() // cols
+    rm = (rows + _SF_ROW_TILE - 1) // _SF_ROW_TILE
+    rk = cols // _MXFP8_K_ALIGN
+    if (
+        q_f8.shape != (rows, cols)
+        or q_f8.dtype != torch.float8_e4m3fn
+        or q_f8.device != tensor.device
+        or sf_u8.shape != (rm, rk, 32, 4, 4)
+        or sf_u8.device != tensor.device
+    ):
+        return
+    scale = sf_u8.view(torch.float8_e8m0fnu) if sf_u8.dtype != torch.float8_e8m0fnu else sf_u8
+    qmat = _QuantizedMatrix(qdata=q_f8, scale=scale, quant_format="mxfp8")
+    _prequant_mxfp8_local.slot = _PreQuantizedMXFP8Slot(
+        source_ref=weakref.ref(tensor),
+        data_ptr=tensor.data_ptr(),
+        version=tensor._version,
+        storage_offset=tensor.storage_offset(),
+        rows=rows,
+        cols=cols,
+        dtype=tensor.dtype,
+        device=tensor.device,
+        qmat=qmat,
+    )
+
+
+def clear_prequantized_mxfp8() -> None:
+    """Clear the thread-local pre-quantized MXFP8 slot, releasing any cached activation buffers immediately."""
+    _prequant_mxfp8_local.slot = None
+
+
+def find_prequantized_mxfp8(x_2d: torch.Tensor) -> _QuantizedMatrix | None:
+    """Return a verified pre-quantized MXFP8 activation matching ``x_2d``, or ``None`` on a miss."""
+    if not sm120_norm_quant_fusion_enabled() or torch.is_inference_mode_enabled() or x_2d.is_inference():
+        return None
+    slot: _PreQuantizedMXFP8Slot | None = getattr(_prequant_mxfp8_local, "slot", None)
+    if slot is None:
+        return None
+    if slot.source_ref() is None:
+        _prequant_mxfp8_local.slot = None
+        return None
+    if slot.qmat is not None and _slot_matches_tensor(slot, x_2d):
+        return slot.qmat
+    return None
+
+
+def _store_shared_mxfp8(x_2d: torch.Tensor, qmat: _QuantizedMatrix) -> None:
+    """Populate a pending :func:`share_mxfp8_input` slot after the first sibling projection quantizes ``x_2d``."""
+    if (
+        qmat.quant_format != "mxfp8"
+        or not sm120_norm_quant_fusion_enabled()
+        or torch.is_inference_mode_enabled()
+        or x_2d.is_inference()
+    ):
+        return
+    slot: _PreQuantizedMXFP8Slot | None = getattr(_prequant_mxfp8_local, "slot", None)
+    if slot is None or slot.qmat is not None or not _slot_matches_tensor(slot, x_2d):
+        return
+    _prequant_mxfp8_local.slot = _PreQuantizedMXFP8Slot(
+        source_ref=slot.source_ref,
+        data_ptr=slot.data_ptr,
+        version=slot.version,
+        storage_offset=slot.storage_offset,
+        rows=slot.rows,
+        cols=slot.cols,
+        dtype=slot.dtype,
+        device=slot.device,
+        qmat=qmat,
+    )
+
+
+@contextlib.contextmanager
+def share_mxfp8_input(tensor: torch.Tensor) -> Iterator[None]:
+    """Scope shared MXFP8 reuse across sibling projections consuming ``tensor`` and release the buffers on exit.
+
+    If the immediately preceding fused norm already published an MXFP8 pair for ``tensor``, adopts it and clears the
+    slot on exit; otherwise caches the first sibling's MXFP8 quantization for reuse by subsequent siblings.
+    """
+    prev: _PreQuantizedMXFP8Slot | None = getattr(_prequant_mxfp8_local, "slot", None)
+    if prev is not None and prev.source_ref() is None:
+        _prequant_mxfp8_local.slot = None
+        prev = None
+    if (
+        not sm120_norm_quant_fusion_enabled()
+        or torch.is_inference_mode_enabled()
+        or tensor.is_inference()
+        or not tensor.is_contiguous()
+        or tensor.ndim < 2
+        or tensor.numel() == 0
+        or tensor.dtype != torch.bfloat16
+        or int(tensor.shape[-1]) % _MXFP8_K_ALIGN != 0
+    ):
+        yield
+        return
+    if prev is not None and _slot_matches_tensor(prev, tensor):
+        try:
+            yield
+        finally:
+            _prequant_mxfp8_local.slot = None
+        return
+    cols = int(tensor.shape[-1])
+    rows = tensor.numel() // cols
+    _prequant_mxfp8_local.slot = _PreQuantizedMXFP8Slot(
+        source_ref=weakref.ref(tensor),
+        data_ptr=tensor.data_ptr(),
+        version=tensor._version,
+        storage_offset=tensor.storage_offset(),
+        rows=rows,
+        cols=cols,
+        dtype=tensor.dtype,
+        device=tensor.device,
+        qmat=None,
+    )
+    try:
+        yield
+    finally:
+        _prequant_mxfp8_local.slot = prev
+
+
+def attach_nvfp4_amax_bits(tensor: torch.Tensor, amax_bits: torch.Tensor) -> None:
+    """Attach a 1-element ordered-int32 post-BF16 global amax tensor onto ``tensor`` for autograd-edge handoff."""
+    if (
+        tensor.is_inference()
+        or not tensor.is_contiguous()
+        or amax_bits.shape != (1,)
+        or amax_bits.dtype != torch.int32
+        or not amax_bits.is_contiguous()
+        or amax_bits.device != tensor.device
+    ):
+        return
+    meta = _AmaxBitsMetadata(
+        amax_bits=amax_bits,
+        version=tensor._version,
+        data_ptr=tensor.data_ptr(),
+        storage_offset=tensor.storage_offset(),
+        shape=tuple(tensor.shape),
+        stride=tuple(tensor.stride()),
+        numel=tensor.numel(),
+        dtype=tensor.dtype,
+        device=tensor.device,
+    )
+    setattr(tensor, _AMAX_BITS_ATTR, meta)
+
+
+def find_verified_nvfp4_amax_bits(
+    tensor: torch.Tensor, *, expected_dtype: torch.dtype | None = None
+) -> torch.Tensor | None:
+    """Return pre-collected ordered-int32 amax bits attached to ``tensor`` only if it survived the autograd edge
+    unmodified (same version, storage, layout, dtype, and device), else ``None`` for full-tensor scan fallback."""
+    if not sm120_bwd_amax_fusion_enabled() or tensor.is_inference():
+        return None
+    meta = getattr(tensor, _AMAX_BITS_ATTR, None)
+    if not isinstance(meta, _AmaxBitsMetadata):
+        return None
+    if (
+        tensor._version != meta.version
+        or tensor.data_ptr() != meta.data_ptr
+        or tensor.storage_offset() != meta.storage_offset
+        or tuple(tensor.shape) != meta.shape
+        or tuple(tensor.stride()) != meta.stride
+        or tensor.numel() != meta.numel
+        or not tensor.is_contiguous()
+        or tensor.dtype != meta.dtype
+        or tensor.device != meta.device
+    ):
+        return None
+    if expected_dtype is not None and tensor.dtype != expected_dtype:
+        return None
+    bits = meta.amax_bits
+    if bits.shape != (1,) or bits.dtype != torch.int32 or not bits.is_contiguous() or bits.device != tensor.device:
+        return None
+    return bits
+
+
+def encode_nvfp4_amax_bits_ref(x: torch.Tensor) -> torch.Tensor:
+    """Encode ``x.float().abs().amax()`` as an ordered 1-element ``int32`` bit pattern (``0x7FC00000`` on NaN),
+    matching the Triton ``atomic_max`` ordered-int32 reduction bit-for-bit."""
+    if x.numel() == 0:
+        return torch.zeros((1,), dtype=torch.int32, device=x.device)
+    x_f32 = x.float()
+    any_nan = torch.isnan(x_f32).any()
+    clean = torch.where(torch.isnan(x_f32), torch.zeros_like(x_f32), x_f32.abs())
+    amax_f32 = clean.amax().reshape(1).contiguous()
+    bits = amax_f32.view(torch.int32)
+    nan_bits = torch.full((1,), _NVFP4_AMAX_NAN_BITS, dtype=torch.int32, device=x.device)
+    return torch.where(any_nan, nan_bits, bits)
+
+
+def finalize_nvfp4_pts_from_amax_bits_ref(amax_bits: torch.Tensor, *, inv_denom: float) -> torch.Tensor:
+    """Convert 1-element ordered ``int32`` amax bits into ``per_tensor_scale`` ``fp32[1]``, preserving NaN,
+    ``+Inf``, and the ``1e-12`` floor."""
+    amax_f32 = amax_bits.contiguous().view(torch.float32).reshape(1)
+    is_nan = torch.isnan(amax_f32)
+    pts_finite = (amax_f32 * inv_denom).clamp(min=_NVFP4_PTS_MIN)
+    return torch.where(is_nan, amax_f32, pts_finite)
 
 
 @functools.lru_cache(maxsize=8)
@@ -541,6 +807,7 @@ def quantize_nvfp4_blocked_ref(
     use_four_six: bool | None = None,
     generator: torch.Generator | None = None,
     sr_seed: int | None = None,
+    amax_bits: torch.Tensor | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
     """Bit-accurate reference NVFP4 (E2M1x2 packed uint8, block-16 E4M3 scales, fp32 per-tensor scale) quantizer."""
     if x.ndim != 2:
@@ -558,7 +825,16 @@ def quantize_nvfp4_blocked_ref(
         rm = (rows + _SF_ROW_TILE - 1) // _SF_ROW_TILE
         sf_blocked = torch.zeros((rm, rk, 32, 4, 4), dtype=torch.float8_e4m3fn, device=x.device)
         return q_u8, sf_blocked, pts
-    pts = (x_f32.abs().amax() * inv_denom).clamp(min=_NVFP4_PTS_MIN).reshape(1)
+    if (
+        amax_bits is not None
+        and sm120_bwd_amax_fusion_enabled()
+        and amax_bits.shape == (1,)
+        and amax_bits.dtype == torch.int32
+        and amax_bits.device == x.device
+    ):
+        pts = finalize_nvfp4_pts_from_amax_bits_ref(amax_bits, inv_denom=inv_denom)
+    else:
+        pts = (x_f32.abs().amax() * inv_denom).clamp(min=_NVFP4_PTS_MIN).reshape(1)
     inv_pts = 1.0 / pts
     if cols_pad != cols:
         x_pad = torch.zeros((rows, cols_pad), dtype=torch.float32, device=x.device)
@@ -669,6 +945,7 @@ def sm120_dense_linear_bwd_dx_ref(
     use_four_six: bool | None = None,
     generator: torch.Generator | None = None,
     sr_seed: int | None = None,
+    amax_bits: torch.Tensor | None = None,
 ) -> torch.Tensor:
     """Exact CPU/CUDA numerical reference matching SM120 ``MmaMXF8Op`` or SR ``MmaMXF4NVF4Op`` backward ``dX``."""
     wt = weight.t().contiguous()
@@ -683,6 +960,7 @@ def sm120_dense_linear_bwd_dx_ref(
             use_four_six=(False if use_sr else use_four_six),
             generator=generator,
             sr_seed=sr_seed,
+            amax_bits=amax_bits,
         )
         qwt, sfwt, pts_wt = quantize_nvfp4_blocked_ref(wt, use_sr=False, use_four_six=use_four_six)
         dx = torch.mm(
@@ -739,7 +1017,7 @@ if _HAS_TRITON:
         return tl.where(x < 0.0, -q_mag, q_mag)
 
     @triton.jit
-    def _e8m0_rceil_scale_and_inv(amax_f32):
+    def e8m0_rceil_scale_and_inv(amax_f32):
         """OCP MX RCEIL E8M0 scale: ``code = ceil(log2(amax / 448.0)) + 127`` in ``[1, 253]`` and exact ``inv_scale``."""
         ratio_i32 = (amax_f32 * (1.0 / 448.0)).to(tl.int32, bitcast=True)
         exp_biased = (ratio_i32 >> 23) & 0xFF
@@ -778,7 +1056,7 @@ if _HAS_TRITON:
 
         x_blk = tl.reshape(x, [32, 4, 32])
         amax = tl.max(tl.abs(x_blk), axis=2)
-        code_u8, inv_scale = _e8m0_rceil_scale_and_inv(amax)
+        code_u8, inv_scale = e8m0_rceil_scale_and_inv(amax)
         q_f8 = tl.reshape(
             tl.minimum(tl.maximum(x_blk * inv_scale[:, :, None], -448.0), 448.0),
             [32, 128],
@@ -950,6 +1228,24 @@ if _HAS_TRITON:
             if INC_SEED:
                 tl.store(seed_counter_ptr, tl.load(seed_counter_ptr) + 1)
 
+    @triton.jit(do_not_specialize=["elem_offset"])
+    def _finalize_nvfp4_amax_bits_pts_kernel(
+        amax_bits_ptr,
+        elem_offset,
+        pts_out_ptr,
+        seed_counter_ptr,
+        inv_denom,
+        min_pts,
+        INC_SEED: tl.constexpr,
+    ):
+        """Convert pre-collected ordered-int32 global amax bits into ``per_tensor_scale`` (and advance SR seed)."""
+        bits = tl.load(amax_bits_ptr + elem_offset)
+        amax_f32 = bits.to(tl.float32, bitcast=True)
+        pts_val = tl.where(amax_f32 != amax_f32, amax_f32, tl.maximum(amax_f32 * inv_denom, min_pts))
+        tl.store(pts_out_ptr, pts_val)
+        if INC_SEED:
+            tl.store(seed_counter_ptr, tl.load(seed_counter_ptr) + 1)
+
 
 # ---------------------------------------------------------------------------
 # CUDA Quantization Helpers, Weakref Weight Cache, and QuACK SM120 Dispatch
@@ -1001,15 +1297,33 @@ def _get_nvfp4_amax_scratch(device: torch.device) -> tuple[torch.Tensor, torch.T
     return scratch
 
 
+def _aligned_amax_bits_base_and_offset(amax_bits: torch.Tensor) -> tuple[torch.Tensor, int]:
+    """Rebase any non-zero storage-offset slice (e.g. ``amax_pair[1:2]`` at ``+4B``) onto its aligned storage base
+    plus an integer element offset so Triton compiles a single alignment-uniform scalar finalizer."""
+    amax_c = amax_bits.contiguous()
+    elem_offset = int(amax_c.storage_offset())
+    if elem_offset == 0:
+        return amax_c, 0
+    base = torch.empty((0,), dtype=torch.int32, device=amax_c.device).set_(
+        amax_c.untyped_storage(), 0, (elem_offset + 1,)
+    )
+    return base, elem_offset
+
+
 def compute_nvfp4_per_tensor_scale(
     x_c: torch.Tensor,
     *,
     e4m3_cap: float,
     use_sr: bool = False,
     seed_counter: torch.Tensor | None = None,
+    amax_bits: torch.Tensor | None = None,
 ) -> torch.Tensor:
     """Compute NVFP4 global ``per_tensor_scale`` ``max(abs(x).amax() / (e4m3_cap * 6.0), 1e-12)`` (and advance
-    ``seed_counter`` when ``use_sr`` is True) in one fused Triton reduction on CUDA, or stock PyTorch otherwise."""
+    ``seed_counter`` when ``use_sr`` is True) in one fused Triton reduction on CUDA, or stock PyTorch otherwise.
+
+    When ``amax_bits`` is supplied (1-element ordered-int32 global amax of already-rounded ``x_c``), finalizes ``pts``
+    from that 4-byte scalar instead of scanning ``x_c``.
+    """
     inv_denom = 1.0 / (e4m3_cap * _FP4_E2M1_MAX)
     numel = x_c.numel()
     if numel == 0:
@@ -1022,6 +1336,35 @@ def compute_nvfp4_per_tensor_scale(
             )
             if seed_arg is not None:
                 seed_arg.add_(1)
+        return pts
+
+    use_amax_bits = (
+        amax_bits is not None
+        and sm120_bwd_amax_fusion_enabled()
+        and amax_bits.shape == (1,)
+        and amax_bits.dtype == torch.int32
+        and amax_bits.device == x_c.device
+    )
+    if use_amax_bits:
+        assert amax_bits is not None
+        if x_c.is_cuda and _HAS_TRITON:
+            pts = torch.empty((1,), dtype=torch.float32, device=x_c.device)
+            seed_arg = seed_counter if seed_counter is not None else _get_sr_seed_counter(x_c.device)
+            amax_base, elem_offset = _aligned_amax_bits_base_and_offset(amax_bits)
+            _finalize_nvfp4_amax_bits_pts_kernel[(1,)](
+                amax_base,
+                elem_offset,
+                pts,
+                seed_arg,
+                inv_denom,
+                _NVFP4_PTS_MIN,
+                INC_SEED=use_sr,
+                num_warps=1,
+            )
+            return pts
+        pts = finalize_nvfp4_pts_from_amax_bits_ref(amax_bits, inv_denom=inv_denom)
+        if use_sr and seed_counter is not None:
+            seed_counter.add_(1)
         return pts
 
     if x_c.is_cuda and _HAS_TRITON:
@@ -1062,6 +1405,7 @@ def _quantize_2d_cuda(
     *,
     use_sr: bool = False,
     use_four_six: bool | None = None,
+    amax_bits: torch.Tensor | None = None,
 ) -> _QuantizedMatrix:
     """Quantize contiguous ``[M, K]`` bf16 CUDA tensor directly into ``sm_120`` blocked-SF format."""
     x_c = x_2d.contiguous()
@@ -1093,6 +1437,7 @@ def _quantize_2d_cuda(
         e4m3_cap=e4m3_cap,
         use_sr=use_sr,
         seed_counter=seed_counter,
+        amax_bits=amax_bits,
     )
     q_u8 = torch.empty((rows, k_half_pad), dtype=torch.uint8, device=x_c.device)
     sf_fp8 = torch.empty((rm, rk, 32, 4, 4), dtype=torch.float8_e4m3fn, device=x_c.device)
@@ -1523,9 +1868,17 @@ def sm120_dense_linear_fwd(
     if supports_sm120_dense_lowp(x_2d, weight, bias):
         cached = get_or_build_sm120_dense_weight_cache(weight)
         if cached is not None:
-            a_q = _quantize_2d_cuda(
-                x_2d, cached.fwd.quant_format, use_sr=False, use_four_six=sm120_dense_lowp_four_six()
-            )
+            if cached.fwd.quant_format == "mxfp8":
+                a_q = find_prequantized_mxfp8(x_2d)
+                if a_q is None:
+                    a_q = _quantize_2d_cuda(
+                        x_2d, cached.fwd.quant_format, use_sr=False, use_four_six=sm120_dense_lowp_four_six()
+                    )
+                    _store_shared_mxfp8(x_2d, a_q)
+            else:
+                a_q = _quantize_2d_cuda(
+                    x_2d, cached.fwd.quant_format, use_sr=False, use_four_six=sm120_dense_lowp_four_six()
+                )
             return _quack_blockscaled_mm(a_q, cached.fwd, out_dtype=x_2d.dtype, bias=bias)
     if weight.device != x_2d.device:
         w_tmp = weight.detach().to(device=x_2d.device, dtype=x_2d.dtype, non_blocking=False)
@@ -1538,6 +1891,8 @@ def sm120_dense_linear_fwd(
 def sm120_dense_linear_bwd_dx(
     grad_out_2d: torch.Tensor,
     weight: torch.Tensor,
+    *,
+    amax_bits: torch.Tensor | None = None,
 ) -> torch.Tensor:
     """Compute ``grad_out_2d @ weight`` on ``sm_120`` MXFP8/SR-NVFP4 Tensor Cores when eligible, else BF16."""
     if supports_sm120_dense_lowp(grad_out_2d, weight):
@@ -1545,12 +1900,22 @@ def sm120_dense_linear_bwd_dx(
         if cached is not None:
             bwd_pack = cached.bwd_t
             use_sr = bwd_pack.quant_format == "nvfp4" and sm120_dense_lowp_bwd_sr()
-            dy_q = _quantize_2d_cuda(
-                grad_out_2d,
-                bwd_pack.quant_format,
-                use_sr=use_sr,
-                use_four_six=(not use_sr and sm120_dense_lowp_four_six()),
-            )
+            use_four_six = not use_sr and sm120_dense_lowp_four_six()
+            if amax_bits is not None and bwd_pack.quant_format == "nvfp4":
+                dy_q = _quantize_2d_cuda(
+                    grad_out_2d,
+                    bwd_pack.quant_format,
+                    use_sr=use_sr,
+                    use_four_six=use_four_six,
+                    amax_bits=amax_bits,
+                )
+            else:
+                dy_q = _quantize_2d_cuda(
+                    grad_out_2d,
+                    bwd_pack.quant_format,
+                    use_sr=use_sr,
+                    use_four_six=use_four_six,
+                )
             return _quack_blockscaled_mm(dy_q, bwd_pack, out_dtype=grad_out_2d.dtype)
     if weight.device != grad_out_2d.device:
         w_tmp = weight.detach().to(device=grad_out_2d.device, dtype=grad_out_2d.dtype, non_blocking=False)
@@ -1561,43 +1926,61 @@ def sm120_dense_linear_bwd_dx(
 
 
 class _SM120FrozenLinearFunction(torch.autograd.Function):
-    """Autograd-safe frozen-base linear ``x_2d @ weight.T [+ bias]`` using SM120 MXFP8/NVFP4 forward + backward.
-    Saves only ``weight`` (never ``x_2d``) because the base weight is frozen under LoRA."""
+    """Autograd-safe frozen-base linear ``x @ weight.T [+ bias]`` using SM120 MXFP8/NVFP4 forward + backward.
+    Saves only ``weight`` (never ``x``) because the base weight is frozen under LoRA."""
 
     @staticmethod
     def forward(
         ctx,
-        x_2d: torch.Tensor,
+        x: torch.Tensor,
         weight: torch.Tensor,
         bias: torch.Tensor | None,
     ) -> torch.Tensor:
+        leading_shape = x.shape[:-1]
+        x_2d = x.reshape(-1, x.shape[-1])
         # Preserve the registered frozen owner outside saved_tensors_hooks so COAT bypass detach() keeps id(weight).
         ctx.frozen_weight = weight
         ctx.has_bias = bias is not None
-        return sm120_dense_linear_fwd(x_2d, weight, bias)
+        ctx.leading_shape = leading_shape
+        out = sm120_dense_linear_fwd(x_2d, weight, bias)
+        return out.view(*leading_shape, weight.shape[0])
 
     @staticmethod
     def backward(ctx, grad_out: torch.Tensor):
         weight = ctx.frozen_weight
         need_x, _, need_b = ctx.needs_input_grad
-        grad_x = sm120_dense_linear_bwd_dx(grad_out, weight) if need_x else None
-        grad_b = grad_out.sum(dim=0) if (ctx.has_bias and need_b) else None
+        grad_out_2d = grad_out.reshape(-1, grad_out.shape[-1])
+        grad_x: torch.Tensor | None = None
+        if need_x:
+            amax_bits = (
+                find_verified_nvfp4_amax_bits(grad_out, expected_dtype=weight.dtype)
+                if grad_out.dtype == weight.dtype
+                else None
+            )
+            grad_x_2d = (
+                sm120_dense_linear_bwd_dx(grad_out_2d, weight, amax_bits=amax_bits)
+                if amax_bits is not None
+                else sm120_dense_linear_bwd_dx(grad_out_2d, weight)
+            )
+            grad_x = grad_x_2d.view(*ctx.leading_shape, -1)
+        grad_b = grad_out_2d.sum(dim=0) if (ctx.has_bias and need_b) else None
         return grad_x, None, grad_b
 
 
 def sm120_frozen_linear(
-    x_2d: torch.Tensor,
+    x: torch.Tensor,
     weight: torch.Tensor,
     bias: torch.Tensor | None = None,
 ) -> torch.Tensor:
-    """Differentiable frozen-base linear ``x_2d @ weight.T [+ bias]`` accelerated on ``sm_120`` MXFP8/NVFP4."""
+    """Differentiable frozen-base linear ``x @ weight.T [+ bias]`` accelerated on ``sm_120`` MXFP8/NVFP4."""
+    x_check = x.detach().reshape(-1, x.shape[-1]) if x.ndim > 2 else x
     if (
         not weight.requires_grad
         and (bias is None or not bias.requires_grad)
-        and supports_sm120_dense_lowp(x_2d, weight, bias)
+        and supports_sm120_dense_lowp(x_check, weight, bias)
     ):
-        return _SM120FrozenLinearFunction.apply(x_2d, weight, bias)
-    return temporary_offloaded_linear(x_2d, weight, bias)
+        return _SM120FrozenLinearFunction.apply(x, weight, bias)
+    return temporary_offloaded_linear(x, weight, bias)
 
 
 def _warm_sm120_dense_kernels(device: torch.device, fwd_fmt: str, bwd_fmt: str, *, has_bias: bool) -> None:
@@ -1605,7 +1988,8 @@ def _warm_sm120_dense_kernels(device: torch.device, fwd_fmt: str, bwd_fmt: str, 
     dev_idx = device.index if device.index is not None else torch.cuda.current_device()
     use_sr = bwd_fmt == "nvfp4" and sm120_dense_lowp_bwd_sr()
     four_six = sm120_dense_lowp_four_six()
-    sig = (dev_idx, fwd_fmt, bwd_fmt, has_bias, use_sr, four_six)
+    bwd_amax = sm120_bwd_amax_fusion_enabled()
+    sig = (dev_idx, fwd_fmt, bwd_fmt, has_bias, use_sr, four_six, bwd_amax)
     if sig in _warmed_gemm_variants or torch.cuda.is_current_stream_capturing():
         return
     with torch.no_grad(), preserve_sm120_sr_seed_counter(device):
@@ -1618,6 +2002,17 @@ def _warm_sm120_dense_kernels(device: torch.device, fwd_fmt: str, bwd_fmt: str, 
         dy_q = _quantize_2d_cuda(x, bwd_fmt, use_sr=use_sr, use_four_six=(not use_sr and four_six))
         wt_q = _quantize_2d_cuda(w, bwd_fmt, use_sr=False, use_four_six=four_six)
         _quack_blockscaled_mm(dy_q, wt_q, out_dtype=torch.bfloat16, bias=None)
+        if bwd_fmt == "nvfp4" and bwd_amax:
+            dummy_pair = torch.zeros((2,), dtype=torch.int32, device=device)
+            dummy_seed = torch.ones((1,), dtype=torch.int32, device=device)
+            for inc_seed in (False, True):
+                compute_nvfp4_per_tensor_scale(
+                    x,
+                    e4m3_cap=_FP8_E4M3_MAX,
+                    use_sr=inc_seed,
+                    seed_counter=dummy_seed,
+                    amax_bits=dummy_pair[1:2],
+                )
     _warmed_gemm_variants.add(sig)
 
 
