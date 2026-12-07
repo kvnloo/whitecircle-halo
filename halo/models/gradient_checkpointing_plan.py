@@ -1,17 +1,18 @@
-"""The gradient-checkpointing plan: which text decoder layers or looped-layer invocations a run checkpoints, chosen
-from one fully checkpointed step. Policies replay the same forward, so losses and gradients match full checkpointing
-on deterministic kernels."""
+"""Plan which decoder invocations to checkpoint and which of their SDPA outputs to retain."""
 
 from __future__ import annotations
 
 import functools
+import inspect
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass, field
 from typing import Any
 
 import torch
+from torch.utils.checkpoint import CheckpointPolicy, checkpoint, create_selective_checkpoint_contexts, noop_context_fn
 from transformers.modeling_layers import GradientCheckpointingLayer
 
+from halo.kernels.coat_actcomp import COAT_DEFAULT_GROUP_SIZE, preserve_coat_checkpoint_input
 from halo.models.gradient_checkpointing import in_backward_pass
 from halo.models.introspection.loops import layer_passes as config_layer_passes
 from halo.models.introspection.module_tree import backbone_with_layers, decoder_layers
@@ -19,6 +20,16 @@ from halo.models.introspection.unwrapping import base_transformers_model
 
 RUN_PLAN_VERSION = 1
 CHECKPOINTING_OFF = 0
+SELECTIVE_SDPA_MIN_SEQUENCE_LENGTH = 4096
+SELECTIVE_SDPA_RESERVE_BYTES = 3 * 2**30
+_SDPA_SAVE_OPS = frozenset(
+    {
+        torch.ops.aten._scaled_dot_product_flash_attention.default,
+        torch.ops.aten._scaled_dot_product_efficient_attention.default,
+        torch.ops.aten._scaled_dot_product_cudnn_attention.default,
+        torch.ops.aten._scaled_dot_product_flash_attention_for_cpu.default,
+    }
+)
 # Device share a prediction may fill. Dropless EP routing moves the hot rank's receive count from step to
 # step, so an EP group plans with more headroom than its measured step showed. Multi-rank non-EP runs keep
 # headroom for NCCL and FSDP2 collective buffers; a single non-EP GPU has neither, so it can fill closer to
@@ -173,6 +184,34 @@ def _wrap_invocation_checkpoint(
 
     setattr(invocation_checkpoint, _INVOCATION_BASE_FUNC_ATTR, base_func)
     return invocation_checkpoint
+
+
+def _sdpa_save_policy(_context, op, *args, **_kwargs) -> CheckpointPolicy:
+    if op in _SDPA_SAVE_OPS and args[0].dtype in (torch.float16, torch.bfloat16):
+        return CheckpointPolicy.MUST_SAVE
+    return CheckpointPolicy.PREFER_RECOMPUTE
+
+
+_SDPA_CONTEXTS = functools.partial(create_selective_checkpoint_contexts, _sdpa_save_policy)
+
+
+def _wrap_selective_sdpa_checkpoint(base: Callable, max_batch_size: int, max_length: int) -> Callable:
+    @functools.wraps(base)
+    def selective_checkpoint(function: Callable, hidden_states: torch.Tensor, *args, **kwargs):
+        if (
+            hidden_states.ndim != 3
+            or hidden_states.shape[0] > max_batch_size
+            or not SELECTIVE_SDPA_MIN_SEQUENCE_LENGTH <= hidden_states.shape[1] <= max_length
+            or hidden_states.dtype not in (torch.float16, torch.bfloat16)
+        ):
+            return base(function, hidden_states, *args, **kwargs)
+        # CUDA Graph capture has its own allocator pool. Preserve input precision there without retaining SDPA output.
+        if kwargs.get("preserve_rng_state", True):
+            kwargs["context_fn"] = _SDPA_CONTEXTS
+        with preserve_coat_checkpoint_input(hidden_states):
+            return base(function, hidden_states, *args, **kwargs)
+
+    return selective_checkpoint
 
 
 def refusal_reasons(ctx: PlanContext) -> list[str]:
@@ -403,6 +442,28 @@ def plan_budget_bytes(
     return device_share * step.peak // max(step.reserved_peak, step.peak, 1)
 
 
+def resolve_selective_sdpa_layer_limit(
+    step: StepMemory, *, layers: int, per_layer_bytes: int, budget_bytes: int, total_device_bytes: int
+) -> int:
+    """Cap saved layers by both the allocated budget and the device bytes above peak reservations."""
+    allocated_headroom = budget_bytes - step.peak
+    reserved_headroom = total_device_bytes - step.non_torch_bytes - step.reserved_peak
+    headroom = min(allocated_headroom, reserved_headroom) - SELECTIVE_SDPA_RESERVE_BYTES
+    return min(layers, max(headroom, 0) // per_layer_bytes)
+
+
+def selective_sdpa_layer_bytes(
+    *, batch_size: int, seq_len: int, heads: int, head_dim: int, hidden_size: int, coat: bool
+) -> int:
+    """Budget native SDPA's half-precision output, FP32 LSE and any restored BF16 checkpoint input bytes."""
+    # Native flash pads head width to eight; memory-efficient SDPA pads LSE to 32 queries.
+    output = 2 * batch_size * heads * seq_len * (-(-head_dim // 8) * 8)
+    lse = 4 * batch_size * heads * (-(-seq_len // 32) * 32)
+    # A packed group holds one byte per element and one FP32 scale. Smaller groups only shrink the delta.
+    input_delta = batch_size * seq_len * (hidden_size - 4 * (hidden_size // COAT_DEFAULT_GROUP_SIZE)) if coat else 0
+    return output + lse + input_delta
+
+
 def resolve_policy(step: StepMemory, num_layers: int, budget_bytes: int, floor_index: int = 0) -> tuple[int, int]:
     """The least-recompute policy from ``floor_index`` on whose predicted peak fits, with that prediction."""
     for k in candidate_policies(num_layers)[floor_index:]:
@@ -514,6 +575,34 @@ def plan_layers(model: torch.nn.Module) -> list[GradientCheckpointingLayer]:
     backbone = backbone_with_layers(base_transformers_model(model))
     layers = list(decoder_layers(backbone)) if backbone is not None else []
     return layers if all(isinstance(layer, GradientCheckpointingLayer) for layer in layers) else []
+
+
+def selective_sdpa_checkpoint_layers(model: torch.nn.Module) -> list[GradientCheckpointingLayer]:
+    """Checkpointed layers whose installed torch checkpoint accepts an independent selective context."""
+    layers = []
+    for layer in plan_layers(model):
+        if not layer.gradient_checkpointing:
+            continue
+        base = inspect.unwrap(layer._gradient_checkpointing_func)
+        if isinstance(base, functools.partial) and base.func is checkpoint:
+            options = base.keywords
+            if (
+                options.get("use_reentrant") is False
+                and options.get("context_fn", noop_context_fn) is noop_context_fn
+                and not options.get("debug")
+            ):
+                layers.append(layer)
+    return layers
+
+
+def apply_selective_sdpa_checkpointing(
+    layers: Sequence[GradientCheckpointingLayer], *, max_batch_size: int, max_length: int
+) -> None:
+    """Keep the original checkpoint configuration while selectively saving SDPA outputs in these layers."""
+    for layer in layers:
+        layer._gradient_checkpointing_func = _wrap_selective_sdpa_checkpoint(
+            layer._gradient_checkpointing_func, max_batch_size, max_length
+        )
 
 
 def resolve_layer_passes(model: torch.nn.Module) -> tuple[int, ...]:

@@ -170,6 +170,13 @@ def gradient_checkpointing_plan_auto() -> bool:
     return env_flag("HALO_GRADIENT_CHECKPOINTING_PLAN", default=True)
 
 
+def skip_checkpoint_attention_recompute() -> bool:
+    """Whether the checkpointing planner can spend spare memory on exact SDPA outputs."""
+    name = "HALO_SKIP_CKPT_ATTN_RECOMPUTE"
+    value = env_str(name, "auto").strip().lower()
+    return value == "auto" or env_flag(name, default=True)
+
+
 def qwen3_fused_ops_enabled() -> bool:
     """Fused Triton RMSNorm, Residual-Add+RMSNorm, QK/QKV-Norm+RoPE, and SwiGLU+down_proj on dense Qwen3 layers."""
     return env_flag("HALO_QWEN3_FUSED_OPS", default=True)

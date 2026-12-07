@@ -411,6 +411,22 @@ def is_coat_actcomp_context_active() -> bool:
     return scope is not None and _is_coat_innermost_saved_tensors_hook(scope)
 
 
+@contextlib.contextmanager
+def preserve_coat_checkpoint_input(tensor: torch.Tensor) -> Iterator[None]:
+    """Save one checkpoint input losslessly when COAT owns the outer saved-tensor hook."""
+    scope: _CoatActCompScope | None = getattr(_coat_scope_local, "active", None)
+    if scope is None or tensor.dtype != torch.bfloat16 or not _is_coat_innermost_saved_tensors_hook(scope):
+        yield
+        return
+
+    def pack(saved: torch.Tensor):
+        # Non-reentrant checkpoint installs its own hook after saving its inputs.
+        return (False, saved.detach()) if saved is tensor else scope.pack_hook(saved)
+
+    with torch.autograd.graph.saved_tensors_hooks(pack, scope.unpack_hook):
+        yield
+
+
 def pack_active_coat_activation(
     tensor: torch.Tensor,
     *,

@@ -18,7 +18,7 @@ from transformers import TrainerCallback
 from halo.checkpoint.atomic import staged_file
 from halo.checkpoint.format import RUN_PLAN_FILE
 from halo.distributed.parallelism_config import ParallelismConfig
-from halo.env import coat_actcomp_mode, gradient_checkpointing_plan_auto
+from halo.env import coat_actcomp_mode, gradient_checkpointing_plan_auto, skip_checkpoint_attention_recompute
 from halo.hardware import detect_gpu_model
 from halo.kernels.coat_actcomp import (
     coat_compressed_layer_bytes,
@@ -30,11 +30,13 @@ from halo.models.gradient_checkpointing_plan import (
     CHECKPOINTING_OFF,
     PLAN_OFF_REMEDY,
     RUN_PLAN_VERSION,
+    SELECTIVE_SDPA_MIN_SEQUENCE_LENGTH,
     GradientCheckpointingPlan,
     PlanContext,
     StepMemory,
     apply_checkpointing_policy,
     apply_invocation_plan,
+    apply_selective_sdpa_checkpointing,
     candidate_policies,
     fingerprint_mismatches,
     invocation_recompute_floor,
@@ -46,9 +48,13 @@ from halo.models.gradient_checkpointing_plan import (
     resolve_invocation_plan,
     resolve_layer_passes,
     resolve_policy,
+    resolve_selective_sdpa_layer_limit,
     scale_step_memory_for_tokens,
+    selective_sdpa_checkpoint_layers,
+    selective_sdpa_layer_bytes,
 )
 from halo.models.introspection.loops import is_looped
+from halo.models.introspection.unwrapping import base_transformers_model
 from halo.runtime.consensus import (
     DeferredRankFailure,
     barrier_on_exit,
@@ -369,10 +375,11 @@ class GradientCheckpointingPlanCallback(TrainerCallback):
         self.plan: GradientCheckpointingPlan | None = None
         self._steps_begun = 0
         self._probe: StepMemoryProbe | None = None
+        self._pending_sdpa_plan: GradientCheckpointingPlan | None = None
 
     def on_step_begin(self, args, state, control, model=None, **kwargs):
         self._steps_begun += 1
-        if self.plan is None and self._steps_begun == MEASURE_STEP:
+        if self._pending_sdpa_plan is not None or (self.plan is None and self._steps_begun == MEASURE_STEP):
             self._probe = StepMemoryProbe(model, self.reader)
 
     def on_pre_optimizer_step(self, args, state, control, **kwargs):
@@ -384,6 +391,11 @@ class GradientCheckpointingPlanCallback(TrainerCallback):
             return
         probe = self._probe
         reading, self._probe = probe.close(), None
+        if self._pending_sdpa_plan is not None:
+            self.plan, self._pending_sdpa_plan = self._pending_sdpa_plan, None
+            if reading is not None and probe.measured_tokens:
+                self._apply_selective_sdpa(model, reading, probe.measured_tokens, probe.static_bytes)
+            return
         # Joined before the reduce: a rank raising alone would strand its peers in it.
         reject_across_ranks(
             None if reading is not None else "no checkpointed layer recomputed in the measured step",
@@ -392,7 +404,62 @@ class GradientCheckpointingPlanCallback(TrainerCallback):
         world = step_memory_across_ranks(reading)
         if _uses_invocation_plan(self.context):
             self._apply_invocation_step_plan(args, state, model, world, probe)
-            return
+        else:
+            self._apply_layer_step_plan(args, state, model, world)
+        if self._can_measure_selective_sdpa(model):
+            # Keep CUDA Graph capture pending while measuring the chosen checkpoint layout.
+            self._pending_sdpa_plan, self.plan = self.plan, None
+
+    def _can_measure_selective_sdpa(self, model) -> bool:
+        fingerprint = self.context.fingerprint
+        return (
+            self.context.world_size == 1
+            and not self.floor_index
+            and fingerprint.get("model_type") == "qwen3"
+            and self.context.attn_implementation == "sdpa"
+            and (fingerprint.get("max_length") or 0) >= SELECTIVE_SDPA_MIN_SEQUENCE_LENGTH
+            and bool(fingerprint.get("per_device_train_batch_size"))
+            and skip_checkpoint_attention_recompute()
+            and base_transformers_model(model).config.attention_dropout == 0
+            and bool(selective_sdpa_checkpoint_layers(model))
+        )
+
+    def _apply_selective_sdpa(self, model, step: StepMemory, measured_tokens: int, static_bytes: int) -> None:
+        fingerprint = self.context.fingerprint
+        seq_len, batch_size = fingerprint["max_length"], fingerprint["per_device_train_batch_size"]
+        step = scale_step_memory_for_tokens(
+            step, measured_tokens=measured_tokens, max_tokens=batch_size * seq_len, static_bytes=static_bytes
+        )
+        budget = plan_budget_bytes(
+            step,
+            self.total_device_bytes,
+            self.context.ep_group_size,
+            packed_rows=self.context.packed_rows,
+            world_size=self.context.world_size,
+        )
+        config = base_transformers_model(model).config
+        per_layer = selective_sdpa_layer_bytes(
+            batch_size=batch_size,
+            seq_len=seq_len,
+            heads=config.num_attention_heads,
+            head_dim=config.head_dim,
+            hidden_size=config.hidden_size,
+            coat=self.coat_actcomp_active,
+        )
+        layers = selective_sdpa_checkpoint_layers(model)
+        limit = resolve_selective_sdpa_layer_limit(
+            step,
+            layers=len(layers),
+            per_layer_bytes=per_layer,
+            budget_bytes=budget,
+            total_device_bytes=self.total_device_bytes,
+        )
+        if limit:
+            apply_selective_sdpa_checkpointing(layers[:limit], max_batch_size=batch_size, max_length=seq_len)
+        if is_global_main_process():
+            logger.info(f"Selective SDPA checkpointing: {limit}/{len(layers)} layers ({per_layer / 1e9:.3f} GB each).")
+
+    def _apply_layer_step_plan(self, args, state, model, world: StepMemory) -> None:
         budget = plan_budget_bytes(
             world,
             self.total_device_bytes,
@@ -516,8 +583,9 @@ class GradientCheckpointingPlanCallback(TrainerCallback):
             )
 
     def on_train_end(self, args, state, control, **kwargs):
-        if self.plan is not None:
-            save_gradient_checkpointing_plan(args.output_dir, replace(self.plan, finished=True))
+        plan = self.plan or self._pending_sdpa_plan
+        if plan is not None:
+            save_gradient_checkpointing_plan(args.output_dir, replace(plan, finished=True))
 
 
 def build_gradient_checkpointing_plan_callback(
