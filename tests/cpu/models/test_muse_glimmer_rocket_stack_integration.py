@@ -12,18 +12,31 @@ from transformers.models.muse_glimmer.configuration_muse_glimmer import MuseGlim
 from transformers.models.muse_glimmer.modeling_muse_glimmer import MuseGlimmerForConditionalGeneration
 
 import halo.kernels.fused_lora as fused_lora_mod
+import halo.kernels.muse_glimmer as muse_kernels_mod
 import halo.kernels.sm120_dense_lowp as lowp_mod
 from halo.callbacks.gradient_checkpointing_plan import (
     GradientCheckpointingPlanCallback,
     MemoryReader,
 )
 from halo.kernels.coat_actcomp import CoatActCompStats, coat_actcomp_context
-from halo.kernels.fused_lora import discover_sm120_dense_lora_modules, fused_lora_linear
+from halo.kernels.fused_lora import (
+    discover_sm120_dense_lora_modules,
+    discover_sm120_dense_plain_linear_modules,
+    fused_lora_linear,
+    install_sm120_plain_linear_forward,
+)
+from halo.kernels.lora_dropout import (
+    _lora_dropout_seed_counters,
+    preserve_lora_dropout_seed_counter,
+    reset_lora_dropout_seed_counter,
+)
 from halo.kernels.sm120_dense_lowp import (
     _get_sr_seed_counter,
     _SM120FrozenLinearFunction,
     _sr_seed_counters,
+    is_sm120_eligible_weight_shape,
     preserve_sm120_sr_seed_counter,
+    resolve_sm120_dense_formats,
 )
 from halo.models.families.muse_glimmer import apply_muse_glimmer_pointwise
 from halo.models.gradient_checkpointing_plan import (
@@ -58,8 +71,6 @@ from tests.common.models import (
     TINY_MUSE_GLIMMER_VISION_CONFIG,
     TINY_MUSE_GLIMMER_WRAPPER_CONFIG,
 )
-
-pytestmark = pytest.mark.cpu
 
 _LORA_TEXT_REGEX = (
     r".*language_model\.layers\.\d+\."
@@ -251,6 +262,13 @@ def test_ws4_step2_step3_to_ws5_cuda_graph_handoff_on_muse_glimmer_lora_dropout(
     install_muse_chunked_loss(base)
     discovered = discover_sm120_dense_lora_modules(model, respect_min_params=False)
     assert len(discovered) == 4 * 7  # 4 layers x (q,k,v,o,gate,up,down)
+    plain_discovered = discover_sm120_dense_plain_linear_modules(
+        model,
+        respect_min_params=False,
+        exclude_weight_ids={id(base.weight) for _, _, base in discovered},
+    )
+    assert len(plain_discovered) == 4  # 4 layers x self_attn.gate_proj (0 vision, 0 lm_head)
+    assert all("self_attn.gate_proj" in path for path, _, _ in plain_discovered)
 
     passes = resolve_layer_passes(model)
     assert passes == (1, 1, 1, 1)
@@ -297,9 +315,14 @@ def test_ws4_step2_step3_to_ws5_cuda_graph_handoff_on_muse_glimmer_lora_dropout(
         loss_is_scaled_for_ga=False,
     )
 
-    # Before Step 2: 4/4 text layers are checkpointed with lora_dropout=0.05, so direct check rejects,
-    # BUT checkpointing_plan_pending=True keeps WS5 eligible and arms the runner!
-    assert _dropout_checkpointing_conflict(model) is not None
+    # Before Step 2: 4/4 text layers are checkpointed with lora_dropout=0.05.
+    # With WS6 Philox LoRA dropout active (default), checkpointed PEFT LoRA dropout is capture-safe;
+    # disabling HALO_FUSED_LORA_DROPOUT restores the strict dropout-in-GC rejection while checkpointing_plan_pending=True
+    # keeps WS5 armed until WS4 settles.
+    assert _dropout_checkpointing_conflict(model) is None
+    with monkeypatch.context() as mp:
+        mp.setenv("HALO_FUSED_LORA_DROPOUT", "0")
+        assert _dropout_checkpointing_conflict(model) is not None
     assert not cb.is_settled
     assert _checkpointing_plan_pending(trainer) is True
     assert _has_active_pre_optimizer_step_hook(trainer, trainer.optimizer) is True
@@ -480,6 +503,33 @@ def test_ws3_fused_and_frozen_backward_preserve_owner_id_under_coat_bypass(monke
     assert seen_ids_frozen == [id(base_weight)]
 
 
+def test_ws7_plain_frozen_linear_forward_preserves_owner_id_under_coat_bypass(monkeypatch):
+    """A wrapped plain frozen nn.Linear (e.g. Muse self_attn.gate_proj) preserves exact weight identity across COAT
+    saved_tensors_hooks in backward when routed through _SM120FrozenLinearFunction."""
+    monkeypatch.setenv("HALO_SM120_DENSE_LOWP_MIN_PARAMS", "0")
+    linear = torch.nn.Linear(16, 16, bias=False, dtype=torch.bfloat16)
+    linear.weight.requires_grad_(False)
+    install_sm120_plain_linear_forward(linear)
+
+    seen_ids: list[int] = []
+
+    def _spy_bwd(grad_out, weight):
+        seen_ids.append(id(weight))
+        assert weight is linear.weight, "COAT detach() changed plain frozen nn.Linear weight identity"
+        return torch.mm(grad_out, weight)
+
+    monkeypatch.setattr(fused_lora_mod, "is_sm120_dense_lowp_active", lambda _dev: True)
+    monkeypatch.setattr(lowp_mod, "supports_sm120_dense_lowp", lambda x, w, b=None: True)
+    monkeypatch.setattr(lowp_mod, "sm120_dense_linear_fwd", lambda x, w, b=None: torch.nn.functional.linear(x, w, b))
+    monkeypatch.setattr(lowp_mod, "sm120_dense_linear_bwd_dx", _spy_bwd)
+
+    with coat_actcomp_context(None, enabled=True, min_numel=1, min_last_dim=16):
+        x = torch.randn(2, 4, 16, dtype=torch.bfloat16, requires_grad=True)
+        linear(x).sum().backward()
+
+    assert seen_ids == [id(linear.weight)]
+
+
 def test_ws3_preserve_sr_seed_counter_restores_across_warmup():
     """preserve_sm120_sr_seed_counter restores pre-existing and lazily-created SR counters after side-stream warmup."""
     fake_cuda = SimpleNamespace(type="cuda", index=7)
@@ -507,9 +557,137 @@ def test_ws3_preserve_sr_seed_counter_restores_across_warmup():
         _sr_seed_counters.pop(7, None)
 
 
+def test_ws6_ws7_ws5_combined_312proj_philox_swiglu_down_proj_and_graph_capture_hooks(monkeypatch):
+    """End-to-end stack-muse-v2 integration: WS7 312-proj geometry (incl. plain frozen self_attn.gate_proj and
+    NVFP4-SR down_proj backward) + WS6 Philox LoRA dropout under active checkpointing & fused SwiGLU down_proj +
+    WS1 static zero-sync CE + WS4 COAT owner preservation + WS5 capture context & dual seed-counter preservation."""
+    for var in (
+        "HALO_SM120_DENSE_LOWP",
+        "HALO_SM120_DENSE_LOWP_MXFP8_BWD_PROJS",
+        "HALO_SM120_DENSE_LOWP_MIN_PARAMS",
+        "HALO_SM120_DENSE_LOWP_PLAIN_LINEAR",
+        "HALO_FUSED_LORA_DROPOUT",
+        "HALO_SKIP_CKPT_DOWN_PROJ_RECOMPUTE",
+    ):
+        monkeypatch.delenv(var, raising=False)
+
+    # 1) Verify real Muse Glimmer 30B 312-projection geometry: 6 projections/layer >= 8M params (q, o, attn.gate,
+    #    mlp.gate, up, down -> all MXFP8 fwd + NVFP4-SR bwd by default), while 4.19M k_proj/v_proj stay BF16.
+    muse_30b_shapes = {
+        "q_proj": (4096, 6656),
+        "k_proj": (1024, 6656),
+        "v_proj": (1024, 6656),
+        "o_proj": (6656, 4096),
+        "self_attn.gate_proj": (4096, 6656),
+        "mlp.gate_proj": (19968, 6656),
+        "up_proj": (19968, 6656),
+        "down_proj": (6656, 19968),
+    }
+    eligible_per_layer = [name for name, (n, k) in muse_30b_shapes.items() if is_sm120_eligible_weight_shape(n, k)]
+    assert eligible_per_layer == ["q_proj", "o_proj", "self_attn.gate_proj", "mlp.gate_proj", "up_proj", "down_proj"]
+    assert len(eligible_per_layer) * 52 == 312
+    for leaf in ("q_proj", "o_proj", "gate_proj", "up_proj", "down_proj"):
+        assert resolve_sm120_dense_formats(proj_names=(leaf,)) == ("mxfp8", "nvfp4")
+
+    # 2) Build live tiny Muse Glimmer composite with all 5+2 modules active on checkpointed layers with lora_dropout.
+    monkeypatch.setenv("HALO_SM120_DENSE_LOWP_MIN_PARAMS", "0")
+    base = _tiny_muse_model(num_layers=4).to(torch.bfloat16)
+    apply_muse_glimmer_pointwise(base)
+    base.gradient_checkpointing_enable(gradient_checkpointing_kwargs={"use_reentrant": False})
+    model = get_peft_model(
+        base,
+        LoraConfig(r=4, lora_alpha=8, lora_dropout=0.05, target_modules=_LORA_TEXT_REGEX),
+    ).train()
+    patch_peft_lora_linear()
+    install_muse_chunked_loss(base)
+
+    lora_mods = discover_sm120_dense_lora_modules(model, respect_min_params=False)
+    lora_wids = {id(lin.weight) for _, _, lin in lora_mods}
+    plain_mods = discover_sm120_dense_plain_linear_modules(
+        model, respect_min_params=False, exclude_weight_ids=lora_wids
+    )
+    assert len(lora_mods) == 4 * 7
+    assert len(plain_mods) == 4
+    plain_wids = {id(lin.weight) for _, _, lin in plain_mods}
+    down_wids = {id(lin.weight) for path, _, lin in lora_mods if path.endswith(".mlp.down_proj")}
+    assert len(down_wids) == 4
+    for _, _, plain_lin in plain_mods:
+        install_sm120_plain_linear_forward(plain_lin)
+
+    # Checkpointed layers with Philox LoRA dropout are capture-safe even before WS4 drops checkpointing.
+    assert _dropout_checkpointing_conflict(model) is None
+
+    # Spy on SM120 forward/backward across fused_lora, plain_linear, and fused_swiglu_down_proj under COAT + capture.
+    expected_wids = lora_wids | plain_wids
+    bwd_seen_wids: set[int] = set()
+    fwd_seen_wids: set[int] = set()
+
+    def _spy_fwd(x_2d, weight, bias=None):
+        fwd_seen_wids.add(id(weight))
+        return torch.nn.functional.linear(x_2d, weight, bias)
+
+    def _spy_bwd(grad_out, weight):
+        assert id(weight) in expected_wids, "COAT detach() broke registered SM120 weight owner identity in backward"
+        bwd_seen_wids.add(id(weight))
+        return torch.mm(grad_out, weight)
+
+    monkeypatch.setattr(fused_lora_mod, "is_sm120_dense_lowp_active", lambda _dev: True)
+    monkeypatch.setattr(lowp_mod, "supports_sm120_dense_lowp", lambda x, w, b=None: True)
+    for mod in (fused_lora_mod, lowp_mod, muse_kernels_mod):
+        monkeypatch.setattr(mod, "sm120_dense_linear_fwd", _spy_fwd)
+        monkeypatch.setattr(mod, "sm120_dense_linear_bwd_dx", _spy_bwd)
+
+    orig_where = torch.where
+
+    def _no_nonzero_where(*args, **kwargs):
+        if len(args) == 1 and not kwargs:
+            raise AssertionError("1-arg torch.where sync is forbidden inside _graph_capture_context")
+        return orig_where(*args, **kwargs)
+
+    monkeypatch.setattr(torch, "where", _no_nonzero_where)
+
+    vocab = base.config.text_config.vocab_size
+    ids = torch.randint(0, vocab, (2, 16), generator=torch.Generator().manual_seed(19))
+    labels = ids.clone()
+    labels[:, :4] = -100
+
+    # Preserve both SR and Philox dropout counters around warmup-style execution.
+    fake_cuda = SimpleNamespace(type="cuda", index=9)
+    _sr_seed_counters[9] = torch.tensor([17], dtype=torch.int32)
+    reset_lora_dropout_seed_counter(torch.device("cpu"), 31)
+    try:
+        with (
+            _graph_capture_context(model),
+            coat_actcomp_context(model, enabled=True, min_numel=1, min_last_dim=16),
+            preserve_sm120_sr_seed_counter(fake_cuda),  # type: ignore[arg-type]
+            preserve_lora_dropout_seed_counter(torch.device("cpu")),
+        ):
+            _sr_seed_counters[9].add_(5)
+            out = model(input_ids=ids, labels=labels, use_cache=False)
+            out.loss.backward()
+
+        assert int(_sr_seed_counters[9].item()) == 17
+        assert int(_lora_dropout_seed_counters[("cpu", -1)].item()) == 31
+    finally:
+        _sr_seed_counters.pop(9, None)
+
+    # Every wrapped projection class (LoRA, plain self_attn.gate_proj, and WS6 fused SwiGLU down_proj) hit SM120
+    # forward & backward with exact owner identity preserved under COAT + checkpoint recompute.
+    assert plain_wids <= fwd_seen_wids and plain_wids <= bwd_seen_wids
+    assert down_wids <= fwd_seen_wids and down_wids <= bwd_seen_wids
+    assert lora_wids <= fwd_seen_wids and lora_wids <= bwd_seen_wids
+
+    lora_params = [p for n, p in model.named_parameters() if p.requires_grad and "lora_" in n]
+    assert lora_params and all(p.grad is not None and torch.isfinite(p.grad).all() for p in lora_params)
+
+
 def test_sft_trainer_preserves_mixin_training_step_for_benchmark_recording():
     """DistributedSFTTrainer delegates COAT + CUDA Graph dispatch inside _run_training_step so
     DistributedTrainerMixin.training_step remains the outermost training_step seam for reference recording."""
     assert DistributedSFTTrainer.training_step is DistributedTrainerMixin.training_step
     assert DistributedSFTTrainer.SUPPORTS_COAT_ACTCOMP is True
     assert DistributedSFTTrainer.SUPPORTS_CUDA_GRAPH_SFT is True
+
+
+if __name__ == "__main__":
+    raise SystemExit(pytest.main([__file__, "-v"]))

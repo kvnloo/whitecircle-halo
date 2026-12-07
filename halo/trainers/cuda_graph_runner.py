@@ -16,6 +16,7 @@ import torch
 import torch.nn as nn
 import torch.utils.checkpoint as torch_checkpoint
 import transformers.masking_utils as masking_utils
+from peft.tuners.lora.layer import Linear as PeftLoraLinear
 from torch.distributed.tensor import DTensor
 from transformers.modeling_layers import GradientCheckpointingLayer
 from transformers.trainer_callback import TrainerCallback
@@ -27,10 +28,14 @@ from halo.env import (
     cuda_graph_sft_enabled,
     deferred_metric_logging_enabled,
     fullstep_cuda_graph_enabled,
+    fused_lora_dropout_enabled,
 )
 from halo.kernels.coat_actcomp import coat_actcomp_context, warm_coat_actcomp_kernels
+from halo.kernels.fused_lora import is_capture_safe_lora_dropout_module
 from halo.kernels.logprobs import LABEL_IGNORE_INDEX
+from halo.kernels.lora_dropout import preserve_lora_dropout_seed_counter, warm_lora_dropout_kernels
 from halo.kernels.sm120_dense_lowp import preserve_sm120_sr_seed_counter
+from halo.models.gradient_checkpointing import scoped_checkpoint_func
 from halo.models.introspection.module_tree import media_module_names
 from halo.models.moe.balancing import BALANCING_BIASES_ATTR
 from halo.models.upstream.muse_glimmer import static_muse_chunked_loss
@@ -457,10 +462,10 @@ def _dropout_checkpointing_conflict(model: nn.Module) -> str | None:
 
     CUDA graph capture supports the CUDA Philox RNG natively, so ``F.dropout`` in an uncheckpointed forward replays
     correctly with the offset advancing per replay (autograd saves the mask the backward graph reads back). Inside a
-    gradient-checkpointed region the dropout mask is instead redrawn on the backward recompute, whose replayed draw
-    cannot match the forward replay's draw — silently wrong gradients. So dropout is capture-safe exactly when no
-    dropout-carrying module sits inside an actively gradient-checkpointed module. Config-level dropout fields apply
-    inside every transformer layer, so they conflict with any active checkpointed module.
+    gradient-checkpointed region PyTorch's ``F.dropout`` would redraw a mismatched mask on backward recompute unless
+    handled by our stateless Philox4x32-7 ``RecomputeScope`` LoRA dropout path
+    (:func:`~halo.kernels.fused_lora.is_capture_safe_lora_dropout_module`). Any other non-zero dropout module or
+    config-level dropout field inside an active checkpointed module is rejected.
     """
     active_ckpt = _active_checkpoint_modules(model)
     checkpointed = [name for name, module in model.named_modules() if id(module) in active_ckpt]
@@ -473,23 +478,28 @@ def _dropout_checkpointing_conflict(model: nn.Module) -> str | None:
             "(dropout recompute in a captured backward cannot reproduce the forward's mask)"
         )
 
-    def walk(module: nn.Module, prefix: str, inside_checkpoint: bool) -> str | None:
+    def walk(
+        module: nn.Module, prefix: str, inside_checkpoint: bool, enclosing_lora: PeftLoraLinear | None
+    ) -> str | None:
         for child_name, child in module.named_children():
             name = f"{prefix}.{child_name}" if prefix else child_name
             child_inside = inside_checkpoint or (id(child) in active_ckpt)
+            child_lora = child if isinstance(child, PeftLoraLinear) else enclosing_lora
             if child_inside:
                 rate = _module_dropout(child)
-                if rate > 0:
+                if rate > 0 and not (
+                    enclosing_lora is not None and is_capture_safe_lora_dropout_module(enclosing_lora, child)
+                ):
                     return (
                         f"{name} dropout rate {rate} sits inside a gradient-checkpointed module (dropout recompute "
                         "in a captured backward cannot reproduce the forward's mask)"
                     )
-            hit = walk(child, name, child_inside)
+            hit = walk(child, name, child_inside, child_lora)
             if hit is not None:
                 return hit
         return None
 
-    return walk(model, "", False)
+    return walk(model, "", False, None)
 
 
 def _has_mtp_hooks(model: nn.Module) -> bool:
@@ -812,12 +822,15 @@ def resolve_batch_graph_key(
 
 
 def _wrap_checkpoint_no_rng(orig_func: Callable) -> Callable:
-    """Wrap a gradient-checkpointing function to force ``preserve_rng_state=False`` during graph capture."""
+    """Wrap a gradient-checkpointing function for CUDA Graph capture: force ``preserve_rng_state=False`` (CPU-side
+    ``get_rng_state``/``set_rng_state`` is invalid in capture) and ensure a :class:`RecomputeScope` wraps both passes
+    so fused Philox LoRA dropout replays the exact pass-1 GPU seed snapshot during backward recompute."""
+    scoped = orig_func if getattr(orig_func, "_ep_scoped", False) else scoped_checkpoint_func(orig_func)
 
-    @functools.wraps(orig_func)
+    @functools.wraps(scoped)
     def _wrapped(function: Callable, *args, **kwargs):
         kwargs["preserve_rng_state"] = False
-        return orig_func(function, *args, **kwargs)
+        return scoped(function, *args, **kwargs)
 
     return _wrapped
 
@@ -1488,6 +1501,9 @@ class CudaGraphSftRunner:
         device = trainable[0].device
         if coat_active and device.type == "cuda" and torch.cuda.is_available():
             warm_coat_actcomp_kernels(device)
+        if fused_lora_dropout_enabled() and device.type == "cuda" and torch.cuda.is_available():
+            for warm_dtype in dict.fromkeys((torch.bfloat16, trainable[0].dtype)):
+                warm_lora_dropout_kernels(device, dtype=warm_dtype)
         ga_steps = max(1, int(getattr(trainer, "current_gradient_accumulation_steps", 1)))
         want_fullstep = self._can_use_fullstep()
         max_grad_norm = float(getattr(getattr(trainer, "args", None), "max_grad_norm", 0.0) or 0.0)
@@ -1538,6 +1554,7 @@ class CudaGraphSftRunner:
                     torch.cuda.stream(capture_stream),
                     _preserve_moe_router_counters(trainer),
                     preserve_sm120_sr_seed_counter(device),
+                    preserve_lora_dropout_seed_counter(device),
                 ):
                     # Pass 1 on side stream discovers active trainable parameters receiving gradients (e.g. text LoRA
                     # adapters on a VLM composite while frozen vision weights stay untouched).
@@ -1603,6 +1620,14 @@ class CudaGraphSftRunner:
                             opt_plan.record_step(skip_override=w_skip_true)
                         if grad_buffers:
                             torch._foreach_zero_(grad_buffers)
+
+                # Release default-pool activations retained by side-stream warmup before allocating the private CUDA
+                # graph pool so tight single-GPU memory budgets (e.g. 4k-32k checkpointed runs) never double-allocate.
+                del loss
+                loss = None
+                if device.type == "cuda" and torch.cuda.is_available():
+                    capture_stream.synchronize()
+                    torch.cuda.empty_cache()
 
                 # Outer stream guard ensures a failed capture_end() never leaks capture_stream as active.
                 with torch.cuda.stream(capture_stream):

@@ -5,6 +5,8 @@ import os
 import pickle
 from collections.abc import Mapping
 
+import pyarrow as pa
+import pyarrow.parquet as pq
 from datasets import Dataset, DatasetDict, concatenate_datasets, load_dataset, load_from_disk
 
 from halo.data.pipeline.coordinated_map import datasets_cache_dir, run_load_rank_first
@@ -34,6 +36,7 @@ from halo.data.sources.paths import (
 from halo.data.sources.replica_identity import reject_divergent_replicas
 from halo.data.sources.s3_dataset_store import load_dataset_from_s3_uri, share_control_files
 from halo.data.sources.sharded_dataset import ShardedDatasetLoader
+from halo.hardware import available_host_ram_bytes
 from halo.log import info_logger
 from halo.runtime.collectives import combine_across_ranks
 from halo.runtime.consensus import (
@@ -44,7 +47,7 @@ from halo.runtime.consensus import (
     store_join_recorded_failure,
 )
 from halo.runtime.filesystem import agree_input_probe_across_ranks, is_fs_load_rank, is_input_shared_filesystem
-from halo.runtime.ranks import get_node_rank, is_global_main_process
+from halo.runtime.ranks import get_local_world_size, get_node_rank, is_global_main_process
 
 # INFO: this module's lines are the run's only record of what data actually loaded.
 logger = info_logger(__name__)
@@ -56,6 +59,53 @@ _DEFAULT_DATA_SEED = 42
 
 # Separates the ``conversation`` fallback from a declared column, the only one worth failing on.
 _UNDECLARED = object()
+
+# Upper bound on decoded Parquet payload for direct in-memory reads; larger files stream via datasets' cache builder.
+_FAST_PARQUET_MAX_DECODED_BYTES = 2 << 30
+_FAST_PARQUET_HEADROOM_FACTOR = 4
+
+
+def _cgroup_available_ram_bytes() -> int | None:
+    """Remaining container cgroup memory headroom in bytes, or ``None`` when unconstrained or non-Linux."""
+    for limit_path, usage_path in (
+        ("/sys/fs/cgroup/memory.max", "/sys/fs/cgroup/memory.current"),
+        ("/sys/fs/cgroup/memory/memory.limit_in_bytes", "/sys/fs/cgroup/memory/memory.usage_in_bytes"),
+    ):
+        try:
+            with open(limit_path) as fh:
+                raw_limit = fh.read().strip()
+            if raw_limit == "max":
+                continue
+            limit = int(raw_limit)
+            if limit <= 0 or limit >= (1 << 60):
+                continue
+            with open(usage_path) as fh:
+                usage = int(fh.read().strip())
+            return max(0, limit - usage)
+        except (OSError, ValueError):
+            continue
+    return None
+
+
+def _can_fast_read_parquet(path: str) -> bool:
+    """True for a single local Parquet file whose decoded size fits safely within per-rank container/host RAM."""
+    if not os.path.isfile(path):
+        return False
+    try:
+        meta = pq.ParquetFile(path).metadata
+    except (OSError, pa.ArrowInvalid):
+        return False
+    decoded = max(
+        sum(meta.row_group(i).total_byte_size for i in range(meta.num_row_groups)),
+        os.path.getsize(path) * 4,
+    )
+    if decoded > _FAST_PARQUET_MAX_DECODED_BYTES:
+        return False
+    limits = [b for b in (available_host_ram_bytes(), _cgroup_available_ram_bytes()) if b is not None]
+    if not limits:
+        return True
+    per_rank_ram = min(limits) // max(1, get_local_world_size())
+    return decoded * _FAST_PARQUET_HEADROOM_FACTOR <= per_rank_ram
 
 
 def load_dataset_from_source(path: str) -> Dataset | DatasetDict:
@@ -91,6 +141,8 @@ def load_dataset_from_source(path: str) -> Dataset | DatasetDict:
             logger.info(f"Loading dataset from local {'file' if builder else 'path'}: {key}")
         try:
             if builder is not None:
+                if builder == "parquet" and _can_fast_read_parquet(key):
+                    return DatasetDict({"train": Dataset(pq.read_table(key, use_threads=True))})
                 return load_dataset(builder, data_files=key, keep_in_memory=False)
             return load_from_disk(key, keep_in_memory=False)
         except (FileNotFoundError, OSError, ValueError) as e:

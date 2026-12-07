@@ -26,6 +26,7 @@ from halo.env import (
     fullstep_cuda_graph_enabled,
 )
 from halo.models.moe.balancing import BALANCING_BIASES_ATTR
+from halo.models.peft_adapters import patch_peft_lora_linear
 from halo.trainers.cuda_graph_runner import (
     _PINNED_LOG_SLOTS,
     CudaGraphSftRunner,
@@ -801,15 +802,25 @@ def test_real_tiny_muse_glimmer_lora_eligibility_and_static_text_parity(monkeypa
     torch.testing.assert_close(static.loss, ref.loss, atol=1e-6, rtol=1e-6)
     torch.testing.assert_close(static.logits, ref.logits, atol=1e-6, rtol=1e-6)
 
-    # lora_dropout > 0 inside active checkpointed Muse Glimmer decoder layers is rejected cleanly.
+    # lora_dropout > 0 inside active checkpointed Muse Glimmer decoder layers: rejected when HALO_FUSED_LORA_DROPOUT=0,
+    # and eligible once patched with capture-safe Philox LoRA dropout (default on).
     torch.manual_seed(0)
     base_drop = MuseGlimmerForConditionalGeneration(cfg).float()
     lora_drop = get_peft_model(
         base_drop, LoraConfig(r=4, lora_alpha=8, lora_dropout=0.05, target_modules=target_regex)
     ).train()
     lora_drop.gradient_checkpointing_enable(gradient_checkpointing_kwargs={"use_reentrant": False})
-    verdict_drop = resolve_cuda_graph_eligibility(lora_drop, _make_args(), _make_parallelism(), require_cuda=False)
-    assert not verdict_drop.eligible and "dropout inside gradient checkpointing" in verdict_drop.reason
+    with monkeypatch.context() as mp:
+        mp.setenv("HALO_FUSED_LORA_DROPOUT", "0")
+        verdict_drop_off = resolve_cuda_graph_eligibility(
+            lora_drop, _make_args(), _make_parallelism(), require_cuda=False
+        )
+        assert not verdict_drop_off.eligible and "dropout inside gradient checkpointing" in verdict_drop_off.reason
+
+    patch_peft_lora_linear()
+    monkeypatch.delenv("HALO_FUSED_LORA_DROPOUT", raising=False)
+    verdict_drop_ws6 = resolve_cuda_graph_eligibility(lora_drop, _make_args(), _make_parallelism(), require_cuda=False)
+    assert verdict_drop_ws6.eligible, verdict_drop_ws6.reason
 
 
 def test_single_doc_varlen_batch1_cu_seq_lens_accepted_and_preserved():

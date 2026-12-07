@@ -12,7 +12,16 @@ from transformers.models.muse_glimmer import modeling_muse_glimmer
 
 from halo.env import muse_glimmer_pointwise_enabled
 from halo.kernels.fused_glu import is_silu_activation
-from halo.kernels.muse_glimmer import centered_rms_norm, qk_norm_rope, sigmoid_gate, swiglu
+from halo.kernels.fused_lora import _has_module_hooks, _is_plain_tensor_param, extract_vanilla_lora_parts_with_dropout
+from halo.kernels.lora_dropout import warm_lora_dropout_kernels
+from halo.kernels.muse_glimmer import (
+    _launch_swiglu_backward_recompute,
+    centered_rms_norm,
+    fused_swiglu_down_proj,
+    qk_norm_rope,
+    sigmoid_gate,
+    swiglu,
+)
 from halo.models.introspection.config_access import model_type_matches
 from halo.models.kernel_warmups import register_kernel_warmup
 from halo.models.upstream.upstream_guard import takes_legacy_cache_names, verify_upstream_parameters
@@ -36,12 +45,30 @@ def _build_centered_norm_forward(original):
     return forward
 
 
+def _is_plain_linear(module: nn.Module) -> bool:
+    return (
+        type(module) is nn.Linear
+        and not _has_module_hooks(module)
+        and _is_plain_tensor_param(module.weight)
+        and _is_plain_tensor_param(module.bias)
+    )
+
+
 def _build_mlp_forward(original):
     @functools.wraps(original)
     def forward(self, x):
         if not _uses_kernels(x) or not is_silu_activation(self.act_fn):
             return original(x)
-        return self.down_proj(swiglu(self.gate_proj(x), self.up_proj(x)))
+        gate = self.gate_proj(x)
+        up = self.up_proj(x)
+        if not torch.compiler.is_compiling() and self.training and torch.is_grad_enabled():
+            down = self.down_proj
+            lora_parts = extract_vanilla_lora_parts_with_dropout(down, gate)
+            if lora_parts is not None:
+                return fused_swiglu_down_proj(gate, up, *lora_parts)
+            if _is_plain_linear(down):
+                return fused_swiglu_down_proj(gate, up, down.weight, down.bias)
+        return self.down_proj(swiglu(gate, up))
 
     return forward
 
@@ -191,6 +218,11 @@ def _warm_mlp(model: nn.Module) -> None:
         gate = torch.randn(2, 128, device=device, dtype=compute_dtype, requires_grad=True)
         up = torch.randn(2, 128, device=device, dtype=compute_dtype, requires_grad=True)
         swiglu(gate, up).sum().backward()
+        with torch.no_grad():
+            grad = torch.ones_like(gate)
+            for need_act in (False, True):
+                _launch_swiglu_backward_recompute(grad, gate.detach(), up.detach(), need_act=need_act)
+        warm_lora_dropout_kernels(device, dtype=compute_dtype)
 
 
 def warm_muse_glimmer_pointwise(model: nn.Module) -> None:

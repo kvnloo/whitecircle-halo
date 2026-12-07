@@ -156,9 +156,9 @@ def env_non_negative_float(name: str, default: float) -> float:
 
 
 def sm120_dense_lowp_mode() -> str:
-    """Uniform SM120 block-scaled quantization mode for frozen dense LoRA base projections: ``hybrid``
-    (MXFP8 forward on all adapted projections; MXFP8 backward on residual-feeding projections and NVFP4 SR
-    backward on all other adapted projections), ``mxfp8``, ``nvfp4``, or ``off``."""
+    """Uniform SM120 block-scaled quantization mode for eligible frozen dense projections: ``hybrid`` (MXFP8 forward
+    and NVFP4 SR backward across all wrapped projections, with optional MXFP8 backward overrides via
+    ``HALO_SM120_DENSE_LOWP_MXFP8_BWD_PROJS``), ``mxfp8``, ``nvfp4``, or ``off``."""
     raw = env_str("HALO_SM120_DENSE_LOWP")
     if not _is_set(raw):
         return "hybrid"
@@ -175,11 +175,11 @@ def sm120_dense_lowp_mode() -> str:
 
 def sm120_dense_lowp_mxfp8_bwd_projs() -> frozenset[str]:
     """Comma-separated canonical projection names kept in MXFP8 for backward ``dX`` under ``hybrid`` mode
-    (default ``o_proj,down_proj``); ``none``/``off``/``0`` runs NVFP4 backward on all projections and ``all``
-    runs MXFP8 backward on all projections."""
+    (default ``none`` — NVFP4 SR backward on all wrapped projections); list names such as ``o_proj,down_proj`` or
+    ``all`` to keep MXFP8 backward on those projections."""
     raw = env_str("HALO_SM120_DENSE_LOWP_MXFP8_BWD_PROJS")
     if not _is_set(raw):
-        return frozenset({"o_proj", "down_proj"})
+        return frozenset()
     tokens = [part.strip().lower() for part in raw.split(",") if part.strip()]
     if not tokens or (len(tokens) == 1 and tokens[0] in _EMPTY_PROJ_LIST_VALUES):
         return frozenset()
@@ -208,8 +208,14 @@ def sm120_dense_lowp_min_free_gb() -> float:
 
 def sm120_dense_lowp_min_params() -> int:
     """Minimum frozen base weight parameter count (``in_features * out_features``) eligible for SM120 low-precision
-    caching (default ``64_000_000``); ``0`` disables the weight-size floor."""
-    return env_non_negative_int("HALO_SM120_DENSE_LOWP_MIN_PARAMS", 64_000_000)
+    caching (default ``27_000_000``); ``0`` disables the weight-size floor."""
+    return env_non_negative_int("HALO_SM120_DENSE_LOWP_MIN_PARAMS", 27_000_000)
+
+
+def sm120_dense_lowp_plain_linear_enabled() -> bool:
+    """Wrap eligible unadapted frozen text-decoder ``nn.Linear`` projections for SM120 low-precision execution
+    alongside frozen LoRA base weights."""
+    return env_flag("HALO_SM120_DENSE_LOWP_PLAIN_LINEAR", default=True)
 
 
 def nccl_timeout() -> timedelta:
@@ -279,6 +285,18 @@ def deferred_metric_logging_enabled() -> bool:
 def cuda_graph_min_free_gb() -> float:
     """Minimum free GPU memory (decimal GB) required before capturing a CUDA Graph pool; ``0`` disables the pre-check."""
     return env_non_negative_float("HALO_CUDA_GRAPH_MIN_FREE_GB", 1.5)
+
+
+def fused_lora_dropout_enabled() -> bool:
+    """Stateless Philox4x32-7 LoRA dropout with capture-safe device seed counters and ``RecomputeScope`` checkpoint
+    replay (zero saved dropout masks; enables CUDA Graph capture on checkpointed LoRA layers)."""
+    return env_flag("HALO_FUSED_LORA_DROPOUT", default=True)
+
+
+def skip_checkpoint_down_proj_recompute() -> bool:
+    """Split fused SwiGLU+``down_proj`` output contractions across a zero-save autograd boundary so non-reentrant
+    activation checkpointing halts before dead final ``down_proj`` GEMMs during backward replay."""
+    return env_flag("HALO_SKIP_CKPT_DOWN_PROJ_RECOMPUTE", default=True)
 
 
 def watchdog_bounded_seconds() -> float:

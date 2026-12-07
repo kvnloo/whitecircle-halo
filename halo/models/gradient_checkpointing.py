@@ -16,6 +16,8 @@ import torch.nn as nn
 from torch.utils._pytree import tree_leaves
 from transformers.modeling_layers import GradientCheckpointingLayer
 
+from halo.kernels.lora_dropout import register_recompute_scope_provider
+
 logger = logging.getLogger(__name__)
 
 _local = threading.local()
@@ -262,3 +264,4 @@ def _call_with_gradient_carrying_input(self, *args, **kwargs):
 
 # At import, as every trainer imports this module and every transformers layer that checkpoints itself runs this call.
 GradientCheckpointingLayer.__call__ = _call_with_gradient_carrying_input
+register_recompute_scope_provider(active_recompute_scope)

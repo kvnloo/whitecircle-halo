@@ -60,6 +60,7 @@ def _make_the_model_config_unreadable(monkeypatch) -> None:
 
     monkeypatch.setattr(tokenization.AutoConfig, "from_pretrained", _unreadable)
     monkeypatch.setattr(tokenization, "coordinated_map", _map)
+    monkeypatch.setattr(tokenization, "tokenize_text_dataset_fast", _map)
 
 
 def test_an_unreadable_model_config_fails_before_the_first_tokenization_pass(monkeypatch):

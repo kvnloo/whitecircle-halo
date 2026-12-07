@@ -156,9 +156,9 @@ def resolve_sm120_dense_formats(
 ) -> tuple[str, str] | None:
     """Uniform ``(fwd_fmt, bwd_fmt)`` policy for a frozen dense projection across all sequence lengths and batch sizes.
 
-    In ``hybrid`` mode, forward always uses ``mxfp8``; backward ``dX`` uses ``mxfp8`` on residual-feeding projections
-    selected by ``HALO_SM120_DENSE_LOWP_MXFP8_BWD_PROJS`` (default ``o_proj,down_proj``) and ``nvfp4`` on all other
-    adapted projections (``q_proj``, ``k_proj``, ``v_proj``, ``gate_proj``, ``up_proj``).
+    In ``hybrid`` mode, forward always uses ``mxfp8`` and backward ``dX`` uses ``nvfp4`` with stochastic rounding on
+    every wrapped projection by default; ``HALO_SM120_DENSE_LOWP_MXFP8_BWD_PROJS`` may list canonical projection names
+    (or ``all``) to keep in ``mxfp8`` backward.
     """
     resolved = sm120_dense_lowp_mode() if mode is None else mode
     base = _MODE_FORMATS.get(resolved)
@@ -1253,9 +1253,23 @@ def _install_offload_hooks(linear: nn.Linear) -> None:
             return
         resolved = _resolve_offloaded_owner(weight)
         if resolved is not None:
-            owner = resolved[0]
-            _offloaded_bf16_records.pop(id(owner), None)
-            _dense_weight_cache.pop(id(owner), None)
+            # Keep the CPU-offload execution-device record intact for in-place loads; invalidate only the stale pack.
+            _dense_weight_cache.pop(id(resolved[0]), None)
+
+    def _load_state_dict_post_hook(mod: nn.Linear, _incompatible_keys: object) -> None:
+        weight = getattr(mod, "weight", None)
+        if weight is None:
+            return
+        resolved = _resolve_offloaded_owner(weight)
+        if resolved is None:
+            return
+        owner, orig_device, _, _ = resolved
+        if (
+            orig_device.type == "cuda"
+            and id(owner) not in _dense_weight_cache
+            and not torch.cuda.is_current_stream_capturing()
+        ):
+            get_or_build_sm120_dense_weight_cache(owner)
 
     def _restore_forward_pre_hook(mod: nn.Linear, args: tuple) -> None:
         weight = getattr(mod, "weight", None)
@@ -1267,6 +1281,7 @@ def _install_offload_hooks(linear: nn.Linear) -> None:
 
     setattr(_restore_forward_pre_hook, RESTORE_HOOK_ATTR, True)
     linear._register_load_state_dict_pre_hook(_load_state_dict_pre_hook, with_module=True)
+    linear.register_load_state_dict_post_hook(_load_state_dict_post_hook)
     linear.register_forward_pre_hook(_restore_forward_pre_hook)
     linear._halo_sm120_offload_hooks_installed = True
 
@@ -1593,9 +1608,9 @@ def _warm_sm120_dense_kernels(device: torch.device, fwd_fmt: str, bwd_fmt: str, 
     sig = (dev_idx, fwd_fmt, bwd_fmt, has_bias, use_sr, four_six)
     if sig in _warmed_gemm_variants or torch.cuda.is_current_stream_capturing():
         return
-    with torch.no_grad():
-        x = torch.randn((_SF_ROW_TILE, _OUT_ALIGN), dtype=torch.bfloat16, device=device)
-        w = torch.randn((_OUT_ALIGN, _OUT_ALIGN), dtype=torch.bfloat16, device=device)
+    with torch.no_grad(), preserve_sm120_sr_seed_counter(device):
+        x = torch.ones((_SF_ROW_TILE, _OUT_ALIGN), dtype=torch.bfloat16, device=device)
+        w = torch.ones((_OUT_ALIGN, _OUT_ALIGN), dtype=torch.bfloat16, device=device)
         b = torch.zeros((_OUT_ALIGN,), dtype=torch.bfloat16, device=device) if has_bias else None
         a_q = _quantize_2d_cuda(x, fwd_fmt, use_sr=False, use_four_six=four_six)
         w_q = _quantize_2d_cuda(w, fwd_fmt, use_sr=False, use_four_six=four_six)
@@ -1613,6 +1628,7 @@ def warm_sm120_dense_lowp_weights(
     offload_members: dict[int, Sequence[tuple[nn.Linear, int, int]]] | None = None,
     storage_refcounts: dict[int, int] | None = None,
     on_offloaded: dict[int, Callable[[], None]] | None = None,
+    on_cached: dict[int, Callable[[], None]] | None = None,
 ) -> tuple[int, int]:
     """Stream layer-by-layer pre-quantization of frozen dense ``(weight, has_bias)`` pairs, immediately offload
     exclusive BF16 base storages to CPU backups after each weight is quantized, and precompile every distinct SM120
@@ -1646,6 +1662,8 @@ def warm_sm120_dense_lowp_weights(
                 offloaded_any = True
                 if on_offloaded is not None and wid in on_offloaded:
                     on_offloaded[wid]()
+            if on_cached is not None and wid in on_cached:
+                on_cached[wid]()
     if offloaded_any and torch.cuda.is_available() and not torch.cuda.is_current_stream_capturing():
         torch.cuda.empty_cache()
     for device, fwd_fmt, bwd_fmt, has_bias in kernel_variants:
