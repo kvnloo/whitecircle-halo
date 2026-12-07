@@ -18,7 +18,7 @@ from peft import LoraConfig, get_peft_model
 from torch.utils.checkpoint import checkpoint
 from transformers import Qwen3Config, Qwen3ForCausalLM
 
-from halo.env import env_pinned, sm120_dense_lowp_bwd_sr, sm120_dense_lowp_min_rows, sm120_swiglu_bwd_amax_enabled
+from halo.env import env_pinned, sm120_dense_lowp_bwd_sr, sm120_swiglu_bwd_amax_enabled
 from halo.kernels import fused_lora, fused_transformer, sm120_dense_lowp
 from halo.kernels.fused_lora import clear_packed_weight_cache, fused_grouped_projection
 from halo.kernels.fused_transformer import (
@@ -88,7 +88,7 @@ def _emulate_sm120_cpu_with_partial_tracking(
     def fake_supports(x_2d, weight, bias=None, *, mode=None):
         if x_2d.ndim != 2 or weight.ndim != 2 or weight.requires_grad:
             return False
-        if x_2d.shape[0] < sm120_dense_lowp_min_rows():
+        if x_2d.shape[0] == 0:
             return False
         return weight.shape[0] % 128 == 0 and weight.shape[1] % 128 == 0
 
@@ -143,7 +143,6 @@ def _emulate_sm120_cpu_with_partial_tracking(
     with (
         env_pinned("HALO_SM120_DENSE_LOWP", mode),
         env_pinned("HALO_SM120_DENSE_LOWP_BWD_SR", "1" if use_sr else "0"),
-        env_pinned("HALO_SM120_DENSE_LOWP_MIN_ROWS", "1"),
     ):
         yield records, sr_counter
 
@@ -756,7 +755,6 @@ def test_qwen3_swiglu_amax_composes_with_retained_x_drops_and_exact_ieee(monkeyp
             env_pinned("HALO_LORA_RETAIN_DROPPED_OPERANDS", retain_drops),
             env_pinned("HALO_SM120_SWIGLU_BWD_AMAX", swiglu_amax),
             env_pinned("HALO_SM120_DENSE_LOWP", "hybrid"),
-            env_pinned("HALO_SM120_DENSE_LOWP_MIN_ROWS", "1"),
             env_pinned("HALO_SM120_DENSE_LOWP_SKIP_EDGE_LAYERS", ""),
         ):
             mp.setattr(fused_transformer, "_swiglu_backward_recompute_2d", tracked_swiglu_bwd)

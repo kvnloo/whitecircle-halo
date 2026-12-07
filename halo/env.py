@@ -221,9 +221,8 @@ def sm120_swiglu_bwd_amax_enabled() -> bool:
 
 
 def sm120_dense_lowp_mode() -> str:
-    """Native SM120 block-scaled quantization mode for frozen dense LoRA base projections: ``hybrid``
-    (MXFP8 W8A8 forward + NVFP4 W4A4 stochastic-rounded backward), ``mxfp8`` (W8A8 both ways), ``nvfp4``
-    (W4A4 both ways), or ``off``."""
+    """SM120 precision for frozen dense LoRA bases: ``hybrid`` uses MXFP8 forward and projection-specific backward
+    (MXFP8 for ``o_proj`` and ``down_proj``, NVFP4 otherwise); ``mxfp8`` and ``nvfp4`` use one format; ``off`` uses BF16."""
     raw = env_str("HALO_SM120_DENSE_LOWP")
     if not _is_set(raw):
         return "hybrid"
@@ -248,39 +247,12 @@ def sm120_dense_lowp_four_six() -> bool:
     return env_flag("HALO_SM120_DENSE_LOWP_FOUR_SIX", default=True)
 
 
-def sm120_dense_nvfp4_bwd_max_tokens() -> int:
-    """Maximum flattened token rows ``M`` using NVFP4 backward in ``hybrid`` mode; ``0`` or negative is unlimited."""
-    return max(0, env_int("HALO_SM120_DENSE_NVFP4_BWD_MAX_TOKENS", 32768))
-
-
-def sm120_dense_nvfp4_bwd_cap_projs() -> frozenset[str]:
-    """Canonical projection names switching to MXFP8 backward above the NVFP4 token cap; ``all`` selects every projection."""
-    raw = env_str("HALO_SM120_DENSE_NVFP4_BWD_CAP_PROJS", "down_proj,o_proj") or "down_proj,o_proj"
-    return frozenset(part.strip().lower() for part in raw.split(",") if part.strip())
-
-
 def zero_sync_ce_mxfp8_lm_head_enabled() -> bool:
     """Opt-in ``SWIZZLE_32_4_4`` MXFP8 W8A16 ``lm_head`` weight cache for zero-sync CE on ``sm_120``.
 
     Off by default so ``lm_head`` uses the exact device-predicated Triton BF16 path with zero CE drift.
     """
     return env_flag("HALO_ZERO_SYNC_CE_MXFP8_LM_HEAD", default=False)
-
-
-def lm_head_bf16_fwd_mxfp8_bwd_enabled() -> bool:
-    """Keep frozen ``lm_head`` forward logits in exact BF16 cuBLAS while running backward ``dHidden``
-    (``dLogits @ W``) through fused CE-to-MXFP8 quantization and ``sm_120`` QuACK MXFP8 Tensor Cores."""
-    return env_flag("HALO_LM_HEAD_BF16_FWD_MXFP8_BWD", default=True)
-
-
-def lm_head_bf16_fwd_mxfp8_bwd_min_tokens() -> int:
-    """Minimum flattened token rows for MXFP8 hidden gradients on a frozen ``lm_head``; below it use BF16."""
-    return env_non_negative_int("HALO_LM_HEAD_BF16_FWD_MXFP8_BWD_MIN_TOKENS", 2048)
-
-
-def lm_head_bf16_fwd_mxfp8_bwd_max_tokens() -> int:
-    """Maximum flattened token rows for MXFP8 hidden gradients on a frozen ``lm_head``; ``0`` leaves it uncapped."""
-    return env_non_negative_int("HALO_LM_HEAD_BF16_FWD_MXFP8_BWD_MAX_TOKENS", 8192)
 
 
 def sm120_dense_lowp_offload_bf16_enabled() -> bool:
@@ -293,25 +265,15 @@ def sm120_dense_lowp_min_free_gb() -> float:
     return env_non_negative_float("HALO_SM120_DENSE_LOWP_MIN_FREE_GB", 8.0)
 
 
-def sm120_dense_lowp_min_rows() -> int:
-    """Minimum 2-D activation row count ``M`` dispatched to SM120 block-scaled dense Tensor Cores."""
-    return env_non_negative_int("HALO_SM120_DENSE_LOWP_MIN_ROWS", 128)
-
-
 def sm120_dense_lowp_skip_edge_layers() -> int:
     """Leading and trailing decoder layer count kept on exact BF16 cuBLAS instead of SM120 low-precision
     (``0`` quantizes all layers by default; ``1`` keeps layer 0 and the final layer in BF16 when interior layers exist)."""
     return env_non_negative_int("HALO_SM120_DENSE_LOWP_SKIP_EDGE_LAYERS", 0)
 
 
-def sm120_dense_lowp_down_min_tokens() -> int:
-    """Minimum flattened token rows for SM120 low-precision ``down_proj`` forward; ``0`` uses the general floor."""
-    return env_non_negative_int("HALO_SM120_DENSE_LOWP_DOWN_MIN_TOKENS", 2048)
-
-
 def sm120_dense_lowp_fwd_exclude_projs() -> frozenset[str]:
     """Comma-separated canonical projection names (e.g. ``down_proj,o_proj``) excluded from SM120 low-precision forward
-    GEMMs while keeping unbiased SR backward ``dX`` on SM120 Tensor Cores; unset or ``none``/``off``/``0`` excludes none."""
+    GEMMs without changing their backward precision; unset or ``none``/``off``/``0`` excludes none."""
     raw = env_str("HALO_SM120_DENSE_LOWP_FWD_EXCLUDE_PROJS")
     if not _is_set(raw):
         return frozenset()

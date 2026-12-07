@@ -570,394 +570,6 @@ def test_zero_sync_ce_mxfp8_lm_head_defaults_off_and_opts_in_via_env(monkeypatch
         assert lowp_mod.supports_sm120_mxfp8_lm_head(_FakeCudaTensor(), w) is True
 
 
-def test_lm_head_bf16_fwd_mxfp8_bwd_env_gating_and_frozen_only(monkeypatch):
-    """``HALO_LM_HEAD_BF16_FWD_MXFP8_BWD`` defaults on with ``[2048, 8192]`` token bounds, gates off on trainable
-    weights, sub-threshold/over-cap batches, ``HALO_LM_HEAD_BF16_FWD_MXFP8_BWD=0``, or ``HALO_SM120_DENSE_LOWP=off``."""
-    import halo.kernels.sm120_dense_lowp as lowp_mod  # noqa: PLC0415
-    from halo.env import (  # noqa: PLC0415
-        env_pinned,
-        lm_head_bf16_fwd_mxfp8_bwd_enabled,
-        lm_head_bf16_fwd_mxfp8_bwd_max_tokens,
-        lm_head_bf16_fwd_mxfp8_bwd_min_tokens,
-    )
-
-    class _FakeCudaTensor:
-        def __init__(self, rows: int, cols: int = 256):
-            self.ndim = 2
-            self.is_cuda = True
-            self.dtype = torch.bfloat16
-            self.shape = (rows, cols)
-
-    w_frozen = torch.randn(370, 256, dtype=torch.bfloat16, requires_grad=False)
-    w_train = torch.randn(370, 256, dtype=torch.bfloat16, requires_grad=True)
-    monkeypatch.setattr(lowp_mod, "supports_sm120_dense_lowp_weight", lambda w, *, mode=None: not w.requires_grad)
-
-    with (
-        env_pinned("HALO_LM_HEAD_BF16_FWD_MXFP8_BWD", ""),
-        env_pinned("HALO_LM_HEAD_BF16_FWD_MXFP8_BWD_MIN_TOKENS", ""),
-        env_pinned("HALO_LM_HEAD_BF16_FWD_MXFP8_BWD_MAX_TOKENS", ""),
-        env_pinned("HALO_SM120_DENSE_LOWP", "hybrid"),
-    ):
-        assert lm_head_bf16_fwd_mxfp8_bwd_enabled() is True
-        assert lm_head_bf16_fwd_mxfp8_bwd_min_tokens() == 2048
-        assert lm_head_bf16_fwd_mxfp8_bwd_max_tokens() == 8192
-        assert lowp_mod.is_sm120_lm_head_bf16_fwd_mxfp8_bwd_range_active() is True
-        # The inclusive row window uses MXFP8 backward; rows outside it stay in BF16.
-        assert lowp_mod.supports_sm120_lm_head_bf16_fwd_mxfp8_bwd(_FakeCudaTensor(1023), w_frozen) is False
-        assert lowp_mod.supports_sm120_lm_head_bf16_fwd_mxfp8_bwd(_FakeCudaTensor(1024), w_frozen) is False
-        assert lowp_mod.supports_sm120_lm_head_bf16_fwd_mxfp8_bwd(_FakeCudaTensor(2048), w_frozen) is True
-        assert lowp_mod.supports_sm120_lm_head_bf16_fwd_mxfp8_bwd(_FakeCudaTensor(4096), w_frozen) is True
-        assert lowp_mod.supports_sm120_lm_head_bf16_fwd_mxfp8_bwd(_FakeCudaTensor(8191), w_frozen) is True
-        assert lowp_mod.supports_sm120_lm_head_bf16_fwd_mxfp8_bwd(_FakeCudaTensor(8192), w_frozen) is True
-        assert lowp_mod.supports_sm120_lm_head_bf16_fwd_mxfp8_bwd(_FakeCudaTensor(8193), w_frozen) is False
-        assert lowp_mod.supports_sm120_lm_head_bf16_fwd_mxfp8_bwd(_FakeCudaTensor(16384), w_frozen) is False
-        assert lowp_mod.supports_sm120_lm_head_bf16_fwd_mxfp8_bwd(_FakeCudaTensor(32768), w_frozen) is False
-        # Trainable lm_head is always rejected.
-        assert lowp_mod.supports_sm120_lm_head_bf16_fwd_mxfp8_bwd(_FakeCudaTensor(8191), w_train) is False
-
-    # MAX_TOKENS=0 disables upper cap cleanly.
-    with (
-        env_pinned("HALO_LM_HEAD_BF16_FWD_MXFP8_BWD", "1"),
-        env_pinned("HALO_LM_HEAD_BF16_FWD_MXFP8_BWD_MIN_TOKENS", "2048"),
-        env_pinned("HALO_LM_HEAD_BF16_FWD_MXFP8_BWD_MAX_TOKENS", "0"),
-        env_pinned("HALO_SM120_DENSE_LOWP", "hybrid"),
-    ):
-        assert lm_head_bf16_fwd_mxfp8_bwd_max_tokens() == 0
-        assert lowp_mod.supports_sm120_lm_head_bf16_fwd_mxfp8_bwd(_FakeCudaTensor(16384), w_frozen) is True
-        assert lowp_mod.supports_sm120_lm_head_bf16_fwd_mxfp8_bwd(_FakeCudaTensor(32768), w_frozen) is True
-        assert lowp_mod.supports_sm120_lm_head_bf16_fwd_mxfp8_bwd(_FakeCudaTensor(1024), w_frozen) is False
-
-    # Inverted [MIN, MAX] range disables both weight caching and dispatch.
-    with (
-        env_pinned("HALO_LM_HEAD_BF16_FWD_MXFP8_BWD", "1"),
-        env_pinned("HALO_LM_HEAD_BF16_FWD_MXFP8_BWD_MIN_TOKENS", "4096"),
-        env_pinned("HALO_LM_HEAD_BF16_FWD_MXFP8_BWD_MAX_TOKENS", "2048"),
-        env_pinned("HALO_SM120_DENSE_LOWP", "hybrid"),
-    ):
-        assert lowp_mod.is_sm120_lm_head_bf16_fwd_mxfp8_bwd_range_active() is False
-        assert lowp_mod.supports_sm120_lm_head_bf16_fwd_mxfp8_bwd_weight(w_frozen) is False
-        assert lowp_mod.supports_sm120_lm_head_bf16_fwd_mxfp8_bwd(_FakeCudaTensor(4096), w_frozen) is False
-
-    with env_pinned("HALO_LM_HEAD_BF16_FWD_MXFP8_BWD", "0"), env_pinned("HALO_SM120_DENSE_LOWP", "hybrid"):
-        assert lm_head_bf16_fwd_mxfp8_bwd_enabled() is False
-        assert lowp_mod.supports_sm120_lm_head_bf16_fwd_mxfp8_bwd(_FakeCudaTensor(8191), w_frozen) is False
-        assert lowp_mod.get_or_build_sm120_lm_head_bwd_mxfp8_weight(w_frozen) is None
-
-    with env_pinned("HALO_LM_HEAD_BF16_FWD_MXFP8_BWD", "1"), env_pinned("HALO_SM120_DENSE_LOWP", "off"):
-        assert lowp_mod.supports_sm120_lm_head_bf16_fwd_mxfp8_bwd(_FakeCudaTensor(8191), w_frozen) is False
-        assert lowp_mod.get_or_build_sm120_lm_head_bwd_mxfp8_weight(w_frozen) is None
-
-    with (
-        env_pinned("HALO_LM_HEAD_BF16_FWD_MXFP8_BWD", "1"),
-        env_pinned("HALO_LM_HEAD_BF16_FWD_MXFP8_BWD_MIN_TOKENS", "1024"),
-        env_pinned("HALO_LM_HEAD_BF16_FWD_MXFP8_BWD_MAX_TOKENS", "8192"),
-        env_pinned("HALO_SM120_DENSE_LOWP", "hybrid"),
-    ):
-        assert lowp_mod.supports_sm120_lm_head_bf16_fwd_mxfp8_bwd(_FakeCudaTensor(1024), w_frozen) is True
-        assert lowp_mod.supports_sm120_lm_head_bf16_fwd_mxfp8_bwd(_FakeCudaTensor(1023), w_frozen) is False
-        assert lowp_mod.supports_sm120_lm_head_bf16_fwd_mxfp8_bwd(_FakeCudaTensor(16384), w_frozen) is False
-
-
-def test_lm_head_bf16_fwd_mxfp8_bwd_padding_chunk_budget_and_ref_parity():
-    """Verify 128-col vocab padding, 2/3 VRAM-bounded chunk sizing, exact BF16 forward logits, and MXFP8 dH parity."""
-    import halo.kernels.sm120_dense_lowp as lowp_mod  # noqa: PLC0415
-
-    # Qwen3-4B V=151936 is already 128-aligned; non-multiple vocabs pad up cleanly.
-    assert lowp_mod.resolve_lm_head_mxfp8_vocab_pad(151936) == 151936
-    assert lowp_mod.resolve_lm_head_mxfp8_vocab_pad(370) == 384
-    assert lowp_mod.resolve_lm_head_mxfp8_vocab_pad(128) == 128
-
-    # Chunk budget keeps raw (2B) + q_f8 (1B) + sf inside stock BF16 chunk budget (1664 -> 1024).
-    assert zero_sync_ce_mod.resolve_fused_mxfp8_chunk_rows(1664) == 1024
-    assert zero_sync_ce_mod.resolve_fused_mxfp8_chunk_rows(2048) == 1280
-    assert zero_sync_ce_mod.resolve_fused_mxfp8_chunk_rows(128) == 128
-    assert zero_sync_ce_mod.resolve_fused_mxfp8_chunk_rows(7) == 7
-
-    torch.manual_seed(17)
-    h = torch.randn((16, 128), dtype=torch.bfloat16)
-    # Non-128-multiple vocab gets 128-col-aligned ldC with bit-exact BF16 forward logits.
-    w_odd = torch.randn((370, 128), dtype=torch.bfloat16)
-    raw_odd = zero_sync_ce_mod.project_bf16_logits_aligned(
-        h, w_odd, None, vocab_size=370, vocab_pad=384, align_ldc=True
-    )
-    assert raw_odd.shape == (16, 370)
-    assert raw_odd.stride() == (384, 1)
-    assert torch.equal(raw_odd, torch.mm(h, w_odd.t()))
-
-    # Exact 128-multiple vocab (like Qwen3) incurs zero padding copy.
-    w_even = torch.randn((256, 128), dtype=torch.bfloat16)
-    raw_even = zero_sync_ce_mod.project_bf16_logits_aligned(
-        h, w_even, None, vocab_size=256, vocab_pad=256, align_ldc=True
-    )
-    assert raw_even.shape == (16, 256)
-    assert raw_even.stride() == (256, 1)
-    assert torch.equal(raw_even, F.linear(h, w_even))
-
-    # MXFP8 backward dHidden numerical reference matches exact BF16 dHidden tightly on both odd and aligned vocabs.
-    for w_test in (w_odd, w_even):
-        logits_f = F.linear(h, w_test).float()
-        targets = torch.randint(0, w_test.shape[0], (16,), dtype=torch.long)
-        probs = torch.softmax(logits_f, dim=-1)
-        probs[torch.arange(16), targets] -= 1.0
-        d_logits = probs.to(torch.bfloat16)
-        dh_bf16 = torch.mm(d_logits, w_test)
-        dh_mxfp8 = lowp_mod.sm120_lm_head_bf16_fwd_mxfp8_bwd_ref(d_logits, w_test)
-        cos = F.cosine_similarity(dh_bf16.float().reshape(1, -1), dh_mxfp8.float().reshape(1, -1)).item()
-        assert cos > 0.999, f"Expected MXFP8 lm_head dH cosine > 0.999, got {cos}"
-
-
-def test_warm_zero_sync_ce_kernels_precompiles_fused_ce_to_mxfp8(monkeypatch):
-    """``warm_zero_sync_ce_kernels(..., use_bf16_fwd_mxfp8_bwd=True)`` precompiles ``_masked_ce_compacted_to_mxfp8_kernel``
-    across ``USE_VALID_MASK in (True, False)`` and ``RETURN_HITS in (False, True)`` while still warming cuBLAS BF16."""
-    launched: list[tuple[str, dict]] = []
-
-    class _RecorderKernel:
-        def __init__(self, name: str):
-            self._name = name
-
-        def __getitem__(self, grid):
-            def _launch(*_args, **kwargs):
-                launched.append((self._name, {"grid": grid, **kwargs}))
-
-            return _launch
-
-    def _next_pow2(n: int) -> int:
-        p = 1
-        while p < n:
-            p <<= 1
-        return p
-
-    class _FakeCudaDevice:
-        type = "cuda"
-        index = 0
-
-    orig_zeros = torch.zeros
-    orig_empty = torch.empty
-    orig_full = torch.full
-    orig_tensor = torch.tensor
-    orig_linear = F.linear
-    orig_mm = torch.mm
-
-    def _cpu_device(kwargs: dict) -> dict:
-        if isinstance(kwargs.get("device"), _FakeCudaDevice):
-            kwargs = {**kwargs, "device": torch.device("cpu")}
-        return kwargs
-
-    monkeypatch.setattr(zero_sync_ce_mod, "_HAS_TRITON", True)
-    monkeypatch.setattr(zero_sync_ce_mod, "triton", types.SimpleNamespace(next_power_of_2=_next_pow2))
-    monkeypatch.setattr(zero_sync_ce_mod, "_warmed_ce_variants", set())
-    monkeypatch.setattr(torch.cuda, "is_current_stream_capturing", lambda: False)
-    monkeypatch.setattr(torch, "zeros", lambda *a, **k: orig_zeros(*a, **_cpu_device(k)))
-    monkeypatch.setattr(torch, "empty", lambda *a, **k: orig_empty(*a, **_cpu_device(k)))
-    monkeypatch.setattr(torch, "full", lambda *a, **k: orig_full(*a, **_cpu_device(k)))
-    monkeypatch.setattr(torch, "tensor", lambda *a, **k: orig_tensor(*a, **_cpu_device(k)))
-    monkeypatch.setattr(
-        zero_sync_ce_mod,
-        "_compact_indices_triton",
-        lambda labels, _ign: (
-            torch.arange(labels.shape[0], dtype=torch.int32),
-            labels.clone(),
-            torch.tensor(labels.shape[0], dtype=torch.int64),
-        ),
-    )
-    monkeypatch.setattr(zero_sync_ce_mod, "_gather_chunk_hidden_kernel", _RecorderKernel("gather"), raising=False)
-    monkeypatch.setattr(zero_sync_ce_mod, "_scatter_chunk_grad_kernel", _RecorderKernel("scatter"), raising=False)
-    monkeypatch.setattr(
-        zero_sync_ce_mod, "_masked_ce_compacted_inplace_kernel", _RecorderKernel("masked_ce"), raising=False
-    )
-    monkeypatch.setattr(
-        zero_sync_ce_mod, "_masked_ce_compacted_to_mxfp8_kernel", _RecorderKernel("ce_to_mxfp8"), raising=False
-    )
-    monkeypatch.setattr(
-        zero_sync_ce_mod.F,
-        "linear",
-        lambda a, w, b=None: (launched.append(("cublas_linear", {})), orig_linear(a, w, b))[1],
-    )
-    monkeypatch.setattr(
-        zero_sync_ce_mod.torch,
-        "mm",
-        lambda a, b: (launched.append(("cublas_mm", {})), orig_mm(a, b))[1],
-    )
-
-    assert zero_sync_ce_mod.warm_zero_sync_ce_kernels(
-        _FakeCudaDevice(),
-        torch.bfloat16,
-        hidden_size=2560,
-        vocab_size=151936,
-        use_bf16_fwd_mxfp8_bwd=True,
-    )
-    mxfp8_calls = [kw for name, kw in launched if name == "ce_to_mxfp8"]
-    assert len(mxfp8_calls) == 4
-    assert {(kw["USE_VALID_MASK"], kw["RETURN_HITS"]) for kw in mxfp8_calls} == {
-        (True, False),
-        (True, True),
-        (False, False),
-        (False, True),
-    }
-    assert all(
-        kw["grid"] == (128,) and kw["BLOCK_SIZE"] == 4096 and kw["num_warps"] == 8 and kw["num_stages"] == 1
-        for kw in mxfp8_calls
-    )
-    assert any(name == "cublas_linear" for name, _ in launched)
-
-
-def test_compacted_and_zero_sync_bf16_fwd_mxfp8_bwd_dispatch_exact_fwd_and_prequant_bwd(monkeypatch):
-    """Emulate SM120 CUDA on CPU to verify BOTH ``_CompactedChunkedLinearCE`` and ``_ZeroSyncChunkedLinearCE``
-    keep exact BF16 forward logits (with 128-col aligned ldC on odd vocab), fuse CE->MXFP8, and call
-    ``sm120_mxfp8_prequant_bwd_dx`` without touching full W8A16 forward."""
-    import halo.kernels.sm120_dense_lowp as lowp_mod  # noqa: PLC0415
-    import halo.model_loading.liger.compacted_loss as cl_mod  # noqa: PLC0415
-    from halo.env import env_pinned  # noqa: PLC0415
-
-    torch.manual_seed(41)
-    hidden_size, vocab_size, vocab_pad = 128, 370, 384
-    w = torch.randn((vocab_size, hidden_size), dtype=torch.bfloat16, requires_grad=False)
-    wt_pad = F.pad(w.t().contiguous(), (0, vocab_pad - vocab_size))
-    q_wt, sf_wt = lowp_mod.quantize_mxfp8_blocked_ref(wt_pad)
-    fake_entry = lowp_mod._CachedDenseWeight(
-        fingerprint=("fake",),
-        fwd=None,
-        bwd_t=lowp_mod._QuantizedMatrix(qdata=q_wt, scale=sf_wt, quant_format="mxfp8"),
-    )
-
-    events: list[tuple[str, int]] = []
-    seen_raw_strides: list[int] = []
-
-    def fake_fused_ce_to_mxfp8(
-        raw,
-        targets,
-        *,
-        vocab_size,
-        vocab_pad,
-        n_valid=None,
-        row_offset=0,
-        softcap=None,
-        use_token_scaling=False,
-        return_token_accuracy=False,
-    ):
-        assert raw.stride(0) == vocab_pad and raw.stride(1) == 1
-        seen_raw_strides.append(raw.stride(0))
-        events.append(("fused_ce_to_mxfp8", raw.shape[0]))
-        m = raw.shape[0]
-        logits_f = raw.float()
-        lse = torch.logsumexp(logits_f, dim=-1)
-        ce = lse - logits_f.gather(1, targets.unsqueeze(1)).squeeze(1)
-        scale = torch.exp(-ce) if use_token_scaling else torch.ones_like(ce)
-        probs = torch.exp(logits_f - lse.unsqueeze(-1))
-        probs[torch.arange(m), targets] -= 1.0
-        dx = probs * scale.unsqueeze(-1)
-        if n_valid is not None:
-            active = (torch.arange(row_offset, row_offset + m) < n_valid).to(torch.float32)
-            loss_1d = ce * scale * active
-            hit_1d = (logits_f.argmax(dim=-1) == targets).to(torch.float32) * active
-            dx = dx * active.unsqueeze(-1)
-        else:
-            loss_1d = ce * scale
-            hit_1d = (logits_f.argmax(dim=-1) == targets).to(torch.float32)
-        dx_pad = F.pad(dx, (0, vocab_pad - vocab_size)) if vocab_pad > vocab_size else dx
-        q_f8, sf_u8 = lowp_mod.quantize_mxfp8_blocked_ref(dx_pad)
-        return loss_1d, hit_1d, q_f8, sf_u8
-
-    def fake_prequant_bwd(q_f8, sf_u8, cached, *, out_dtype=torch.bfloat16):
-        events.append(("prequant_bwd", q_f8.shape[0]))
-        a_deq = lowp_mod.dequantize_mxfp8_blocked_ref(q_f8, sf_u8)
-        b_deq = lowp_mod.dequantize_mxfp8_blocked_ref(cached.bwd_t.qdata, cached.bwd_t.scale)
-        return torch.mm(a_deq, b_deq.t()).to(out_dtype)
-
-    # Test eager _CompactedChunkedLinearCE with emulated CUDA flag on active_hidden.
-    monkeypatch.setattr(cl_mod, "supports_sm120_mxfp8_lm_head", lambda *_a, **_k: False)
-    monkeypatch.setattr(cl_mod, "supports_sm120_lm_head_bf16_fwd_mxfp8_bwd_weight", lambda _w: True)
-    monkeypatch.setattr(cl_mod, "get_or_build_sm120_lm_head_bwd_mxfp8_weight", lambda _w: fake_entry)
-    monkeypatch.setattr(cl_mod, "has_fused_ce_to_mxfp8_kernel", lambda: True)
-    monkeypatch.setattr(cl_mod, "fused_ce_to_mxfp8", fake_fused_ce_to_mxfp8)
-    monkeypatch.setattr(cl_mod, "sm120_mxfp8_prequant_bwd_dx", fake_prequant_bwd)
-    monkeypatch.setattr(cl_mod, "_HAS_LIGER_CE_KERNEL", False)
-
-    h_base = torch.randn((32, hidden_size), dtype=torch.bfloat16)
-    targets = torch.randint(0, vocab_size, (32,), dtype=torch.long)
-
-    # Exact BF16 reference loss + dH.
-    h_ref = h_base.clone().requires_grad_(True)
-    logits_ref = F.linear(h_ref, w)
-    loss_ref = F.cross_entropy(logits_ref.float(), targets, reduction="sum")
-    loss_ref.backward()
-
-    raw = zero_sync_ce_mod.project_bf16_logits_aligned(
-        h_base, w, None, vocab_size=vocab_size, vocab_pad=vocab_pad, align_ldc=True
-    )
-    loss_1d, hit_1d, q_f8, sf_u8 = fake_fused_ce_to_mxfp8(
-        raw, targets, vocab_size=vocab_size, vocab_pad=vocab_pad, return_token_accuracy=True
-    )
-    dh_opt = fake_prequant_bwd(q_f8, sf_u8, fake_entry, out_dtype=torch.bfloat16)
-    # 0.0000% forward loss drift!
-    torch.testing.assert_close(loss_1d.sum(), loss_ref.detach(), rtol=1e-6, atol=1e-5)
-    assert hit_1d.sum().item() == float((logits_ref.argmax(dim=-1) == targets).sum().item())
-    cos = F.cosine_similarity(h_ref.grad.float().reshape(1, -1), dh_opt.float().reshape(1, -1)).item()
-    assert cos > 0.999
-    assert seen_raw_strides == [vocab_pad]
-    assert events == [("fused_ce_to_mxfp8", 32), ("prequant_bwd", 32)]
-
-    # Verify cache refuses build during CUDA Graph capture (no mem_get_info or alloc on capture miss).
-    lowp_mod.clear_sm120_dense_weight_cache()
-    monkeypatch.setattr(lowp_mod, "supports_sm120_dense_lowp_weight", lambda _w, *, mode=None: True)
-    monkeypatch.setattr(torch.cuda, "is_current_stream_capturing", lambda: True)
-    mem_calls = {"n": 0}
-    monkeypatch.setattr(
-        torch.cuda, "mem_get_info", lambda *_a, **_k: mem_calls.__setitem__("n", mem_calls["n"] + 1) or (0, 0)
-    )
-    with env_pinned("HALO_LM_HEAD_BF16_FWD_MXFP8_BWD", "1"), env_pinned("HALO_SM120_DENSE_LOWP", "hybrid"):
-        assert lowp_mod.get_or_build_sm120_lm_head_bwd_mxfp8_weight(w) is None
-    assert mem_calls["n"] == 0
-
-    # Verify warm_sm120_dense_lowp_weights(..., mode="bf16_fwd_mxfp8_bwd") builds ONLY bwd_t (padded to 128 cols),
-    # leaves fwd=None, never offloads BF16 weight, and skips forward kernel warmup.
-    lowp_mod.clear_sm120_dense_weight_cache()
-    quant_shapes: list[tuple[tuple[int, int], str]] = []
-    warmed_fmts: list[tuple[str, str]] = []
-
-    def fake_quant(x, fmt, **_kw):
-        quant_shapes.append((tuple(x.shape), fmt))
-        q, sf = lowp_mod.quantize_mxfp8_blocked_ref(x)
-        return lowp_mod._QuantizedMatrix(qdata=q, scale=sf, quant_format=fmt)
-
-    monkeypatch.setattr(torch.cuda, "is_current_stream_capturing", lambda: False)
-    monkeypatch.setattr(torch.cuda, "mem_get_info", lambda _dev: (40 * 10**9, 96 * 10**9))
-    monkeypatch.setattr(torch.cuda, "memory_reserved", lambda _dev: 0)
-    monkeypatch.setattr(torch.cuda, "memory_allocated", lambda _dev: 0)
-    monkeypatch.setattr(lowp_mod, "_quantize_2d_cuda", fake_quant)
-    monkeypatch.setattr(lowp_mod, "_HAS_TRITON", True)
-    monkeypatch.setattr(lowp_mod, "_has_quack_blockscaled", lambda: True)
-    monkeypatch.setattr(lowp_mod, "is_sm120_cuda_device", lambda _dev=None: True)
-    monkeypatch.setattr(
-        lowp_mod,
-        "_warm_sm120_dense_kernels",
-        lambda _dev, fwd_fmt, bwd_fmt, **_kw: warmed_fmts.append((fwd_fmt, bwd_fmt)),
-    )
-    offload_called = {"n": 0}
-    monkeypatch.setattr(
-        lowp_mod,
-        "offload_frozen_bf16_weight",
-        lambda *_a, **_k: offload_called.__setitem__("n", offload_called["n"] + 1) or False,
-    )
-
-    with env_pinned("HALO_LM_HEAD_BF16_FWD_MXFP8_BWD", "1"), env_pinned("HALO_SM120_DENSE_LOWP", "hybrid"):
-        count, nbytes = lowp_mod.warm_sm120_dense_lowp_weights(
-            [(w, False)],
-            mode="bf16_fwd_mxfp8_bwd",
-            offload_members={id(w): [(nn.Linear(hidden_size, vocab_size, bias=False), 0, vocab_size)]},
-            storage_refcounts={w.untyped_storage().data_ptr(): 1},
-        )
-        entry = lowp_mod.get_or_build_sm120_lm_head_bwd_mxfp8_weight(w)
-
-    assert count == 1 and nbytes > 0
-    assert entry is not None and entry.fwd is None
-    assert tuple(entry.bwd_t.qdata.shape) == (hidden_size, vocab_pad)
-    assert quant_shapes == [((hidden_size, vocab_pad), "mxfp8")]
-    assert warmed_fmts == [("bf16", "mxfp8")]
-    assert offload_called["n"] == 0
-    lowp_mod.clear_sm120_dense_weight_cache()
-
-
 def test_lm_head_distinct_parameter_shared_storage_with_trainable_embed_skips_prepack_and_stays_exact(monkeypatch):
     """If frozen ``lm_head.weight`` is a distinct ``nn.Parameter(requires_grad=False)`` sharing storage with a
     trainable ``embed_tokens.weight`` (``requires_grad=True``), pre-packing MUST be skipped, any stale cache MUST be
@@ -993,34 +605,31 @@ def test_lm_head_distinct_parameter_shared_storage_with_trainable_embed_skips_pr
         return len(weights), 0
 
     monkeypatch.setattr(fused_lora, "warm_sm120_dense_lowp_weights", fake_warm_weights)
-    for full_mxfp8 in ("0", "1"):
-        warmed_modes.clear()
-        with (
-            env_pinned("HALO_ZERO_SYNC_CE_MXFP8_LM_HEAD", full_mxfp8),
-            env_pinned("HALO_LM_HEAD_BF16_FWD_MXFP8_BWD", "1"),
-            env_pinned("HALO_SM120_DENSE_LOWP", "hybrid"),
-        ):
-            fused_lora.warm_sm120_dense_lora_model(model)
-        assert warmed_modes == [], f"Aliased frozen lm_head must never be pre-packed (full_mxfp8={full_mxfp8})"
-        assert lowp_mod.is_sm120_weight_mutable_alias(model.lm_head.weight) is True
+    with (
+        env_pinned("HALO_ZERO_SYNC_CE_MXFP8_LM_HEAD", "1"),
+        env_pinned("HALO_SM120_DENSE_LOWP", "hybrid"),
+    ):
+        fused_lora.warm_sm120_dense_lora_model(model)
+    assert warmed_modes == []
+    assert lowp_mod.is_sm120_weight_mutable_alias(model.lm_head.weight) is True
 
     # Even if SM120 CUDA hardware predicates are satisfied, cache build and support predicate refuse the aliased weight.
     monkeypatch.setattr(lowp_mod, "_HAS_TRITON", True)
     monkeypatch.setattr(lowp_mod, "_has_quack_blockscaled", lambda: True)
     monkeypatch.setattr(lowp_mod, "is_sm120_cuda_device", lambda _dev=None: True)
-    with env_pinned("HALO_LM_HEAD_BF16_FWD_MXFP8_BWD", "1"), env_pinned("HALO_SM120_DENSE_LOWP", "hybrid"):
-        assert lowp_mod.supports_sm120_lm_head_bf16_fwd_mxfp8_bwd_weight(model.lm_head.weight) is False
-        assert lowp_mod.get_or_build_sm120_lm_head_bwd_mxfp8_weight(model.lm_head.weight) is None
+    with env_pinned("HALO_ZERO_SYNC_CE_MXFP8_LM_HEAD", "1"), env_pinned("HALO_SM120_DENSE_LOWP", "hybrid"):
+        assert lowp_mod.get_or_build_sm120_mxfp8_weight(model.lm_head.weight) is None
 
     # Inject a pre-existing stale cache entry (simulating embed_tokens unfrozen after warmup) and verify
     # compacted_fused_causal_lm_loss evicts it and matches exact updated weights in both eager and zero-sync paths.
     stale_q, stale_sf = lowp_mod.quantize_mxfp8_blocked_ref(model.lm_head.weight.detach().t().contiguous())
-    stale_fp = lowp_mod._weight_fingerprint(model.lm_head.weight, "bf16", "mxfp8", True, exclude_fwd=True)
+    stale_fp = lowp_mod._weight_fingerprint(model.lm_head.weight, "mxfp8", "mxfp8", False)
     lowp_mod._dense_weight_cache[id(model.lm_head.weight)] = (
         stale_fp,
         lowp_mod._CachedDenseWeight(
             fingerprint=stale_fp,
-            fwd=None,
+            fwd=lowp_mod._QuantizedMatrix(qdata=stale_q, scale=stale_sf, quant_format="mxfp8"),
+            # Only the alias check reads this entry, before either operand can reach the matmul.
             bwd_t=lowp_mod._QuantizedMatrix(qdata=stale_q, scale=stale_sf, quant_format="mxfp8"),
         ),
     )
@@ -1057,13 +666,12 @@ def test_lm_head_distinct_parameter_shared_storage_with_trainable_embed_skips_pr
     model.embed_tokens.weight.requires_grad_(False)
     warmed_modes.clear()
     with (
-        env_pinned("HALO_ZERO_SYNC_CE_MXFP8_LM_HEAD", "0"),
-        env_pinned("HALO_LM_HEAD_BF16_FWD_MXFP8_BWD", "1"),
+        env_pinned("HALO_ZERO_SYNC_CE_MXFP8_LM_HEAD", "1"),
         env_pinned("HALO_SM120_DENSE_LOWP", "hybrid"),
     ):
         fused_lora.warm_sm120_dense_lora_model(model)
     assert lowp_mod.is_sm120_weight_mutable_alias(model.lm_head.weight) is False
-    assert warmed_modes == ["bf16_fwd_mxfp8_bwd"]
+    assert warmed_modes == ["mxfp8"]
     lowp_mod.clear_sm120_dense_weight_cache()
     lowp_mod.clear_sm120_mutable_storage_alias()
 

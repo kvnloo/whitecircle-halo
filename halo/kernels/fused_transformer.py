@@ -539,6 +539,18 @@ if _HAS_TRITON:
                     tl.store(v_out_ptr + out_base + offs, v_lo, mask=mask)
                     tl.store(v_out_ptr + out_base + half_d + offs, v_hi, mask=mask)
 
+    @triton.jit
+    def _rope_norm_dw(
+        dout, cos, rotated_dout, sin, x, rstd, ROPE_DTYPE: tl.constexpr, X_DTYPE: tl.constexpr, W_DTYPE: tl.constexpr
+    ):
+        # Match the rounded RoPE gradient and RMSNorm operand product before the FP32 weight reduction.
+        rot = (dout * cos).to(ROPE_DTYPE).to(tl.float32)
+        cross = (rotated_dout * sin).to(ROPE_DTYPE).to(tl.float32)
+        NORM_DTYPE: tl.constexpr = X_DTYPE if X_DTYPE == W_DTYPE else tl.float32
+        dy = (rot + cross).to(ROPE_DTYPE).to(NORM_DTYPE).to(tl.float32)
+        xn = (x * rstd).to(X_DTYPE).to(tl.float32)
+        return (dy * xn).to(NORM_DTYPE).to(tl.float32)
+
     @triton.jit(do_not_specialize=["n_tokens", "seq_len", "num_groups"])
     def _qk_norm_rope_bwd_kernel(
         dq_out_ptr,
@@ -642,14 +654,32 @@ if _HAS_TRITON:
                         x_hi = tl.load(q_ptr + in_base + half_d + offs, mask=mask, other=0.0).to(tl.float32)
                         rstd = tl.load(q_rstd_ptr + tok * num_q_heads + h)
                         if COMPUTE_DW_Q:
-                            xn_lo = x_lo * rstd
-                            xn_hi = x_hi * rstd
-                            term_lo = dy_lo * xn_lo
+                            term_lo = _rope_norm_dw(
+                                dout_lo,
+                                cos_lo,
+                                dout_hi,
+                                sin_hi,
+                                x_lo,
+                                rstd,
+                                dq_out_ptr.dtype.element_ty,
+                                q_ptr.dtype.element_ty,
+                                qw_ptr.dtype.element_ty,
+                            )
                             delta_lo = term_lo - comp_dw_lo
                             total_lo = acc_dw_lo + delta_lo
                             comp_dw_lo = (total_lo - acc_dw_lo) - delta_lo
                             acc_dw_lo = total_lo
-                            term_hi = dy_hi * xn_hi
+                            term_hi = _rope_norm_dw(
+                                dout_hi,
+                                cos_hi,
+                                -dout_lo,
+                                sin_lo,
+                                x_hi,
+                                rstd,
+                                dq_out_ptr.dtype.element_ty,
+                                q_ptr.dtype.element_ty,
+                                qw_ptr.dtype.element_ty,
+                            )
                             delta_hi = term_hi - comp_dw_hi
                             total_hi = acc_dw_hi + delta_hi
                             comp_dw_hi = (total_hi - acc_dw_hi) - delta_hi
@@ -705,14 +735,32 @@ if _HAS_TRITON:
                         x_hi = tl.load(k_ptr + in_base + half_d + offs, mask=mask, other=0.0).to(tl.float32)
                         rstd = tl.load(k_rstd_ptr + tok * num_kv_heads + h)
                         if COMPUTE_DW_K:
-                            xn_lo = x_lo * rstd
-                            xn_hi = x_hi * rstd
-                            term_lo = dy_lo * xn_lo
+                            term_lo = _rope_norm_dw(
+                                dout_lo,
+                                cos_lo,
+                                dout_hi,
+                                sin_hi,
+                                x_lo,
+                                rstd,
+                                dk_out_ptr.dtype.element_ty,
+                                k_ptr.dtype.element_ty,
+                                kw_ptr.dtype.element_ty,
+                            )
                             delta_lo = term_lo - comp_dw_lo
                             total_lo = acc_dw_lo + delta_lo
                             comp_dw_lo = (total_lo - acc_dw_lo) - delta_lo
                             acc_dw_lo = total_lo
-                            term_hi = dy_hi * xn_hi
+                            term_hi = _rope_norm_dw(
+                                dout_hi,
+                                cos_hi,
+                                -dout_lo,
+                                sin_lo,
+                                x_hi,
+                                rstd,
+                                dk_out_ptr.dtype.element_ty,
+                                k_ptr.dtype.element_ty,
+                                kw_ptr.dtype.element_ty,
+                            )
                             delta_hi = term_hi - comp_dw_hi
                             total_hi = acc_dw_hi + delta_hi
                             comp_dw_hi = (total_hi - acc_dw_hi) - delta_hi

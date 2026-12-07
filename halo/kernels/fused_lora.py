@@ -15,7 +15,6 @@ import torch.nn.functional as F
 from peft.tuners.lora.layer import Linear as PeftLoraLinear
 
 from halo.env import (
-    lm_head_bf16_fwd_mxfp8_bwd_enabled,
     qwen3_fused_lora_dropout_enabled,
     qwen3_fused_ops_enabled,
     qwen3_fused_weights_enabled,
@@ -46,7 +45,6 @@ from halo.kernels.sm120_dense_lowp import (
     find_verified_amax_partials,
     get_sm120_weight_proj_names,
     has_trainable_storage_alias,
-    is_sm120_lm_head_bf16_fwd_mxfp8_bwd_range_active,
     register_sm120_mutable_storage_alias,
     register_sm120_weight_proj_names,
     sm120_dense_linear_bwd_dx,
@@ -1699,10 +1697,7 @@ def warm_sm120_dense_lora_model(model: nn.Module) -> tuple[int, int]:
         num_layers=num_decoder_layers or None,
     )
 
-    if (
-        zero_sync_ce_mxfp8_lm_head_enabled()
-        or (lm_head_bf16_fwd_mxfp8_bwd_enabled() and is_sm120_lm_head_bf16_fwd_mxfp8_bwd_range_active())
-    ) and sm120_dense_lowp_mode() != "off":
+    if zero_sync_ce_mxfp8_lm_head_enabled() and sm120_dense_lowp_mode() != "off":
         lm_head = _find_frozen_lm_head_linear(model)
         if lm_head is not None and id(lm_head.weight) not in grouped_weight_ids:
             # Refuse pre-packing if any trainable parameter (e.g. tied embed_tokens) shares lm_head's storage.
@@ -1710,43 +1705,22 @@ def warm_sm120_dense_lora_model(model: nn.Module) -> tuple[int, int]:
                 register_sm120_mutable_storage_alias(lm_head.weight)
             else:
                 clear_sm120_mutable_storage_alias(lm_head.weight)
-                if zero_sync_ce_mxfp8_lm_head_enabled():
-                    lm_count, lm_bytes = warm_sm120_dense_lowp_weights(
-                        [(lm_head.weight, lm_head.bias is not None)],
-                        mode="mxfp8",
-                        offload_members={id(lm_head.weight): [(lm_head, 0, int(lm_head.weight.shape[0]))]},
-                        storage_refcounts=storage_refcounts,
+                lm_count, lm_bytes = warm_sm120_dense_lowp_weights(
+                    [(lm_head.weight, lm_head.bias is not None)],
+                    mode="mxfp8",
+                    offload_members={id(lm_head.weight): [(lm_head, 0, int(lm_head.weight.shape[0]))]},
+                    storage_refcounts=storage_refcounts,
+                )
+                cached_count += lm_count
+                cached_bytes += lm_bytes
+                if lm_head.weight.is_cuda:
+                    warm_zero_sync_ce_kernels(
+                        lm_head.weight.device,
+                        lm_head.weight.dtype,
+                        hidden_size=int(lm_head.weight.shape[1]),
+                        vocab_size=int(lm_head.weight.shape[0]),
+                        has_bias=lm_head.bias is not None,
+                        use_mxfp8=True,
                     )
-                    cached_count += lm_count
-                    cached_bytes += lm_bytes
-                    if lm_head.weight.is_cuda:
-                        warm_zero_sync_ce_kernels(
-                            lm_head.weight.device,
-                            lm_head.weight.dtype,
-                            hidden_size=int(lm_head.weight.shape[1]),
-                            vocab_size=int(lm_head.weight.shape[0]),
-                            has_bias=lm_head.bias is not None,
-                            zero_tail_raw=False,
-                            use_mxfp8=True,
-                        )
-                else:
-                    # Pre-cache only transposed W^T MXFP8 (no forward pack, no BF16 offload) so exact BF16 forward stays on GPU.
-                    lm_count, lm_bytes = warm_sm120_dense_lowp_weights(
-                        [(lm_head.weight, lm_head.bias is not None)],
-                        mode="bf16_fwd_mxfp8_bwd",
-                    )
-                    cached_count += lm_count
-                    cached_bytes += lm_bytes
-                    if lm_head.weight.is_cuda:
-                        warm_zero_sync_ce_kernels(
-                            lm_head.weight.device,
-                            lm_head.weight.dtype,
-                            hidden_size=int(lm_head.weight.shape[1]),
-                            vocab_size=int(lm_head.weight.shape[0]),
-                            has_bias=lm_head.bias is not None,
-                            zero_tail_raw=False,
-                            use_mxfp8=False,
-                            use_bf16_fwd_mxfp8_bwd=True,
-                        )
 
     return cached_count, cached_bytes

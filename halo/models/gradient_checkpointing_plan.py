@@ -20,6 +20,7 @@ from halo.models.introspection.unwrapping import base_transformers_model
 
 RUN_PLAN_VERSION = 1
 CHECKPOINTING_OFF = 0
+# Recomputing attention grows faster with sequence length than the memory needed to save its output.
 SELECTIVE_SDPA_MIN_SEQUENCE_LENGTH = 4096
 SELECTIVE_SDPA_RESERVE_BYTES = 3 * 2**30
 _SDPA_SAVE_OPS = frozenset(

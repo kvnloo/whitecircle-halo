@@ -13,13 +13,8 @@ import torch
 import torch.nn.functional as F
 
 from halo.kernels.sm120_dense_lowp import (
-    get_or_build_sm120_lm_head_bwd_mxfp8_weight,
     get_or_build_sm120_mxfp8_weight,
-    resolve_lm_head_mxfp8_vocab_pad,
     restore_offloaded_sm120_weight,
-    sm120_mxfp8_bwd_dx,
-    sm120_mxfp8_prequant_bwd_dx,
-    supports_sm120_lm_head_bf16_fwd_mxfp8_bwd,
     supports_sm120_mxfp8_lm_head,
 )
 
@@ -36,7 +31,7 @@ except ImportError:
 # Thread-local nesting counter set during CUDA Graph side-stream warmup and capture so warmup
 # precompiles the exact zero-sync Triton kernels captured inside ``torch.cuda.graph``.
 _scope_state = threading.local()
-_warmed_ce_variants: set[tuple[int, torch.dtype, int, int, bool, bool, bool, bool, bool, bool]] = set()
+_warmed_ce_variants: set[tuple[int, torch.dtype, int, int, bool, bool, bool, bool, bool]] = set()
 
 
 def _scope_depth() -> int:
@@ -249,160 +244,6 @@ if _HAS_TRITON:
                     if HAS_SOFTCAP:
                         dx = dx * (1.0 - t * t)
                     tl.store(row_ptr + offs, dx.to(x_ptr.dtype.element_ty), mask=mask)
-
-    @triton.jit(
-        do_not_specialize=[
-            "stride_x_row",
-            "row_offset",
-            "n_rows",
-            "n_cols",
-            "n_cols_load",
-            "n_cols_pad",
-            "rk_total",
-        ]
-    )
-    def _masked_ce_compacted_to_mxfp8_kernel(
-        x_ptr,
-        y_ptr,
-        loss_ptr,
-        hit_ptr,
-        n_valid_ptr,
-        q_ptr,
-        sf_ptr,
-        stride_x_row,
-        row_offset,
-        n_rows,
-        n_cols,
-        n_cols_load,
-        n_cols_pad,
-        rk_total,
-        softcap,
-        HAS_SOFTCAP: tl.constexpr,
-        USE_TOKEN_SCALING: tl.constexpr,
-        USE_VALID_MASK: tl.constexpr,
-        RETURN_HITS: tl.constexpr,
-        BLOCK_SIZE: tl.constexpr,
-    ):
-        """Fused 2-pass online-fp32 CE -> direct ``sm_120`` MXFP8 ``(q_f8, sf_u8[RM, RK, 32, 4, 4])`` writer.
-
-        Eliminates BF16 ``dLogits`` HBM writeback + re-read + standalone MXFP8 quantization while preserving exact
-        fp32 per-row losses. Grid is ``(RM * 128,)`` so M-padded SF tail slots zero deterministically with no memset."""
-        zero_i64 = tl.zeros((), dtype=tl.int64)
-        row = tl.program_id(0).to(tl.int64)
-        rm_idx = row // 128
-        r_in_128 = row % 128
-        r4 = r_in_128 // 32
-        r32 = r_in_128 % 32
-        rk_tot = zero_i64 + rk_total
-        n_rows_i64 = zero_i64 + n_rows
-        n_cols_i64 = zero_i64 + n_cols
-        v_load = tl.multiple_of(n_cols_load, 16)
-        v_pad = tl.multiple_of(n_cols_pad, 16)
-        v_pad64 = tl.multiple_of(zero_i64 + n_cols_pad, 16)
-        s_row = tl.multiple_of(zero_i64 + stride_x_row, 16)
-
-        N_BLKS_32: tl.constexpr = BLOCK_SIZE // 32
-        N_RK_128: tl.constexpr = BLOCK_SIZE // 128
-        offs_blk = tl.arange(0, BLOCK_SIZE)
-        offs_rk = tl.arange(0, N_RK_128).to(tl.int64)
-        offs_k4 = tl.arange(0, 4).to(tl.int64)
-        sf_row_off = tl.multiple_of(r4 * 4 + r32 * 16, 4)
-
-        if row >= n_rows_i64:
-            zero_sf = tl.zeros((N_RK_128, 4), dtype=tl.uint8)
-            for col0 in range(0, v_pad, BLOCK_SIZE):
-                rk_base = (zero_i64 + (col0 // 128)) + offs_rk
-                rk_mask = rk_base < rk_tot
-                sf_ptrs = sf_ptr + (rm_idx * rk_tot + rk_base[:, None]) * 512 + sf_row_off + offs_k4[None, :]
-                tl.store(sf_ptrs, zero_sf, mask=rk_mask[:, None])
-            return
-
-        q_row_ptr = q_ptr + row * v_pad64
-        if USE_VALID_MASK:
-            n_valid = tl.load(n_valid_ptr).to(tl.int64)
-            if zero_i64 + row_offset + row >= n_valid:
-                tl.store(loss_ptr + row, 0.0)
-                if RETURN_HITS:
-                    tl.store(hit_ptr + row, 0.0)
-                zero_q = tl.zeros((BLOCK_SIZE,), dtype=tl.float32).to(q_ptr.dtype.element_ty)
-                zero_sf = tl.zeros((N_RK_128, 4), dtype=tl.uint8)
-                for col0 in range(0, v_pad, BLOCK_SIZE):
-                    offs = tl.max_contiguous(tl.multiple_of(col0 + offs_blk, 16), BLOCK_SIZE)
-                    pad_col = offs < v_pad
-                    tl.store(q_row_ptr + offs, zero_q, mask=pad_col)
-                    rk_base = (zero_i64 + (col0 // 128)) + offs_rk
-                    rk_mask = rk_base < rk_tot
-                    sf_ptrs = sf_ptr + (rm_idx * rk_tot + rk_base[:, None]) * 512 + sf_row_off + offs_k4[None, :]
-                    tl.store(sf_ptrs, zero_sf, mask=rk_mask[:, None])
-                return
-
-        row_ptr = x_ptr + row * s_row
-        y = tl.load(y_ptr + row).to(tl.int64)
-        target_val = tl.load(row_ptr + y).to(tl.float32)
-        target_logit = softcap * _pure_tanh(target_val / softcap) if HAS_SOFTCAP else target_val
-
-        m = float("-inf")
-        d = 0.0
-        argmax_idx = tl.zeros((), dtype=tl.int64)
-        for col0 in range(0, v_load, BLOCK_SIZE):
-            offs = tl.max_contiguous(tl.multiple_of(col0 + offs_blk, 16), BLOCK_SIZE)
-            load_col = offs < v_load
-            valid_col = offs < n_cols
-            x = tl.load(row_ptr + offs, mask=load_col, other=0.0).to(tl.float32)
-            if HAS_SOFTCAP:
-                x = softcap * _pure_tanh(x / softcap)
-            x = tl.where(valid_col, x, float("-inf"))
-            block_max = tl.max(x, axis=0)
-            if RETURN_HITS:
-                is_max = x == block_max
-                first_idx = tl.min(tl.where(is_max, offs.to(tl.int64), n_cols_i64), axis=0)
-                argmax_idx = tl.where(block_max > m, first_idx, argmax_idx)
-            m_new = tl.maximum(m, block_max)
-            d = d * tl.exp(m - m_new) + tl.sum(tl.exp(x - m_new), axis=0)
-            m = m_new
-
-        lse = m + tl.log(d)
-        ce = lse - target_logit
-        scale = tl.exp(-ce) if USE_TOKEN_SCALING else 1.0
-        tl.store(loss_ptr + row, ce * scale)
-        if RETURN_HITS:
-            tl.store(hit_ptr + row, (argmax_idx == y).to(tl.float32))
-
-        for col0 in range(0, v_pad, BLOCK_SIZE):
-            offs = tl.max_contiguous(tl.multiple_of(col0 + offs_blk, 16), BLOCK_SIZE)
-            load_col = offs < v_load
-            pad_col = offs < v_pad
-            valid_col = offs < n_cols
-            x_raw = tl.load(row_ptr + offs, mask=load_col, other=0.0).to(tl.float32)
-            if HAS_SOFTCAP:
-                t = _pure_tanh(x_raw / softcap)
-                logit = softcap * t
-            else:
-                t = 0.0
-                logit = x_raw
-            prob = tl.exp(logit - lse)
-            dx = tl.where(offs.to(tl.int64) == y, prob - 1.0, prob) * scale
-            if HAS_SOFTCAP:
-                dx = dx * (1.0 - t * t)
-            dx = tl.where(valid_col, dx, 0.0)
-
-            dx_blk = tl.reshape(dx, [N_BLKS_32, 32])
-            amax = tl.max(tl.abs(dx_blk), axis=1)
-            ratio_i32 = (amax * (1.0 / 448.0)).to(tl.int32, bitcast=True)
-            exp_biased = (ratio_i32 >> 23) & 0xFF
-            has_frac = (ratio_i32 & 0x7FFFFF) != 0
-            code_i32 = tl.minimum(tl.maximum(exp_biased + has_frac.to(tl.int32), 1), 253)
-            inv_scale = ((254 - code_i32) << 23).to(tl.float32, bitcast=True)
-            q_f8 = tl.reshape(
-                tl.minimum(tl.maximum(dx_blk * inv_scale[:, None], -448.0), 448.0),
-                [BLOCK_SIZE],
-            ).to(tl.float8e4nv)
-            tl.store(q_row_ptr + offs, q_f8, mask=pad_col)
-
-            rk_base = (zero_i64 + (col0 // 128)) + offs_rk
-            rk_mask = rk_base < rk_tot
-            sf_ptrs = sf_ptr + (rm_idx * rk_tot + rk_base[:, None]) * 512 + sf_row_off + offs_k4[None, :]
-            tl.store(sf_ptrs, tl.reshape(code_i32.to(tl.uint8), [N_RK_128, 4]), mask=rk_mask[:, None])
 
     @triton.jit(
         do_not_specialize=[
@@ -644,98 +485,6 @@ def _compact_indices_triton(
     return compact_src_idx, compact_labels, n_valid
 
 
-def resolve_fused_mxfp8_chunk_rows(chunk_rows: int) -> int:
-    """Cap fused CE-to-MXFP8 chunk height so ``raw (2B) + q_f8 (1B) + sf`` stays within the stock BF16 chunk budget."""
-    if chunk_rows < 256:
-        return chunk_rows
-    return max(128, ((chunk_rows * 2 // 3) // 128) * 128)
-
-
-def project_bf16_logits_aligned(
-    h_c: torch.Tensor,
-    w_compute: torch.Tensor,
-    b_compute: torch.Tensor | None,
-    *,
-    vocab_size: int,
-    vocab_pad: int,
-    align_ldc: bool,
-) -> torch.Tensor:
-    """Exact BF16 cuBLAS logits projection with 128-col-aligned ``ldC`` when ``vocab_pad > vocab_size``."""
-    if align_ldc and vocab_pad > vocab_size and b_compute is None:
-        raw_buf = torch.empty((h_c.shape[0], vocab_pad), device=h_c.device, dtype=h_c.dtype)
-        torch.mm(h_c, w_compute.t(), out=raw_buf[:, :vocab_size])
-        raw_buf[:, vocab_size:].zero_()
-        raw = raw_buf[:, :vocab_size]
-        del raw_buf
-    else:
-        raw = F.linear(h_c, w_compute, b_compute)
-    if raw.stride(-1) != 1:
-        raw = raw.contiguous()
-    return raw
-
-
-def has_fused_ce_to_mxfp8_kernel() -> bool:
-    """Whether the fused Triton CE-to-MXFP8 writer is available in this runtime."""
-    return _HAS_TRITON
-
-
-def fused_ce_to_mxfp8(
-    raw: torch.Tensor,
-    targets: torch.Tensor,
-    *,
-    vocab_size: int,
-    vocab_pad: int,
-    n_valid: torch.Tensor | None = None,
-    row_offset: int = 0,
-    softcap: float | None = None,
-    use_token_scaling: bool = False,
-    return_token_accuracy: bool = False,
-) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
-    """Run fused online-fp32 CE + direct ``sm_120`` MXFP8 ``(q_f8, sf_u8)`` quantization on ``raw [m_rows, V]``."""
-    m_rows = raw.shape[0]
-    device = raw.device
-    raw_stride0 = raw.stride(0)
-    n_cols_load = min(raw_stride0, vocab_pad)
-    rm = (m_rows + 127) // 128
-    rk_total = vocab_pad // 128
-    block_size = min(4096, max(128, triton.next_power_of_2(vocab_size)))
-    num_warps = 8 if block_size >= 2048 else 4
-    has_softcap = softcap is not None
-    softcap_f = float(softcap) if has_softcap else 0.0
-    use_valid_mask = n_valid is not None
-    n_valid_arg = n_valid if n_valid is not None else targets
-
-    loss_1d = torch.empty((m_rows,), device=device, dtype=torch.float32)
-    hit_1d = torch.empty((m_rows,), device=device, dtype=torch.float32) if return_token_accuracy else loss_1d
-    q_f8 = torch.empty((m_rows, vocab_pad), device=device, dtype=torch.float8_e4m3fn)
-    sf_u8 = torch.empty((rm, rk_total, 32, 4, 4), device=device, dtype=torch.uint8)
-    _masked_ce_compacted_to_mxfp8_kernel[(rm * 128,)](
-        raw,
-        targets,
-        loss_1d,
-        hit_1d,
-        n_valid_arg,
-        q_f8,
-        sf_u8,
-        raw_stride0,
-        row_offset,
-        m_rows,
-        vocab_size,
-        n_cols_load,
-        vocab_pad,
-        rk_total,
-        softcap_f,
-        HAS_SOFTCAP=has_softcap,
-        USE_TOKEN_SCALING=use_token_scaling,
-        USE_VALID_MASK=use_valid_mask,
-        RETURN_HITS=return_token_accuracy,
-        BLOCK_SIZE=block_size,
-        num_warps=num_warps,
-        num_stages=1,
-    )
-    return loss_1d, hit_1d, q_f8, sf_u8
-
-
 def _resolve_compute_dtype(hidden: torch.Tensor) -> torch.dtype:
     if torch.is_autocast_enabled(hidden.device.type):
         return torch.get_autocast_dtype(hidden.device.type)
@@ -753,10 +502,8 @@ def warm_zero_sync_ce_kernels(
     use_token_scaling: bool = False,
     zero_tail_raw: bool = False,
     use_mxfp8: bool = False,
-    use_bf16_fwd_mxfp8_bwd: bool = False,
 ) -> bool:
-    """Precompile all shape-polymorphic zero-sync compaction, masked CE, fused CE-to-MXFP8, and predicated GEMM
-    Triton kernels before training or CUDA Graph capture."""
+    """Precompile zero-sync compaction, masked CE and predicated GEMM before training or CUDA Graph capture."""
     if not (_HAS_TRITON and device.type == "cuda") or torch.cuda.is_current_stream_capturing():
         return False
     dev_idx = device.index if device.index is not None else torch.cuda.current_device()
@@ -773,7 +520,6 @@ def warm_zero_sync_ce_kernels(
         use_token_scaling,
         zero_tail_raw,
         use_mxfp8,
-        use_bf16_fwd_mxfp8_bwd,
     )
     if sig in _warmed_ce_variants:
         return True
@@ -833,37 +579,6 @@ def warm_zero_sync_ce_kernels(
                 BLOCK_SIZE=block_size,
                 num_warps=num_warps,
             )
-
-        if use_bf16_fwd_mxfp8_bwd and dtype == torch.bfloat16:
-            raw_mxfp8 = torch.zeros((4, 128), device=device, dtype=dtype)
-            q_mxfp8 = torch.empty((4, 128), device=device, dtype=torch.float8_e4m3fn)
-            sf_mxfp8 = torch.empty((1, 1, 32, 4, 4), device=device, dtype=torch.uint8)
-            for use_valid_mask in (True, False):
-                for return_hits in (False, True):
-                    _masked_ce_compacted_to_mxfp8_kernel[(128,)](
-                        raw_mxfp8,
-                        compact_lbls,
-                        loss_1d,
-                        hit_1d if return_hits else loss_1d,
-                        n_valid if use_valid_mask else compact_lbls,
-                        q_mxfp8,
-                        sf_mxfp8,
-                        raw_mxfp8.stride(0),
-                        0,
-                        4,
-                        128,
-                        128,
-                        128,
-                        1,
-                        softcap_f,
-                        HAS_SOFTCAP=has_softcap,
-                        USE_TOKEN_SCALING=use_token_scaling,
-                        USE_VALID_MASK=use_valid_mask,
-                        RETURN_HITS=return_hits,
-                        BLOCK_SIZE=block_size,
-                        num_warps=num_warps,
-                        num_stages=1,
-                    )
 
         h_mm = torch.zeros((128, 128), device=device, dtype=dtype)
         w_mm = torch.zeros((128, 128), device=device, dtype=dtype)
@@ -939,18 +654,6 @@ class _ZeroSyncChunkedLinearCE(torch.autograd.Function):
             frozen_mxfp8 = get_or_build_sm120_mxfp8_weight(weight)
         use_mxfp8 = frozen_mxfp8 is not None
 
-        frozen_bwd_mxfp8 = None
-        if (
-            use_triton
-            and not use_mxfp8
-            and need_hidden_grad
-            and not need_weight_grad
-            and not need_bias_grad
-            and weight.dtype == compute_dtype
-            and supports_sm120_lm_head_bf16_fwd_mxfp8_bwd(h_compute, weight)
-        ):
-            frozen_bwd_mxfp8 = get_or_build_sm120_lm_head_bwd_mxfp8_weight(weight)
-
         if not use_mxfp8 and weight.untyped_storage().nbytes() == 0:
             restore_offloaded_sm120_weight(weight)
         w_compute = None if use_mxfp8 else (weight if weight.dtype == compute_dtype else weight.to(compute_dtype))
@@ -976,15 +679,6 @@ class _ZeroSyncChunkedLinearCE(torch.autograd.Function):
             num_warps = 8 if block_size >= 2048 else 4
             block_h = min(1024, max(128, triton.next_power_of_2(hidden_size)))
             use_predicated_mxfp8 = use_mxfp8
-            vocab_pad = resolve_lm_head_mxfp8_vocab_pad(vocab_size)
-            can_fuse_ce_mxfp8 = (
-                frozen_bwd_mxfp8 is not None
-                and grad_hidden is not None
-                and not need_weight_grad
-                and not need_bias_grad
-                and block_size >= 128
-            )
-            eff_chunk_rows = resolve_fused_mxfp8_chunk_rows(chunk_rows) if can_fuse_ce_mxfp8 else chunk_rows
             # cuBLAS GEMMs read all chunk rows, so zero tail hidden rows inside the gather kernel itself
             # (zero extra launches). Tail rows of raw d_logits only need zeroing when dW or dBias consumes them;
             # dH scatter strictly skips rows >= n_valid.
@@ -994,8 +688,8 @@ class _ZeroSyncChunkedLinearCE(torch.autograd.Function):
             sf_fwd_u8 = frozen_mxfp8.fwd.scale.view(torch.uint8) if frozen_mxfp8 is not None else None
             sf_bwd_u8 = frozen_mxfp8.bwd_t.scale.view(torch.uint8) if frozen_mxfp8 is not None else None
 
-            for start in range(0, num_tokens, eff_chunk_rows):
-                end = min(start + eff_chunk_rows, num_tokens)
+            for start in range(0, num_tokens, chunk_rows):
+                end = min(start + chunk_rows, num_tokens)
                 m_rows = end - start
 
                 h_c = torch.empty((m_rows, hidden_size), device=device, dtype=compute_dtype)
@@ -1023,60 +717,11 @@ class _ZeroSyncChunkedLinearCE(torch.autograd.Function):
                         row_offset=start,
                         bias=b_compute,
                     )
-                    if raw.stride(-1) != 1:
-                        raw = raw.contiguous()
                 else:
-                    raw = project_bf16_logits_aligned(
-                        h_c,
-                        w_compute,
-                        b_compute,
-                        vocab_size=vocab_size,
-                        vocab_pad=vocab_pad,
-                        align_ldc=can_fuse_ce_mxfp8,
-                    )
-
+                    raw = F.linear(h_c, w_compute, b_compute)
+                if raw.stride(-1) != 1:
+                    raw = raw.contiguous()
                 raw_stride0 = raw.stride(0)
-                n_cols_load = min(raw_stride0, vocab_pad)
-                if (
-                    can_fuse_ce_mxfp8
-                    and frozen_bwd_mxfp8 is not None
-                    and grad_hidden is not None
-                    and raw_stride0 % 16 == 0
-                    and n_cols_load >= vocab_size
-                    and n_cols_load % 16 == 0
-                ):
-                    loss_1d, hit_1d, q_f8, sf_u8 = fused_ce_to_mxfp8(
-                        raw,
-                        c_targets,
-                        vocab_size=vocab_size,
-                        vocab_pad=vocab_pad,
-                        n_valid=n_valid,
-                        row_offset=start,
-                        softcap=softcap,
-                        use_token_scaling=use_token_scaling,
-                        return_token_accuracy=return_token_accuracy,
-                    )
-                    del raw
-                    total_loss = total_loss + loss_1d.sum()
-                    if total_hits is not None:
-                        total_hits = total_hits + hit_1d.sum()
-                    dh_c = sm120_mxfp8_prequant_bwd_dx(q_f8, sf_u8, frozen_bwd_mxfp8, out_dtype=compute_dtype)
-                    del q_f8, sf_u8
-                    if not dh_c.is_contiguous():
-                        dh_c = dh_c.contiguous()
-                    _scatter_chunk_grad_kernel[(m_rows,)](
-                        dh_c,
-                        compact_src_idx,
-                        n_valid,
-                        grad_hidden,
-                        start,
-                        hidden_size,
-                        dh_c.stride(0),
-                        grad_hidden.stride(0),
-                        BLOCK_H=block_h,
-                    )
-                    del h_c, dh_c, loss_1d, hit_1d
-                    continue
 
                 loss_1d = torch.empty((m_rows,), device=device, dtype=torch.float32)
                 hit_1d = (
@@ -1118,8 +763,6 @@ class _ZeroSyncChunkedLinearCE(torch.autograd.Function):
                             row_offset=start,
                             bias=None,
                         )
-                    elif frozen_bwd_mxfp8 is not None:
-                        dh_c = sm120_mxfp8_bwd_dx(raw, frozen_bwd_mxfp8)
                     else:
                         dh_c = torch.mm(raw, w_compute)
                     if not dh_c.is_contiguous():

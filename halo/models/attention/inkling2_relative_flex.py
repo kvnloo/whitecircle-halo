@@ -1,7 +1,7 @@
 """The ``inkling2_relative_flex`` attention: Inkling 2's attention layers on compiled FlexAttention, the relative
 logits read per score at their compact ``[batch, heads, q_len, rel_extent]`` size, the sinks applied from the softmax
-normalizer, and causality, the sliding window, padding and packed documents in one block mask per forward. A KV-cache
-decode step runs the eager attention."""
+normalizer, and causality, the sliding window, padding and packed documents in one block mask per row and forward. A
+KV-cache decode step runs the eager attention."""
 
 from __future__ import annotations
 
@@ -22,7 +22,6 @@ INKLING2_RELATIVE_FLEX = "inkling2_relative_flex"
 # Set on the forward's ``position_ids``, so every layer and the checkpoint recompute share the masks and they are freed
 # with the forward.
 _BLOCK_MASKS_ATTR = "_inkling2_relative_flex_block_masks"
-_BATCHED_BLOCK_MASK_ATTR = "_inkling2_relative_flex_batched_block_mask"
 
 # Inkling-2-Mini's are transformers' copies of Inkling 2's, classes of their own.
 _ATTENTION_CLASSES = (
@@ -38,11 +37,9 @@ _KERNEL_OPTIONS = {"BLOCK_M1": 32, "BLOCK_N1": 64, "BLOCK_M2": 64, "BLOCK_N2": 3
 
 # FlexAttention's block-sparsity tile.
 _TILE = 128
-# Dynamo specializes an axis of size 1, so every call runs as one flattened ``[1, H, seq, D]`` sequence of more than
-# one tile; a shorter sequence is padded to this length.
+# Dynamo specializes an axis of size 1, so every call is one row of more than one tile: a batch runs row by row, and a
+# shorter row is padded to this length.
 _MIN_ROW_LENGTH = _TILE + 1
-# Upper bound for int32 flattened token indices in ``_batched_block_mask``; larger calls fall back to per-row launches.
-_MAX_BATCHED_TOKENS = torch.iinfo(torch.int32).max - _MIN_ROW_LENGTH
 
 # Every call has one shape family per attention signature (heads, widths, relative extent and scaling of the layer; all
 # inputs requiring grad or none), so it compiles twice per signature, a training and a forward-only graph, both at
@@ -117,69 +114,6 @@ def _row_block_masks(
     return block_masks
 
 
-def _batched_block_mask(
-    position_ids: torch.Tensor, padding_mask: torch.Tensor | None, window: int | None, batch: int, length: int
-) -> BlockMask:
-    """One block mask over ``[1, max(batch * length, _MIN_ROW_LENGTH)]``: each batch row starts a separate document at
-    offset ``row * length``, preserving intra-row documents, sliding windows and padding."""
-    cache = getattr(position_ids, _BATCHED_BLOCK_MASK_ATTR, None)
-    if cache is None:
-        cache = {}
-        setattr(position_ids, _BATCHED_BLOCK_MASK_ATTR, cache)
-    key = (window, batch, length)
-    entry = cache.get(key)
-    if entry is not None and entry[0] is padding_mask:
-        return entry[1]
-
-    first = _first_keys(position_ids, window, batch, length)
-    if batch > 1:
-        row_offsets = torch.arange(batch, device=first.device, dtype=first.dtype).unsqueeze(1) * length
-        flat_first = (first + row_offsets).reshape(-1)
-    else:
-        flat_first = first.reshape(-1)
-    total = batch * length
-    if padding_mask is None:
-        flat_valid = torch.ones(total, dtype=torch.int32, device=first.device)
-    else:
-        flat_valid = padding_mask.bool().to(torch.int32).reshape(-1)
-    if total < _MIN_ROW_LENGTH:
-        tail = torch.arange(total, _MIN_ROW_LENGTH, device=first.device, dtype=first.dtype)
-        flat_first = torch.cat([flat_first, tail], dim=-1)
-        flat_valid = torch.nn.functional.pad(flat_valid, (0, _MIN_ROW_LENGTH - total), value=1)
-    # Fresh 1D storages so the compiled graph never guards on a view's batch-dimension base.
-    block_mask = _row_block_mask(flat_first.clone(), flat_valid.clone())
-    cache[key] = (padding_mask, block_mask)
-    return block_mask
-
-
-def _flatten_qkv(tensor: torch.Tensor, padding: int) -> torch.Tensor:
-    """``[B, H, L, D]`` to contiguous ``[1, H, B * L + padding, D]``."""
-    batch, heads, length, head_dim = tensor.shape
-    if batch == 1:
-        return torch.nn.functional.pad(tensor, (0, 0, 0, padding)) if padding else tensor.contiguous()
-    flat = tensor.transpose(0, 1).contiguous().reshape(1, heads, batch * length, head_dim)
-    return torch.nn.functional.pad(flat, (0, 0, 0, padding)) if padding else flat
-
-
-def _flatten_position_bias(position_bias: torch.Tensor, padding: int) -> torch.Tensor:
-    """``[B, H, L, E]`` to ``[1, H, B * L + padding, E]`` in the transposed ``[1, seq, H, E]`` storage layout
-    the relative-logits patch emits and the warm-up compiles against."""
-    batch, heads, length, extent = position_bias.shape
-    if batch == 1 and not padding:
-        return position_bias
-    flat = position_bias.transpose(1, 2).reshape(1, batch * length, heads, extent)
-    if padding:
-        flat = torch.nn.functional.pad(flat, (0, 0, 0, 0, 0, padding))
-    else:
-        # Fresh [1, seq, H, E] base so Dynamo's guard ``_base.size()[1] == query.size()[2]`` matches warm-up.
-        flat = flat.clone(memory_format=torch.contiguous_format)
-    return flat.transpose(1, 2)
-
-
-def _can_batch_rows(query: torch.Tensor, key: torch.Tensor, value: torch.Tensor, batch: int, length: int) -> bool:
-    return batch == 1 or (key.shape[0] == batch and value.shape[0] == batch and batch * length <= _MAX_BATCHED_TOKENS)
-
-
 def _relative_score_mod(position_bias: torch.Tensor):
     """Adds the ``[1, heads, q_len, rel_extent]`` logits' entry at each score's distance, none at or past
     ``rel_extent``."""
@@ -191,53 +125,6 @@ def _relative_score_mod(position_bias: torch.Tensor):
         return torch.where(distance < extent, score + relative, score)
 
     return score_mod
-
-
-def _run_per_row_flex(
-    query: torch.Tensor,
-    key: torch.Tensor,
-    value: torch.Tensor,
-    position_bias: torch.Tensor,
-    position_ids: torch.Tensor,
-    attention_mask: torch.Tensor | None,
-    sliding_window: int | None,
-    scaling: float,
-    records_grad: bool,
-) -> tuple[torch.Tensor, torch.Tensor]:
-    batch, _, length, _ = query.shape
-    block_masks = _row_block_masks(position_ids, attention_mask, sliding_window, batch, length)
-    padding = max(_MIN_ROW_LENGTH - length, 0)
-    if padding:
-        query, key, value = (torch.nn.functional.pad(t, (0, 0, 0, padding)) for t in (query, key, value))
-        # Padded in the layout the relative-logits patch emits, a transposed [batch, q_len, heads, rel_extent].
-        position_bias = torch.nn.functional.pad(position_bias.transpose(1, 2), (0, 0, 0, 0, 0, padding)).transpose(
-            1, 2
-        )
-    else:
-        # The compiled graph guards on strides, and the layers hand over transposed views and copies alike.
-        query, key, value = query.contiguous(), key.contiguous(), value.contiguous()
-    if records_grad:
-        # A frozen input joins as a detached leaf, so the graph never depends on which projections train.
-        query, key, value, position_bias = (
-            t if t.requires_grad else t.detach().requires_grad_() for t in (query, key, value, position_bias)
-        )
-    outputs, normalizers = [], []
-    with torch.set_grad_enabled(records_grad), torch.autocast(query.device.type, enabled=False):
-        for row, block_mask in enumerate(block_masks):
-            out, aux = _compiled_flex(
-                query[row : row + 1],
-                key[row : row + 1],
-                value[row : row + 1],
-                score_mod=_relative_score_mod(position_bias[row : row + 1]),
-                block_mask=block_mask,
-                scale=scaling,
-                enable_gqa=key.shape[1] != query.shape[1],
-                return_aux=AuxRequest(lse=True),
-                kernel_options=None if query.dtype == torch.float32 else _KERNEL_OPTIONS,
-            )
-            outputs.append(out)
-            normalizers.append(aux.lse)
-    return torch.cat(outputs)[:, :, :length], torch.cat(normalizers)[:, :, :length]
 
 
 def inkling2_relative_flex_mask(batch_size: int, q_length: int, kv_length: int, **kwargs) -> torch.Tensor | None:
@@ -304,54 +191,43 @@ def inkling2_relative_flex_attention(
         )
     if position_ids is None:
         position_ids = torch.arange(length, device=query.device).unsqueeze(0)
-    if attention_mask is not None and (attention_mask.dim() != 2 or attention_mask.shape != (batch, length)):
-        raise ValueError(
-            f"{INKLING2_RELATIVE_FLEX} takes a 2D padding mask of shape {(batch, length)}, got "
-            f"{tuple(attention_mask.shape)}."
+    if attention_mask is not None and attention_mask.dim() != 2:
+        raise ValueError(f"{INKLING2_RELATIVE_FLEX} takes a 2D padding mask, got shape {tuple(attention_mask.shape)}.")
+    block_masks = _row_block_masks(position_ids, attention_mask, sliding_window, batch, length)
+    padding = max(_MIN_ROW_LENGTH - length, 0)
+    if padding:
+        query, key, value = (torch.nn.functional.pad(t, (0, 0, 0, padding)) for t in (query, key, value))
+        # Padded in the layout the relative-logits patch emits, a transposed [batch, q_len, heads, rel_extent].
+        position_bias = torch.nn.functional.pad(position_bias.transpose(1, 2), (0, 0, 0, 0, 0, padding)).transpose(
+            1, 2
         )
+    else:
+        # The compiled graph guards on strides, and the layers hand over transposed views and copies alike.
+        query, key, value = query.contiguous(), key.contiguous(), value.contiguous()
     records_grad = torch.is_grad_enabled() and any(t.requires_grad for t in (query, key, value, position_bias))
-    if _can_batch_rows(query, key, value, batch, length):
-        block_mask = _batched_block_mask(position_ids, attention_mask, sliding_window, batch, length)
-        flat_len = batch * length
-        padding = max(_MIN_ROW_LENGTH - flat_len, 0)
-        flat_q = _flatten_qkv(query, padding)
-        flat_k = _flatten_qkv(key, padding)
-        flat_v = _flatten_qkv(value, padding)
-        flat_bias = _flatten_position_bias(position_bias, padding)
-        if records_grad:
-            # A frozen input joins as a detached leaf, so the graph never depends on which projections train.
-            flat_q, flat_k, flat_v, flat_bias = (
-                t if t.requires_grad else t.detach().requires_grad_() for t in (flat_q, flat_k, flat_v, flat_bias)
-            )
-        with torch.set_grad_enabled(records_grad), torch.autocast(query.device.type, enabled=False):
+    if records_grad:
+        # A frozen input joins as a detached leaf, so the graph never depends on which projections train.
+        query, key, value, position_bias = (
+            t if t.requires_grad else t.detach().requires_grad_() for t in (query, key, value, position_bias)
+        )
+    outputs, normalizers = [], []
+    with torch.set_grad_enabled(records_grad), torch.autocast(query.device.type, enabled=False):
+        for row, block_mask in enumerate(block_masks):
             out, aux = _compiled_flex(
-                flat_q,
-                flat_k,
-                flat_v,
-                score_mod=_relative_score_mod(flat_bias),
+                query[row : row + 1],
+                key[row : row + 1],
+                value[row : row + 1],
+                score_mod=_relative_score_mod(position_bias[row : row + 1]),
                 block_mask=block_mask,
                 scale=scaling,
                 enable_gqa=key.shape[1] != query.shape[1],
                 return_aux=AuxRequest(lse=True),
                 kernel_options=None if query.dtype == torch.float32 else _KERNEL_OPTIONS,
             )
-        out = out[:, :, :flat_len]
-        lse = aux.lse[:, :, :flat_len]
-        if batch > 1:
-            out = out.squeeze(0).unflatten(1, (batch, length)).transpose(0, 1)
-            lse = lse.squeeze(0).unflatten(1, (batch, length)).transpose(0, 1)
-    else:
-        out, lse = _run_per_row_flex(
-            query,
-            key,
-            value,
-            position_bias,
-            position_ids,
-            attention_mask,
-            sliding_window,
-            scaling,
-            records_grad,
-        )
+            outputs.append(out)
+            normalizers.append(aux.lse)
+    out = torch.cat(outputs)[:, :, :length]
+    lse = torch.cat(normalizers)[:, :, :length]
     # A query with no key in reach has lse -inf, so a zero share: it attends to the sink alone, as on the eager path.
     sink_share = torch.sigmoid(lse - sinks.squeeze(-1).float())
     out = (out.float() * sink_share.unsqueeze(-1)).to(query.dtype)

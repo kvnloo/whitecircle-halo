@@ -6,6 +6,7 @@ and SM120 workstation Blackwell cuDNN SDPA selection."""
 from __future__ import annotations
 
 import importlib.util
+import inspect
 import sys
 import time
 import types
@@ -69,6 +70,8 @@ if importlib.util.find_spec("liger_kernel") is None:
         sys.modules.setdefault(_name, _mod)
 
 from halo import hardware
+from halo.env import env_pinned
+from halo.kernels import sm120_dense_lowp
 from halo.kernels.fused_lora import _can_use_fused_lora, fused_lora_linear
 from halo.kernels.logprobs import LABEL_IGNORE_INDEX
 from halo.kernels.zero_sync_ce import zero_sync_ce_scope
@@ -903,7 +906,7 @@ def test_workstation_blackwell_sdpa_eligibility():
 
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="GPU 0 microbenchmark requires CUDA")
-def test_gpu0_qwen3_compacted_loss_and_fused_lora_microbenchmark():
+def test_gpu0_qwen3_compacted_loss_microbenchmark():
     device = torch.device("cuda:0")
     dtype = torch.bfloat16
     seq_len, hidden_dim, vocab_size = 8192, 2560, 151_936
@@ -963,54 +966,93 @@ def test_gpu0_qwen3_compacted_loss_and_fused_lora_microbenchmark():
     )
     assert compacted_peak_gb < unfused_peak_gb
 
-    # Compare the fused linear with PEFT on the Qwen3-4B gate projection.
-    out_dim, rank, scaling = 9728, 64, 2.0
-    base_w = torch.randn(out_dim, hidden_dim, device=device, dtype=dtype)
-    lora_a = torch.randn(rank, hidden_dim, device=device, dtype=dtype) * 0.02
-    lora_b = torch.randn(out_dim, rank, device=device, dtype=dtype) * 0.02
-    x_in = torch.randn(1, seq_len, hidden_dim, device=device, dtype=dtype)
-    g_out = torch.randn(1, seq_len, out_dim, device=device, dtype=dtype)
 
-    def _run_stock_lora():
-        x = x_in.detach().clone().requires_grad_(True)
-        a = lora_a.detach().clone().requires_grad_(True)
-        b = lora_b.detach().clone().requires_grad_(True)
-        y = F.linear(x, base_w) + F.linear(F.linear(x, a), b) * scaling
-        y.backward(g_out)
-        return y.detach(), x.grad, a.grad, b.grad
+@pytest.mark.parametrize(
+    ("device_type", "projection", "backward_format"),
+    [
+        ("cpu", "gate_proj", None),
+        ("cuda", "gate_proj", None),
+        ("cuda", "gate_proj", "nvfp4"),
+        ("cuda", "down_proj", "mxfp8"),
+    ],
+)
+def test_fused_lora_matches_precision_specific_oracle(monkeypatch, device_type, projection, backward_format):
+    if device_type == "cuda" and not torch.cuda.is_available():
+        pytest.skip("requires CUDA")
+    device = torch.device(device_type)
+    if backward_format is not None and not sm120_dense_lowp.is_sm120_cuda_device(device):
+        pytest.skip("native dense low precision requires SM12x")
 
-    def _run_fused_lora():
-        x = x_in.detach().clone().requires_grad_(True)
-        a = lora_a.detach().clone().requires_grad_(True)
-        b = lora_b.detach().clone().requires_grad_(True)
-        y = fused_lora_linear(x, base_w, None, a, b, None, scaling)
-        y.backward(g_out)
-        return y.detach(), x.grad, a.grad, b.grad
+    rng = torch.Generator(device=device).manual_seed(7)
+    dtype = torch.bfloat16
+    width, rank, rows = 128, 4, 129
+    base = nn.Linear(width, width, bias=False, device=device, dtype=dtype).requires_grad_(False)
+    config = LoraConfig(r=rank, lora_alpha=2 * rank, lora_dropout=0.0)
+    peft = PeftLoraLinear(base, "default", config, r=rank, lora_alpha=config.lora_alpha).to(dtype)
+    a = peft.lora_A["default"].weight
+    b = peft.lora_B["default"].weight
+    scaling = peft.scaling["default"]
 
-    y_ref, dx_ref, da_ref, db_ref = _run_stock_lora()
-    y_opt, dx_opt, da_opt, db_opt = _run_fused_lora()
-    torch.testing.assert_close(y_opt, y_ref, rtol=2e-2, atol=2e-2)
-    torch.testing.assert_close(dx_opt, dx_ref, rtol=2e-2, atol=2e-2)
-    torch.testing.assert_close(da_opt, da_ref, rtol=2e-2, atol=2e-2)
-    torch.testing.assert_close(db_opt, db_ref, rtol=2e-2, atol=2e-2)
+    def values(shape):
+        if backward_format is None:
+            # Dyadic operands make PEFT's separate BF16 add and the fused addmm round identically.
+            return (torch.randint(0, 2, shape, device=device, generator=rng).to(dtype) * 2 - 1) / 8
+        return torch.randn(shape, device=device, dtype=dtype, generator=rng)
 
-    torch.cuda.synchronize()
-    t0 = time.perf_counter()
-    for _ in range(10):
-        _run_stock_lora()
-    torch.cuda.synchronize()
-    stock_ms = (time.perf_counter() - t0) * 1000.0 / 10
+    with torch.no_grad():
+        base.weight.copy_(values(base.weight.shape))
+        if backward_format is None:
+            a.copy_(torch.eye(rank, width, device=device, dtype=dtype) / 4)
+        else:
+            a.copy_(values(a.shape) / 16)
+        b.copy_(values(b.shape))
 
-    t0 = time.perf_counter()
-    for _ in range(10):
-        _run_fused_lora()
-    torch.cuda.synchronize()
-    fused_ms = (time.perf_counter() - t0) * 1000.0 / 10
+    x_ref = values((rows, width)).requires_grad_()
+    x_opt = x_ref.detach().clone().requires_grad_()
+    dy = values((rows, width))
+    sm120_dense_lowp.register_sm120_weight_proj_names(base.weight, projection)
 
-    print(
-        f"[Qwen3-4B LoRA gate_proj, {seq_len} rows, rank {rank}] stock={stock_ms:.2f} ms -> "
-        f"fused={fused_ms:.2f} ms, speedup={stock_ms / fused_ms:.2f}x"
-    )
+    if backward_format is None:
+        y_ref = inspect.unwrap(PeftLoraLinear.forward)(peft, x_ref)
+        dx_ref, da_ref, db_ref = torch.autograd.grad(y_ref, (x_ref, a, b), dy)
+    else:
+        with torch.no_grad():
+            y_base = sm120_dense_lowp.sm120_dense_linear_fwd_ref(x_ref.cpu(), base.weight.cpu()).to(device)
+            dx_base = sm120_dense_lowp.sm120_dense_linear_bwd_dx_ref(
+                dy.cpu(), base.weight.cpu(), quant_format=backward_format, use_sr=False, use_four_six=True
+            ).to(device)
+        h = peft.lora_A["default"](x_ref)
+        delta = peft.lora_B["default"](h) * scaling
+        dh, da_ref, db_ref = torch.autograd.grad(delta, (h, a, b), dy)
+        y_ref = torch.addmm(y_base.float(), h.float(), b.float().T, alpha=scaling).to(dtype)
+        dx_ref = torch.addmm(dx_base.float(), dh.float(), a.float()).to(dtype)
+
+    formats = []
+    blockscaled_mm = sm120_dense_lowp._quack_blockscaled_mm
+
+    def record_blockscaled_mm(lhs, rhs, **kwargs):
+        formats.append((lhs.quant_format, rhs.quant_format))
+        return blockscaled_mm(lhs, rhs, **kwargs)
+
+    monkeypatch.setattr(sm120_dense_lowp, "_quack_blockscaled_mm", record_blockscaled_mm)
+
+    with (
+        env_pinned("HALO_SM120_DENSE_LOWP", "off" if backward_format is None else ""),
+        env_pinned("HALO_SM120_DENSE_LOWP_BWD_SR", "0"),
+        env_pinned("HALO_SM120_DENSE_LOWP_FOUR_SIX", "1"),
+        env_pinned("HALO_SM120_DENSE_LOWP_MIN_FREE_GB", "0"),
+        env_pinned("HALO_SM120_DENSE_LOWP_FWD_EXCLUDE_PROJS", ""),
+        env_pinned("HALO_QWEN3_LORAFUSION_BWD", "0"),
+    ):
+        y_opt = fused_lora_linear(x_opt, base.weight, None, a, b, None, scaling)
+        dx_opt, da_opt, db_opt = torch.autograd.grad(y_opt, (x_opt, a, b), dy)
+    expected_formats = [] if backward_format is None else [("mxfp8", "mxfp8"), (backward_format, backward_format)]
+    assert formats == expected_formats
+
+    tolerance = 0 if backward_format is None else 2e-2
+    for actual, expected in ((y_opt, y_ref), (dx_opt, dx_ref), (da_opt, da_ref), (db_opt, db_ref)):
+        torch.testing.assert_close(actual, expected.detach(), rtol=tolerance, atol=tolerance)
+    assert torch.count_nonzero(da_ref) > 0 and torch.count_nonzero(db_ref) > 0
 
 
 if __name__ == "__main__":

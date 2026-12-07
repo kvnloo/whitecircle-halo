@@ -183,7 +183,7 @@ def test_a_padded_batch_matches_eager():
     calls: list = []
     with kernel_on_cpu(calls):
         flex = _logits(model, INKLING2_RELATIVE_FLEX, input_ids, attention_mask=attention_mask)
-    assert len(calls) == model.config.num_hidden_layers, "one batched call per layer"
+    assert len(calls) == 2 * model.config.num_hidden_layers, "one call per row and layer"
     real = attention_mask.bool()
     assert _gap(flex[real], eager[real]) < TOLERANCE
 
@@ -316,8 +316,8 @@ def test_generation_decodes_on_the_eager_attention():
         flex = generate(INKLING2_RELATIVE_FLEX)
     assert flex.shape == (2, 30 + new_tokens)
     assert torch.equal(flex, eager)
-    prefill = [(kernel._MIN_ROW_LENGTH,) * 2] * model.config.num_hidden_layers
-    assert calls == prefill, "the prefill alone runs the compiled kernel, flattened batch padded past one tile"
+    prefill = [(kernel._MIN_ROW_LENGTH,) * 2] * (2 * model.config.num_hidden_layers)
+    assert calls == prefill, "the prefill alone runs the compiled kernel, each row padded past one tile"
 
 
 def _train_only_output_projections(model) -> None:
@@ -357,7 +357,7 @@ def test_a_warmed_model_compiles_nothing_on_its_first_rows(frozen, family):
                         logits = model(**row, use_cache=False).logits
                     if train:
                         logits.float().square().mean().backward()
-                    assert len(calls) == _layer_calls(model)
+                    assert len(calls) == row["input_ids"].shape[0] * _layer_calls(model)
 
 
 def test_the_warmup_skips_a_model_on_another_attention():
