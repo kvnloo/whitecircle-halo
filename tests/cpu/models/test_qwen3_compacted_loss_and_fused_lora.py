@@ -1015,30 +1015,19 @@ def test_fused_lora_matches_precision_specific_oracle(monkeypatch, device_type, 
     if backward_format is None:
         y_ref = inspect.unwrap(PeftLoraLinear.forward)(peft, x_ref)
         dx_ref, da_ref, db_ref = torch.autograd.grad(y_ref, (x_ref, a, b), dy)
-    else:
-        with torch.no_grad():
-            y_base = sm120_dense_lowp.sm120_dense_linear_fwd_ref(x_ref.cpu(), base.weight.cpu()).to(device)
-            dx_base = sm120_dense_lowp.sm120_dense_linear_bwd_dx_ref(
-                dy.cpu(), base.weight.cpu(), quant_format=backward_format, use_sr=False, use_four_six=True
-            ).to(device)
-        h = peft.lora_A["default"](x_ref)
-        delta = peft.lora_B["default"](h) * scaling
-        dh, da_ref, db_ref = torch.autograd.grad(delta, (h, a, b), dy)
-        y_ref = torch.addmm(y_base.float(), h.float(), b.float().T, alpha=scaling).to(dtype)
-        dx_ref = torch.addmm(dx_base.float(), dh.float(), a.float()).to(dtype)
 
-    formats = []
+    operands = []
     blockscaled_mm = sm120_dense_lowp._quack_blockscaled_mm
 
     def record_blockscaled_mm(lhs, rhs, **kwargs):
-        formats.append((lhs.quant_format, rhs.quant_format))
+        operands.append((lhs, rhs))
         return blockscaled_mm(lhs, rhs, **kwargs)
 
     monkeypatch.setattr(sm120_dense_lowp, "_quack_blockscaled_mm", record_blockscaled_mm)
 
     with (
         env_pinned("HALO_SM120_DENSE_LOWP", "off" if backward_format is None else ""),
-        env_pinned("HALO_SM120_DENSE_LOWP_BWD_SR", "0"),
+        env_pinned("HALO_SM120_DENSE_LOWP_BWD_SR", ""),
         env_pinned("HALO_SM120_DENSE_LOWP_FOUR_SIX", "1"),
         env_pinned("HALO_SM120_DENSE_LOWP_MIN_FREE_GB", "0"),
         env_pinned("HALO_SM120_DENSE_LOWP_FWD_EXCLUDE_PROJS", ""),
@@ -1046,8 +1035,28 @@ def test_fused_lora_matches_precision_specific_oracle(monkeypatch, device_type, 
     ):
         y_opt = fused_lora_linear(x_opt, base.weight, None, a, b, None, scaling)
         dx_opt, da_opt, db_opt = torch.autograd.grad(y_opt, (x_opt, a, b), dy)
+    formats = [(lhs.quant_format, rhs.quant_format) for lhs, rhs in operands]
     expected_formats = [] if backward_format is None else [("mxfp8", "mxfp8"), (backward_format, backward_format)]
     assert formats == expected_formats
+
+    if backward_format is not None:
+
+        def dequantize(operand):
+            packed, scale = operand.qdata.cpu(), operand.scale.cpu()
+            if operand.quant_format == "nvfp4":
+                return sm120_dense_lowp.dequantize_nvfp4_blocked_ref(packed, scale, operand.per_tensor_scale.cpu())
+            return sm120_dense_lowp.dequantize_mxfp8_blocked_ref(packed, scale)
+
+        # Compare the GEMMs using the actual encoded operands. Independently re-quantizing would
+        # compare different samples with SR, or different scale choices near a CUDA/CPU 4/6 tie.
+        y_base, dx_base = [
+            (dequantize(lhs) @ dequantize(rhs).T).to(device=device, dtype=dtype) for lhs, rhs in operands
+        ]
+        h = peft.lora_A["default"](x_ref)
+        delta = peft.lora_B["default"](h) * scaling
+        dh, da_ref, db_ref = torch.autograd.grad(delta, (h, a, b), dy)
+        y_ref = torch.addmm(y_base.float(), h.float(), b.float().T, alpha=scaling).to(dtype)
+        dx_ref = torch.addmm(dx_base.float(), dh.float(), a.float()).to(dtype)
 
     tolerance = 0 if backward_format is None else 2e-2
     for actual, expected in ((y_opt, y_ref), (dx_opt, dx_ref), (da_opt, da_ref), (db_opt, db_ref)):

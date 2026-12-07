@@ -433,7 +433,7 @@ def test_inner_saved_tensors_hook_inside_coat_receives_exact_bf16_and_matches_ba
 
 
 def test_direct_fp8_triton_kernel_static_guardrails():
-    """Verify exact IEEE sigmoid, post-cast EMIT_AMAX, no atomics/globals, and ``do_not_specialize=['n_rows']``."""
+    """Verify post-cast amax, no atomics/globals, and runtime row counts."""
     tree = ast.parse(inspect.getsource(ft_mod))
     fn = next(
         (
@@ -446,7 +446,6 @@ def test_direct_fp8_triton_kernel_static_guardrails():
     assert fn is not None, "missing _swiglu_bwd_recompute_coat_fp8_kernel"
 
     src = ast.unparse(fn)
-    assert "tl.div_rn(" in src and "tl.sigmoid(" not in src
     assert "do_not_specialize=['n_rows']" in src or 'do_not_specialize=["n_rows"]' in src
     assert src.index("dgate_out = dgate.to(dgate_ptr.dtype.element_ty)") < src.index("if EMIT_AMAX:")
     assert src.index("dup_out = dup.to(dup_ptr.dtype.element_ty)") < src.index("if EMIT_AMAX:")

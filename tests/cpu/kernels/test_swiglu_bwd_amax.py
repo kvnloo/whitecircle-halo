@@ -685,9 +685,8 @@ def test_triton_kernels_have_no_spin_barriers_and_preserve_seed_order():
     assert "partial_amax_ptr" in swiglu_arg_names
     assert "EMIT_AMAX" in swiglu_arg_names
 
-    # Verify exact-IEEE sigmoid (tl.div_rn, zero tl.sigmoid) and post-cast EMIT_AMAX ordering.
+    # Amax measures the gradient after rounding to the output dtype.
     swiglu_src = ast.unparse(swiglu_fn)
-    assert "tl.div_rn(" in swiglu_src and "tl.sigmoid(" not in swiglu_src
     assert swiglu_src.index("dgate_out = dgate.to(dgate_ptr.dtype.element_ty)") < swiglu_src.index("if EMIT_AMAX:")
     assert swiglu_src.index("dup_out = dup.to(dup_ptr.dtype.element_ty)") < swiglu_src.index("if EMIT_AMAX:")
 

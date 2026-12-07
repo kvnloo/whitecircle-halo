@@ -327,11 +327,11 @@ def test_fused_swiglu_down_proj_full_ft_matches_stock(dtype, use_bias, packed):
         torch.testing.assert_close(u_opt.grad, u_ref.grad, **_tol(dtype))
 
     tol = _tol(dtype)
-    grad_tol = tol if dtype == torch.float32 else {"rtol": 3e-2, "atol": 5e-2}
     torch.testing.assert_close(out_opt, out_ref, **tol)
+    grad_tol = tol if dtype == torch.float32 else {"rtol": 0.0, "atol": 0.0}
     torch.testing.assert_close(down_opt.weight.grad, down_ref.weight.grad, **grad_tol)
     if use_bias:
-        torch.testing.assert_close(down_opt.bias.grad, down_ref.bias.grad, **grad_tol)
+        torch.testing.assert_close(down_opt.bias.grad, down_ref.bias.grad, **tol)
 
 
 @pytest.mark.parametrize("dtype", [torch.float32, torch.bfloat16])

@@ -177,6 +177,12 @@ def skip_checkpoint_attention_recompute() -> bool:
     return value == "auto" or env_flag(name, default=True)
 
 
+def skip_checkpoint_down_proj_recompute() -> bool:
+    """Split the final ``down_proj`` output contraction onto a zero-save autograd boundary so non-reentrant activation
+    checkpointing stops recomputation before dead ``down_proj`` GEMMs."""
+    return env_flag("HALO_SKIP_CKPT_DOWN_PROJ_RECOMPUTE", default=True)
+
+
 def qwen3_fused_ops_enabled() -> bool:
     """Fused Triton RMSNorm, Residual-Add+RMSNorm, QK/QKV-Norm+RoPE, and SwiGLU+down_proj on dense Qwen3 layers."""
     return env_flag("HALO_QWEN3_FUSED_OPS", default=True)

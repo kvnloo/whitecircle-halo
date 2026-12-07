@@ -4,12 +4,17 @@ SwiGLU+down_proj activation recomputation. Pure-PyTorch CPU fallbacks share the 
 from __future__ import annotations
 
 import math
+from typing import NamedTuple
 
 import torch
 import torch.nn.functional as F
 from torch.autograd.function import once_differentiable
 
-from halo.env import direct_fp8_swiglu_bwd_enabled, sm120_swiglu_bwd_amax_enabled
+from halo.env import (
+    direct_fp8_swiglu_bwd_enabled,
+    skip_checkpoint_down_proj_recompute,
+    sm120_swiglu_bwd_amax_enabled,
+)
 from halo.kernels.coat_actcomp import (
     COAT_DEFAULT_GROUP_SIZE,
     COAT_FALLBACK_GROUP_SIZE,
@@ -45,6 +50,7 @@ from halo.kernels.sm120_dense_lowp import (
 try:
     import triton
     import triton.language as tl
+    from triton.language.extra.cuda import libdevice
 
     _HAS_TRITON = True
 except ImportError:
@@ -541,13 +547,24 @@ if _HAS_TRITON:
 
     @triton.jit
     def _rope_norm_dw(
-        dout, cos, rotated_dout, sin, x, rstd, ROPE_DTYPE: tl.constexpr, X_DTYPE: tl.constexpr, W_DTYPE: tl.constexpr
+        dy,
+        dout,
+        cos,
+        rotated_dout,
+        sin,
+        x,
+        rstd,
+        ROPE_DTYPE: tl.constexpr,
+        X_DTYPE: tl.constexpr,
+        W_DTYPE: tl.constexpr,
     ):
-        # Match the rounded RoPE gradient and RMSNorm operand product before the FP32 weight reduction.
-        rot = (dout * cos).to(ROPE_DTYPE).to(tl.float32)
-        cross = (rotated_dout * sin).to(ROPE_DTYPE).to(tl.float32)
+        # Reuse the FP32 RoPE gradient; only low-precision RoPE has intermediate casts.
+        if tl.float32 != ROPE_DTYPE:
+            rot = (dout * cos).to(ROPE_DTYPE).to(tl.float32)
+            cross = (rotated_dout * sin).to(ROPE_DTYPE).to(tl.float32)
+            dy = (rot + cross).to(ROPE_DTYPE).to(tl.float32)
         NORM_DTYPE: tl.constexpr = X_DTYPE if X_DTYPE == W_DTYPE else tl.float32
-        dy = (rot + cross).to(ROPE_DTYPE).to(NORM_DTYPE).to(tl.float32)
+        dy = dy.to(NORM_DTYPE).to(tl.float32)
         xn = (x * rstd).to(X_DTYPE).to(tl.float32)
         return (dy * xn).to(NORM_DTYPE).to(tl.float32)
 
@@ -655,6 +672,7 @@ if _HAS_TRITON:
                         rstd = tl.load(q_rstd_ptr + tok * num_q_heads + h)
                         if COMPUTE_DW_Q:
                             term_lo = _rope_norm_dw(
+                                dy_lo,
                                 dout_lo,
                                 cos_lo,
                                 dout_hi,
@@ -670,6 +688,7 @@ if _HAS_TRITON:
                             comp_dw_lo = (total_lo - acc_dw_lo) - delta_lo
                             acc_dw_lo = total_lo
                             term_hi = _rope_norm_dw(
+                                dy_hi,
                                 dout_hi,
                                 cos_hi,
                                 -dout_lo,
@@ -736,6 +755,7 @@ if _HAS_TRITON:
                         rstd = tl.load(k_rstd_ptr + tok * num_kv_heads + h)
                         if COMPUTE_DW_K:
                             term_lo = _rope_norm_dw(
+                                dy_lo,
                                 dout_lo,
                                 cos_lo,
                                 dout_hi,
@@ -751,6 +771,7 @@ if _HAS_TRITON:
                             comp_dw_lo = (total_lo - acc_dw_lo) - delta_lo
                             acc_dw_lo = total_lo
                             term_hi = _rope_norm_dw(
+                                dy_hi,
                                 dout_hi,
                                 cos_hi,
                                 -dout_lo,
@@ -796,6 +817,21 @@ if _HAS_TRITON:
                         tl.store(dv_ptr + out_base + half_d + offs, gv_hi.to(dv_ptr.dtype.element_ty), mask=mask)
                 tok += num_groups
 
+    @triton.jit
+    def _swiglu_silu(gate, denom, DTYPE: tl.constexpr):
+        # Eager SiLU rounds before multiplying by up, including when backward recomputes act for dW.
+        return tl.div_rn(gate, denom).to(DTYPE).to(tl.float32)
+
+    @triton.jit
+    def _swiglu_bwd_terms(gate, up, dout, DTYPE: tl.constexpr):
+        denom = 1.0 + libdevice.exp(-gate)
+        activated = _swiglu_silu(gate, denom, DTYPE)
+        dout = dout.to(DTYPE).to(tl.float32)
+        dsilu = (dout * up).to(DTYPE).to(tl.float32)
+        sig = tl.div_rn(1.0, denom)
+        dgate = dsilu * sig * (1.0 + gate * (1.0 - sig))
+        return dgate, dout * activated, activated
+
     @triton.jit(do_not_specialize=["n_rows"])
     def _swiglu_fwd_kernel(
         gate_ptr,
@@ -816,8 +852,8 @@ if _HAS_TRITON:
             mask = col_mask & (row < n_rows)
             gate = tl.load(gate_ptr + row * stride_gate + cols, mask=mask, other=0.0).to(tl.float32)
             up = tl.load(up_ptr + row * stride_up + cols, mask=mask, other=0.0).to(tl.float32)
-            sig = tl.div_rn(1.0, 1.0 + tl.exp(-gate))
-            out = gate * sig * up
+            activated = _swiglu_silu(gate, 1.0 + libdevice.exp(-gate), gate_ptr.dtype.element_ty)
+            out = activated * up
             tl.store(out_ptr + row * width + cols, out.to(out_ptr.dtype.element_ty), mask=mask)
 
     @triton.jit(do_not_specialize=["n_rows"])
@@ -853,10 +889,7 @@ if _HAS_TRITON:
             gate = tl.load(gate_ptr + row * stride_gate + cols, mask=mask, other=0.0).to(tl.float32)
             up = tl.load(up_ptr + row * stride_up + cols, mask=mask, other=0.0).to(tl.float32)
             dout = tl.load(dout_ptr + row * width + cols, mask=mask, other=0.0).to(tl.float32)
-            sig = tl.div_rn(1.0, 1.0 + tl.exp(-gate))
-            activated = gate * sig
-            dgate = dout * up * (sig * (1.0 + gate * (1.0 - sig)))
-            dup = dout * activated
+            dgate, dup, activated = _swiglu_bwd_terms(gate, up, dout, gate_ptr.dtype.element_ty)
             dgate_out = dgate.to(dgate_ptr.dtype.element_ty)
             dup_out = dup.to(dup_ptr.dtype.element_ty)
             tl.store(dgate_ptr + row * stride_dgate + cols, dgate_out, mask=mask)
@@ -923,10 +956,7 @@ if _HAS_TRITON:
             s_up = tl.load(s_ptr + s_row_base + groups_per_half + g_cols, mask=g_mask, other=0.0)
             up = (q_up * s_up[:, None]).to(tl.bfloat16).to(tl.float32)
             dout = tl.load(dout_ptr + row * width + cols, mask=mask, other=0.0).to(tl.float32)
-            sig = tl.div_rn(1.0, 1.0 + tl.exp(-gate))
-            activated = gate * sig
-            dgate = dout * up * (sig * (1.0 + gate * (1.0 - sig)))
-            dup = dout * activated
+            dgate, dup, activated = _swiglu_bwd_terms(gate, up, dout, tl.bfloat16)
             dgate_out = dgate.to(dgate_ptr.dtype.element_ty)
             dup_out = dup.to(dup_ptr.dtype.element_ty)
             tl.store(dgate_ptr + row * stride_dgate + cols, dgate_out, mask=mask)
@@ -1538,7 +1568,7 @@ def _swiglu_forward_2d(gate: torch.Tensor, up: torch.Tensor) -> torch.Tensor:
                 gate, up, out, n_rows, width, gate.stride(0), up.stride(0), BLOCK_M=block_m, ROWS=rows
             )
         else:
-            out = (F.silu(gate.float()) * up.float()).to(gate.dtype)
+            out = F.silu(gate) * up
     return out
 
 
@@ -1562,6 +1592,22 @@ def _collect_swiglu_bwd_amax_partials_ref(dgate: torch.Tensor, dup: torch.Tensor
     tile_max = torch.maximum(dg_clean.amax(dim=(-2, -1)), du_clean.amax(dim=(-2, -1)))
     partials = torch.where(tile_nan, torch.full_like(tile_max, float("nan")), tile_max)
     return partials.reshape(-1).contiguous()
+
+
+def _swiglu_backward_ref(
+    gate: torch.Tensor,
+    up: torch.Tensor,
+    dout: torch.Tensor,
+    dgate: torch.Tensor,
+    dup: torch.Tensor,
+    act: torch.Tensor | None,
+) -> None:
+    activated = F.silu(gate)
+    dout = dout.to(gate.dtype)
+    dgate.copy_(torch.ops.aten.silu_backward(dout * up, gate))
+    dup.copy_(dout * activated)
+    if act is not None:
+        act.copy_(activated * up)
 
 
 def _swiglu_backward_recompute_2d(
@@ -1608,17 +1654,9 @@ def _swiglu_backward_recompute_2d(
             ROWS=rows,
         )
     else:
-        g_f32 = gate.float()
-        u_f32 = up.float()
-        d_f32 = d_act_2d.float()
-        sig = torch.sigmoid(g_f32)
-        activated = g_f32 * sig
-        dgate.copy_((d_f32 * u_f32 * (sig * (1.0 + g_f32 * (1.0 - sig)))).to(dgate.dtype))
-        dup.copy_((d_f32 * activated).to(dup.dtype))
+        _swiglu_backward_ref(gate, up, d_act_2d, dgate, dup, act)
         if emit_amax:
             amax_partials = _collect_swiglu_bwd_amax_partials_ref(dgate, dup)
-        if need_act:
-            act.copy_((activated * u_f32).to(act.dtype))
     return act, amax_partials
 
 
@@ -1697,22 +1735,40 @@ def _swiglu_backward_recompute_coat_fp8_2d(
         rows_bf16 = (
             (q_flat.view(-1, group_size).float() * s_flat.view(-1, 1)).to(torch.bfloat16).view(n_rows, 2 * width)
         )
-        g_f32 = rows_bf16[:, :width].float()
-        u_f32 = rows_bf16[:, width:].float()
-        d_f32 = d_act_2d.float()
-        sig = torch.sigmoid(g_f32)
-        activated = g_f32 * sig
-        dgate.copy_((d_f32 * u_f32 * (sig * (1.0 + g_f32 * (1.0 - sig)))).to(dgate.dtype))
-        dup.copy_((d_f32 * activated).to(dup.dtype))
+        _swiglu_backward_ref(rows_bf16[:, :width], rows_bf16[:, width:], d_act_2d, dgate, dup, act)
         if emit_amax:
             amax_partials = _collect_swiglu_bwd_amax_partials_ref(dgate, dup)
-        if need_act:
-            act.copy_((activated * u_f32).to(act.dtype))
     return act, amax_partials
 
 
-def _down_proj_forward_and_meta(
-    act: torch.Tensor,
+class _DownProjOutputPlan(NamedTuple):
+    """Transient operands for the final ``down_proj`` base + LoRA-B output contraction."""
+
+    act: torch.Tensor | None
+    gate_2d: torch.Tensor | None
+    up_2d: torch.Tensor | None
+    down_weight: torch.Tensor
+    down_bias: torch.Tensor | None
+    h: torch.Tensor | None
+    lora_b_weight: torch.Tensor | None
+    lora_b_bias: torch.Tensor | None
+    scaling: float
+    use_fused_triton: bool
+    base_dtype: torch.dtype
+    lora_dtype: torch.dtype
+    leading_shape: tuple[int, ...]
+
+
+def _output_anchor(device: torch.device, dtype: torch.dtype, shape: tuple[int, ...]) -> torch.Tensor:
+    """Minimal-storage tensor matching ``shape``/``dtype``/``device`` to route ``grad_out`` across the split boundary."""
+    if 0 in shape:
+        return torch.empty(shape, device=device, dtype=dtype)
+    return torch.empty((1,), device=device, dtype=dtype).expand(shape)
+
+
+def _down_proj_prepare_forward(
+    gate_2d: torch.Tensor,
+    up_2d: torch.Tensor,
     down_weight: torch.Tensor,
     down_bias: torch.Tensor | None,
     lora_a_weight: torch.Tensor | None,
@@ -1721,9 +1777,10 @@ def _down_proj_forward_and_meta(
     scaling: float,
     dropout_p: float = 0.0,
     *,
+    leading_shape: tuple[int, ...],
     need_w_a_fwd: bool = False,
 ) -> tuple[
-    torch.Tensor,
+    _DownProjOutputPlan,
     torch.Tensor | None,
     torch.Tensor | None,
     torch.Tensor | None,
@@ -1731,21 +1788,29 @@ def _down_proj_forward_and_meta(
     torch.dtype,
     torch.dtype,
 ]:
-    autocast_enabled = torch.is_autocast_enabled(act.device.type)
-    autocast_dtype = torch.get_autocast_dtype(act.device.type) if autocast_enabled else None
+    autocast_enabled = torch.is_autocast_enabled(gate_2d.device.type)
+    autocast_dtype = torch.get_autocast_dtype(gate_2d.device.type) if autocast_enabled else None
     base_dtype = autocast_dtype if autocast_enabled else down_weight.dtype
-    act_base = act if act.dtype == base_dtype else act.to(base_dtype)
-    w_base = down_weight if down_weight.dtype == base_dtype else down_weight.to(base_dtype)
-    down_names = get_sm120_weight_proj_names(down_weight) or ("down_proj",)
-    register_sm120_weight_proj_names(w_base, down_names)
-    b_base = None if down_bias is None else (down_bias if down_bias.dtype == base_dtype else down_bias.to(base_dtype))
-    base_is_frozen = not down_weight.requires_grad and (down_bias is None or not down_bias.requires_grad)
     if lora_a_weight is None or lora_b_weight is None:
-        out = (
-            sm120_dense_linear_fwd(act_base, w_base, b_base) if base_is_frozen else F.linear(act_base, w_base, b_base)
+        plan = _DownProjOutputPlan(
+            act=None,
+            gate_2d=gate_2d,
+            up_2d=up_2d,
+            down_weight=down_weight,
+            down_bias=down_bias,
+            h=None,
+            lora_b_weight=None,
+            lora_b_bias=None,
+            scaling=scaling,
+            use_fused_triton=False,
+            base_dtype=base_dtype,
+            lora_dtype=base_dtype,
+            leading_shape=leading_shape,
         )
-        return out, None, None, None, False, base_dtype, base_dtype
+        return plan, None, None, None, False, base_dtype, base_dtype
 
+    act = _swiglu_forward_2d(gate_2d, up_2d)
+    act_base = act if act.dtype == base_dtype else act.to(base_dtype)
     lora_dtype = autocast_dtype if autocast_enabled else lora_a_weight.dtype
     use_fused_triton = dropout_p > 0.0 and (
         not act_base.is_cuda
@@ -1777,43 +1842,107 @@ def _down_proj_forward_and_meta(
             save_seed_snap=advance_counter,
             saved_x_drops_out=saved_x_drops,
         )
-        out = (
-            sm120_dense_linear_fwd(act_base, w_base, b_base) if base_is_frozen else F.linear(act_base, w_base, b_base)
-        )
-        out = fused_grouped_lora_b_add(
-            out,
-            h,
-            (lora_b_weight,),
-            (lora_b_bias,),
-            (int(down_weight.shape[0]),),
-            (scaling,),
-            seed_counter=seed_src,
-            advance_seed_counter=advance_counter,
-        )
+        # Advance the counter immediately after dropout reads it so early-stopped recomputes never drift RNG state.
+        if advance_counter and seed_src is not None:
+            seed_src.add_(1)
         cached_x_drop = saved_x_drops[0] if saved_x_drops else None
-        return out, h, seed_snap, cached_x_drop, True, base_dtype, lora_dtype
+        plan = _DownProjOutputPlan(
+            act=act_base,
+            gate_2d=None,
+            up_2d=None,
+            down_weight=down_weight,
+            down_bias=down_bias,
+            h=h,
+            lora_b_weight=lora_b_weight,
+            lora_b_bias=lora_b_bias,
+            scaling=scaling,
+            use_fused_triton=True,
+            base_dtype=base_dtype,
+            lora_dtype=lora_dtype,
+            leading_shape=leading_shape,
+        )
+        return plan, h, seed_snap, cached_x_drop, True, base_dtype, lora_dtype
 
-    out = sm120_dense_linear_fwd(act_base, w_base, b_base) if base_is_frozen else F.linear(act_base, w_base, b_base)
     act_lora = act_base if base_dtype == lora_dtype else (act if act.dtype == lora_dtype else act.to(lora_dtype))
     w_a = lora_a_weight if lora_a_weight.dtype == lora_dtype else lora_a_weight.to(lora_dtype)
-    w_b = lora_b_weight if lora_b_weight.dtype == lora_dtype else lora_b_weight.to(lora_dtype)
+    h = torch.mm(act_lora, w_a.t())
+    plan = _DownProjOutputPlan(
+        act=act_base,
+        gate_2d=None,
+        up_2d=None,
+        down_weight=down_weight,
+        down_bias=down_bias,
+        h=h,
+        lora_b_weight=lora_b_weight,
+        lora_b_bias=lora_b_bias,
+        scaling=scaling,
+        use_fused_triton=False,
+        base_dtype=base_dtype,
+        lora_dtype=lora_dtype,
+        leading_shape=leading_shape,
+    )
+    return plan, h, None, None, False, base_dtype, lora_dtype
+
+
+def _down_proj_compute_output(plan: _DownProjOutputPlan) -> torch.Tensor:
+    act = plan.act if plan.act is not None else _swiglu_forward_2d(plan.gate_2d, plan.up_2d)
+    act_base = act if act.dtype == plan.base_dtype else act.to(plan.base_dtype)
+    w_base = plan.down_weight if plan.down_weight.dtype == plan.base_dtype else plan.down_weight.to(plan.base_dtype)
+    down_names = get_sm120_weight_proj_names(plan.down_weight) or ("down_proj",)
+    register_sm120_weight_proj_names(w_base, down_names)
+    b_base = (
+        None
+        if plan.down_bias is None
+        else (plan.down_bias if plan.down_bias.dtype == plan.base_dtype else plan.down_bias.to(plan.base_dtype))
+    )
+    base_is_frozen = not plan.down_weight.requires_grad and (
+        plan.down_bias is None or not plan.down_bias.requires_grad
+    )
+    out = sm120_dense_linear_fwd(act_base, w_base, b_base) if base_is_frozen else F.linear(act_base, w_base, b_base)
+    out_features = int(plan.down_weight.shape[0])
+    if plan.h is None or plan.lora_b_weight is None:
+        return out.view(*plan.leading_shape, out_features)
+    if plan.use_fused_triton:
+        out = fused_grouped_lora_b_add(
+            out,
+            plan.h,
+            (plan.lora_b_weight,),
+            (plan.lora_b_bias,),
+            (out_features,),
+            (plan.scaling,),
+        )
+        return out.view(*plan.leading_shape, out_features)
+    w_b = plan.lora_b_weight if plan.lora_b_weight.dtype == plan.lora_dtype else plan.lora_b_weight.to(plan.lora_dtype)
     b_b = (
         None
-        if lora_b_bias is None
-        else (lora_b_bias if lora_b_bias.dtype == lora_dtype else lora_b_bias.to(lora_dtype))
+        if plan.lora_b_bias is None
+        else (plan.lora_b_bias if plan.lora_b_bias.dtype == plan.lora_dtype else plan.lora_b_bias.to(plan.lora_dtype))
     )
-    h = torch.mm(act_lora, w_a.t())
-    if base_dtype == lora_dtype:
-        out.addmm_(h, w_b.t(), beta=1.0, alpha=scaling)
+    if plan.base_dtype == plan.lora_dtype:
+        out.addmm_(plan.h, w_b.t(), beta=1.0, alpha=plan.scaling)
         if b_b is not None:
-            out.add_(b_b, alpha=scaling)
+            out.add_(b_b, alpha=plan.scaling)
     else:
-        out_lora = out.to(lora_dtype)
-        out_lora.addmm_(h, w_b.t(), beta=1.0, alpha=scaling)
+        out_lora = out.to(plan.lora_dtype)
+        out_lora.addmm_(plan.h, w_b.t(), beta=1.0, alpha=plan.scaling)
         if b_b is not None:
-            out_lora.add_(b_b, alpha=scaling)
-        out = out_lora.to(base_dtype)
-    return out, h, None, None, False, base_dtype, lora_dtype
+            out_lora.add_(b_b, alpha=plan.scaling)
+        out = out_lora.to(plan.base_dtype)
+    return out.view(*plan.leading_shape, out_features)
+
+
+class _FusedDownProjOutputFunction(torch.autograd.Function):
+    """Zero-save output contraction paired with the fused SwiGLU+``down_proj`` saving node so non-reentrant
+    checkpoint early-stop halts before running dead ``down_proj`` GEMMs during backward replay."""
+
+    @staticmethod
+    def forward(ctx, anchor: torch.Tensor, plan: _DownProjOutputPlan) -> torch.Tensor:
+        return _down_proj_compute_output(plan)
+
+    @staticmethod
+    @once_differentiable
+    def backward(ctx, grad_out: torch.Tensor):
+        return grad_out, None
 
 
 def _down_proj_backward_dact(
@@ -2048,15 +2177,16 @@ class _FusedSwiGLUDownProjFunction(torch.autograd.Function):
         lora_b_bias: torch.Tensor | None,
         scaling: float,
         dropout_p: float = 0.0,
+        output_plan_out: list[_DownProjOutputPlan] | None = None,
     ) -> torch.Tensor:
         leading_shape = gate.shape[:-1]
         gate_2d = _as_last_dim_contiguous_2d(gate)
         up_2d = _as_last_dim_contiguous_2d(up)
-        act = _swiglu_forward_2d(gate_2d, up_2d)
         grad_active = bool(ctx.next_functions)
         need_w_a_fwd = grad_active and lora_a_weight is not None and bool(ctx.needs_input_grad[4])
-        out, h, seed_snap, cached_x_drop, use_fused_triton, base_dtype, lora_dtype = _down_proj_forward_and_meta(
-            act,
+        plan, h, seed_snap, cached_x_drop, use_fused_triton, base_dtype, lora_dtype = _down_proj_prepare_forward(
+            gate_2d,
+            up_2d,
             down_weight,
             down_bias,
             lora_a_weight,
@@ -2064,9 +2194,10 @@ class _FusedSwiGLUDownProjFunction(torch.autograd.Function):
             lora_b_bias,
             scaling,
             dropout_p,
+            leading_shape=leading_shape,
             need_w_a_fwd=need_w_a_fwd,
         )
-        # Drop `act` immediately; backward recomputes it alongside dgate/dup only when needed.
+        # Drop `act` immediately after the output contraction; backward recomputes it alongside dgate/dup when needed.
         if lora_a_weight is not None and lora_b_weight is not None:
             ctx.save_for_backward(
                 gate_2d, up_2d, down_weight, h, lora_a_weight, lora_b_weight, seed_snap, cached_x_drop
@@ -2086,7 +2217,10 @@ class _FusedSwiGLUDownProjFunction(torch.autograd.Function):
         ctx.lora_a_dtype = lora_a_weight.dtype if lora_a_weight is not None else None
         ctx.lora_b_dtype = lora_b_weight.dtype if lora_b_weight is not None else None
         ctx.lora_b_bias_dtype = lora_b_bias.dtype if lora_b_bias is not None else None
-        return out.view(*leading_shape, down_weight.shape[0])
+        if output_plan_out is not None:
+            output_plan_out.append(plan)
+            return _output_anchor(gate_2d.device, base_dtype, (*leading_shape, int(down_weight.shape[0])))
+        return _down_proj_compute_output(plan)
 
     @staticmethod
     @once_differentiable
@@ -2096,7 +2230,7 @@ class _FusedSwiGLUDownProjFunction(torch.autograd.Function):
         else:
             gate_2d, up_2d, down_weight = ctx.saved_tensors
             h = lora_a_weight = lora_b_weight = seed_snap = cached_x_drop = None
-        need_gate, need_up, need_w_base, need_b_base, need_w_a, need_w_b, need_b_b, _, _ = ctx.needs_input_grad
+        need_gate, need_up, need_w_base, need_b_base, need_w_a, need_w_b, need_b_b, _, _, _ = ctx.needs_input_grad
         grad_out_2d = grad_out.reshape(-1, grad_out.shape[-1])
         need_dact = need_gate or need_up
         d_act, g_base, grad_h, grad_b_base, grad_w_b, grad_b_b = _down_proj_backward_dact(
@@ -2145,7 +2279,7 @@ class _FusedSwiGLUDownProjFunction(torch.autograd.Function):
             need_w_base=need_w_base,
             need_w_a=need_w_a,
         )
-        return grad_gate, grad_up, grad_w_base, grad_b_base, grad_w_a, grad_w_b, grad_b_b, None, None
+        return grad_gate, grad_up, grad_w_base, grad_b_base, grad_w_a, grad_w_b, grad_b_b, None, None, None
 
 
 class _FusedPackedSwiGLUDownProjFunction(torch.autograd.Function):
@@ -2163,15 +2297,16 @@ class _FusedPackedSwiGLUDownProjFunction(torch.autograd.Function):
         lora_b_bias: torch.Tensor | None,
         scaling: float,
         dropout_p: float = 0.0,
+        output_plan_out: list[_DownProjOutputPlan] | None = None,
     ) -> torch.Tensor:
         leading_shape = gate_up.shape[:-1]
         rows_2d = _as_last_dim_contiguous_2d(gate_up)
         width = rows_2d.shape[-1] // 2
-        act = _swiglu_forward_2d(rows_2d[:, :width], rows_2d[:, width:])
         grad_active = bool(ctx.next_functions)
         need_w_a_fwd = grad_active and lora_a_weight is not None and bool(ctx.needs_input_grad[3])
-        out, h, seed_snap, cached_x_drop, use_fused_triton, base_dtype, lora_dtype = _down_proj_forward_and_meta(
-            act,
+        plan, h, seed_snap, cached_x_drop, use_fused_triton, base_dtype, lora_dtype = _down_proj_prepare_forward(
+            rows_2d[:, :width],
+            rows_2d[:, width:],
             down_weight,
             down_bias,
             lora_a_weight,
@@ -2179,6 +2314,7 @@ class _FusedPackedSwiGLUDownProjFunction(torch.autograd.Function):
             lora_b_bias,
             scaling,
             dropout_p,
+            leading_shape=leading_shape,
             need_w_a_fwd=need_w_a_fwd,
         )
         packed_rows: PackedCoatActivation | None = None
@@ -2228,7 +2364,10 @@ class _FusedPackedSwiGLUDownProjFunction(torch.autograd.Function):
         ctx.lora_a_dtype = lora_a_weight.dtype if lora_a_weight is not None else None
         ctx.lora_b_dtype = lora_b_weight.dtype if lora_b_weight is not None else None
         ctx.lora_b_bias_dtype = lora_b_bias.dtype if lora_b_bias is not None else None
-        return out.view(*leading_shape, down_weight.shape[0])
+        if output_plan_out is not None:
+            output_plan_out.append(plan)
+            return _output_anchor(rows_2d.device, base_dtype, (*leading_shape, int(down_weight.shape[0])))
+        return _down_proj_compute_output(plan)
 
     @staticmethod
     @once_differentiable
@@ -2250,7 +2389,7 @@ class _FusedPackedSwiGLUDownProjFunction(torch.autograd.Function):
                 rows_2d, down_weight = ctx.saved_tensors
                 h = lora_a_weight = lora_b_weight = seed_snap = cached_x_drop = None
             q_rows = s_rows = None
-        need_gate_up, need_w_base, need_b_base, need_w_a, need_w_b, need_b_b, _, _ = ctx.needs_input_grad
+        need_gate_up, need_w_base, need_b_base, need_w_a, need_w_b, need_b_b, _, _, _ = ctx.needs_input_grad
         grad_out_2d = grad_out.reshape(-1, grad_out.shape[-1])
         width = ctx.rows_2d_shape[-1] // 2
         d_act, g_base, grad_h, grad_b_base, grad_w_b, grad_b_b = _down_proj_backward_dact(
@@ -2336,7 +2475,7 @@ class _FusedPackedSwiGLUDownProjFunction(torch.autograd.Function):
             need_w_base=need_w_base,
             need_w_a=need_w_a,
         )
-        return grad_gate_up, grad_w_base, grad_b_base, grad_w_a, grad_w_b, grad_b_b, None, None
+        return grad_gate_up, grad_w_base, grad_b_base, grad_w_a, grad_w_b, grad_b_b, None, None, None
 
 
 def fused_swiglu_down_proj(
@@ -2352,8 +2491,23 @@ def fused_swiglu_down_proj(
 ) -> torch.Tensor:
     """Fused ``down_proj(silu(gate) * up)`` (plain linear or vanilla LoRA with optional Philox dropout) that recomputes
     ``act`` in backward."""
+    if skip_checkpoint_down_proj_recompute() and torch.is_grad_enabled():
+        output_plan_out: list[_DownProjOutputPlan] = []
+        anchor = _FusedSwiGLUDownProjFunction.apply(
+            gate,
+            up,
+            down_weight,
+            down_bias,
+            lora_a_weight,
+            lora_b_weight,
+            lora_b_bias,
+            scaling,
+            dropout_p,
+            output_plan_out,
+        )
+        return _FusedDownProjOutputFunction.apply(anchor, output_plan_out.pop())
     return _FusedSwiGLUDownProjFunction.apply(
-        gate, up, down_weight, down_bias, lora_a_weight, lora_b_weight, lora_b_bias, scaling, dropout_p
+        gate, up, down_weight, down_bias, lora_a_weight, lora_b_weight, lora_b_bias, scaling, dropout_p, None
     )
 
 
@@ -2369,8 +2523,22 @@ def fused_packed_swiglu_down_proj(
 ) -> torch.Tensor:
     """Fused ``down_proj(silu(gate) * up)`` directly from packed ``[gate | up]``, supporting optional Philox dropout
     and recomputing ``act`` in backward."""
+    if skip_checkpoint_down_proj_recompute() and torch.is_grad_enabled():
+        output_plan_out: list[_DownProjOutputPlan] = []
+        anchor = _FusedPackedSwiGLUDownProjFunction.apply(
+            gate_up,
+            down_weight,
+            down_bias,
+            lora_a_weight,
+            lora_b_weight,
+            lora_b_bias,
+            scaling,
+            dropout_p,
+            output_plan_out,
+        )
+        return _FusedDownProjOutputFunction.apply(anchor, output_plan_out.pop())
     return _FusedPackedSwiGLUDownProjFunction.apply(
-        gate_up, down_weight, down_bias, lora_a_weight, lora_b_weight, lora_b_bias, scaling, dropout_p
+        gate_up, down_weight, down_bias, lora_a_weight, lora_b_weight, lora_b_bias, scaling, dropout_p, None
     )
 
 
