@@ -1351,6 +1351,11 @@ def compute_nvfp4_per_tensor_scale(
             pts = torch.empty((1,), dtype=torch.float32, device=x_c.device)
             seed_arg = seed_counter if seed_counter is not None else _get_sr_seed_counter(x_c.device)
             amax_base, elem_offset = _aligned_amax_bits_base_and_offset(amax_bits)
+            if not torch.cuda.is_current_stream_capturing():
+                stream = torch.cuda.current_stream(x_c.device)
+                amax_bits.record_stream(stream)
+                if amax_base is not amax_bits:
+                    amax_base.record_stream(stream)
             _finalize_nvfp4_amax_bits_pts_kernel[(1,)](
                 amax_base,
                 elem_offset,

@@ -104,14 +104,13 @@ def _cpu_backward(
     tensors: Sequence[torch.Tensor],
     grad_outputs,
     needs_grad: Sequence[bool],
-    *,
-    bypass_coat_hooks: bool = False,
 ) -> tuple[torch.Tensor | None, ...]:
     """Re-run the eager graph on CPU, where the Triton kernels have no device to launch on."""
-    # Bypass active COAT hooks only on the direct-COAT CPU fallback so generic and disabled hooks stay intact.
+    # Bypass only active innermost COAT hooks during CPU eager recompute so custom/disabled hooks stay intact
+    # and internal recompute intermediates (e.g. sigmoid(gate)) are never re-packed into FP8.
     hook_ctx = (
         torch.autograd.graph.saved_tensors_hooks(_identity_saved_tensor, _identity_saved_tensor)
-        if bypass_coat_hooks and is_coat_actcomp_context_active()
+        if is_coat_actcomp_context_active()
         else contextlib.nullcontext()
     )
     with torch.enable_grad(), hook_ctx:
@@ -2267,7 +2266,6 @@ class _CenteredRMSNorm(torch.autograd.Function):
                     (x_bf16, weight),
                     grad,
                     ctx.needs_input_grad[:2],
-                    bypass_coat_hooks=True,
                 )
                 if emit_amax and dx is not None and dx.dtype == torch.bfloat16:
                     dx = dx.contiguous()
@@ -2384,7 +2382,6 @@ class _QKNormRoPE(torch.autograd.Function):
                     (query, key),
                     (grad_query, grad_key),
                     ctx.needs_input_grad[:2],
-                    bypass_coat_hooks=True,
                 )
             return dq, dk, None, None, None, None
         query, key, rstd_query, rstd_key, cos, sin = ctx.saved_tensors
@@ -2466,7 +2463,7 @@ class _SigmoidGate(torch.autograd.Function):
                 attn_bf16 = _dequant_coat_fp8_cpu(q_attn, s_attn, ctx.input_shape, ctx.coat_group_size)
                 gate_bf16 = _dequant_coat_fp8_cpu(q_gate, s_gate, ctx.input_shape, ctx.coat_group_size)
                 dattention, dgate = _cpu_backward(
-                    _sigmoid_gate_eager, (attn_bf16, gate_bf16), grad, ctx.needs_input_grad[:2], bypass_coat_hooks=True
+                    _sigmoid_gate_eager, (attn_bf16, gate_bf16), grad, ctx.needs_input_grad[:2]
                 )
                 if emit_gate_amax and dgate is not None and dgate.dtype == torch.bfloat16:
                     dgate = dgate.contiguous()
@@ -2553,9 +2550,7 @@ class _SwiGLU(torch.autograd.Function):
             else:
                 gate_bf16 = _dequant_coat_fp8_cpu(q_gate, s_gate, ctx.input_shape, ctx.coat_group_size)
                 up_bf16 = _dequant_coat_fp8_cpu(q_up, s_up, ctx.input_shape, ctx.coat_group_size)
-                dgate, dup = _cpu_backward(
-                    _swiglu_eager, (gate_bf16, up_bf16), grad, ctx.needs_input_grad[:2], bypass_coat_hooks=True
-                )
+                dgate, dup = _cpu_backward(_swiglu_eager, (gate_bf16, up_bf16), grad, ctx.needs_input_grad[:2])
                 if emit_amax:
                     if dgate is not None and dgate.dtype == torch.bfloat16:
                         dgate = dgate.contiguous()
@@ -2825,7 +2820,7 @@ def _swiglu_backward_recompute_coat_fp8_2d(
     _validate_coat_fp8_storage(q_up, s_up, orig_shape, group_size, "swiglu.up")
     gate_bf16 = _dequant_coat_fp8_cpu(q_gate, s_gate, orig_shape, group_size)
     up_bf16 = _dequant_coat_fp8_cpu(q_up, s_up, orig_shape, group_size)
-    dgate, dup = _cpu_backward(_swiglu_eager, (gate_bf16, up_bf16), d_act_2d, (True, True), bypass_coat_hooks=True)
+    dgate, dup = _cpu_backward(_swiglu_eager, (gate_bf16, up_bf16), d_act_2d, (True, True))
     act = _swiglu_eager(gate_bf16, up_bf16) if need_act else None
     assert dgate is not None and dup is not None
     return dgate, dup, act
@@ -2850,7 +2845,7 @@ def _swiglu_backward_recompute_coat_fp8_amax_2d(
     _validate_coat_fp8_storage(q_up, s_up, orig_shape, group_size, "swiglu.up")
     gate_bf16 = _dequant_coat_fp8_cpu(q_gate, s_gate, orig_shape, group_size)
     up_bf16 = _dequant_coat_fp8_cpu(q_up, s_up, orig_shape, group_size)
-    dgate, dup = _cpu_backward(_swiglu_eager, (gate_bf16, up_bf16), d_act_2d, (True, True), bypass_coat_hooks=True)
+    dgate, dup = _cpu_backward(_swiglu_eager, (gate_bf16, up_bf16), d_act_2d, (True, True))
     act = _swiglu_eager(gate_bf16, up_bf16) if need_act else None
     assert dgate is not None and dup is not None
     dgate = dgate.contiguous()

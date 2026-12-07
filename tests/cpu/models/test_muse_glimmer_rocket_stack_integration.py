@@ -883,7 +883,7 @@ def test_ws8_ws9_combined_direct_coat_mxfp8_and_bwd_amax_parity_cpu(monkeypatch)
                 out = model(input_ids=ids, use_cache=False)
                 assert getattr(lowp_mod._prequant_mxfp8_local, "slot", None) is None
                 loss = out.logits.float().pow(2).mean()
-            loss.backward()
+                loss.backward()
 
         grads = {n: p.grad.detach().clone() for n, p in model.named_parameters() if p.requires_grad}
         return (
@@ -1057,6 +1057,108 @@ def test_ws8_ws9_combined_cuda_composed_kernels_bit_exact(monkeypatch, group_siz
     assert sg_bits is not None and su_bits is not None
     torch.testing.assert_close(sg_bits, lowp_mod.encode_nvfp4_amax_bits_ref(cap_sg[0]), atol=0, rtol=0)
     torch.testing.assert_close(su_bits, lowp_mod.encode_nvfp4_amax_bits_ref(cap_su[0]), atol=0, rtol=0)
+
+
+def test_nvfp4_amax_finalizer_records_consuming_cuda_stream(monkeypatch):
+    """CUDA NVFP4 amax finalizer records the consuming stream on amax_bits/amax_base outside graph capture."""
+    sentinel_stream = object()
+    recorded: list[tuple[str, object]] = []
+    launched: list[int] = []
+
+    class _FakeCudaTensor:
+        def __init__(self, label: str, shape=(1,), dtype=torch.int32, device="cuda:0"):
+            self.label = label
+            self.shape = shape
+            self.dtype = dtype
+            self.device = device
+            self.is_cuda = True
+
+        def numel(self) -> int:
+            return 16
+
+        def record_stream(self, stream) -> None:
+            recorded.append((self.label, stream))
+
+    x_fake = _FakeCudaTensor("x", shape=(4, 4), dtype=torch.bfloat16)
+    amax_slice = _FakeCudaTensor("amax_slice")
+    amax_base = _FakeCudaTensor("amax_base")
+    seed_fake = _FakeCudaTensor("seed")
+
+    monkeypatch.setattr(lowp_mod, "_HAS_TRITON", True)
+    monkeypatch.setattr(lowp_mod, "_aligned_amax_bits_base_and_offset", lambda _t: (amax_base, 1))
+    monkeypatch.setattr(
+        lowp_mod, "_finalize_nvfp4_amax_bits_pts_kernel", {(1,): lambda *a, **kw: launched.append(a[1])}
+    )
+    monkeypatch.setattr(torch, "empty", lambda shape, dtype, device: _FakeCudaTensor("pts", shape, dtype, device))
+    monkeypatch.setattr(torch.cuda, "current_stream", lambda _dev: sentinel_stream)
+    monkeypatch.setattr(torch.cuda, "is_current_stream_capturing", lambda: False)
+
+    lowp_mod.compute_nvfp4_per_tensor_scale(x_fake, e4m3_cap=448.0, seed_counter=seed_fake, amax_bits=amax_slice)
+    assert recorded == [("amax_slice", sentinel_stream), ("amax_base", sentinel_stream)]
+    assert launched == [1]
+
+    recorded.clear()
+    monkeypatch.setattr(torch.cuda, "is_current_stream_capturing", lambda: True)
+    lowp_mod.compute_nvfp4_per_tensor_scale(x_fake, e4m3_cap=448.0, seed_counter=seed_fake, amax_bits=amax_slice)
+    assert recorded == []
+
+
+def test_generic_cpu_backward_inside_active_coat_matches_direct_coat_and_preserves_custom_and_disabled_hooks(
+    monkeypatch,
+):
+    """Generic and direct CPU recompute backward both bypass active innermost COAT hooks without masking custom
+    hooks or calling saved_tensors_hooks under disable_saved_tensors_hooks."""
+    torch.manual_seed(131)
+    a0 = torch.randn(2, 6, 128, dtype=torch.bfloat16)
+    g0 = torch.randn(2, 6, 128, dtype=torch.bfloat16)
+    go = torch.randn_like(a0)
+
+    def _run_sigmoid(direct_flag: str, *, bwd_inside_coat: bool):
+        monkeypatch.setenv("HALO_MUSE_DIRECT_COAT", direct_flag)
+        a = a0.clone().requires_grad_(True)
+        g = g0.clone().requires_grad_(True)
+        stats = CoatActCompStats()
+        with coat_actcomp_context(None, enabled=True, group_size=32, min_numel=1, min_last_dim=16, stats=stats):
+            out = muse_kernels_mod.sigmoid_gate(a, g)
+            if bwd_inside_coat:
+                out.backward(go)
+        if not bwd_inside_coat:
+            out.backward(go)
+        return a.grad.detach().clone(), g.grad.detach().clone(), stats.packed_count
+
+    da_gen_in, dg_gen_in, n_gen_in = _run_sigmoid("0", bwd_inside_coat=True)
+    da_gen_out, dg_gen_out, n_gen_out = _run_sigmoid("0", bwd_inside_coat=False)
+    da_dir_in, dg_dir_in, n_dir_in = _run_sigmoid("1", bwd_inside_coat=True)
+
+    # Generic CPU backward inside COAT does not re-pack internal sigmoid(gate) and matches direct-COAT bit-for-bit.
+    assert n_gen_in == n_gen_out == n_dir_in == 2
+    torch.testing.assert_close(da_gen_in, da_gen_out, atol=0, rtol=0)
+    torch.testing.assert_close(dg_gen_in, dg_gen_out, atol=0, rtol=0)
+    torch.testing.assert_close(da_gen_in, da_dir_in, atol=0, rtol=0)
+    torch.testing.assert_close(dg_gen_in, dg_dir_in, atol=0, rtol=0)
+
+    # Custom hook nested inside COAT stays active; disable_saved_tensors_hooks nested inside COAT never raises.
+    monkeypatch.setenv("HALO_MUSE_DIRECT_COAT", "0")
+    custom_seen = 0
+
+    def _custom_pack(t: torch.Tensor):
+        nonlocal custom_seen
+        custom_seen += 1
+        return t
+
+    a1, g1 = a0.clone().requires_grad_(True), g0.clone().requires_grad_(True)
+    with coat_actcomp_context(None, enabled=True, group_size=32, min_numel=1, min_last_dim=16):
+        out1 = muse_kernels_mod.sigmoid_gate(a1, g1)
+        with torch.autograd.graph.saved_tensors_hooks(_custom_pack, lambda t: t):
+            out1.backward(go)
+    assert custom_seen > 0
+
+    a2, g2 = a0.clone().requires_grad_(True), g0.clone().requires_grad_(True)
+    with coat_actcomp_context(None, enabled=True, group_size=32, min_numel=1, min_last_dim=16):
+        out2 = muse_kernels_mod.sigmoid_gate(a2, g2)
+    with torch.autograd.graph.disable_saved_tensors_hooks("disabled during backward"):
+        out2.backward(go)
+    assert a2.grad is not None and g2.grad is not None
 
 
 if __name__ == "__main__":
