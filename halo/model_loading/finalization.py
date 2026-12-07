@@ -14,6 +14,7 @@ from halo.model_loading.buffer_repair import apply_buffer_repairs, is_lightning_
 from halo.model_loading.external_tables import attach_external_tables
 from halo.model_loading.lazy_safetensors.conversion import dequantizes_loop_experts
 from halo.models.attention.layout import has_gated_delta_net_layers
+from halo.models.families.muse_glimmer import apply_muse_glimmer_pointwise
 from halo.models.introspection.config_access import text_config
 from halo.models.introspection.module_tree import backbone_with_layers, decoder_layers, embedding_module
 from halo.models.kernel_warmups import warm_registered_kernels
@@ -127,9 +128,10 @@ def finalize_loaded_model(
     ``torch.empty_like``, and a remote-code ``_init_weights`` without ``super()`` never repairs them: a zero inv_freq
     degenerates RoPE to NoPE at a plausible loss. Also sets FLA launch options (naming a torch gated backward on rank
     0), attaches external tables and warms the kernels the model's family registered and the q/k norm of its
-    gated-delta-rule layers (rank-local, unfenced). A config claiming experts the load dequantized loses its
-    ``quantization_config``."""
+    gated-delta-rule layers (rank-local, unfenced). Muse Glimmer's pointwise patches install before that warm-up. A
+    config claiming experts the load dequantized loses its ``quantization_config``."""
     apply_buffer_repairs(model)
+    apply_muse_glimmer_pointwise(model)
     drop_dequantized_quantization_config(model)
     _retie_shared_weights(model)
     _warn_on_idle_mtp_tail(model)

@@ -13,6 +13,7 @@ logger = logging.getLogger(__name__)
 
 _TRUE_VALUES = {"1", "true", "yes", "on"}
 _FALSE_VALUES = {"0", "false", "no", "off"}
+_EMPTY_PROJ_LIST_VALUES = frozenset({"0", "false", "no", "none", "off"})
 
 DEFAULT_NCCL_TIMEOUT_MINUTES = 30
 # Past this fraction of the NCCL watchdog, a rollout straggler leaves the cancelled rank too little margin to unwind.
@@ -21,6 +22,37 @@ WATCHDOG_WARN_FRACTION = 0.8
 DEFAULT_STORE_TIMEOUT_HOURS = 4
 # NFS's default ``acdirmax``: a cached negative lookup can hide a peer's new file this long.
 DEFAULT_FS_PROBE_TIMEOUT_SECONDS = 60
+_SM120_DENSE_LOWP_ALIASES = {
+    "0": "off",
+    "false": "off",
+    "off": "off",
+    "no": "off",
+    "none": "off",
+    "1": "hybrid",
+    "true": "hybrid",
+    "auto": "hybrid",
+    "hybrid": "hybrid",
+    "mxfp8_nvfp4": "hybrid",
+    "w8a8_w4a4": "hybrid",
+    "mxfp8": "mxfp8",
+    "w8a8": "mxfp8",
+    "fp8": "mxfp8",
+    "nvfp4": "nvfp4",
+    "w4a4": "nvfp4",
+    "fp4": "nvfp4",
+}
+_COAT_ACTCOMP_ALIASES = {
+    "auto": "auto",
+    "1": "on",
+    "true": "on",
+    "yes": "on",
+    "on": "on",
+    "0": "off",
+    "false": "off",
+    "no": "off",
+    "off": "off",
+    "none": "off",
+}
 
 # Per name, as some flags are read on every call.
 _warned_flags: set[str] = set()
@@ -114,6 +146,72 @@ def env_positive_float(name: str, default: float) -> float:
     return value
 
 
+def env_non_negative_float(name: str, default: float) -> float:
+    """Float env var that must be >= 0; a negative warns and falls back."""
+    value = env_float(name, default)
+    if value < 0:
+        logger.warning(f"Ignoring {name}={value!r} (expected a non-negative number); using {default}.")
+        return default
+    return value
+
+
+def sm120_dense_lowp_mode() -> str:
+    """Uniform SM120 block-scaled quantization mode for frozen dense LoRA base projections: ``hybrid``
+    (MXFP8 forward on all adapted projections; MXFP8 backward on residual-feeding projections and NVFP4 SR
+    backward on all other adapted projections), ``mxfp8``, ``nvfp4``, or ``off``."""
+    raw = env_str("HALO_SM120_DENSE_LOWP")
+    if not _is_set(raw):
+        return "hybrid"
+    resolved = _SM120_DENSE_LOWP_ALIASES.get(raw.strip().lower())
+    if resolved is not None:
+        return resolved
+    if "HALO_SM120_DENSE_LOWP" not in _warned_flags:
+        _warned_flags.add("HALO_SM120_DENSE_LOWP")
+        logger.warning(
+            f"Ignoring HALO_SM120_DENSE_LOWP={raw!r} (expected hybrid, mxfp8, nvfp4, or off); using 'hybrid'."
+        )
+    return "hybrid"
+
+
+def sm120_dense_lowp_mxfp8_bwd_projs() -> frozenset[str]:
+    """Comma-separated canonical projection names kept in MXFP8 for backward ``dX`` under ``hybrid`` mode
+    (default ``o_proj,down_proj``); ``none``/``off``/``0`` runs NVFP4 backward on all projections and ``all``
+    runs MXFP8 backward on all projections."""
+    raw = env_str("HALO_SM120_DENSE_LOWP_MXFP8_BWD_PROJS")
+    if not _is_set(raw):
+        return frozenset({"o_proj", "down_proj"})
+    tokens = [part.strip().lower() for part in raw.split(",") if part.strip()]
+    if not tokens or (len(tokens) == 1 and tokens[0] in _EMPTY_PROJ_LIST_VALUES):
+        return frozenset()
+    return frozenset(tokens)
+
+
+def sm120_dense_lowp_bwd_sr() -> bool:
+    """Unbiased 7-round Philox stochastic rounding for SM120 dense low-precision backward ``dY`` quantization."""
+    return env_flag("HALO_SM120_DENSE_LOWP_BWD_SR", default=True)
+
+
+def sm120_dense_lowp_four_six() -> bool:
+    """Adaptive 4/6 block-16 MSE scaling (256 global E4M3 ceiling) for RTNE NVFP4 quantization on ``sm_120``."""
+    return env_flag("HALO_SM120_DENSE_LOWP_FOUR_SIX", default=True)
+
+
+def sm120_dense_lowp_offload_bf16_enabled() -> bool:
+    """Offload exclusive (non-tied) frozen BF16 base weight storages to CPU once cached in SM120 block-scaled format."""
+    return env_flag("HALO_SM120_DENSE_LOWP_OFFLOAD_BF16", default=True)
+
+
+def sm120_dense_lowp_min_free_gb() -> float:
+    """Minimum free GPU memory (decimal GB) preserved after caching a quantized frozen dense base weight."""
+    return env_non_negative_float("HALO_SM120_DENSE_LOWP_MIN_FREE_GB", 4.0)
+
+
+def sm120_dense_lowp_min_params() -> int:
+    """Minimum frozen base weight parameter count (``in_features * out_features``) eligible for SM120 low-precision
+    caching (default ``64_000_000``); ``0`` disables the weight-size floor."""
+    return env_non_negative_int("HALO_SM120_DENSE_LOWP_MIN_PARAMS", 64_000_000)
+
+
 def nccl_timeout() -> timedelta:
     return timedelta(minutes=env_positive_int("DIST_NCCL_TIMEOUT_MINUTES", DEFAULT_NCCL_TIMEOUT_MINUTES))
 
@@ -121,6 +219,66 @@ def nccl_timeout() -> timedelta:
 def weight_sync_gather_ahead() -> int:
     """EP layers whose expert gather the RL weight sync issues ahead of the one being forwarded; ``0`` is in turn."""
     return env_non_negative_int("HALO_WEIGHT_SYNC_GATHER_AHEAD", 1)
+
+
+def muse_chunked_ce_enabled() -> bool:
+    return env_flag("HALO_MUSE_CHUNKED_CE", default=True)
+
+
+def muse_vision_cpu_offload_enabled() -> bool:
+    return env_flag("HALO_MUSE_VISION_CPU_OFFLOAD", default=True)
+
+
+def muse_glimmer_pointwise_enabled() -> bool:
+    """Whether Muse Glimmer's stock training forward uses the fused pointwise kernels."""
+    return env_flag("HALO_MUSE_GLIMMER_POINTWISE", True)
+
+
+def gradient_checkpointing_plan_auto() -> bool:
+    """Implicit activation of the gradient-checkpointing planner on eligible CUDA SFT runs with
+    ``gradient_checkpointing: true`` and no explicit ``every_n_layers``; ``0`` requires ``gradient_checkpointing_plan: auto``."""
+    return env_flag("HALO_GRADIENT_CHECKPOINTING_PLAN", default=True)
+
+
+def gradient_checkpointing_step3_refine() -> bool:
+    """Whether the checkpointing planner runs closed-loop Step-3 refinement from measured allocated peak with an
+    independent reserved-peak safety veto."""
+    return env_flag("HALO_GRADIENT_CHECKPOINTING_STEP3_REFINE", default=True)
+
+
+def coat_actcomp_mode() -> str:
+    """Dynamic per-group FP8 saved-activation compression policy: ``auto`` (activates only when uncompressed
+    training would require activation checkpointing or exceed the VRAM budget), ``on``, or ``off``."""
+    raw = env_str("HALO_COAT_ACTCOMP")
+    if not _is_set(raw):
+        return "auto"
+    resolved = _COAT_ACTCOMP_ALIASES.get(raw.strip().lower())
+    if resolved is not None:
+        return resolved
+    if "HALO_COAT_ACTCOMP" not in _warned_flags:
+        _warned_flags.add("HALO_COAT_ACTCOMP")
+        logger.warning(f"Ignoring HALO_COAT_ACTCOMP={raw!r} (expected auto, on, or off); using 'auto'.")
+    return "auto"
+
+
+def cuda_graph_sft_enabled() -> bool:
+    """Static-shape CUDA Graph capture and replay on eligible single-GPU SFT runs."""
+    return env_flag("HALO_CUDA_GRAPH_SFT", default=True)
+
+
+def fullstep_cuda_graph_enabled() -> bool:
+    """Single-launch full-step CUDA mega-graph capture (forward, backward, clip, and optimizer step) at ga=1."""
+    return env_flag("HALO_CUDA_GRAPH_FULLSTEP", default=True)
+
+
+def deferred_metric_logging_enabled() -> bool:
+    """1-step deferred pinned async D2H scalar logging for single-GPU CUDA Graph SFT windows."""
+    return env_flag("HALO_DEFERRED_METRIC_LOGGING", default=True)
+
+
+def cuda_graph_min_free_gb() -> float:
+    """Minimum free GPU memory (decimal GB) required before capturing a CUDA Graph pool; ``0`` disables the pre-check."""
+    return env_non_negative_float("HALO_CUDA_GRAPH_MIN_FREE_GB", 1.5)
 
 
 def watchdog_bounded_seconds() -> float:

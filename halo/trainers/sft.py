@@ -3,32 +3,42 @@ metrics, folded across the world once per log."""
 
 import inspect
 import logging
+from collections.abc import Mapping
 from functools import cached_property
 from typing import ClassVar
 
 import datasets
 import torch
 from transformers import Trainer
+from transformers.models.muse_glimmer.configuration_muse_glimmer import MuseGlimmerConfig
+from transformers.models.muse_glimmer.modeling_muse_glimmer import MuseGlimmerForConditionalGeneration
 from trl import SFTTrainer
 from trl.trainer.utils import entropy_from_logits
 
+from halo.callbacks.gradient_checkpointing_plan import is_coat_actcomp_active
 from halo.distributed.context_parallel.sequence_chunks import cp_local_targets, cp_shift_against_full_labels
+from halo.env import cuda_graph_sft_enabled, muse_chunked_ce_enabled, muse_vision_cpu_offload_enabled
+from halo.kernels.coat_actcomp import coat_actcomp_context
 from halo.kernels.logprobs import LABEL_IGNORE_INDEX
 from halo.model_loading.tokenizer_setup import resolve_tokenizer
 from halo.models.attention.tree_plan import TREE_ATTENTION_KEY
+from halo.models.introspection.module_tree import media_module_names
 from halo.models.introspection.unwrapping import base_transformers_model
 from halo.models.moe.balancing import expert_load_token_weights
 from halo.models.moe.config_fields import require_router_aux_loss_coef
 from halo.models.mtp.acceptance import MTP_ACCEPTANCE_GREEDY, MTP_ACCEPTANCE_TV, MTP_SCORED_POSITIONS, MTP_TOP1
+from halo.models.upstream.muse_glimmer import install_frozen_vision_residency, install_muse_chunked_loss
 from halo.runtime.ranks import is_global_main_process
 from halo.trainers.construction.ctor_slots import get_ctor_arg, get_ctor_config, resolve_ctor_positions
 from halo.trainers.construction.trainer_rules import reject_cp_packed_collator, reject_multi_document_collator
+from halo.trainers.cuda_graph_runner import build_cuda_graph_runner, supports_cuda_graph_for_trainer
 from halo.trainers.distributed_trainer import DistributedTrainerMixin
 from halo.trainers.metrics.world_metrics import WorldMetrics
 
 logger = logging.getLogger(__name__)
 
 _CTOR_POSITIONS = resolve_ctor_positions(SFTTrainer, "model", "args", "data_collator", "train_dataset")
+_UNSET = object()
 
 
 def _hand_trl_a_row_stand_in(ctor_args: tuple, kwargs: dict) -> tuple[tuple, dict, torch.utils.data.Dataset | None]:
@@ -75,8 +85,13 @@ def _record_loss_metrics(
 ) -> None:
     """No collective and no host read. ``cp_shard`` is ``(cp_rank, cp_size)`` when the forward covers its chunk alone;
     a non-final rank's last position then predicts the next chunk's first token, as in the loss."""
+    chunked_metrics = getattr(outputs, "chunked_loss_metrics", None)
     logits = getattr(outputs, "logits", None)
-    if labels is not None and logits is not None:
+    if chunked_metrics is not None:
+        correct, entropy, tokens = chunked_metrics
+        metrics.fraction("mean_token_accuracy", correct, tokens)
+        metrics.fraction("entropy", entropy, tokens)
+    elif labels is not None and logits is not None:
         if cp_shard is not None:
             shift_logits, shift_labels = cp_shift_against_full_labels(logits, labels, *cp_shard)
         else:
@@ -86,10 +101,18 @@ def _record_loss_metrics(
         tokens = mask.sum()
         metrics.fraction("mean_token_accuracy", ((shift_logits.argmax(dim=-1) == shift_labels) & mask).sum(), tokens)
         metrics.fraction("entropy", (entropy_from_logits(shift_logits) * mask).sum(), tokens)
-    elif labels is not None and getattr(outputs, "token_accuracy", None) is not None:
-        targets = labels[:, 1:] if cp_shard is None else cp_local_targets(labels, *cp_shard)
+    elif (labels is not None or inputs.get("shift_labels") is not None) and getattr(
+        outputs, "token_accuracy", None
+    ) is not None:
+        if labels is not None:
+            targets = labels[:, 1:] if cp_shard is None else cp_local_targets(labels, *cp_shard)
+        else:
+            targets = inputs["shift_labels"]
         tokens = (targets != LABEL_IGNORE_INDEX).sum()
-        metrics.fraction("mean_token_accuracy", outputs.token_accuracy * tokens, tokens)
+        accuracy = torch.as_tensor(outputs.token_accuracy, device=tokens.device)
+        # where, not a bare product: an all-ignored micro-batch (tokens == 0) must never turn a NaN accuracy into NaN.
+        weighted = torch.where(tokens > 0, accuracy * tokens, accuracy.new_zeros(()))
+        metrics.fraction("mean_token_accuracy", weighted, tokens)
     # The whole batch on every rank, padding-free rows by their length: the flush divides the world sum by the ranks
     # sharing a batch. Only train advances the run's counter; eval contributes a structural zero.
     attention_mask = inputs.get("attention_mask")
@@ -129,6 +152,10 @@ class DistributedSFTTrainer(DistributedTrainerMixin, SFTTrainer):
     # False for a subclass whose own loss records none of the loss metrics below: their per-log flush would be a
     # world collective carrying nothing.
     RECORDS_LOSS_METRICS: ClassVar[bool] = True
+    # Wraps training steps in COAT FP8 saved-activation hooks when the checkpointing plan activates them.
+    SUPPORTS_COAT_ACTCOMP: ClassVar[bool] = True
+    # Direct opt-in: a subclass overriding compute_loss (e.g. self-distillation) must not inherit SFT graph capture.
+    SUPPORTS_CUDA_GRAPH_SFT: ClassVar[bool] = True
 
     def __init__(self, *args, **kwargs):
         _replace_chunked_nll_loss_type(get_ctor_config(args, kwargs, _CTOR_POSITIONS))
@@ -146,8 +173,143 @@ class DistributedSFTTrainer(DistributedTrainerMixin, SFTTrainer):
             # The CP loss is its own mean: HF's num_items_in_batch scaling would inflate it cp_size x.
             self.model_accepts_loss_kwargs = False
         self._configure_distributed_modes()
+        self._install_muse_optimizations()
 
         self._loss_metrics = {"train": WorldMetrics(), "eval": WorldMetrics()}
+        self._cuda_graph_runner = None
+        self._cuda_graph_runner_checked = False
+
+    def _uses_pinned_host_train_batches(self) -> bool:
+        """Keep single-GPU CUDA-Graph SFT batches as pinned CPU tensors so token/mask/attention-FLOPs checks run on
+        host with zero CUDA syncs and graph replay performs one async pinned H2D DMA straight into static buffers."""
+        return (
+            torch.cuda.is_available()
+            and cuda_graph_sft_enabled()
+            and self.parallelism_config.world_size == 1
+            and getattr(self.args, "n_gpu", 1) <= 1
+            and not self._needs_custom_dataloader()
+            and supports_cuda_graph_for_trainer(self, base_trainer_cls=DistributedSFTTrainer)
+        )
+
+    def get_train_dataloader(self):
+        if not self._uses_pinned_host_train_batches():
+            return super().get_train_dataloader()
+        saved = self.accelerator.__dict__.get("device_placement", _UNSET)
+        self.accelerator.device_placement = False
+        try:
+            return super().get_train_dataloader()
+        finally:
+            if saved is _UNSET:
+                self.accelerator.__dict__.pop("device_placement", None)
+            else:
+                self.accelerator.device_placement = saved
+
+    def _get_num_items_in_batch(self, batch_samples, device):
+        if (
+            self._uses_pinned_host_train_batches()
+            and batch_samples
+            and isinstance(batch_samples[0], Mapping)
+            and isinstance(batch_samples[0].get("labels"), torch.Tensor)
+            and not batch_samples[0]["labels"].is_cuda
+            and self.get_tp_size() * self.get_cp_size() * self.get_sp_size() == 1
+        ):
+            return super()._get_num_items_in_batch(batch_samples, torch.device("cpu"))
+        return super()._get_num_items_in_batch(batch_samples, device)
+
+    def _ensure_cuda_graph_runner(self):
+        if not self._cuda_graph_runner_checked:
+            self._cuda_graph_runner_checked = True
+            if supports_cuda_graph_for_trainer(self, base_trainer_cls=DistributedSFTTrainer):
+                self._cuda_graph_runner = build_cuda_graph_runner(self)
+        return self._cuda_graph_runner
+
+    def _run_training_step(self, model, inputs, num_items_in_batch=None):
+        runner = self._ensure_cuda_graph_runner()
+        eager = super()._run_training_step
+
+        def _eager_step():
+            step_num_items = (
+                num_items_in_batch.to(self.args.device, non_blocking=True)
+                if isinstance(num_items_in_batch, torch.Tensor)
+                and not num_items_in_batch.is_cuda
+                and getattr(self.args, "device", None) is not None
+                and self.args.device.type == "cuda"
+                else num_items_in_batch
+            )
+            with coat_actcomp_context(model, enabled=is_coat_actcomp_active(self)):
+                return eager(model, inputs, step_num_items)
+
+        if runner is None:
+            return _eager_step()
+        loss = runner.step(
+            model,
+            inputs,
+            num_items_in_batch=num_items_in_batch,
+            eager_step=_eager_step,
+        )
+        self._fullstep_result = runner.last_fullstep_result
+        return loss
+
+    def _forward_sft_loss(
+        self,
+        model,
+        inputs,
+        *,
+        num_items_in_batch=None,
+        record_metrics: bool = False,
+        accumulation_divisor: torch.Tensor | None = None,
+    ):
+        """Non-CP SFT forward + router aux-loss weighting, shared by eager ``compute_loss`` and CUDA Graph capture."""
+        tree_plan = inputs.get(TREE_ATTENTION_KEY)
+        with expert_load_token_weights(None if tree_plan is None else tree_plan["leaf_count"]):
+            loss, outputs = Trainer.compute_loss(
+                self, model, inputs, return_outputs=True, num_items_in_batch=num_items_in_batch
+            )
+        loss = self._weigh_router_aux_loss(
+            model, loss, outputs, num_items_in_batch, accumulation_divisor=accumulation_divisor
+        )
+        if record_metrics:
+            training = self.model.training
+            _record_loss_metrics(
+                self._loss_metrics["train" if training else "eval"],
+                outputs,
+                inputs,
+                inputs.get("labels"),
+                None,
+                training=training,
+            )
+        return loss, outputs
+
+    def _install_muse_optimizations(self) -> None:
+        if (
+            not isinstance(getattr(self.model, "config", None), MuseGlimmerConfig)
+            or self.accelerator.num_processes != 1
+            or self.args.n_gpu > 1
+            or self.args.torch_compile
+            or self.is_model_parallel
+            or self._fsdp_wrapped
+            or self.is_fsdp_enabled
+            or self.is_deepspeed_enabled
+        ):
+            return
+        model = base_transformers_model(self.model)
+        if (
+            not isinstance(model, MuseGlimmerForConditionalGeneration)
+            or getattr(model, "is_quantized", False)
+            or hasattr(model, "_hf_hook")
+        ):
+            return
+        if (
+            not self.LOSS_READS_LOGITS
+            and self.args.loss_type == "nll"
+            and not self.args.use_liger_kernel
+            and muse_chunked_ce_enabled()
+        ):
+            install_muse_chunked_loss(model)
+        if muse_vision_cpu_offload_enabled():
+            backbone = model.model
+            media = tuple(backbone.get_submodule(name) for name in media_module_names(backbone))
+            install_frozen_vision_residency(backbone, media)
 
     def compute_loss(self, model, inputs, return_outputs=False, num_items_in_batch=None):
         """Under CP, the wrapper's loss on this rank's chunk. Metrics are recorded for the once-per-log flush, where
@@ -166,12 +328,9 @@ class DistributedSFTTrainer(DistributedTrainerMixin, SFTTrainer):
             loss, outputs = Trainer.compute_loss(self, model, inputs, return_outputs=True)
         else:
             self._add_trl_forward_inputs(inputs, prediction_loss_only)
-            tree_plan = inputs.get(TREE_ATTENTION_KEY)
-            with expert_load_token_weights(None if tree_plan is None else tree_plan["leaf_count"]):
-                loss, outputs = Trainer.compute_loss(
-                    self, model, inputs, return_outputs=True, num_items_in_batch=num_items_in_batch
-                )
-            loss = self._weigh_router_aux_loss(model, loss, outputs, num_items_in_batch)
+            loss, outputs = self._forward_sft_loss(
+                model, inputs, num_items_in_batch=num_items_in_batch, record_metrics=False
+            )
         training = self.model.training
         _record_loss_metrics(
             self._loss_metrics["train" if training else "eval"], outputs, inputs, labels, cp_shard, training=training
@@ -217,7 +376,7 @@ class DistributedSFTTrainer(DistributedTrainerMixin, SFTTrainer):
             if key in inputs:
                 inputs[key] = torch.nn.functional.pad(inputs[key], (0, pad_len), value=fill)
 
-    def _weigh_router_aux_loss(self, model, loss, outputs, num_items_in_batch):
+    def _weigh_router_aux_loss(self, model, loss, outputs, num_items_in_batch, *, accumulation_divisor=None):
         """``coef x mean(aux)`` per optimizer step, ``coef x aux`` in an eval batch; HF's ``num_items_in_batch`` path
         would weigh the aux mean ``processes x accumulation`` times. The forward adds the term only when handed labels,
         which HF withholds under a label smoother or ``compute_loss_func``; it is then added here alone."""
@@ -226,7 +385,15 @@ class DistributedSFTTrainer(DistributedTrainerMixin, SFTTrainer):
             return loss
         weighted = require_router_aux_loss_coef(base_transformers_model(model).config) * aux.to(loss.dtype)
         forward_added = weighted if self.label_smoother is None and self.compute_loss_func is None else 0.0
-        target = weighted / self.current_gradient_accumulation_steps if model.training else weighted
+        if model.training:
+            divisor = (
+                self.current_gradient_accumulation_steps if accumulation_divisor is None else accumulation_divisor
+            )
+            if isinstance(divisor, torch.Tensor):
+                divisor = divisor.to(dtype=weighted.dtype)
+            target = weighted / divisor
+        else:
+            target = weighted
         # The factor Trainer.compute_loss multiplies a loss by on the num_items_in_batch path.
         if not self.args.average_tokens_across_devices:
             hf_loss_scale = 1
@@ -238,7 +405,8 @@ class DistributedSFTTrainer(DistributedTrainerMixin, SFTTrainer):
 
     def log(self, logs: dict[str, float], start_time: float | None = None):
         """Fold the deferred loss-metric sums into ``_metrics`` before the base trainer averages them."""
-        self._drain_loss_metrics()
+        if not getattr(self, "_emitting_deferred_log", False):
+            self._drain_loss_metrics()
         super().log(logs, start_time)
 
     def _drain_loss_metrics(self):

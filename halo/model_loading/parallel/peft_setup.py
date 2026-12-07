@@ -28,7 +28,7 @@ from halo.models.attention.gpt_oss_sinks import SinksPolicy, stamped_sinks_polic
 from halo.models.introspection.param_roles import EMBEDDING_HEAD_MARKERS, is_normalization_module
 from halo.models.moe.config_fields import has_routed_experts
 from halo.models.moe.expert_lora_spec import ExpertLoraSpec, expert_target_projections
-from halo.models.peft_adapters import adapted_tied_embeddings
+from halo.models.peft_adapters import adapted_tied_embeddings, patch_peft_lora_linear
 from halo.models.peft_targets import lora_target_paths, reject_lora_targets_hidden_by_cp
 from halo.runtime.consensus import reject_across_ranks, reject_divergent_settings
 
@@ -494,6 +494,7 @@ def build_peft_model(model, peft_config, args, *, merge_existing: bool = True):
         model = prepare_model_for_kbit_training(model, **prepare_kwargs)
 
     model = get_peft_model(model, peft_config)
+    patch_peft_lora_linear()
 
     casted = bool(getattr(args, "bf16", False) and getattr(model, "is_loaded_in_4bit", False))
     if casted:

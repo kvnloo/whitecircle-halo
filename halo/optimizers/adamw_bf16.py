@@ -57,9 +57,11 @@ _ROW_ONE_MINUS_BETA1 = tl.constexpr(6)
 _ROW_ONE_MINUS_BETA2 = tl.constexpr(7)
 # Each program binary-searches its launch's first-program row, one probe per halving: 8 probes at this cap.
 _MAX_TENSORS_PER_LAUNCH = 256
-# B200 and B300, where the multi-tensor launch is measured. Elsewhere each launch steps one tensor at TABLE_SIZE 1,
-# which compiles to a lone tensor's per-element code.
-_MULTI_TENSOR_LAUNCH_CAPABILITIES = frozenset({(10, 0), (10, 3)})
+# B200 (sm_100), B300 (sm_103), and Blackwell workstation RTX PRO 6000 (sm_120). The kernel uses no shared memory and
+# 32 regs/thread with no sm_100-only instructions. Elsewhere each launch steps one tensor at TABLE_SIZE 1, which
+# compiles to a lone tensor's per-element code.
+_MULTI_TENSOR_LAUNCH_CAPABILITIES = frozenset({(10, 0), (10, 3), (12, 0)})
+_MAX_PINNED_STAGING_SLOTS = 4
 # A program's lookup and table reads run once for all its blocks (the two 1 - beta reads run per block), so a block
 # costs about what a lone launch's program does; more would leave a launch of small tensors too few programs to fill
 # the GPU.
@@ -71,6 +73,21 @@ _ADAM_MAX_REGISTERS = 32
 # argument when its address is.
 _DIVISIBILITY = tl.constexpr(16)
 _DIVISIBILITY_FLAGS = ("NUMEL_DIVISIBLE", "P_ALIGNED", "GRAD_ALIGNED", "EA_ALIGNED", "EASQ_ALIGNED")
+_SR_SEED_MASK = (1 << 30) - 1
+_MASK64 = (1 << 64) - 1
+_SM64_C1 = 0x9E3779B97F4A7C15
+_SM64_C2 = 0xBF58476D1CE4E5B9
+_SM64_C3 = 0x94D049BB133111EB
+# Rows of base_hparams_dev ([5, N] float64): step-independent group schedule inputs copied async before replay.
+_BASE_ROW_LR = 0
+_BASE_ROW_BETA1 = 1
+_BASE_ROW_BETA2 = 2
+_BASE_ROW_EPS = 3
+_BASE_ROW_WD = 4
+_BASE_HPARAM_ROWS = 5
+
+# Event-guarded reusable pinned staging buffers for async H2D metadata copies (avoids per-step cudaHostAlloc syscalls).
+_pinned_staging: dict[tuple[tuple[int, ...], torch.dtype], list[tuple[torch.cuda.Event, Tensor]]] = defaultdict(list)
 
 
 @triton.constexpr_function
@@ -330,13 +347,56 @@ def _tensors_per_launch(device: torch.device) -> int:
     return 1
 
 
+def _acquire_pinned_slot(shape: tuple[int, ...], dtype: torch.dtype) -> tuple[torch.cuda.Event, Tensor]:
+    slots = _pinned_staging[(shape, dtype)]
+    for idx, (ev, _buf) in enumerate(slots):
+        if ev.query():
+            return slots.pop(idx)
+    return torch.cuda.Event(), torch.empty(shape, dtype=dtype, pin_memory=True)
+
+
+def _release_pinned_slot(shape: tuple[int, ...], dtype: torch.dtype, ev: torch.cuda.Event, buf: Tensor) -> None:
+    slots = _pinned_staging[(shape, dtype)]
+    if len(slots) < _MAX_PINNED_STAGING_SLOTS:
+        slots.append((ev, buf))
+
+
+def _copy_to_device_pinned(host_tensor: Tensor, device: torch.device) -> Tensor:
+    """Copy a small host metadata table to ``device`` asynchronously using an event-guarded reusable pinned buffer."""
+    if device.type != "cuda" or not torch.cuda.is_available() or torch.cuda.is_current_stream_capturing():
+        return (
+            host_tensor.pin_memory().to(device, non_blocking=True) if device.type == "cuda" else host_tensor.to(device)
+        )
+    shape = tuple(host_tensor.shape)
+    ev, buf = _acquire_pinned_slot(shape, host_tensor.dtype)
+    buf.copy_(host_tensor)
+    dev = buf.to(device, non_blocking=True)
+    ev.record(torch.cuda.current_stream(device))
+    _release_pinned_slot(shape, host_tensor.dtype, ev, buf)
+    return dev
+
+
+def _copy_into_device_pinned(host_tensor: Tensor, dst_dev: Tensor) -> None:
+    """Copy ``host_tensor`` into an existing static ``dst_dev`` buffer asynchronously via reusable pinned memory."""
+    device = dst_dev.device
+    if device.type != "cuda" or not torch.cuda.is_available() or torch.cuda.is_current_stream_capturing():
+        dst_dev.copy_(host_tensor, non_blocking=device.type == "cuda")
+        return
+    shape = tuple(host_tensor.shape)
+    ev, buf = _acquire_pinned_slot(shape, host_tensor.dtype)
+    buf.copy_(host_tensor)
+    dst_dev.copy_(buf, non_blocking=True)
+    ev.record(torch.cuda.current_stream(device))
+    _release_pinned_slot(shape, host_tensor.dtype, ev, buf)
+
+
 def _fused_adam_bf16_step(updates: Sequence[_FusedUpdate], grad_scale: Tensor | None, skip: Tensor | None) -> None:
     """Step non-empty ``updates``, at most :func:`_tensors_per_launch` sharing a group key, in one kernel launch."""
     index, hparams, num_programs = _launch_tables(updates)
     device = updates[0].tensors[0].device
     # A pageable copy would synchronize the stream at the step's head.
-    index = index.pin_memory().to(device, non_blocking=True)
-    hparams = hparams.pin_memory().to(device, non_blocking=True)
+    index = _copy_to_device_pinned(index, device)
+    hparams = _copy_to_device_pinned(hparams, device)
     _launch_fused(updates, index, hparams, num_programs, grad_scale, skip, _tensors_per_launch(device))
 
 
@@ -386,9 +446,256 @@ def _eager_adam_bf16_step(
     torch.autograd.graph.increment_version(p)
 
 
+def _u64_to_i64(value: int) -> int:
+    """Reinterpret an unsigned 64-bit integer as signed int64 with identical two's-complement bit pattern."""
+    masked = value & _MASK64
+    return masked - (1 << 64) if masked >= (1 << 63) else masked
+
+
+class _FusedGraphLaunch(NamedTuple):
+    updates: tuple[_FusedUpdate, ...]
+    param_meta: tuple[tuple[dict, Tensor, str], ...]
+    index_dev: Tensor
+    hparams_dev: Tensor
+    base_hparams_dev: Tensor
+    param_idx_dev: Tensor
+    num_programs: int
+    table_size: int
+
+
+class _FP32GraphParam(NamedTuple):
+    group: dict
+    param: Tensor
+    name: str
+    p_data: Tensor
+    grad: Tensor
+    exp_avg: Tensor
+    exp_avg_sq: Tensor
+    has_weight_decay: bool
+
+
+class AdamWBF16GraphPlan:
+    """Static-buffer CUDA Graph plan for :class:`AdamWBF16`.
+
+    Holds fixed-address device tables (``index_dev``, ``hparams_dev``, ``base_hparams_dev``) and shares the
+    optimizer-owned 0-dim ``opt_step_dev`` counter across all cached shape plans. :meth:`prepare_next_step` copies
+    only step-independent schedule hyperparameters (``lr``, ``betas``, ``eps``, ``weight_decay``) asynchronously
+    from host, while :meth:`record_step` computes ``eff_step = opt_step_dev + 1``, exact FP64-to-FP32 bias
+    corrections, and SplitMix64 SR seeds on-device and increments ``opt_step_dev`` once when ``skip`` is unset.
+    """
+
+    def __init__(
+        self,
+        optimizer: "AdamWBF16",
+        fused_launches: tuple[_FusedGraphLaunch, ...],
+        fp32_params: tuple[_FP32GraphParam, ...],
+        fp32_hparams_dev: Tensor | None,
+        fp32_base_hparams_dev: Tensor | None,
+        opt_step_dev: Tensor,
+        fused_params: tuple[Tensor, ...],
+        grad_scale_buf: Tensor | None,
+        skip_buf: Tensor | None,
+        device: torch.device,
+    ) -> None:
+        self.optimizer = optimizer
+        self.fused_launches = fused_launches
+        self.fp32_params = fp32_params
+        self.fp32_hparams_dev = fp32_hparams_dev
+        self.fp32_base_hparams_dev = fp32_base_hparams_dev
+        self.opt_step_dev = opt_step_dev
+        self.fused_params = fused_params
+        self.grad_scale_buf = grad_scale_buf
+        self.skip_buf = skip_buf
+        self.device = device
+        # Pre-allocated 0-dim device constants (zero host-to-device scalar copies inside graph capture).
+        self._one_i64 = torch.ones((), dtype=torch.int64, device=device)
+        self._one_f64 = torch.ones((), dtype=torch.float64, device=device)
+        self._sm_c1 = torch.tensor(_u64_to_i64(_SM64_C1), dtype=torch.int64, device=device)
+        self._sm_c2 = torch.tensor(_u64_to_i64(_SM64_C2), dtype=torch.int64, device=device)
+        self._sm_c3 = torch.tensor(_u64_to_i64(_SM64_C3), dtype=torch.int64, device=device)
+        self._sm_m30 = torch.tensor((1 << 34) - 1, dtype=torch.int64, device=device)
+        self._sm_m27 = torch.tensor((1 << 37) - 1, dtype=torch.int64, device=device)
+        self._sm_m31 = torch.tensor((1 << 33) - 1, dtype=torch.int64, device=device)
+        self._sm_sr_mask = torch.tensor(_SR_SEED_MASK, dtype=torch.int64, device=device)
+        self._sm_key = torch.tensor(_SR_KEY, dtype=torch.int64, device=device)
+        self._neg_zero = torch.full((), -0.0, dtype=torch.float32, device=device) if fp32_params else None
+        self._one = torch.ones((), dtype=torch.float32, device=device) if fp32_params else None
+        self._inf = torch.full((), math.inf, dtype=torch.float32, device=device) if fp32_params else None
+        self._last_group_hparams: tuple[tuple[float, float, float, float, float], ...] | None = None
+        self._all_params: tuple[Tensor, ...] = tuple(p for group in optimizer.param_groups for p in group["params"])
+        self._state_dicts: tuple[dict[str, Any], ...] = tuple(optimizer.state[p] for p in self._all_params)
+        self._fused_params_list: list[Tensor] = list(fused_params)
+
+    @property
+    def num_active_params(self) -> int:
+        return sum(len(launch.updates) for launch in self.fused_launches) + len(self.fp32_params)
+
+    def _splitmix64_device(self, x: Tensor) -> Tensor:
+        """Bit-exact unsigned 64-bit SplitMix64 on device using two's-complement int64 + masked logical shifts."""
+        x = x + self._sm_c1
+        x = (x ^ ((x >> 30) & self._sm_m30)) * self._sm_c2
+        x = (x ^ ((x >> 27) & self._sm_m27)) * self._sm_c3
+        return x ^ ((x >> 31) & self._sm_m31)
+
+    def _compute_seeds_device(self, eff_step: Tensor, param_idx: Tensor) -> Tensor:
+        """Device-side ``sr_seed_pair(_SR_KEY, eff_step, param_idx)[0]`` matching host SplitMix64 bit-for-bit."""
+        mixed = self._splitmix64_device(self._splitmix64_device(self._sm_key ^ eff_step) ^ param_idx)
+        return mixed & self._sm_sr_mask
+
+    def _compute_hparams_device(self, base_hparams: Tensor, eff_step: Tensor, dst_hparams: Tensor) -> None:
+        """Compute FP64 bias-corrected AdamW hyperparameters on device and write FP32 rows into ``dst_hparams``."""
+        lr = base_hparams[_BASE_ROW_LR]
+        beta1 = base_hparams[_BASE_ROW_BETA1]
+        beta2 = base_hparams[_BASE_ROW_BETA2]
+        eps = base_hparams[_BASE_ROW_EPS]
+        wd = base_hparams[_BASE_ROW_WD]
+        step_f64 = eff_step.to(torch.float64)
+
+        step_size = lr / (self._one_f64 - torch.pow(beta1, step_f64))
+        bc2_sqrt = torch.sqrt(self._one_f64 - torch.pow(beta2, step_f64))
+        wd_factor = self._one_f64 - lr * wd
+        one_minus_beta1 = self._one_f64 - beta1
+        one_minus_beta2 = self._one_f64 - beta2
+
+        dst_hparams[_ROW_BETA1.value].copy_(beta1.to(torch.float32))
+        dst_hparams[_ROW_BETA2.value].copy_(beta2.to(torch.float32))
+        dst_hparams[_ROW_STEP_SIZE.value].copy_(step_size.to(torch.float32))
+        dst_hparams[_ROW_BC2_SQRT.value].copy_(bc2_sqrt.to(torch.float32))
+        dst_hparams[_ROW_EPS.value].copy_(eps.to(torch.float32))
+        dst_hparams[_ROW_WD_FACTOR.value].copy_(wd_factor.to(torch.float32))
+        dst_hparams[_ROW_ONE_MINUS_BETA1.value].copy_(one_minus_beta1.to(torch.float32))
+        dst_hparams[_ROW_ONE_MINUS_BETA2.value].copy_(one_minus_beta2.to(torch.float32))
+
+    def prepare_next_step(self) -> None:
+        """Copy live step-independent schedule hyperparameters (lr, betas, eps, wd) into static device buffers async.
+
+        Skips host tensor construction and H2D copies completely when every parameter group's hyperparameters match
+        the last copied snapshot (e.g. constant learning-rate schedules).
+        """
+        snapshot = tuple(
+            (
+                float(group["lr"]),
+                float(group["betas"][0]),
+                float(group["betas"][1]),
+                float(group["eps"]),
+                float(group["weight_decay"]),
+            )
+            for group in self.optimizer.param_groups
+        )
+        if snapshot == self._last_group_hparams:
+            return
+        for launch in self.fused_launches:
+            rows = [
+                (
+                    float(group["lr"]),
+                    float(group["betas"][0]),
+                    float(group["betas"][1]),
+                    float(group["eps"]),
+                    float(group["weight_decay"]),
+                )
+                for group, _, _ in launch.param_meta
+            ]
+            base_host = torch.tensor(list(zip(*rows, strict=True)), dtype=torch.float64)
+            _copy_into_device_pinned(base_host, launch.base_hparams_dev)
+
+        if self.fp32_params and self.fp32_base_hparams_dev is not None:
+            fp32_rows = [
+                (
+                    float(fp.group["lr"]),
+                    float(fp.group["betas"][0]),
+                    float(fp.group["betas"][1]),
+                    float(fp.group["eps"]),
+                    float(fp.group["weight_decay"]),
+                )
+                for fp in self.fp32_params
+            ]
+            fp32_base_host = torch.tensor(list(zip(*fp32_rows, strict=True)), dtype=torch.float64)
+            _copy_into_device_pinned(fp32_base_host, self.fp32_base_hparams_dev)
+        self._last_group_hparams = snapshot
+
+    @torch.no_grad()
+    def record_step(self, *, skip_override: Tensor | None = None) -> None:
+        """Compute step-dependent seeds/bias corrections on device, launch optimizer kernels, and conditionally advance
+        the shared ``opt_step_dev`` once only when ``skip`` is False (safe inside CUDA Graph capture).
+
+        Passing ``skip_override=torch.tensor(True, dtype=torch.bool, device=...)`` lets side-stream warmup execute the
+        exact same compiled kernels without modifying live parameters, moments, or ``opt_step_dev``.
+        """
+        skip = skip_override if skip_override is not None else self.skip_buf
+        eff_step = self.opt_step_dev + self._one_i64
+        for launch in self.fused_launches:
+            launch.index_dev[_ROW_SEED.value].copy_(self._compute_seeds_device(eff_step, launch.param_idx_dev))
+            self._compute_hparams_device(launch.base_hparams_dev, eff_step, launch.hparams_dev)
+            _launch_fused(
+                launch.updates,
+                launch.index_dev,
+                launch.hparams_dev,
+                launch.num_programs,
+                self.grad_scale_buf,
+                skip,
+                launch.table_size,
+            )
+
+        if self.fp32_params and self.fp32_hparams_dev is not None and self.fp32_base_hparams_dev is not None:
+            self._compute_hparams_device(self.fp32_base_hparams_dev, eff_step, self.fp32_hparams_dev)
+            for idx, fp in enumerate(self.fp32_params):
+                beta1 = self.fp32_hparams_dev[_ROW_BETA1.value, idx]
+                beta2 = self.fp32_hparams_dev[_ROW_BETA2.value, idx]
+                step_size = self.fp32_hparams_dev[_ROW_STEP_SIZE.value, idx]
+                bc2_sqrt = self.fp32_hparams_dev[_ROW_BC2_SQRT.value, idx]
+                eps = self.fp32_hparams_dev[_ROW_EPS.value, idx]
+                wd_factor = self.fp32_hparams_dev[_ROW_WD_FACTOR.value, idx]
+                one_minus_beta1 = self.fp32_hparams_dev[_ROW_ONE_MINUS_BETA1.value, idx]
+                one_minus_beta2 = self.fp32_hparams_dev[_ROW_ONE_MINUS_BETA2.value, idx]
+
+                grad_fp32 = _scaled_grad(fp.grad, self.grad_scale_buf).float()
+                if skip is not None:
+                    grad_fp32 = torch.where(skip, self._neg_zero, grad_fp32)
+                    ea_decay = torch.where(skip, self._one, beta1)
+                    easq_decay = torch.where(skip, self._one, beta2)
+                    p_decay = torch.where(skip, self._one, wd_factor)
+                    denom_eps = torch.where(skip, self._inf, eps)
+                else:
+                    ea_decay, easq_decay, p_decay, denom_eps = beta1, beta2, wd_factor, eps
+
+                fp.exp_avg.mul_(ea_decay).add_(grad_fp32 * one_minus_beta1)
+                fp.exp_avg_sq.mul_(easq_decay).add_(grad_fp32 * grad_fp32 * one_minus_beta2)
+                if fp.has_weight_decay:
+                    fp.p_data.mul_(p_decay)
+                denom = (fp.exp_avg_sq.sqrt() / bc2_sqrt).add_(denom_eps)
+                fp.p_data.add_((fp.exp_avg / denom) * (-step_size))
+
+        if skip is not None:
+            torch.where(skip, self.opt_step_dev, eff_step, out=self.opt_step_dev)
+        else:
+            self.opt_step_dev.copy_(eff_step)
+
+    def commit_host_step(self, *, record_skip_rollback: bool = True) -> None:
+        """Advance host-side step counters after ``graph.replay()`` with zero per-step dict allocations."""
+        opt = self.optimizer
+        if self._all_params and opt.state.get(self._all_params[0]) is not self._state_dicts[0]:
+            refreshed: list[dict[str, Any]] = []
+            for p in self._all_params:
+                st = opt.state[p]
+                if not st:
+                    st["step"] = 0
+                    st["exp_avg"] = torch.zeros_like(p)
+                    st["exp_avg_sq"] = torch.zeros_like(p)
+                refreshed.append(st)
+            self._state_dicts = tuple(refreshed)
+        if record_skip_rollback and self.skip_buf is not None:
+            opt._fast_step_rollback = self._state_dicts
+            opt._state_before_step = None
+        for st in self._state_dicts:
+            st["step"] += 1
+        if self._fused_params_list:
+            torch.autograd.graph.increment_version(self._fused_params_list)
+        opt._opt_called = True
+
+
 class AdamWBF16(DeviceStepSkipMixin, torch.optim.Optimizer):
     """bf16 params take the fused Triton step (eager with ``use_triton=False`` or off CUDA), many per launch on
-    sm_100/103 and one elsewhere; fp32 params (``fp32_router`` / ``fp32_experts``) take plain AdamW."""
+    sm_100/103/120 and one elsewhere; fp32 params (``fp32_router`` / ``fp32_experts``) take plain AdamW."""
 
     def __init__(
         self,
@@ -412,6 +719,27 @@ class AdamWBF16(DeviceStepSkipMixin, torch.optim.Optimizer):
         require_param_names(self.param_groups, type(self).__name__)
         self._use_triton = use_triton
         self._grad_scale: Tensor | None = None
+        # Single shared 0-dim int64 device step counter reused by every cached CUDA Graph shape plan.
+        self._graph_opt_step_dev: Tensor | None = None
+
+    def load_state_dict(self, state_dict: dict[str, Any]) -> None:
+        super().load_state_dict(state_dict)
+        if self._graph_opt_step_dev is not None:
+            steps = {int(s["step"]) for s in self.state.values() if isinstance(s, dict) and "step" in s}
+            if len(steps) == 1:
+                self._graph_opt_step_dev.fill_(next(iter(steps)))
+            else:
+                self._graph_opt_step_dev = None
+
+    def _shared_graph_opt_step_dev(self, device: torch.device, step: int) -> Tensor:
+        """Return this optimizer's single fixed-address 0-dim ``opt_step_dev`` tensor on ``device``.
+
+        Reuses an existing tensor on ``device`` untouched so every cached shape plan and eager fallback step shares
+        one monotonic on-device counter even if a previous skipped-step verdict has not yet settled on host.
+        """
+        if self._graph_opt_step_dev is None or self._graph_opt_step_dev.device != device:
+            self._graph_opt_step_dev = torch.tensor(step, dtype=torch.int64, device=device)
+        return self._graph_opt_step_dev
 
     def defer_grad_scale(self, scale: Tensor) -> None:
         """Multiply every gradient by ``scale`` (a device fp32 scalar) once, inside the next :meth:`step`. Each is
@@ -423,6 +751,129 @@ class AdamWBF16(DeviceStepSkipMixin, torch.optim.Optimizer):
         # A scale deferred for gradients that are being discarded must not reach the next step's.
         self._grad_scale = None
         super().zero_grad(set_to_none=set_to_none)
+
+    @torch.no_grad()
+    def build_cuda_graph_plan(
+        self,
+        *,
+        grad_scale_buf: Tensor | None = None,
+        skip_buf: Tensor | None = None,
+    ) -> AdamWBF16GraphPlan | None:
+        """Build a static-buffer :class:`AdamWBF16GraphPlan` over parameters that currently hold ``p.grad``.
+
+        Returns ``None`` if any active parameter uses an unsupported layout (DTensor, non-contiguous, or non-Triton
+        bf16), allowing the caller to fall back cleanly.
+        """
+        self._grad_scale = None
+        pending: dict[tuple, list[tuple[_FusedUpdate, tuple[dict, Tensor, str]]]] = defaultdict(list)
+        fused_launches: list[_FusedGraphLaunch] = []
+        fused_params: list[Tensor] = []
+        fp32_params: list[_FP32GraphParam] = []
+        device: torch.device | None = None
+
+        def _flush_group(items: list[tuple[_FusedUpdate, tuple[dict, Tensor, str]]]) -> None:
+            updates = tuple(u for u, _ in items)
+            meta = tuple(m for _, m in items)
+            dev = updates[0].tensors[0].device
+            index_host, hparams_host, num_programs = _launch_tables(updates)
+            index_dev = index_host.to(dev)
+            hparams_dev = hparams_host.to(dev)
+            base_hparams_dev = torch.zeros((_BASE_HPARAM_ROWS, len(meta)), dtype=torch.float64, device=dev)
+            param_idx_dev = torch.tensor(
+                [_u64_to_i64(sr_param_index(name)) for _, _, name in meta], dtype=torch.int64, device=dev
+            )
+            fused_launches.append(
+                _FusedGraphLaunch(
+                    updates=updates,
+                    param_meta=meta,
+                    index_dev=index_dev,
+                    hparams_dev=hparams_dev,
+                    base_hparams_dev=base_hparams_dev,
+                    param_idx_dev=param_idx_dev,
+                    num_programs=num_programs,
+                    table_size=_tensors_per_launch(dev),
+                )
+            )
+
+        active_steps: set[int] = set()
+        for group in self.param_groups:
+            for p, name in zip(group["params"], group["param_names"], strict=True):
+                if hasattr(p, "_local_tensor"):
+                    return None
+                state = self.state[p]
+                if not state:
+                    state["step"] = 0
+                    state["exp_avg"] = torch.zeros_like(p)
+                    state["exp_avg_sq"] = torch.zeros_like(p)
+                if p.grad is None:
+                    continue
+                if hasattr(p.grad, "_local_tensor") or not p.is_contiguous() or not p.grad.is_contiguous():
+                    return None
+                if device is None:
+                    device = p.device
+                elif p.device != device:
+                    return None
+                active_steps.add(int(state["step"]))
+
+                if p.dtype == torch.bfloat16:
+                    if not (self._use_triton and p.is_cuda):
+                        return None
+                    fused_params.append(p)
+                    if not p.numel():
+                        continue
+                    placeholder_state = {**state, "step": state["step"] + 1}
+                    update = _fused_update(p, name, placeholder_state, group)
+                    bucket = pending[update.group_key]
+                    bucket.append((update, (group, p, name)))
+                    if len(bucket) == _tensors_per_launch(p.device):
+                        _flush_group(bucket)
+                        bucket.clear()
+                elif p.dtype == torch.float32:
+                    fp32_params.append(
+                        _FP32GraphParam(
+                            group=group,
+                            param=p,
+                            name=name,
+                            p_data=to_local(p).detach(),
+                            grad=to_local(p.grad),
+                            exp_avg=to_local(state["exp_avg"]),
+                            exp_avg_sq=to_local(state["exp_avg_sq"]),
+                            has_weight_decay=group["weight_decay"] != 0.0,
+                        )
+                    )
+                else:
+                    return None
+
+        for bucket in pending.values():
+            if bucket:
+                _flush_group(bucket)
+
+        if device is None or (not fused_launches and not fp32_params) or len(active_steps) != 1:
+            return None
+
+        opt_step_dev = self._shared_graph_opt_step_dev(device, next(iter(active_steps)))
+        fp32_hparams_dev = (
+            torch.zeros((8, len(fp32_params)), dtype=torch.float32, device=device) if fp32_params else None
+        )
+        fp32_base_hparams_dev = (
+            torch.zeros((_BASE_HPARAM_ROWS, len(fp32_params)), dtype=torch.float64, device=device)
+            if fp32_params
+            else None
+        )
+        plan = AdamWBF16GraphPlan(
+            optimizer=self,
+            fused_launches=tuple(fused_launches),
+            fp32_params=tuple(fp32_params),
+            fp32_hparams_dev=fp32_hparams_dev,
+            fp32_base_hparams_dev=fp32_base_hparams_dev,
+            opt_step_dev=opt_step_dev,
+            fused_params=tuple(fused_params),
+            grad_scale_buf=grad_scale_buf,
+            skip_buf=skip_buf,
+            device=device,
+        )
+        plan.prepare_next_step()
+        return plan
 
     @torch.no_grad()
     def step(self, closure=None):
@@ -507,6 +958,14 @@ class AdamWBF16(DeviceStepSkipMixin, torch.optim.Optimizer):
                 _fused_adam_bf16_step(launch, grad_scale, skip)
         if fused_params:
             torch.autograd.graph.increment_version(fused_params)
+        if self._graph_opt_step_dev is not None:
+            # Keep the shared device counter synchronized when an eager fallback step runs between graph replays.
+            eff = self._graph_opt_step_dev + 1
+            if skip is not None:
+                skip_on_dev = skip.to(device=self._graph_opt_step_dev.device)
+                torch.where(skip_on_dev, self._graph_opt_step_dev, eff, out=self._graph_opt_step_dev)
+            else:
+                self._graph_opt_step_dev.copy_(eff)
         return loss
 
 

@@ -2,10 +2,13 @@
 module."""
 
 import logging
+import math
+from dataclasses import dataclass
 from typing import Any, ClassVar, Literal
 
 import torch
 import torch.nn as nn
+import torch.optim.optimizer as optim_module
 
 from halo.checkpoint.parallel.adapters import reject_adapters_over_drawn_weights
 from halo.checkpoint.parallel.ep import reject_unmergeable_ep_sharded_save
@@ -22,6 +25,9 @@ from halo.distributed.parallelism_rules import (
     reject_custom_parallelism_under_accelerate,
 )
 from halo.distributed.rank_uniform_env import agree_rank_uniform_env
+from halo.env import sm120_dense_lowp_mode
+from halo.kernels.fused_lora import warm_sm120_dense_lora_model
+from halo.kernels.sm120_dense_lowp import offloaded_bf16_weight_stats, sm120_dense_weight_cache_stats
 from halo.model_loading.liger.dispatch import (
     sanitize_liger_config,
     trl_reapplication_config,
@@ -50,6 +56,7 @@ from halo.models.introspection.context_window import bounded_row_length
 from halo.models.introspection.unwrapping import find_peft_model, unwrap_framework_wrappers
 from halo.models.moe.config_fields import resolve_active_router_aux_loss_coef
 from halo.models.moe.router_logits import mark_router_logits_forced_off
+from halo.models.peft_adapters import patch_peft_lora_linear
 from halo.optimizers.registry import (
     NAMED_OPTIMIZER_BUILDERS,
     optim_name,
@@ -81,6 +88,7 @@ from halo.trainers.construction.training_args_overrides import (
     disable_trl_liger,
     uses_evaluation,
 )
+from halo.trainers.cuda_graph_runner import DeferredScalarLogger, FullStepResult
 from halo.trainers.loop.checkpointing import CheckpointingMixin
 from halo.trainers.loop.dataloaders import DataParallelLoaderMixin
 from halo.trainers.loop.evaluation import EvaluationMixin
@@ -108,6 +116,18 @@ logger = logging.getLogger(__name__)
 
 # Peak-allocated device fraction: a rank this close to full after the first optimizer step OOMs on a later backward.
 MEMORY_MARGIN_WARN_RATIO = 0.92
+
+
+@dataclass
+class _FullStepWindowMetrics:
+    """Per-logging-window device metric accumulators shared by multi-step full-step CUDA mega-graph windows."""
+
+    acc_num: torch.Tensor | None
+    acc_den: torch.Tensor | None
+    entropy_num: torch.Tensor | None
+    aux_loss_sum: torch.Tensor | None
+    aux_loss_count: int
+    attended_tokens: int
 
 
 def thin_memory_margin_message(peak_bytes: int, total_bytes: int, rank: int) -> str | None:
@@ -390,6 +410,7 @@ class DistributedTrainerMixin(
         if config.is_tp_mode:
             reject_lora_under_tp(self._top_level_model())
         if (peft_model := find_peft_model(self.model)) is not None:
+            patch_peft_lora_linear()
             apply_expert_lora_trainability(peft_model)
             if self._find_cp_wrapper() is not None:
                 apply_cp_adapter_trainability(peft_model)
@@ -562,6 +583,22 @@ class DistributedTrainerMixin(
         # FSDP2's dynamic subclass is absent from _CAN_RECORD_REGISTRY, so router logits go uncaptured.
         if self._fsdp_wrapped:
             self._register_output_capturing_for_fsdp()
+        # Post-PEFT, post-cast, post-wrap: stream SM120 MXFP8/NVFP4 quantization with immediate CPU BF16 offload
+        # and precompile kernels before torch.compile or step 1.
+        if peft_model is not None:
+            before_count, _ = sm120_dense_weight_cache_stats()
+            cached_count, cached_bytes = warm_sm120_dense_lora_model(peft_model)
+            if cached_count > before_count and is_global_main_process():
+                offloaded_count, offloaded_bytes = offloaded_bf16_weight_stats()
+                logger.info(
+                    "Pre-quantized %d frozen dense LoRA base projections for SM120 %s "
+                    "(%.2f GB cache, %d BF16 base weights / %.2f GB offloaded to CPU)",
+                    cached_count,
+                    sm120_dense_lowp_mode(),
+                    cached_bytes / 1e9,
+                    offloaded_count,
+                    offloaded_bytes / 1e9,
+                )
         self._apply_torch_compile()
 
     def _move_model_to_device(self, model, device):
@@ -610,15 +647,335 @@ class DistributedTrainerMixin(
                     mode_metrics["num_attended_tokens_seen"] = mode_metrics.pop("num_tokens")
         if hasattr(self, "state") and self.state.global_step != 0:
             logs.update(_parallelism_log_fields(self.parallelism_config, self._ep_config, bool(self._ep_layers())))
-            self._drain_token_counts()
+            if not getattr(self, "_emitting_deferred_log", False):
+                self._drain_token_counts()
             total_output_tokens = getattr(self, "_cumulative_unmasked_output_tokens", None)
             if total_output_tokens is not None:
                 logs["num_unmasked_output_tokens_seen"] = total_output_tokens
         super().log(logs, start_time)
 
+    def _get_deferred_scalar_logger(self) -> DeferredScalarLogger:
+        deferred = getattr(self, "_deferred_scalar_logger", None)
+        if deferred is None:
+            deferred = DeferredScalarLogger()
+            self._deferred_scalar_logger = deferred
+        return deferred
+
+    def _settle_step_verdict(self, opt: Any, step: int, grad_norm: float | None, *, fullstep_inflight: bool) -> None:
+        skipped = grad_norm is not None and not math.isfinite(grad_norm)
+        # When a newer full-step replay already ran commit_host_step(), roll back only the step counter so the
+        # in-flight step's _state_before_step snapshot stays intact.
+        if fullstep_inflight:
+            if skipped:
+                fast_rb = getattr(opt, "_fast_step_rollback", None)
+                if fast_rb is not None:
+                    for st in fast_rb:
+                        if st.get("step", 0) > 0:
+                            st["step"] -= 1
+                else:
+                    for group in opt.param_groups:
+                        for p in group["params"]:
+                            if p in opt.state and opt.state[p].get("step", 0) > 0:
+                                opt.state[p]["step"] -= 1
+                    before = getattr(opt, "_state_before_step", None)
+                    if before is not None:
+                        for _, snap in before:
+                            if snap is not None and snap.get("step", 0) > 0:
+                                snap["step"] -= 1
+        else:
+            opt.settle_step(skipped=skipped)
+        if grad_norm is not None:
+            self._record_verdict(step, grad_norm)
+
+    def _emit_deferred_log(self, payload: dict[str, Any]) -> None:
+        settle = payload["settle_verdict"]
+        if settle is not None:
+            step, opt = settle
+            self._settle_step_verdict(
+                opt,
+                step,
+                payload["grad_norm"],
+                fullstep_inflight=getattr(self, "_fullstep_result", None) is not None,
+            )
+
+        window = max(int(payload["window_steps"]), 1)
+        applied = window - self._window_steps_skipped
+        self._window_loss_scale = window / applied if applied else math.nan
+
+        logs: dict[str, float] = {"loss": payload["tr_loss_scalar"] / window}
+        if payload["grad_norm"] is not None:
+            logs["grad_norm"] = payload["grad_norm"]
+        if payload["learning_rate"] is not None:
+            logs["learning_rate"] = payload["learning_rate"]
+
+        self._total_loss_scalar += payload["tr_loss_scalar"]
+        self.state.num_input_tokens_seen += payload["input_tokens_delta"]
+        self.state.total_flos += payload["flos_delta"]
+        if payload["output_tokens_delta"] > 0 or getattr(self, "_cumulative_unmasked_output_tokens", None) is not None:
+            self._cumulative_unmasked_output_tokens = (
+                getattr(self, "_cumulative_unmasked_output_tokens", None) or 0
+            ) + payload["output_tokens_delta"]
+
+        if hasattr(self, "_total_train_tokens") and hasattr(self, "_metrics"):
+            self._total_train_tokens += payload["attended_tokens"]
+            self._metrics["train"]["num_attended_tokens_seen"] = [self._total_train_tokens]
+            if payload["mean_token_accuracy"] is not None:
+                self._metrics["train"]["mean_token_accuracy"].append(payload["mean_token_accuracy"])
+            if payload["entropy"] is not None:
+                self._metrics["train"]["entropy"].append(payload["entropy"])
+
+        saved_step = self.state.global_step
+        saved_epoch = self.state.epoch
+        self.state.global_step = payload["step"]
+        self.state.epoch = payload["epoch"]
+        self._emitting_deferred_log = True
+        try:
+            self.log(logs, payload["start_time"])
+        finally:
+            self._emitting_deferred_log = False
+            self.state.global_step = saved_step
+            self.state.epoch = saved_epoch
+            self._window_loss_scale = 1.0
+            self._window_steps_skipped = 0
+
+    def _flush_deferred_logs(
+        self, *, ready_only: bool = False, if_full: bool = False, all_pending: bool = False
+    ) -> int:
+        deferred = getattr(self, "_deferred_scalar_logger", None)
+        if deferred is None or deferred.pending_count == 0:
+            return 0
+        if ready_only:
+            return deferred.flush_ready(self._emit_deferred_log)
+        if if_full:
+            return deferred.flush_if_full(self._emit_deferred_log)
+        if all_pending:
+            return deferred.flush_all(self._emit_deferred_log)
+        return 0
+
+    def _can_defer_log_step(
+        self,
+        tr_loss: torch.Tensor,
+        window_metrics: _FullStepWindowMetrics | None,
+    ) -> bool:
+        if window_metrics is None or not isinstance(tr_loss, torch.Tensor) or not tr_loss.is_cuda:
+            return False
+        if window_metrics.aux_loss_count > 0:
+            return False
+        if not self._get_deferred_scalar_logger().can_defer(self, tr_loss):
+            return False
+        loss_metrics = getattr(self, "_loss_metrics", None)
+        return not (loss_metrics is not None and loss_metrics["train"]._records)
+
+    def _snapshot_token_deltas_no_sync(self) -> tuple[torch.Tensor | int, torch.Tensor | int, float]:
+        """Detach and reset per-window token/FLOPs accumulators without triggering a CUDA host sync."""
+        unsummed = getattr(self, "_unsummed_input_tokens", 0)
+        input_delta: torch.Tensor | int = unsummed.detach() if isinstance(unsummed, torch.Tensor) else int(unsummed)
+        self._unsummed_input_tokens = 0
+        accum = getattr(self, "_local_unmasked_token_accum", None)
+        output_delta: torch.Tensor | int = accum.detach() if isinstance(accum, torch.Tensor) else int(accum or 0)
+        self._local_unmasked_token_accum = None
+        flos_delta = float(getattr(self, "current_flos", 0.0))
+        self.current_flos = 0
+        return input_delta, output_delta, flos_delta
+
+    def _clip_grad_norm(self, model):
+        fullstep: FullStepResult | None = getattr(self, "_fullstep_result", None)
+        if fullstep is not None:
+            return fullstep.grad_norm
+        return super()._clip_grad_norm(model)
+
+    def _get_grad_norm(self, model, grad_norm=None):
+        fullstep: FullStepResult | None = getattr(self, "_fullstep_result", None)
+        if fullstep is not None:
+            if self._unread_verdict is not None:
+                (prev_step, prev_opt), self._unread_verdict = self._unread_verdict, None
+                if self._verdict_copied is not None:
+                    self._verdict_copied.synchronize()
+                prev_norm = float(self._verdict_norm)
+                self._settle_step_verdict(prev_opt, prev_step, prev_norm, fullstep_inflight=True)
+            step = self.state.global_step + 1
+            norm = fullstep.grad_norm
+            if self._verdict_norm is None:
+                self._verdict_norm = torch.empty((), dtype=torch.float32, pin_memory=norm.is_cuda)
+                self._verdict_copied = torch.cuda.Event() if norm.is_cuda else None
+            self._verdict_norm.copy_(norm, non_blocking=norm.is_cuda)
+            if self._verdict_copied is not None:
+                self._verdict_copied.record(torch.cuda.current_stream(norm.device))
+            self._device_skip = (step, fullstep.skip)
+            return norm
+        return super()._get_grad_norm(model, grad_norm=grad_norm)
+
+    def _hand_over_verdict(self, optimizer) -> bool:
+        fullstep: FullStepResult | None = getattr(self, "_fullstep_result", None)
+        if fullstep is not None and not getattr(self, "_materializing_optimizer_state", False):
+            # Preserve PyTorch's global optimizer step pre/post hooks (including benchmark parameter-step recorders)
+            # while static grad buffers remain bound before model.zero_grad().
+            for hook in list(optim_module._global_optimizer_pre_hooks.values()):
+                hook(optimizer, (), {})
+            if self._device_skip is not None:
+                (step, flag), self._device_skip = self._device_skip, None
+                torch.where(flag, self._tr_loss_before_step, self._tr_loss, out=self._tr_loss)
+                self._unread_verdict = (step, optimizer)
+            optimizer._opt_called = True
+            for hook in list(getattr(optimizer, "_optimizer_step_post_hooks", {}).values()):
+                hook(optimizer, (), {})
+            for hook in list(optim_module._global_optimizer_post_hooks.values()):
+                hook(optimizer, (), {})
+            return True
+        return super()._hand_over_verdict(optimizer)
+
+    def _accumulate_fullstep_window_metrics(self, fullstep: FullStepResult) -> None:
+        """Accumulate per-step accuracy, entropy, aux-loss, and attended tokens across multi-step log windows."""
+        prev: _FullStepWindowMetrics | None = getattr(self, "_fullstep_window_metrics", None)
+        if prev is None:
+            self._fullstep_window_metrics = _FullStepWindowMetrics(
+                acc_num=fullstep.acc_num.detach().clone() if fullstep.acc_num is not None else None,
+                acc_den=fullstep.acc_den.detach().clone() if fullstep.acc_den is not None else None,
+                entropy_num=fullstep.entropy_num.detach().clone() if fullstep.entropy_num is not None else None,
+                aux_loss_sum=fullstep.aux_loss.detach().clone() if fullstep.aux_loss is not None else None,
+                aux_loss_count=1 if fullstep.aux_loss is not None else 0,
+                attended_tokens=fullstep.attended_tokens,
+            )
+            return
+        if fullstep.acc_num is not None and fullstep.acc_den is not None:
+            if prev.acc_num is None or prev.acc_den is None:
+                prev.acc_num = fullstep.acc_num.detach().clone()
+                prev.acc_den = fullstep.acc_den.detach().clone()
+            else:
+                prev.acc_num.add_(fullstep.acc_num.detach())
+                prev.acc_den.add_(fullstep.acc_den.detach())
+        if fullstep.entropy_num is not None:
+            if prev.entropy_num is None:
+                prev.entropy_num = fullstep.entropy_num.detach().clone()
+            else:
+                prev.entropy_num.add_(fullstep.entropy_num.detach())
+        if fullstep.aux_loss is not None:
+            if prev.aux_loss_sum is None:
+                prev.aux_loss_sum = fullstep.aux_loss.detach().clone()
+            else:
+                prev.aux_loss_sum.add_(fullstep.aux_loss.detach())
+            prev.aux_loss_count += 1
+        prev.attended_tokens += fullstep.attended_tokens
+
+    def _drain_fullstep_window_into_loss_metrics(self) -> None:
+        """Move any accumulated full-step window metrics into ``_loss_metrics['train']`` before eager/sync paths."""
+        window_metrics: _FullStepWindowMetrics | None = getattr(self, "_fullstep_window_metrics", None)
+        self._fullstep_window_metrics = None
+        if window_metrics is not None and hasattr(self, "_loss_metrics"):
+            metrics = self._loss_metrics["train"]
+            if window_metrics.acc_num is not None and window_metrics.acc_den is not None:
+                metrics.fraction("mean_token_accuracy", window_metrics.acc_num, window_metrics.acc_den)
+                if window_metrics.entropy_num is not None:
+                    metrics.fraction("entropy", window_metrics.entropy_num, window_metrics.acc_den)
+            metrics.sum("attended_tokens", window_metrics.attended_tokens)
+            if window_metrics.aux_loss_sum is not None and window_metrics.aux_loss_count > 0:
+                metrics.fraction("aux_loss", window_metrics.aux_loss_sum, window_metrics.aux_loss_count)
+
+    def _maybe_log_save_evaluate(
+        self,
+        tr_loss,
+        grad_norm,
+        model,
+        trial,
+        epoch,
+        ignore_keys_for_eval,
+        start_time,
+        learning_rate=None,
+    ):
+        self._fullstep_result = None
+        control = self.control
+        should_log_now = control.should_log and self.state.global_step > self._globalstep_last_logged
+        if should_log_now:
+            window_metrics = getattr(self, "_fullstep_window_metrics", None)
+            if self._can_defer_log_step(tr_loss, window_metrics):
+                self._fullstep_window_metrics = None
+                self._flush_deferred_logs(if_full=True)
+                unread_verdict, self._unread_verdict = self._unread_verdict, None
+                input_delta, output_delta, flos_delta = self._snapshot_token_deltas_no_sync()
+                lr = learning_rate if learning_rate is not None else self._get_learning_rate()
+                self._get_deferred_scalar_logger().enqueue(
+                    tr_loss=tr_loss,
+                    grad_norm=grad_norm,
+                    token_acc_num=window_metrics.acc_num,
+                    token_acc_den=window_metrics.acc_den,
+                    entropy_num=window_metrics.entropy_num,
+                    step=self.state.global_step,
+                    epoch=epoch,
+                    window_steps=self.state.global_step - self._globalstep_last_logged,
+                    learning_rate=lr,
+                    start_time=start_time,
+                    attended_tokens=window_metrics.attended_tokens,
+                    input_tokens_delta=input_delta,
+                    output_tokens_delta=output_delta,
+                    flos_delta=flos_delta,
+                    settle_verdict=unread_verdict,
+                )
+                self._globalstep_last_logged = self.state.global_step
+                return
+
+        if should_log_now or control.should_evaluate or control.should_save or control.should_training_stop:
+            if control.should_evaluate or control.should_save or control.should_training_stop:
+                runner = getattr(self, "_cuda_graph_runner", None)
+                if runner is not None:
+                    runner.flush_deferred_zero_grad()
+                    if control.should_evaluate:
+                        runner.invalidate_train_mode()
+            self._flush_deferred_logs(all_pending=True)
+            self._drain_fullstep_window_into_loss_metrics()
+
+        super()._maybe_log_save_evaluate(
+            tr_loss,
+            grad_norm,
+            model,
+            trial,
+            epoch,
+            ignore_keys_for_eval,
+            start_time,
+            learning_rate=learning_rate,
+        )
+
+    def _run_epoch(self, model, epoch, train_dataloader, *args, **kwargs):
+        """Defer ``model.zero_grad()`` after full-step CUDA mega-graph replays (which zero static grad buffers
+        on-device at replay start), restoring the original method and flushing any deferred bindings on exit."""
+        orig_zero_grad = model.zero_grad
+        had_instance_attr = "zero_grad" in model.__dict__
+
+        def _deferred_fullstep_zero_grad(set_to_none: bool = True):
+            if getattr(self, "_fullstep_result", None) is not None:
+                runner = getattr(self, "_cuda_graph_runner", None)
+                if runner is not None and runner.mark_fullstep_grads_deferred():
+                    return None
+            return orig_zero_grad(set_to_none=set_to_none)
+
+        model.zero_grad = _deferred_fullstep_zero_grad
+        try:
+            return super()._run_epoch(model, epoch, train_dataloader, *args, **kwargs)
+        finally:
+            if had_instance_attr:
+                model.zero_grad = orig_zero_grad
+            else:
+                model.__dict__.pop("zero_grad", None)
+            runner = getattr(self, "_cuda_graph_runner", None)
+            if runner is not None:
+                runner.flush_deferred_zero_grad()
+
+    def _finalize_training(self, *args, **kwargs):
+        self._flush_deferred_logs(all_pending=True)
+        self._drain_fullstep_window_into_loss_metrics()
+        runner = getattr(self, "_cuda_graph_runner", None)
+        if runner is not None:
+            runner.reset()
+        return super()._finalize_training(*args, **kwargs)
+
+    def _run_training_step(self, model, inputs, num_items_in_batch=None):
+        """Dispatch to the inherited TRL/HF ``training_step``; subclasses may wrap forward+backward here while keeping
+        ``DistributedTrainerMixin.training_step``'s recording, token/FLOPs accounting and FSDP2 hooks intact."""
+        return super().training_step(model, inputs, num_items_in_batch)
+
     def training_step(self, model, inputs, num_items_in_batch=None):
         """Arm FSDP2's per-window toggles and complete its post-backward after the inherited step. COLLECTIVE once a
         step's last backward is done, which frees the DeepEP buffers its grows retired."""
+        self._fullstep_result = None
         self._accumulate_unmasked_output_tokens(self._extract_output_token_count(inputs))
         self._accumulate_attention_flops(inputs)
         if self._pp_runner is not None:
@@ -630,7 +987,7 @@ class DistributedTrainerMixin(
         # HF sets sync_gradients before every training_step, so this is the window's last microbatch.
         self._set_window_end(self.accelerator.sync_gradients)
         try:
-            loss = super().training_step(model, inputs, num_items_in_batch)
+            loss = self._run_training_step(model, inputs, num_items_in_batch)
         except torch.OutOfMemoryError as e:
             # The peers die on launch failures in whatever kernel is on-stream (DeepEP combine, cuBLAS; Xid 43),
             # which read like a compute bug, so the rank that ran out of memory says so, whichever rank it is.
@@ -640,6 +997,14 @@ class DistributedTrainerMixin(
                 f"context tearing down; diagnose this OOM, not those. {e}"
             )
             raise
+        fullstep: FullStepResult | None = getattr(self, "_fullstep_result", None)
+        if fullstep is not None:
+            self._accumulate_fullstep_window_metrics(fullstep)
+            # While the GPU executes this step's mega-graph asynchronously, flush the previous step's deferred log.
+            self._flush_deferred_logs(if_full=True)
+            return loss
+        self._flush_deferred_logs(ready_only=True)
+        self._drain_fullstep_window_into_loss_metrics()
         self._finish_fsdp2_backward(model)
         if self.accelerator.sync_gradients:
             free_retired_ep_buffers()
@@ -663,6 +1028,10 @@ class DistributedTrainerMixin(
 
     def prediction_step(self, model, inputs, prediction_loss_only=True, ignore_keys=None):
         """Under PP the eval step must run through the schedule (no rank holds the whole model)."""
+        runner = getattr(self, "_cuda_graph_runner", None)
+        if runner is not None:
+            runner.flush_deferred_zero_grad()
+            runner.invalidate_train_mode()
         if self._pp_runner is not None:
             return self._pp_prediction_step(inputs, prediction_loss_only)
         return super().prediction_step(model, inputs, prediction_loss_only, ignore_keys=ignore_keys)

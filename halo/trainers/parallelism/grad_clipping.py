@@ -3,7 +3,6 @@ EP/TP/FSDP/PP shards, and the primitives every clip path shares."""
 
 from __future__ import annotations
 
-import math
 from collections.abc import Callable
 
 import torch
@@ -14,6 +13,7 @@ from torch.distributed.tensor import DTensor
 from halo.distributed.mesh import MeshDim, dp_group, mesh_dim_names, tp_group
 from halo.hardware import current_device
 from halo.trainers.parallelism.ep_layers import require_ep_config
+from halo.trainers.parallelism.grad_norm import clip_coefficient, is_clipping_enabled, local_grad_norm_sq
 
 
 def require_l2(norm_type, path: str) -> None:
@@ -34,30 +34,9 @@ def trainable_clip_params(parameters) -> list[nn.Parameter]:
     return [p for p in parameters if p.requires_grad]
 
 
-def is_clipping_enabled(max_norm) -> bool:
-    """``max_grad_norm <= 0`` or unset disables clipping (HF's convention), where scaling by ``0 / norm`` would zero
-    every gradient. transformers' infinite threshold at ``<= 0`` clips nothing either, so it skips the pass."""
-    return bool(max_norm) and 0 < max_norm < math.inf
-
-
 def local_grad_shards(params) -> list[torch.Tensor]:
     """``_foreach`` ops refuse DTensors and plain tensors together."""
     return [g.to_local() if isinstance(g, DTensor) else g for g in (p.grad for p in params) if g is not None]
-
-
-def local_grad_norm_sq(shards: list[torch.Tensor], *, device) -> torch.Tensor:
-    """This rank's summed squared L2 norms, 0-dim on ``device``, accumulated in fp32 rather than the shard's bf16. An
-    empty list returns a zero, since every caller reduces the result across ranks."""
-    if not shards:
-        return torch.zeros((), device=device, dtype=torch.float32)
-    norms = torch._foreach_norm(shards, dtype=torch.float32)
-    return torch.linalg.vector_norm(torch.stack(norms)).pow(2).to(device)
-
-
-def clip_coefficient(max_norm: float | torch.Tensor, total_norm: torch.Tensor) -> torch.Tensor:
-    """``min(1, max_norm / total_norm)``, device-resident. ``nan_to_num`` before the clamp leaves gradients untouched
-    on a NaN norm; the epsilon guards an all-zero step, as torch's own clip does."""
-    return torch.nan_to_num(max_norm / (total_norm + 1e-6), nan=1.0).clamp(max=1.0)
 
 
 def scale_shards_to_max_norm_(

@@ -308,7 +308,10 @@ def _world_states(
 def world_sums(values: Sequence[Count]) -> list[float]:
     """COLLECTIVE. One all-reduce read back once; every rank sends the same count, zeros with nothing to report. For a
     counter kept across steps, read where TRL's ``log`` would report one rank's."""
-    local = _column(values, _home_device(values) or collective_device())
+    home = _home_device(values)
+    if not is_multi_rank_run() and (home is None or home.type == "cpu"):
+        return [float(value.item() if torch.is_tensor(value) else value) for value in values]
+    local = _column(values, home or collective_device())
     if is_multi_rank_run():
         local = local.to(collective_device())
         dist.all_reduce(local)
