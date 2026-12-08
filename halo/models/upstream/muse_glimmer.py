@@ -18,6 +18,7 @@ from trl.trainer.utils import entropy_from_logits
 
 from halo.env import (
     muse_fused_triton_ce_enabled,
+    muse_lm_head_nvfp4_bwd_enabled,
     muse_loss_chunk_rows,
     muse_single_pass_lm_head_enabled,
 )
@@ -25,9 +26,17 @@ from halo.kernels.coat_actcomp import is_coat_actcomp_context_active
 from halo.kernels.logprobs import LABEL_IGNORE_INDEX
 from halo.kernels.muse_glimmer_ce import (
     muse_fused_softcap_ce_inplace,
+    muse_fused_softcap_ce_split_nvfp4_sr,
+    muse_lm_head_add_target_rows,
     resolve_muse_ce_grad_scale,
     supports_muse_fused_triton_ce,
     warm_muse_fused_ce_kernels,
+)
+from halo.kernels.sm120_dense_lowp import (
+    evict_sm120_nvfp4_bwd_weight,
+    get_or_build_sm120_nvfp4_bwd_weight,
+    quack_nvfp4_mm,
+    supports_sm120_nvfp4_bwd_only_weight,
 )
 from halo.kernels.sm120_wt_stream import notify_sm120_wt_backward_start
 from halo.models.head_transform import HeadTransform, resolve_head_transform_spec
@@ -42,6 +51,87 @@ _FUSED_MAX_CHUNK_ROWS = 1024
 _FUSED_ROW_ALIGNMENT = 128
 _static_loss_local = threading.local()
 _single_pass_scale_local = threading.local()
+
+
+@dataclass(frozen=True)
+class _NVFP4ChunkScratch:
+    """Persistent per-device chunk scratch reused across chunks and CUDA Graph capture/replay."""
+
+    max_chunk: int
+    vocab_size: int
+    hidden_dim: int
+    out_dtype: torch.dtype
+    q_buf: torch.Tensor
+    sf_buf: torch.Tensor
+    pts_buf: torch.Tensor
+    row_m_buf: torch.Tensor
+    row_log_d_buf: torch.Tensor
+    row_amax_buf: torch.Tensor
+    target_coeff_buf: torch.Tensor
+    argmax_idx_buf: torch.Tensor
+    argmax_coeff_buf: torch.Tensor
+    dh_smooth_buf: torch.Tensor
+
+
+_NVFP4ScratchKey = tuple[int, int, int, torch.dtype]
+_nvfp4_chunk_scratch_cache: dict[torch.device, dict[_NVFP4ScratchKey, _NVFP4ChunkScratch]] = {}
+
+
+def _get_or_alloc_nvfp4_chunk_scratch(
+    device: torch.device,
+    max_chunk: int,
+    vocab_size: int,
+    hidden_dim: int,
+    out_dtype: torch.dtype,
+) -> _NVFP4ChunkScratch | None:
+    """Return persistent NVFP4 chunk scratch pinned per shape bucket so resizing for a larger chunk never frees a
+    buffer held by an already-captured smaller-shape CUDA Graph; returns ``None`` on capture miss."""
+    per_device = _nvfp4_chunk_scratch_cache.get(device)
+    key: _NVFP4ScratchKey = (max_chunk, vocab_size, hidden_dim, out_dtype)
+    if per_device is not None:
+        exact = per_device.get(key)
+        if exact is not None:
+            return exact
+        for cached in per_device.values():
+            if (
+                cached.max_chunk >= max_chunk
+                and cached.vocab_size == vocab_size
+                and cached.hidden_dim == hidden_dim
+                and cached.out_dtype == out_dtype
+            ):
+                return cached
+    if device.type == "cuda" and torch.cuda.is_current_stream_capturing():
+        return None
+    rk = (vocab_size + 63) // 64
+    max_rm = (max_chunk + 127) // 128
+    try:
+        scratch = _NVFP4ChunkScratch(
+            max_chunk=max_chunk,
+            vocab_size=vocab_size,
+            hidden_dim=hidden_dim,
+            out_dtype=out_dtype,
+            q_buf=torch.empty((max_chunk, rk * 32), device=device, dtype=torch.uint8),
+            sf_buf=torch.empty((max_rm, rk, 32, 4, 4), device=device, dtype=torch.float8_e4m3fn),
+            pts_buf=torch.empty((1,), device=device, dtype=torch.float32),
+            row_m_buf=torch.empty((max_chunk,), device=device, dtype=torch.float32),
+            row_log_d_buf=torch.empty((max_chunk,), device=device, dtype=torch.float32),
+            row_amax_buf=torch.empty((max_chunk,), device=device, dtype=torch.float32),
+            target_coeff_buf=torch.empty((max_chunk,), device=device, dtype=torch.float32),
+            argmax_idx_buf=torch.empty((max_chunk,), device=device, dtype=torch.int64),
+            argmax_coeff_buf=torch.empty((max_chunk,), device=device, dtype=torch.float32),
+            dh_smooth_buf=torch.empty((max_chunk, hidden_dim), device=device, dtype=out_dtype),
+        )
+    except torch.OutOfMemoryError:
+        return None
+    _nvfp4_chunk_scratch_cache.setdefault(device, {})[key] = scratch
+    return scratch
+
+
+def _clear_nvfp4_chunk_scratch(device: torch.device | None = None) -> None:
+    if device is None:
+        _nvfp4_chunk_scratch_cache.clear()
+    elif not (device.type == "cuda" and torch.cuda.is_current_stream_capturing()):
+        _nvfp4_chunk_scratch_cache.pop(device, None)
 
 
 def _identity_saved_tensor(tensor: torch.Tensor) -> torch.Tensor:
@@ -239,40 +329,116 @@ def _run_fused_triton_ce_chunks(
 
     weight_c = weight if weight.dtype == out_dtype else weight.to(out_dtype)
     max_chunk = min(num_rows, chunk_rows)
-    raw_buf = torch.empty((max_chunk, weight.shape[0]), device=hidden.device, dtype=out_dtype)
+    vocab_size = int(weight.shape[0])
+    hidden_dim = int(weight.shape[1])
+    nvfp4_enabled = muse_lm_head_nvfp4_bwd_enabled()
+    if not nvfp4_enabled or need_weight_grad:
+        evict_sm120_nvfp4_bwd_weight(weight)
+        _clear_nvfp4_chunk_scratch(hidden.device)
+    w_bwd_nvfp4 = (
+        get_or_build_sm120_nvfp4_bwd_weight(weight)
+        if (
+            nvfp4_enabled
+            and need_hidden_grad
+            and not need_weight_grad
+            and grad_scale is not None
+            and out_dtype == torch.bfloat16
+            and weight.dtype == torch.bfloat16
+            and supports_sm120_nvfp4_bwd_only_weight(weight)
+        )
+        else None
+    )
+    nvfp4_scratch = (
+        _get_or_alloc_nvfp4_chunk_scratch(hidden.device, max_chunk, vocab_size, hidden_dim, out_dtype)
+        if w_bwd_nvfp4 is not None
+        else None
+    )
+    raw_buf = torch.empty((max_chunk, vocab_size), device=hidden.device, dtype=out_dtype)
     loss_all = hidden.new_empty((num_rows,), dtype=torch.float32) if need_metrics else None
     loss_scratch = None if need_metrics else hidden.new_empty((max_chunk,), dtype=torch.float32)
     hits_all = targets.new_empty((num_rows,), dtype=torch.int64) if need_metrics else None
     entropy = hidden.new_empty((num_rows,), dtype=torch.float32) if need_metrics else None
-    with torch.no_grad():
-        for i in range(0, num_rows, chunk_rows):
-            end = min(i + chunk_rows, num_rows)
-            m = end - i
-            rows = hidden[i:end]
-            rows_c = rows if rows.dtype == out_dtype else rows.to(out_dtype)
-            raw_view = raw_buf[:m]
-            torch.mm(rows_c, weight_c.t(), out=raw_view)
-            muse_fused_softcap_ce_inplace(
-                raw_view,
-                targets[i:end],
-                grad_scale=grad_scale,
-                logit_scale=transform.logit_scale,
-                softcap=transform.softcap,
-                ignore_index=LABEL_IGNORE_INDEX,
-                compute_grad=compute_grad,
-                return_entropy=need_metrics,
-                return_hits=need_metrics,
-                loss_out=loss_all[i:end] if loss_all is not None else loss_scratch[:m],
-                entropy_out=entropy[i:end] if entropy is not None else None,
-                hits_out=hits_all[i:end] if hits_all is not None else None,
-            )
-            if grad_hidden is not None:
-                if grad_hidden.dtype == out_dtype:
-                    torch.mm(raw_view, weight_c, out=grad_hidden[i:end])
-                else:
-                    grad_hidden[i:end] = torch.mm(raw_view, weight_c)
-            if grad_weight is not None:
-                grad_weight.addmm_(raw_view.t().float(), rows_c.float())
+    if w_bwd_nvfp4 is not None and nvfp4_scratch is not None:
+        assert grad_hidden is not None and grad_scale is not None
+        with torch.no_grad():
+            for i in range(0, num_rows, chunk_rows):
+                end = min(i + chunk_rows, num_rows)
+                m = end - i
+                rm = (m + 127) // 128
+                rows = hidden[i:end]
+                rows_c = rows if rows.dtype == out_dtype else rows.to(out_dtype)
+                raw_view = raw_buf[:m]
+                torch.mm(rows_c, weight_c.t(), out=raw_view)
+                muse_fused_softcap_ce_split_nvfp4_sr(
+                    raw_view,
+                    targets[i:end],
+                    grad_scale=grad_scale,
+                    logit_scale=transform.logit_scale,
+                    softcap=transform.softcap,
+                    ignore_index=LABEL_IGNORE_INDEX,
+                    return_entropy=need_metrics,
+                    return_hits=need_metrics,
+                    loss_out=loss_all[i:end] if loss_all is not None else loss_scratch[:m],
+                    entropy_out=entropy[i:end] if entropy is not None else None,
+                    hits_out=hits_all[i:end] if hits_all is not None else None,
+                    q_out=nvfp4_scratch.q_buf[:m],
+                    sf_out=nvfp4_scratch.sf_buf[:rm],
+                    pts_out=nvfp4_scratch.pts_buf,
+                    row_m_out=nvfp4_scratch.row_m_buf[:m],
+                    row_log_d_out=nvfp4_scratch.row_log_d_buf[:m],
+                    row_amax_out=nvfp4_scratch.row_amax_buf[:m],
+                    target_coeff_out=nvfp4_scratch.target_coeff_buf[:m],
+                    argmax_idx_out=nvfp4_scratch.argmax_idx_buf[:m],
+                    argmax_coeff_out=nvfp4_scratch.argmax_coeff_buf[:m],
+                )
+                dh_smooth = quack_nvfp4_mm(
+                    nvfp4_scratch.q_buf[:m],
+                    nvfp4_scratch.sf_buf[:rm],
+                    nvfp4_scratch.pts_buf,
+                    w_bwd_nvfp4,
+                    out_dtype=out_dtype,
+                    out=nvfp4_scratch.dh_smooth_buf[:m],
+                )
+                muse_lm_head_add_target_rows(
+                    dh_smooth,
+                    weight_c,
+                    targets[i:end],
+                    nvfp4_scratch.target_coeff_buf[:m],
+                    argmax_idx=nvfp4_scratch.argmax_idx_buf[:m],
+                    argmax_coeff=nvfp4_scratch.argmax_coeff_buf[:m],
+                    out=grad_hidden[i:end],
+                    ignore_index=LABEL_IGNORE_INDEX,
+                )
+    else:
+        with torch.no_grad():
+            for i in range(0, num_rows, chunk_rows):
+                end = min(i + chunk_rows, num_rows)
+                m = end - i
+                rows = hidden[i:end]
+                rows_c = rows if rows.dtype == out_dtype else rows.to(out_dtype)
+                raw_view = raw_buf[:m]
+                torch.mm(rows_c, weight_c.t(), out=raw_view)
+                muse_fused_softcap_ce_inplace(
+                    raw_view,
+                    targets[i:end],
+                    grad_scale=grad_scale,
+                    logit_scale=transform.logit_scale,
+                    softcap=transform.softcap,
+                    ignore_index=LABEL_IGNORE_INDEX,
+                    compute_grad=compute_grad,
+                    return_entropy=need_metrics,
+                    return_hits=need_metrics,
+                    loss_out=loss_all[i:end] if loss_all is not None else loss_scratch[:m],
+                    entropy_out=entropy[i:end] if entropy is not None else None,
+                    hits_out=hits_all[i:end] if hits_all is not None else None,
+                )
+                if grad_hidden is not None:
+                    if grad_hidden.dtype == out_dtype:
+                        torch.mm(raw_view, weight_c, out=grad_hidden[i:end])
+                    else:
+                        grad_hidden[i:end] = torch.mm(raw_view, weight_c)
+                if grad_weight is not None:
+                    grad_weight.addmm_(raw_view.t().float(), rows_c.float())
     del raw_buf, loss_scratch
     total = loss_all.sum() if loss_all is not None else None
     hits = hits_all.sum().to(dtype=targets.dtype) if hits_all is not None else None

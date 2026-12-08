@@ -824,22 +824,23 @@ def test_ws12_triton_kernels_sm120_zero_stack_spills(tmp_path: Path):
                 u8_ptrs={"sf_mx_ptr"},
             )
 
-    _check(
-        muse_mod._centered_norm_bwd_1pass_kernel,
-        {"BLOCK_H": block_h},
-        num_warps=nw,
-        num_stages=1,
-        fp32_ptrs={"rstd_ptr"},
-    )
-    for w_fp32 in (set(), {"weight_ptr"}):
+    for has_grad_res in (False, True):
         _check(
-            muse_mod._centered_norm_bwd_amax_1pass_kernel,
-            {"BLOCK_H": block_h},
+            muse_mod._centered_norm_bwd_1pass_kernel,
+            {"BLOCK_H": block_h, "HAS_GRAD_RESIDUAL": has_grad_res},
             num_warps=nw,
             num_stages=1,
-            fp32_ptrs={"rstd_ptr"} | w_fp32,
-            i32_ptrs={"amax_bits_ptr"},
+            fp32_ptrs={"rstd_ptr"},
         )
+        for w_fp32 in (set(), {"weight_ptr"}):
+            _check(
+                muse_mod._centered_norm_bwd_amax_1pass_kernel,
+                {"BLOCK_H": block_h, "HAS_GRAD_RESIDUAL": has_grad_res},
+                num_warps=nw,
+                num_stages=1,
+                fp32_ptrs={"rstd_ptr"} | w_fp32,
+                i32_ptrs={"amax_bits_ptr"},
+            )
     _check(
         muse_mod._centered_norm_bwd_amax_kernel,
         {"BLOCK": muse_mod._NORM_COLUMNS},
@@ -847,24 +848,25 @@ def test_ws12_triton_kernels_sm120_zero_stack_spills(tmp_path: Path):
         i32_ptrs={"amax_bits_ptr"},
     )
     for gs in (COAT_DEFAULT_GROUP_SIZE, COAT_FALLBACK_GROUP_SIZE):
-        _check(
-            muse_mod._centered_norm_bwd_coat_fp8_1pass_kernel,
-            {"GROUP_SIZE": gs, "BLOCK_H": block_h},
-            num_warps=nw,
-            num_stages=1,
-            fp32_ptrs={"rstd_ptr", "s_ptr"},
-            fp8_ptrs={"q_ptr"},
-        )
-        for w_fp32 in (set(), {"weight_ptr"}):
+        for has_grad_res in (False, True):
             _check(
-                muse_mod._centered_norm_bwd_coat_fp8_amax_1pass_kernel,
-                {"GROUP_SIZE": gs, "BLOCK_H": block_h},
+                muse_mod._centered_norm_bwd_coat_fp8_1pass_kernel,
+                {"GROUP_SIZE": gs, "BLOCK_H": block_h, "HAS_GRAD_RESIDUAL": has_grad_res},
                 num_warps=nw,
                 num_stages=1,
-                fp32_ptrs={"rstd_ptr", "s_ptr"} | w_fp32,
+                fp32_ptrs={"rstd_ptr", "s_ptr"},
                 fp8_ptrs={"q_ptr"},
-                i32_ptrs={"amax_bits_ptr"},
             )
+            for w_fp32 in (set(), {"weight_ptr"}):
+                _check(
+                    muse_mod._centered_norm_bwd_coat_fp8_amax_1pass_kernel,
+                    {"GROUP_SIZE": gs, "BLOCK_H": block_h, "HAS_GRAD_RESIDUAL": has_grad_res},
+                    num_warps=nw,
+                    num_stages=1,
+                    fp32_ptrs={"rstd_ptr", "s_ptr"} | w_fp32,
+                    fp8_ptrs={"q_ptr"},
+                    i32_ptrs={"amax_bits_ptr"},
+                )
         _check(
             muse_mod._centered_norm_bwd_coat_fp8_amax_kernel,
             {"GROUP_SIZE": gs, "BLOCK_GROUPS": muse_mod._NORM_COLUMNS // gs, "BLOCK": muse_mod._NORM_COLUMNS},
@@ -1015,59 +1017,88 @@ def test_ws12_triton_kernels_sm120_zero_stack_spills(tmp_path: Path):
                     ),
                     f"fwd_coat_mxfp8_1pass(gs={gs},res={has_res})",
                 )
-        _check_live(
-            muse_mod._centered_norm_bwd_1pass_kernel[(n_rows,)](
-                grad, x, w, rstd, dx, n_rows, width, BLOCK_H=block_h, num_warps=nw, num_stages=1
-            ),
-            "bwd_1pass",
-        )
-        _check_live(
-            muse_mod._centered_norm_bwd_amax_1pass_kernel[(n_rows,)](
-                grad, x, w, rstd, dx, amax_bits, n_rows, width, BLOCK_H=block_h, num_warps=nw, num_stages=1
-            ),
-            "bwd_amax_1pass",
-        )
-        for gs in (COAT_DEFAULT_GROUP_SIZE, COAT_FALLBACK_GROUP_SIZE):
-            gpr = width // gs
-            q_c = torch.zeros((n_rows * gpr, gs), device=device, dtype=torch.float8_e4m3fn)
-            s_c = torch.ones((n_rows * gpr,), device=device, dtype=torch.float32)
+        for has_grad_res in (False, True):
             _check_live(
-                muse_mod._centered_norm_bwd_coat_fp8_1pass_kernel[(n_rows,)](
+                muse_mod._centered_norm_bwd_1pass_kernel[(n_rows,)](
                     grad,
-                    q_c,
-                    s_c,
+                    x,
                     w,
                     rstd,
+                    grad,
                     dx,
                     n_rows,
                     width,
-                    gpr,
-                    GROUP_SIZE=gs,
                     BLOCK_H=block_h,
+                    HAS_GRAD_RESIDUAL=has_grad_res,
                     num_warps=nw,
                     num_stages=1,
                 ),
-                f"bwd_coat_1pass(gs={gs})",
+                f"bwd_1pass(grad_res={has_grad_res})",
             )
             _check_live(
-                muse_mod._centered_norm_bwd_coat_fp8_amax_1pass_kernel[(n_rows,)](
+                muse_mod._centered_norm_bwd_amax_1pass_kernel[(n_rows,)](
                     grad,
-                    q_c,
-                    s_c,
+                    x,
                     w,
                     rstd,
+                    grad,
                     dx,
                     amax_bits,
                     n_rows,
                     width,
-                    gpr,
-                    GROUP_SIZE=gs,
                     BLOCK_H=block_h,
+                    HAS_GRAD_RESIDUAL=has_grad_res,
                     num_warps=nw,
                     num_stages=1,
                 ),
-                f"bwd_coat_amax_1pass(gs={gs})",
+                f"bwd_amax_1pass(grad_res={has_grad_res})",
             )
+        for gs in (COAT_DEFAULT_GROUP_SIZE, COAT_FALLBACK_GROUP_SIZE):
+            gpr = width // gs
+            q_c = torch.zeros((n_rows * gpr, gs), device=device, dtype=torch.float8_e4m3fn)
+            s_c = torch.ones((n_rows * gpr,), device=device, dtype=torch.float32)
+            for has_grad_res in (False, True):
+                _check_live(
+                    muse_mod._centered_norm_bwd_coat_fp8_1pass_kernel[(n_rows,)](
+                        grad,
+                        q_c,
+                        s_c,
+                        w,
+                        rstd,
+                        grad,
+                        dx,
+                        n_rows,
+                        width,
+                        gpr,
+                        GROUP_SIZE=gs,
+                        BLOCK_H=block_h,
+                        HAS_GRAD_RESIDUAL=has_grad_res,
+                        num_warps=nw,
+                        num_stages=1,
+                    ),
+                    f"bwd_coat_1pass(gs={gs},grad_res={has_grad_res})",
+                )
+                _check_live(
+                    muse_mod._centered_norm_bwd_coat_fp8_amax_1pass_kernel[(n_rows,)](
+                        grad,
+                        q_c,
+                        s_c,
+                        w,
+                        rstd,
+                        grad,
+                        dx,
+                        amax_bits,
+                        n_rows,
+                        width,
+                        gpr,
+                        GROUP_SIZE=gs,
+                        BLOCK_H=block_h,
+                        HAS_GRAD_RESIDUAL=has_grad_res,
+                        num_warps=nw,
+                        num_stages=1,
+                    ),
+                    f"bwd_coat_amax_1pass(gs={gs},grad_res={has_grad_res})",
+                )
         torch.cuda.synchronize()
 
 

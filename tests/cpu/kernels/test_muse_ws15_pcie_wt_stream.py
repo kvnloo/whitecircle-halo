@@ -35,6 +35,7 @@ from halo.models.gradient_checkpointing_plan import (
     plan_budget_bytes,
     resolve_invocation_plan,
     resolve_step3_refinement,
+    safe_reserved_ceiling_bytes,
 )
 from halo.models.upstream.muse_glimmer import install_muse_chunked_loss
 from halo.trainers.cuda_graph_runner import CudaGraphSftRunner, GraphShapeKey, _CapturedGraph, _StaticLossMetrics
@@ -734,9 +735,9 @@ def test_planner_auto_mode_relaxes_high_ckpt_and_skips_low_ckpt(monkeypatch, tmp
     ckpt_light, calls_light, _ = _run_plan("auto", base_peak_gb=58.0)
     assert ckpt_light == 0 and calls_light == 0
 
-    # 2. High-checkpoint run (72 GB base -> ~25/52 ckpt resident): auto activates streaming, frees 13.51 GB -> 0/52!
+    # 2. High-checkpoint run (72 GB base -> >=12/52 ckpt resident): auto activates streaming, frees 13.51 GB -> 0/52!
     ckpt_heavy_off, calls_off, _ = _run_plan("off", base_peak_gb=72.0)
-    assert ckpt_heavy_off >= 20 and calls_off == 0
+    assert ckpt_heavy_off >= 12 and calls_off == 0
 
     ckpt_heavy_auto, calls_auto, eff_step = _run_plan("auto", base_peak_gb=72.0)
     assert calls_auto == 1
@@ -764,7 +765,7 @@ def test_planner_auto_mode_relaxes_high_ckpt_and_skips_low_ckpt(monkeypatch, tmp
     inv_after = resolve_invocation_plan(
         step_adj, (1,) * 52, plan_budget_bytes(step_adj, total_device, 1, packed_rows=False, world_size=1)
     )
-    assert inv_before.checkpointed_invocations > 20 and inv_after.checkpointed_invocations == 0
+    assert inv_before.checkpointed_invocations >= 12 and inv_after.checkpointed_invocations == 0
 
 
 def test_cuda_graph_runner_invalidates_on_wt_stream_toggle_and_pre_capture_flush_sync():
@@ -1049,7 +1050,7 @@ def test_step3_post_offload_reserve_gap_relaxes_safely_and_preserves_veto():
     step2_adj = adjust_step_memory_for_freed_static_bytes(step2_raw, wt_saved)
     budget = plan_budget_bytes(step2_adj, total_vram, ep_group_size=1, packed_rows=False, world_size=1)
     step2_plan = resolve_invocation_plan(step2_adj, (1,) * 52, budget)
-    assert step2_plan.checkpointed_invocations == 23
+    assert step2_plan.checkpointed_invocations == 21
 
     step3_alloc = int(72.45 * gb)
     step3_reserved = int(76.19 * gb)  # 3.74 GB gap vs 5.74 GB inherited post-offload baseline gap
@@ -1067,7 +1068,7 @@ def test_step3_post_offload_reserve_gap_relaxes_safely_and_preserves_veto():
         world_size=1,
         coat_active=True,
     )
-    assert vetoed_default.action == "veto" and vetoed_default.plan.checkpointed_invocations == 23
+    assert vetoed_default.action == "veto" and vetoed_default.plan.checkpointed_invocations == 21
 
     # 2. With inherited post-offload reserve gap, relaxes safely while reserving the full 3.74 GB measured gap.
     relaxed_b1 = resolve_step3_refinement(
@@ -1084,8 +1085,8 @@ def test_step3_post_offload_reserve_gap_relaxes_safely_and_preserves_veto():
     )
     assert relaxed_b1.action == "relax"
     assert relaxed_b1.plan.checkpointed_invocations <= 12
-    assert relaxed_b1.plan.predicted_peak_bytes + (step3_reserved - step3_alloc) <= int(
-        (total_vram - non_torch) * 0.90
+    assert relaxed_b1.plan.predicted_peak_bytes + (step3_reserved - step3_alloc) <= safe_reserved_ceiling_bytes(
+        total_vram, non_torch, ep_group_size=1, packed_rows=False, world_size=1
     )
 
     # 3. With clean disjoint bwd_alloc_stream gap (0.65 GB when no offload occurred), relaxes even further to <=10/52.

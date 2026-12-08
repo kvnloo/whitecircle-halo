@@ -3,6 +3,7 @@ unsupported calls; training rows fuse normalization, rotary, the output gate and
 
 from __future__ import annotations
 
+import contextlib
 import functools
 from types import MethodType
 
@@ -11,24 +12,47 @@ from torch import nn
 from transformers.models.muse_glimmer import modeling_muse_glimmer
 
 from halo.env import (
+    coat_lazy_norm_enabled,
+    fused_lora_dropout_enabled,
+    lora_multibranch_dropout_enabled,
+    muse_bwd_residual_add_norm_enabled,
     muse_direct_coat_enabled,
     muse_glimmer_pointwise_enabled,
+    muse_grouped_philox_fanin_enabled,
+    muse_pack_kv_base_enabled,
     muse_residual_add_norm_enabled,
+    muse_sigmoid_gate_fuse_oproj_enabled,
     sm120_bwd_amax_fusion_enabled,
+    sm120_dense_lowp_min_params,
     sm120_dense_lowp_mode,
     sm120_dense_lowp_plain_linear_enabled,
     sm120_norm_quant_fusion_enabled,
 )
-from halo.kernels.coat_actcomp import COAT_DEFAULT_GROUP_SIZE, COAT_FALLBACK_GROUP_SIZE, coat_actcomp_context
+from halo.kernels.coat_actcomp import (
+    COAT_DEFAULT_GROUP_SIZE,
+    COAT_FALLBACK_GROUP_SIZE,
+    coat_actcomp_context,
+    warm_coat_actcomp_kernels,
+)
 from halo.kernels.fused_glu import is_silu_activation
 from halo.kernels.fused_lora import (
     _has_module_hooks,
     _is_plain_tensor_param,
+    extract_grouped_projection_specs,
     extract_vanilla_lora_parts_with_dropout,
+    fused_grouped_lora_linear,
+    is_fused_lora_patched,
     is_sm120_plain_linear_wrapped,
+    maybe_fused_multibranch_lora,
+    muse_lorafusion_bwd_scope,
+    pack_frozen_kv_base_weights,
+    packed_kv_linear,
+    resolve_packed_kv_for_grouped,
+    warm_muse_lora_bwd_model,
 )
 from halo.kernels.lora_dropout import warm_lora_dropout_kernels
 from halo.kernels.muse_glimmer import (
+    _launch_sigmoid_gate_pack_gate_only_coat_fp8,
     _launch_swiglu_backward_recompute,
     _launch_swiglu_backward_recompute_amax,
     _launch_swiglu_backward_recompute_coat_fp8,
@@ -36,10 +60,14 @@ from halo.kernels.muse_glimmer import (
     _launch_swiglu_forward_coat_fp8,
     _launch_swiglu_pack_coat_fp8,
     centered_rms_norm,
+    centered_rms_norm_with_residual,
+    fused_sigmoid_gate_o_proj,
     fused_swiglu_down_proj,
     qk_norm_rope,
     sigmoid_gate,
     swiglu,
+    warm_muse_mlp_midpass_kernels,
+    warm_muse_sigmoid_gate_oproj_kernels,
 )
 from halo.kernels.sm120_dense_lowp import (
     clear_prequantized_mxfp8,
@@ -191,14 +219,45 @@ def _is_plain_linear(module: nn.Module) -> bool:
     )
 
 
+def _is_bf16_lora_compute(x: torch.Tensor, base_weight: torch.Tensor, lora_a_weight: torch.Tensor) -> bool:
+    autocast_enabled = torch.is_autocast_enabled(x.device.type)
+    autocast_dtype = torch.get_autocast_dtype(x.device.type) if autocast_enabled else None
+    base_dtype = autocast_dtype if autocast_enabled else base_weight.dtype
+    lora_dtype = autocast_dtype if autocast_enabled else lora_a_weight.dtype
+    return base_dtype == torch.bfloat16 and lora_dtype == torch.bfloat16
+
+
+def _projection_eligible_for_fused_lora(x: torch.Tensor, base_weight: torch.Tensor, dropout_p: float) -> bool:
+    """Mirror ``build_fused_lora_forward`` eligibility so fused ``o_proj`` never bypasses stock PEFT when SM120 lowp
+    is inactive or below its parameter-count floor with ``dropout_p == 0``."""
+    if dropout_p > 0.0:
+        return fused_lora_dropout_enabled()
+    return is_sm120_dense_lowp_active(x.device) and base_weight.numel() >= sm120_dense_lowp_min_params()
+
+
 def _build_mlp_forward(original):
     @functools.wraps(original)
     def forward(self, x):
         if not _uses_kernels(x) or not is_silu_activation(self.act_fn):
             return original(x)
-        with share_mxfp8_input(x):
-            gate = self.gate_proj(x)
-            up = self.up_proj(x)
+        use_grouped = (
+            self.training
+            and muse_grouped_philox_fanin_enabled()
+            and is_fused_lora_patched()
+            and not torch.compiler.is_compiling()
+            and not torch.is_inference_mode_enabled()
+        )
+        with muse_lorafusion_bwd_scope(), share_mxfp8_input(x):
+            gu = maybe_fused_multibranch_lora(x, (self.gate_proj, self.up_proj))
+            if gu is not None:
+                gate, up = gu
+            else:
+                specs = extract_grouped_projection_specs((self.gate_proj, self.up_proj), x) if use_grouped else None
+                if specs is not None and (x.is_cuda or any(spec.dropout_p > 0.0 for spec in specs)):
+                    gate, up = fused_grouped_lora_linear(x, specs)
+                else:
+                    gate = self.gate_proj(x)
+                    up = self.up_proj(x)
         emit_bwd_amax = _should_emit_bwd_nvfp4_amax(gate, self, ("gate_proj", "up_proj"))
         if not torch.compiler.is_compiling() and self.training and torch.is_grad_enabled():
             down = self.down_proj
@@ -242,10 +301,72 @@ def _build_attention_forward(original):
 
         input_shape = hidden_states.shape[:-1]
         hidden_shape = (*input_shape, -1, self.head_dim)
-        with share_mxfp8_input(hidden_states):
-            query = self.q_proj(hidden_states).view(hidden_shape).transpose(1, 2)
-            key = self.k_proj(hidden_states).view(hidden_shape).transpose(1, 2)
-            value = self.v_proj(hidden_states).view(hidden_shape).transpose(1, 2)
+        use_grouped = (
+            self.training
+            and muse_grouped_philox_fanin_enabled()
+            and is_fused_lora_patched()
+            and not torch.is_inference_mode_enabled()
+        )
+        use_multibranch = lora_multibranch_dropout_enabled()
+        gate: torch.Tensor | None = None
+        q_raw: torch.Tensor | None = None
+        k_raw: torch.Tensor | None = None
+        v_raw: torch.Tensor | None = None
+        specs4 = (
+            extract_grouped_projection_specs((self.q_proj, self.k_proj, self.v_proj, self.gate_proj), hidden_states)
+            if use_grouped and not use_multibranch
+            else None
+        )
+        if specs4 is not None and (hidden_states.is_cuda or any(spec.dropout_p > 0.0 for spec in specs4)):
+            w_kv = resolve_packed_kv_for_grouped(self, self.k_proj, self.v_proj, hidden_states)
+            packed_kv_pair = (1, 2, w_kv) if w_kv is not None else None
+            with muse_lorafusion_bwd_scope(), share_mxfp8_input(hidden_states):
+                q_raw, k_raw, v_raw, gate = fused_grouped_lora_linear(
+                    hidden_states, specs4, packed_kv_pair=packed_kv_pair
+                )
+            mxfp8_ctx = contextlib.nullcontext()
+        else:
+            mxfp8_ctx = share_mxfp8_input(hidden_states)
+        with mxfp8_ctx:
+            if q_raw is None:
+                qkv = (
+                    maybe_fused_multibranch_lora(hidden_states, (self.q_proj, self.k_proj, self.v_proj))
+                    if use_multibranch
+                    else None
+                )
+                if qkv is not None:
+                    q_raw, k_raw, v_raw = qkv
+                else:
+                    specs3 = (
+                        extract_grouped_projection_specs((self.q_proj, self.k_proj, self.v_proj), hidden_states)
+                        if use_grouped
+                        else None
+                    )
+                    with muse_lorafusion_bwd_scope():
+                        if specs3 is not None and (
+                            hidden_states.is_cuda or any(spec.dropout_p > 0.0 for spec in specs3)
+                        ):
+                            w_kv = resolve_packed_kv_for_grouped(self, self.k_proj, self.v_proj, hidden_states)
+                            packed_kv_pair = (1, 2, w_kv) if w_kv is not None else None
+                            q_raw, k_raw, v_raw = fused_grouped_lora_linear(
+                                hidden_states, specs3, packed_kv_pair=packed_kv_pair
+                            )
+                        else:
+                            q_raw = self.q_proj(hidden_states)
+                            packed_kv = (
+                                packed_kv_linear(self, self.k_proj, self.v_proj, hidden_states)
+                                if muse_pack_kv_base_enabled()
+                                else None
+                            )
+                            if packed_kv is not None:
+                                k_raw, v_raw = packed_kv
+                            else:
+                                k_raw = self.k_proj(hidden_states)
+                                v_raw = self.v_proj(hidden_states)
+            assert k_raw is not None and v_raw is not None
+            query = q_raw.view(hidden_shape).transpose(1, 2)
+            key = k_raw.view(hidden_shape).transpose(1, 2)
+            value = v_raw.view(hidden_shape).transpose(1, 2)
             cos, sin = position_embeddings if position_embeddings is not None else (None, None)
             query, key = qk_norm_rope(query, key, cos, sin, self.qk_scale_factor, self.qk_norm.eps)
 
@@ -264,12 +385,83 @@ def _build_attention_forward(original):
                 **kwargs,
             )
             attention_output = attention_output.reshape(*input_shape, -1).contiguous()
-            gate = self.gate_proj(hidden_states)
+            if gate is None:
+                with muse_lorafusion_bwd_scope():
+                    gate = self.gate_proj(hidden_states)
         emit_gate_amax = _should_emit_bwd_nvfp4_amax(gate, self, ("gate_proj",))
+        if (
+            muse_sigmoid_gate_fuse_oproj_enabled()
+            and self.training
+            and torch.is_grad_enabled()
+            and not attention_output.is_inference()
+            and attention_output.dtype == torch.bfloat16
+            and gate.dtype == torch.bfloat16
+        ):
+            o_parts = extract_vanilla_lora_parts_with_dropout(self.o_proj, attention_output)
+            if (
+                o_parts is not None
+                and (o_parts[6] == 0.0 or int(attention_output.shape[-1]) % 256 == 0)
+                and _projection_eligible_for_fused_lora(attention_output, o_parts[0], o_parts[6])
+                and _is_bf16_lora_compute(attention_output, o_parts[0], o_parts[2])
+            ):
+                return (
+                    fused_sigmoid_gate_o_proj(
+                        attention_output,
+                        gate,
+                        *o_parts,
+                        emit_gate_bwd_amax=emit_gate_amax,
+                    ),
+                    attention_weights,
+                )
+            if (
+                _is_plain_linear(self.o_proj)
+                and is_sm120_plain_linear_wrapped(self.o_proj)
+                and not self.o_proj.weight.requires_grad
+                and (self.o_proj.bias is None or not self.o_proj.bias.requires_grad)
+            ):
+                allow_sm120 = sm120_dense_lowp_plain_linear_enabled()
+                return (
+                    fused_sigmoid_gate_o_proj(
+                        attention_output,
+                        gate,
+                        self.o_proj.weight,
+                        self.o_proj.bias,
+                        allow_sm120_base=allow_sm120,
+                        emit_gate_bwd_amax=emit_gate_amax,
+                    ),
+                    attention_weights,
+                )
         attention_output = sigmoid_gate(attention_output, gate, emit_gate_bwd_amax=emit_gate_amax)
-        return self.o_proj(attention_output), attention_weights
+        with muse_lorafusion_bwd_scope():
+            return self.o_proj(attention_output), attention_weights
 
     return forward
+
+
+def _can_fuse_bwd_residual_add_norm(norm_mod: nn.Module | None, x: torch.Tensor) -> bool:
+    return (
+        norm_mod is not None
+        and muse_bwd_residual_add_norm_enabled()
+        and _uses_kernels(x)
+        and not torch.compiler.is_compiling()
+        and type(norm_mod).__name__ == "MuseGlimmerTextCenteredRMSNorm"
+        and getattr(norm_mod, _PATCHED_ATTR, False)
+        and not _has_module_hooks(norm_mod)
+        and _is_plain_tensor_param(norm_mod.weight)
+    )
+
+
+def _apply_pre_norm_residual(
+    norm_mod: nn.Module,
+    x: torch.Tensor,
+    *,
+    consumer_parent: nn.Module | None,
+    consumer_attrs: tuple[str, ...],
+) -> tuple[torch.Tensor, torch.Tensor]:
+    if _can_fuse_bwd_residual_add_norm(norm_mod, x):
+        emit_mxfp8 = _should_emit_mxfp8_norm(x, consumer_parent, consumer_attrs)
+        return centered_rms_norm_with_residual(x, norm_mod.weight, norm_mod.eps, emit_mxfp8=emit_mxfp8)
+    return norm_mod(x), x
 
 
 def _can_fuse_residual_add_norm(norm_mod: nn.Module | None, x: torch.Tensor, residual: torch.Tensor) -> bool:
@@ -317,7 +509,7 @@ def _build_decoder_layer_forward(original):
         if (
             not getattr(self, _PATCHED_ATTR, False)
             or not muse_glimmer_pointwise_enabled()
-            or not muse_residual_add_norm_enabled()
+            or not (muse_residual_add_norm_enabled() or muse_bwd_residual_add_norm_enabled())
             or not _uses_kernels(hidden_states)
             or torch.compiler.is_compiling()
         ):
@@ -331,8 +523,12 @@ def _build_decoder_layer_forward(original):
                 **kwargs,
             )
 
-        residual = hidden_states
-        hidden_states = self.input_layernorm(hidden_states)
+        hidden_states, residual = _apply_pre_norm_residual(
+            self.input_layernorm,
+            hidden_states,
+            consumer_parent=self.self_attn,
+            consumer_attrs=("q_proj", "gate_proj"),
+        )
 
         hidden_states, _ = self.self_attn(
             hidden_states=hidden_states,
@@ -350,8 +546,12 @@ def _build_decoder_layer_forward(original):
             consumer_attrs=("o_proj",),
         )
 
-        residual = hidden_states
-        hidden_states = self.pre_feedforward_layernorm(hidden_states)
+        hidden_states, residual = _apply_pre_norm_residual(
+            self.pre_feedforward_layernorm,
+            hidden_states,
+            consumer_parent=self.mlp,
+            consumer_attrs=("gate_proj", "up_proj"),
+        )
         hidden_states = self.mlp(hidden_states)
         hidden_states = _apply_post_norm_residual(
             self.post_feedforward_layernorm,
@@ -460,6 +660,7 @@ def _warm_centered_norms(model: nn.Module) -> None:
     compute_dtype = _compute_dtype(model)
     direct_coat = compute_dtype == torch.bfloat16 and muse_direct_coat_enabled()
     fuse_residual = muse_residual_add_norm_enabled()
+    fuse_bwd_residual = muse_bwd_residual_add_norm_enabled()
     layouts = {
         (module.weight.device, module.weight.dtype, module.weight.numel(), module.weight.requires_grad, module.eps)
         for module in _cuda_layouts(model, "MuseGlimmerTextCenteredRMSNorm")
@@ -470,6 +671,9 @@ def _warm_centered_norms(model: nn.Module) -> None:
         centered_rms_norm(x, weight, eps).sum().backward()
         if fuse_residual:
             centered_rms_norm(x, weight, eps, residual=x.detach()).sum().backward()
+        if fuse_bwd_residual:
+            y_norm, res_view = centered_rms_norm_with_residual(x, weight, eps)
+            (y_norm + res_view).sum().backward()
         if direct_coat:
             for gs in (COAT_DEFAULT_GROUP_SIZE, COAT_FALLBACK_GROUP_SIZE):
                 if width % gs != 0:
@@ -478,6 +682,9 @@ def _warm_centered_norms(model: nn.Module) -> None:
                     centered_rms_norm(x, weight, eps).sum().backward()
                     if fuse_residual:
                         centered_rms_norm(x, weight, eps, residual=x.detach()).sum().backward()
+                    if fuse_bwd_residual:
+                        y_norm, res_view = centered_rms_norm_with_residual(x, weight, eps)
+                        (y_norm + res_view).sum().backward()
         if compute_dtype == torch.bfloat16 and is_sm120_dense_lowp_active(device):
             emit_mxfp8 = sm120_norm_quant_fusion_enabled() and width % 128 == 0
             emit_bwd_amax = sm120_bwd_amax_fusion_enabled()
@@ -488,6 +695,12 @@ def _warm_centered_norms(model: nn.Module) -> None:
                 clear_prequantized_mxfp8()
                 if fuse_residual and emit_bwd_amax:
                     centered_rms_norm(x2, w2, eps, residual=x2.detach(), emit_bwd_amax=True).sum().backward()
+                if fuse_bwd_residual:
+                    y_norm, res_view = centered_rms_norm_with_residual(
+                        x2, w2, eps, emit_mxfp8=emit_mxfp8, emit_bwd_amax=emit_bwd_amax
+                    )
+                    (y_norm + res_view).sum().backward()
+                    clear_prequantized_mxfp8()
                 if direct_coat:
                     for gs in (COAT_DEFAULT_GROUP_SIZE, COAT_FALLBACK_GROUP_SIZE):
                         if width % gs != 0:
@@ -501,14 +714,30 @@ def _warm_centered_norms(model: nn.Module) -> None:
                                 centered_rms_norm(
                                     x2, w2, eps, residual=x2.detach(), emit_bwd_amax=True
                                 ).sum().backward()
+                            if fuse_bwd_residual:
+                                y_norm, res_view = centered_rms_norm_with_residual(
+                                    x2, w2, eps, emit_mxfp8=emit_mxfp8, emit_bwd_amax=emit_bwd_amax
+                                )
+                                (y_norm + res_view).sum().backward()
+                                clear_prequantized_mxfp8()
 
 
 def _warm_attention(model: nn.Module) -> None:
     compute_dtype = _compute_dtype(model)
     direct_coat = compute_dtype == torch.bfloat16 and muse_direct_coat_enabled()
+    attn_modules = _cuda_layouts(model, "MuseGlimmerTextAttention")
+    if muse_pack_kv_base_enabled():
+        for module in attn_modules:
+            pack_frozen_kv_base_weights(module, module.k_proj, module.v_proj)
     layouts = {
-        (module.q_proj.weight.device, module.head_dim, module.qk_scale_factor, module.qk_norm.eps, has_rope)
-        for module in _cuda_layouts(model, "MuseGlimmerTextAttention")
+        (
+            getattr(module.q_proj, "base_layer", module.q_proj).weight.device,
+            module.head_dim,
+            module.qk_scale_factor,
+            module.qk_norm.eps,
+            has_rope,
+        )
+        for module in attn_modules
         for has_rope in (False, True)
     }
     for device, head_dim, scale, eps, has_rope in sorted(layouts, key=str):
@@ -543,13 +772,19 @@ def _warm_attention(model: nn.Module) -> None:
                     sigmoid_gate(attention, gate).sum().backward()
                     if bwd_amax_active:
                         sigmoid_gate(attention, gate, emit_gate_bwd_amax=True).sum().backward()
+                    if coat_lazy_norm_enabled() and attention.is_cuda:
+                        with torch.no_grad():
+                            _launch_sigmoid_gate_pack_gate_only_coat_fp8(attention.detach(), gate.detach(), gs)
+                warm_coat_actcomp_kernels(device, group_size=gs)
+        if compute_dtype == torch.bfloat16:
+            warm_muse_sigmoid_gate_oproj_kernels(device, direct_coat=direct_coat, bwd_amax_active=bwd_amax_active)
 
 
 def _warm_mlp(model: nn.Module) -> None:
     compute_dtype = _compute_dtype(model)
     direct_coat = compute_dtype == torch.bfloat16 and muse_direct_coat_enabled()
     layouts = {
-        module.gate_proj.weight.device
+        getattr(module.gate_proj, "base_layer", module.gate_proj).weight.device
         for module in _cuda_layouts(model, "MuseGlimmerTextMLP")
         if is_silu_activation(module.act_fn)
     }
@@ -605,6 +840,8 @@ def _warm_mlp(model: nn.Module) -> None:
                 grad = torch.ones_like(g2)
                 for need_act in (False, True):
                     _launch_swiglu_backward_recompute_amax(grad, g2.detach(), u2.detach(), need_act=need_act)
+        if compute_dtype == torch.bfloat16:
+            warm_muse_mlp_midpass_kernels(device, direct_coat=direct_coat, bwd_amax_active=bwd_amax_active)
         warm_lora_dropout_kernels(device, dtype=compute_dtype)
 
 
@@ -615,3 +852,4 @@ def warm_muse_glimmer_pointwise(model: nn.Module) -> None:
     _warm_centered_norms(model)
     _warm_attention(model)
     _warm_mlp(model)
+    warm_muse_lora_bwd_model(model)

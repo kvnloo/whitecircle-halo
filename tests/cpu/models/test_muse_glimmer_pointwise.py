@@ -53,7 +53,17 @@ def _forward(model, ids):
 
 
 def _patch_with_spies(model, monkeypatch):
-    calls = dict.fromkeys(("centered_rms_norm", "qk_norm_rope", "sigmoid_gate", "swiglu", "fused_swiglu_down_proj"), 0)
+    calls = dict.fromkeys(
+        (
+            "centered_rms_norm",
+            "centered_rms_norm_with_residual",
+            "qk_norm_rope",
+            "sigmoid_gate",
+            "swiglu",
+            "fused_swiglu_down_proj",
+        ),
+        0,
+    )
     for name in calls:
         original = getattr(patches, name)
 
@@ -78,7 +88,8 @@ def test_composite_matches_eager_through_gradient_checkpoint_recompute(monkeypat
     actual_logits = _forward(actual, ids)
     assert torch.equal(actual_logits, expected_logits)
     assert calls == {
-        "centered_rms_norm": 4 * LAYERS,
+        "centered_rms_norm": 2 * LAYERS,
+        "centered_rms_norm_with_residual": 2 * LAYERS,
         "qk_norm_rope": LAYERS,
         "sigmoid_gate": LAYERS,
         "swiglu": 0,
@@ -89,7 +100,8 @@ def test_composite_matches_eager_through_gradient_checkpoint_recompute(monkeypat
     actual_logits.square().mean().backward()
     _assert_same_grads(reference, actual)
     assert calls == {
-        "centered_rms_norm": 8 * LAYERS,
+        "centered_rms_norm": 4 * LAYERS,
+        "centered_rms_norm_with_residual": 4 * LAYERS,
         "qk_norm_rope": 2 * LAYERS,
         "sigmoid_gate": 2 * LAYERS,
         "swiglu": 0,
@@ -117,7 +129,8 @@ def test_peft_wrapped_composite_matches_eager_and_keeps_adapter_grads(monkeypatc
     _assert_same_grads(reference, actual)
     assert any("lora_" in name for name in _grads(actual))
     assert calls == {
-        "centered_rms_norm": 4 * LAYERS,
+        "centered_rms_norm": 2 * LAYERS,
+        "centered_rms_norm_with_residual": 2 * LAYERS,
         "qk_norm_rope": LAYERS,
         "sigmoid_gate": LAYERS,
         "swiglu": 0,

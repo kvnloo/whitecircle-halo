@@ -4,6 +4,7 @@ FP8 dedup + pre-capture CUDA cache flush) compose cleanly on Muse Glimmer."""
 
 from __future__ import annotations
 
+import copy
 from types import SimpleNamespace
 
 import pytest
@@ -13,6 +14,8 @@ from transformers import Trainer
 from transformers.models.muse_glimmer.configuration_muse_glimmer import MuseGlimmerConfig
 from transformers.models.muse_glimmer.modeling_muse_glimmer import MuseGlimmerForConditionalGeneration
 
+import halo.env as env_mod
+import halo.kernels.coat_actcomp as coat_mod
 import halo.kernels.fused_lora as fused_lora_mod
 import halo.kernels.muse_glimmer as muse_kernels_mod
 import halo.kernels.sm120_dense_lowp as lowp_mod
@@ -58,10 +61,15 @@ from halo.kernels.sm120_dense_lowp import (
 )
 from halo.models.families.muse_glimmer import apply_muse_glimmer_pointwise
 from halo.models.gradient_checkpointing_plan import (
+    SINGLE_GPU_DENSE_BUDGET_FRACTION,
+    STEP3_LAZY_NORM_COAT_SCALE_MIN,
+    InvocationCheckpointingPlan,
     PlanContext,
+    StepMemory,
     apply_invocation_plan,
     resolve_invocation_plan,
     resolve_layer_passes,
+    resolve_step3_refinement,
 )
 from halo.models.introspection.module_tree import media_module_names
 from halo.models.peft_adapters import patch_peft_lora_linear
@@ -1259,15 +1267,17 @@ def test_stack_muse_v4_default_switches_and_full_composition_parity(monkeypatch)
         muse_upstream_mod._SinglePassChunkedMuseLoss, "forward", staticmethod(_counting_single_pass_fwd)
     )
 
-    # Run with ALL v4 features enabled (defaults) + guaranteed single-pass scale 0.5 + COAT actcomp.
+    # Run with v4 features enabled (pinning lazy-norm COAT off here to exercise sibling-dedup hits directly).
     stats_on = CoatActCompStats()
-    with (
-        static_muse_chunked_loss(True),
-        coat_actcomp_context(model_on, enabled=True, group_size=16, min_numel=1, min_last_dim=64, stats=stats_on),
-        muse_single_pass_lm_head_scale(0.5, guaranteed=True),
-    ):
-        out_on = model_on(input_ids=ids, labels=labels, num_items_in_batch=num_items, use_cache=False)
-        (out_on.loss * 0.5).backward()
+    with monkeypatch.context() as mp:
+        mp.setenv("HALO_COAT_LAZY_NORM", "0")
+        with (
+            static_muse_chunked_loss(True),
+            coat_actcomp_context(model_on, enabled=True, group_size=16, min_numel=1, min_last_dim=64, stats=stats_on),
+            muse_single_pass_lm_head_scale(0.5, guaranteed=True),
+        ):
+            out_on = model_on(input_ids=ids, labels=labels, num_items_in_batch=num_items, use_cache=False)
+            (out_on.loss * 0.5).backward()
 
     assert single_pass_calls == 1
     assert stats_on.packed_count > 0
@@ -1277,6 +1287,7 @@ def test_stack_muse_v4_default_switches_and_full_composition_parity(monkeypatch)
     # Disabling only WS13 sibling COAT dedup keeps WS10B + WS12 active and must be bit-exact (atol=0, rtol=0).
     stats_nodedup = CoatActCompStats()
     with monkeypatch.context() as mp:
+        mp.setenv("HALO_COAT_LAZY_NORM", "0")
         mp.setenv("HALO_COAT_SIBLING_DEDUP", "0")
         with (
             static_muse_chunked_loss(True),
@@ -1301,6 +1312,7 @@ def test_stack_muse_v4_default_switches_and_full_composition_parity(monkeypatch)
     # Run with all v4 kill switches OFF -> zero sibling dedup hits, two-pass CE, separate norm+residual.
     stats_off = CoatActCompStats()
     with monkeypatch.context() as mp:
+        mp.setenv("HALO_COAT_LAZY_NORM", "0")
         mp.setenv("HALO_MUSE_SINGLE_PASS_LM_HEAD", "0")
         mp.setenv("HALO_MUSE_FUSED_TRITON_CE", "0")
         mp.setenv("HALO_COAT_SIBLING_DEDUP", "0")
@@ -1496,7 +1508,7 @@ def test_stack_muse_v5_full_composition_ws10b_ws12v3_ws13_ws15_prefetch_and_mem_
             assert trace_a[:2] == [("fork", -1, -1), ("copy_h2d", 3, 1)], f"layer-3 prefetch missed: {trace_a[:4]}"
             assert sum(1 for op, _, _ in trace_a if op == "fork") == 1
             assert wt_stream_mod.join_sm120_wt_copy_streams(torch.device("cpu")) == 0
-            assert stats_str.dedup_hit_count > 0
+            assert stats_str.dedup_hit_count + stats_str.lazy_norm_hit_count > 0
 
             # Parity check vs resident model_res under identical WS10B + WS12 v3 + WS13 setup.
             stats_res = CoatActCompStats()
@@ -1592,6 +1604,187 @@ def test_stack_muse_v5_full_composition_ws10b_ws12v3_ws13_ws15_prefetch_and_mem_
             norm_handle.remove()
     finally:
         lowp_mod.clear_sm120_dense_weight_cache()
+
+
+def test_stack_muse_v6_full_composition_cross_feature_interactions(monkeypatch):
+    """Verify full v6 composition: lazy-norm COAT + backward residual-add norm + packed KV inside grouped
+    LoRA forward/backward + fused sigmoid-gate o_proj pack-cache dedup + dynamic COAT-off switch + planner
+    Step-3 lazy-norm scale floor + default switches."""
+    for var in (
+        "HALO_SM120_PREFER_FA2",
+        "HALO_MUSE_LM_HEAD_NVFP4_BWD",
+        "HALO_COAT_LAZY_NORM",
+        "HALO_LORA_MULTIBRANCH_DROPOUT",
+        "HALO_MUSE_MLP_MIDPASS_FUSION",
+        "HALO_MUSE_SIGMOID_GATE_FUSE_OPROJ",
+        "HALO_MUSE_BWD_RESIDUAL_ADD_NORM",
+        "HALO_MUSE_PACK_KV_BASE",
+        "HALO_MUSE_LORAFUSION_BWD",
+        "HALO_MUSE_GROUPED_PHILOX_FANIN",
+    ):
+        monkeypatch.delenv(var, raising=False)
+
+    assert env_mod.sm120_prefer_fa2_enabled() is True
+    assert env_mod.muse_lm_head_nvfp4_bwd_enabled() is False
+    assert env_mod.coat_lazy_norm_enabled() is True
+    assert env_mod.lora_multibranch_dropout_enabled() is False
+    assert env_mod.muse_mlp_midpass_fusion_enabled() is True
+    assert env_mod.muse_sigmoid_gate_fuse_oproj_enabled() is True
+    assert env_mod.muse_bwd_residual_add_norm_enabled() is True
+    assert env_mod.muse_pack_kv_base_enabled() is True
+    assert env_mod.muse_lorafusion_bwd_enabled() is True
+    assert env_mod.muse_grouped_philox_fanin_enabled() is True
+    assert SINGLE_GPU_DENSE_BUDGET_FRACTION == 0.94
+    assert STEP3_LAZY_NORM_COAT_SCALE_MIN == 0.40
+
+    torch.manual_seed(606)
+    base = _tiny_muse_model(num_layers=2).to(torch.bfloat16)
+    lora_cfg = LoraConfig(
+        r=4,
+        lora_alpha=8,
+        lora_dropout=0.05,
+        target_modules=["q_proj", "k_proj", "v_proj", "o_proj", "gate_proj", "up_proj", "down_proj"],
+    )
+    model_v6 = get_peft_model(base, lora_cfg)
+    with torch.no_grad():
+        for name, param in model_v6.named_parameters():
+            if "lora_B" in name:
+                param.normal_(0.0, 0.02)
+    model_ref = copy.deepcopy(model_v6)
+    patch_peft_lora_linear()
+    apply_muse_glimmer_pointwise(model_v6)
+    apply_muse_glimmer_pointwise(model_ref)
+    assert fused_lora_mod.pack_model_frozen_kv_base_weights(model_v6) == 2
+
+    grouped_packed_kv_calls = 0
+    orig_grouped = fused_lora_mod.fused_grouped_lora_linear
+
+    def _spy_grouped(x, specs, *, packed_kv_pair=None):
+        nonlocal grouped_packed_kv_calls
+        if packed_kv_pair is not None:
+            grouped_packed_kv_calls += 1
+        return orig_grouped(x, specs, packed_kv_pair=packed_kv_pair)
+
+    monkeypatch.setattr(muse_family_mod, "fused_grouped_lora_linear", _spy_grouped)
+
+    vocab_size = int(base.config.text_config.vocab_size)
+    ids = torch.randint(0, vocab_size, (2, 8), generator=torch.Generator().manual_seed(607))
+    labels = ids.clone()
+    num_items = torch.tensor(int((labels[:, 1:] != -100).sum().item()))
+
+    # 1. COAT=ON pass: bwd residual-add norm + lazy-norm COAT + packed-KV inside grouped LoRA + fused o_proj.
+    coat_mod._reset_observed_lazy_centered_norm()
+    stats_coat = CoatActCompStats()
+    torch.manual_seed(901)
+    reset_lora_dropout_seed_counter(torch.device("cpu"), 901)
+    with (
+        static_muse_chunked_loss(True),
+        coat_actcomp_context(model_v6, enabled=True, group_size=16, min_numel=1, min_last_dim=64, stats=stats_coat),
+        muse_single_pass_lm_head_scale(1.0, guaranteed=True),
+    ):
+        out_coat = model_v6(input_ids=ids, labels=labels, num_items_in_batch=num_items, use_cache=False)
+        out_coat.loss.backward()
+
+    assert grouped_packed_kv_calls == 2, (
+        f"expected packed KV inside 4-way grouped LoRA for 2 layers, got {grouped_packed_kv_calls}"
+    )
+    assert stats_coat.lazy_norm_hit_count > 0, "centered_rms_norm_with_residual must feed LazyCenteredNormCoatRef"
+    assert coat_mod.has_observed_lazy_centered_norm() is True
+
+    # Parity vs kill-switched reference under the same COAT=ON + Philox seed.
+    torch.manual_seed(901)
+    reset_lora_dropout_seed_counter(torch.device("cpu"), 901)
+    with monkeypatch.context() as mp:
+        mp.setenv("HALO_MUSE_BWD_RESIDUAL_ADD_NORM", "0")
+        mp.setenv("HALO_MUSE_PACK_KV_BASE", "0")
+        mp.setenv("HALO_MUSE_GROUPED_PHILOX_FANIN", "0")
+        mp.setenv("HALO_MUSE_LORAFUSION_BWD", "0")
+        mp.setenv("HALO_MUSE_MLP_MIDPASS_FUSION", "0")
+        mp.setenv("HALO_MUSE_SIGMOID_GATE_FUSE_OPROJ", "0")
+        with (
+            static_muse_chunked_loss(True),
+            coat_actcomp_context(model_ref, enabled=True, group_size=16, min_numel=1, min_last_dim=64),
+            muse_single_pass_lm_head_scale(1.0, guaranteed=True),
+        ):
+            out_ref = model_ref(input_ids=ids, labels=labels, num_items_in_batch=num_items, use_cache=False)
+            out_ref.loss.backward()
+
+    torch.testing.assert_close(out_coat.loss, out_ref.loss, atol=2e-2, rtol=1e-2)
+    checked_grads = 0
+    for name, p_v6 in model_v6.named_parameters():
+        if not p_v6.requires_grad:
+            continue
+        p_ref = model_ref.get_parameter(name)
+        if p_ref.grad is None:
+            assert p_v6.grad is None, f"unexpected grad on unused param: {name}"
+            continue
+        assert p_v6.grad is not None and torch.isfinite(p_v6.grad).all(), f"non-finite grad: {name}"
+        cos = torch.nn.functional.cosine_similarity(p_v6.grad.float().flatten(), p_ref.grad.float().flatten(), dim=0)
+        assert float(cos.item()) > 0.999, f"grad mismatch for {name}: cos={cos.item()}"
+        checked_grads += 1
+    assert checked_grads > 0
+
+    # 2. Verify fused_sigmoid_gate_o_proj reuses cached COAT-packed attention when COAT=ON and switches cleanly to COAT=OFF.
+    attn_t = torch.randn(2, 8, 128, dtype=torch.bfloat16, requires_grad=True)
+    gate_t = torch.randn(2, 8, 128, dtype=torch.bfloat16, requires_grad=True)
+    o_w = torch.randn(128, 128, dtype=torch.bfloat16)
+    stats_oproj = CoatActCompStats()
+    with coat_actcomp_context(None, enabled=True, group_size=16, min_numel=1, min_last_dim=16, stats=stats_oproj):
+        packed_a = coat_mod.pack_bf16_to_coat_fp8(attn_t, group_size=16)
+        coat_mod.register_active_coat_packed(attn_t, packed_a)
+        y_on = muse_kernels_mod.fused_sigmoid_gate_o_proj(attn_t, gate_t, o_w, None, allow_sm120_base=False)
+        y_on.float().sum().backward()
+    assert stats_oproj.dedup_hit_count == 1, "fused_sigmoid_gate_o_proj must reuse cached COAT-packed attention"
+
+    # Dynamic switch to COAT=OFF (matching Step-3 disable_coat) activates the COAT=OFF o_proj path cleanly.
+    attn_off = attn_t.detach().clone().requires_grad_(True)
+    gate_off = gate_t.detach().clone().requires_grad_(True)
+    with coat_actcomp_context(None, enabled=False):
+        y_off = muse_kernels_mod.fused_sigmoid_gate_o_proj(attn_off, gate_off, o_w, None, allow_sm120_base=False)
+        y_off.float().sum().backward()
+    assert attn_off.grad is not None and gate_off.grad is not None
+
+    # 3. Verify planner composition: 0.94 single-GPU budget + lazy-norm 0.40 scale floor relaxes to 0/52.
+    gb = 10**9
+    step2_step = StepMemory(
+        peak=52 * gb,
+        reserved_peak=54 * gb,
+        non_torch_bytes=1 * gb,
+        layer_recompute_bytes=1_000_000_000,
+        layer_input_bytes=100_000_000,
+        head_phase_peak=50 * gb,
+        backward_peak=52 * gb,
+    )
+    step2_plan = InvocationCheckpointingPlan(
+        layer_passes=(1,) * 52,
+        invocation_checkpoints=(True,) * 15 + (False,) * 37,
+        predicted_peak_bytes=86 * gb,
+        budget_bytes=87 * gb,
+    )
+    res = resolve_step3_refinement(
+        step2_step,
+        step2_plan,
+        step3_allocated_peak=64 * gb,
+        step3_reserved_peak=65 * gb,
+        total_device_bytes=102 * gb,
+        non_torch_bytes=1 * gb,
+        coat_active=True,
+        lazy_norm_coat_active=True,
+    )
+    assert STEP3_LAZY_NORM_COAT_SCALE_MIN <= res.scale < 0.55
+    assert res.plan.checkpointed_invocations == 0
+    assert res.action == "relax"
+    res_nolazy = resolve_step3_refinement(
+        step2_step,
+        step2_plan,
+        step3_allocated_peak=64 * gb,
+        step3_reserved_peak=65 * gb,
+        total_device_bytes=102 * gb,
+        non_torch_bytes=1 * gb,
+        coat_active=True,
+        lazy_norm_coat_active=False,
+    )
+    assert res_nolazy.scale == pytest.approx(0.55)
 
 
 if __name__ == "__main__":

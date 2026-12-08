@@ -830,6 +830,7 @@ def test_cuda_direct_coat_bitwise_parity_and_zero_hook_calls(group_size: int):
             _count_coat_calls(record_shapes=True) as counts,
             env_pinned("HALO_MUSE_DIRECT_COAT", direct_flag),
             env_pinned("HALO_COAT_SIBLING_DEDUP", sibling_dedup_flag),
+            env_pinned("HALO_COAT_LAZY_NORM", "0"),
             coat_actcomp_context(
                 None,
                 enabled=True,

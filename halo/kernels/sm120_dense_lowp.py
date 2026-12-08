@@ -83,6 +83,9 @@ _MODE_FORMATS: dict[str, tuple[str, str]] = {
 
 # Weakref-finalized frozen weight caches keyed by id(weight) -> (fingerprint, entry_or_none); never alters state_dict.
 _dense_weight_cache: dict[int, tuple[tuple, _CachedDenseWeight | None]] = {}
+# Weakref-finalized backward-only transposed NVFP4 weight cache (e.g. frozen LM heads with BF16 forward).
+_nvfp4_bwd_only_weight_cache: dict[int, tuple[tuple, _QuantizedMatrix | None]] = {}
+_NVFP4_BWD_WEIGHT_STRIP_ROWS = 1024
 # Weakref-finalized canonical projection names per frozen base weight: id(weight) -> tuple[str, ...].
 _weight_proj_names: dict[int, tuple[str, ...]] = {}
 # Weakref-finalized frozen weights whose storage aliases a trainable parameter: id(weight) -> (device, data_ptr).
@@ -97,6 +100,7 @@ _nvfp4_amax_scratch: dict[tuple[int, int], tuple[torch.Tensor, torch.Tensor]] = 
 # Temporary per-device warmup streams isolating streamable bwd_t allocations from permanent fwd segments.
 _bwd_alloc_streams: dict[int, torch.cuda.Stream] = {}
 _warmed_gemm_variants: set[tuple[int, str, str, bool, bool, bool, bool]] = set()
+_warmed_nvfp4_bwd_only_variants: set[tuple[int, torch.dtype]] = set()
 # Single-slot per-thread handoff for fused norm->MXFP8 and sibling-input MXFP8 deduplication (zero dynamic dicts).
 _prequant_mxfp8_local = threading.local()
 
@@ -532,6 +536,7 @@ def register_sm120_mutable_storage_alias(weight: torch.Tensor) -> None:
     """Mark frozen ``weight`` as sharing storage with a trainable parameter and evict any stale quantized cache."""
     wid = id(weight)
     _dense_weight_cache.pop(wid, None)
+    _nvfp4_bwd_only_weight_cache.pop(wid, None)
     invalidate_streamed_sm120_weight(wid)
     if weight.device.type == "meta":
         return
@@ -1263,6 +1268,12 @@ def _get_sr_seed_counter(device: torch.device) -> torch.Tensor:
     return counter
 
 
+def get_sm120_sr_seed_counter(device: torch.device) -> torch.Tensor:
+    """Return the device-resident 1-element int32 Philox SR seed counter shared with
+    :func:`preserve_sm120_sr_seed_counter`."""
+    return _get_sr_seed_counter(device)
+
+
 @contextlib.contextmanager
 def preserve_sm120_sr_seed_counter(device: torch.device) -> Iterator[None]:
     """Snapshot and restore the device-resident SM120 NVFP4 SR seed counter on the current stream so
@@ -1758,15 +1769,162 @@ def temporary_offloaded_linear(
     return F.linear(x, weight, bias)
 
 
+def estimate_sm120_nvfp4_matrix_bytes(rows: int, cols: int) -> int:
+    """Exact byte footprint of one cached ``[rows, cols]`` SM120 NVFP4 blocked-SF matrix."""
+    rk = (cols + _NVFP4_K_ALIGN - 1) // _NVFP4_K_ALIGN
+    rm = (rows + _SF_ROW_TILE - 1) // _SF_ROW_TILE
+    return rows * (rk * 32) + rm * rk * 512 + 4
+
+
 def estimate_sm120_cache_bytes(out_features: int, in_features: int, fwd_fmt: str, bwd_fmt: str) -> int:
     """Exact byte footprint of one cached ``(fwd, bwd_t)`` SM120 quantized weight pair."""
 
     def _matrix_bytes(rows: int, cols: int, fmt: str) -> int:
         if fmt == "mxfp8":
             return rows * cols + ((rows + _SF_ROW_TILE - 1) // _SF_ROW_TILE) * (cols // _MXFP8_K_ALIGN) * 512
-        return rows * (cols // 2) + ((rows + _SF_ROW_TILE - 1) // _SF_ROW_TILE) * (cols // _NVFP4_K_ALIGN) * 512 + 4
+        return estimate_sm120_nvfp4_matrix_bytes(rows, cols)
 
     return _matrix_bytes(out_features, in_features, fwd_fmt) + _matrix_bytes(in_features, out_features, bwd_fmt)
+
+
+def supports_sm120_nvfp4_bwd_only_weight(weight: torch.Tensor) -> bool:
+    """Whether frozen BF16 ``weight [V, H]`` qualifies for backward-only NVFP4 caching (``W^T [H, V]``).
+
+    Requires ``V % 64 == 0`` (exact NVFP4 SF atom column alignment with zero vocab padding) and ``H % 128 == 0``
+    (SM120 output tile alignment) on an ``sm_120`` CUDA device with Triton and QuACK available.
+    """
+    if not _HAS_TRITON or not _has_quack_blockscaled():
+        return False
+    if (
+        weight.ndim != 2
+        or weight.requires_grad
+        or is_sm120_weight_mutable_alias(weight)
+        or not weight.is_cuda
+        or weight.dtype != torch.bfloat16
+        or type(weight.data) is not torch.Tensor
+        or weight.layout != torch.strided
+        or getattr(weight, "is_quantized", False)
+    ):
+        return False
+    if not is_sm120_cuda_device(weight.device):
+        return False
+    vocab_size, hidden_dim = int(weight.shape[0]), int(weight.shape[1])
+    return vocab_size > 0 and hidden_dim > 0 and vocab_size % _NVFP4_K_ALIGN == 0 and hidden_dim % _OUT_ALIGN == 0
+
+
+def _nvfp4_bwd_only_weight_fingerprint(weight: torch.Tensor, use_four_six: bool) -> tuple:
+    return (
+        weight.data_ptr(),
+        weight._version,
+        weight.dtype,
+        weight.device,
+        tuple(weight.shape),
+        bool(use_four_six),
+    )
+
+
+def _quantize_transposed_nvfp4_stripped_cuda(
+    weight: torch.Tensor,
+    *,
+    use_four_six: bool,
+    strip_rows: int = _NVFP4_BWD_WEIGHT_STRIP_ROWS,
+) -> _QuantizedMatrix:
+    """Quantize ``weight.T [H, V]`` into SM120 blocked-SF NVFP4 in bounded ``strip_rows`` slices so building a
+    large LM-head backward cache avoids materializing a full-size transposed BF16 temporary."""
+    vocab_size, hidden_dim = int(weight.shape[0]), int(weight.shape[1])
+    device = weight.device
+    e4m3_cap = _NVFP4_FOUR_SIX_E4M3_MAX if use_four_six else _FP8_E4M3_MAX
+    rm = (hidden_dim + _SF_ROW_TILE - 1) // _SF_ROW_TILE
+    rk = (vocab_size + _NVFP4_K_ALIGN - 1) // _NVFP4_K_ALIGN
+    k_half_pad = rk * 32
+    pts = compute_nvfp4_per_tensor_scale(weight.contiguous(), e4m3_cap=e4m3_cap, use_sr=False)
+    q_u8 = torch.empty((hidden_dim, k_half_pad), dtype=torch.uint8, device=device)
+    sf_fp8 = torch.empty((rm, rk, 32, 4, 4), dtype=torch.float8_e4m3fn, device=device)
+    seed_counter = _get_sr_seed_counter(device)
+    aligned_step = max(_SF_ROW_TILE, (int(strip_rows) // _SF_ROW_TILE) * _SF_ROW_TILE)
+    aligned_k8 = (vocab_size % 8 == 0) and (vocab_size < (1 << 31))
+    aligned_k64 = (vocab_size % _NVFP4_K_ALIGN) == 0
+    for h0 in range(0, hidden_dim, aligned_step):
+        h1 = min(h0 + aligned_step, hidden_dim)
+        rows_strip = h1 - h0
+        rm_s0 = h0 // _SF_ROW_TILE
+        rm_s1 = (h1 + _SF_ROW_TILE - 1) // _SF_ROW_TILE
+        wt_strip = weight[:, h0:h1].t().contiguous()
+        aligned_xm = (
+            wt_strip.element_size() in (2, 4)
+            and (wt_strip.stride(1) == 1)
+            and (wt_strip.data_ptr() % 16 == 0)
+            and (wt_strip.stride(0) % 8 == 0)
+            and (wt_strip.stride(0) < (1 << 31))
+        )
+        _quantize_2d_nvfp4_blocked_kernel[((rm_s1 - rm_s0) * 4, rk)](
+            wt_strip,
+            pts,
+            q_u8[h0:h1],
+            sf_fp8[rm_s0:rm_s1],
+            seed_counter,
+            rows_strip,
+            vocab_size,
+            rk,
+            wt_strip.stride(0),
+            USE_SR=False,
+            USE_FOUR_SIX=use_four_six,
+            ALIGNED_XM=aligned_xm,
+            ALIGNED_K8=aligned_k8,
+            ALIGNED_K64=aligned_k64,
+            num_warps=4,
+            num_stages=2,
+        )
+        del wt_strip
+    return _QuantizedMatrix(qdata=q_u8, scale=sf_fp8, quant_format="nvfp4", per_tensor_scale=pts)
+
+
+def get_or_build_sm120_nvfp4_bwd_weight(weight: torch.Tensor) -> _QuantizedMatrix | None:
+    """Return a lazily cached transposed NVFP4 pack of frozen BF16 ``weight [V, H]`` (``W^T [H, V]``).
+
+    Leaves the resident BF16 ``weight`` untouched for exact forward logits and exact target-row gathers. Never
+    allocates or queries CUDA memory info during stream capture (returns ``None`` on a capture-time miss) and
+    skips caching if building would breach the configured minimum free VRAM floor.
+    """
+    if weight.requires_grad or is_sm120_weight_mutable_alias(weight):
+        return None
+    four_six = sm120_dense_lowp_four_six()
+    key = id(weight)
+    fp = _nvfp4_bwd_only_weight_fingerprint(weight, four_six)
+    record = _nvfp4_bwd_only_weight_cache.get(key)
+    if record is not None and record[0] == fp:
+        return record[1]
+    if not supports_sm120_nvfp4_bwd_only_weight(weight):
+        return None
+    if torch.cuda.is_current_stream_capturing():
+        return None
+    device = weight.device
+    vocab_size, hidden_dim = int(weight.shape[0]), int(weight.shape[1])
+    needed = estimate_sm120_nvfp4_matrix_bytes(hidden_dim, vocab_size)
+    transient = min(hidden_dim, _NVFP4_BWD_WEIGHT_STRIP_ROWS) * vocab_size * weight.element_size()
+    min_free = int(sm120_dense_lowp_min_free_gb() * _DECIMAL_GB)
+    driver_free, _ = torch.cuda.mem_get_info(device)
+    if driver_free - (needed + transient) < min_free:
+        _nvfp4_bwd_only_weight_cache[key] = (fp, None)
+        weakref.finalize(weight, _nvfp4_bwd_only_weight_cache.pop, key, None)
+        return None
+    try:
+        with torch.no_grad():
+            entry = _quantize_transposed_nvfp4_stripped_cuda(weight.detach(), use_four_six=four_six)
+    except torch.OutOfMemoryError:
+        _nvfp4_bwd_only_weight_cache[key] = (fp, None)
+        weakref.finalize(weight, _nvfp4_bwd_only_weight_cache.pop, key, None)
+        return None
+    _nvfp4_bwd_only_weight_cache[key] = (fp, entry)
+    weakref.finalize(weight, _nvfp4_bwd_only_weight_cache.pop, key, None)
+    return entry
+
+
+def evict_sm120_nvfp4_bwd_weight(weight: torch.Tensor) -> bool:
+    """Evict a cached backward-only NVFP4 weight pack when opted out (no-op during CUDA Graph capture)."""
+    if weight.is_cuda and torch.cuda.is_current_stream_capturing():
+        return False
+    return _nvfp4_bwd_only_weight_cache.pop(id(weight), None) is not None
 
 
 def get_or_build_sm120_dense_weight_cache(
@@ -1834,9 +1992,11 @@ def clear_sm120_dense_weight_cache(weight: torch.Tensor | None = None) -> None:
     """Drop cached ``sm_120`` quantized frozen base weights (one tensor, or all when ``weight`` is ``None``)."""
     if weight is None:
         _dense_weight_cache.clear()
+        _nvfp4_bwd_only_weight_cache.clear()
         clear_sm120_wt_streamers()
     else:
         _dense_weight_cache.pop(id(weight), None)
+        _nvfp4_bwd_only_weight_cache.pop(id(weight), None)
         invalidate_streamed_sm120_weight(id(weight))
 
 
@@ -2015,6 +2175,143 @@ def _quack_blockscaled_mm(
     bias_c = None if bias is None else bias.contiguous()
     # tuned=False selects SM120 (128, 128) pingpong dynamic-persistent directly: shape-polymorphic, zero autotune sync.
     return gi.gemm(op_a, op_b, bias=bias_c, out_dtype=out_dtype, tuned=False)
+
+
+@functools.lru_cache(maxsize=1)
+def _quack_gemm_accepts_out() -> bool:
+    import inspect  # noqa: PLC0415
+
+    import quack.gemm_interface as gi  # noqa: PLC0415
+
+    try:
+        return "out" in inspect.signature(gi.gemm).parameters
+    except (TypeError, ValueError):
+        return False
+
+
+def quack_nvfp4_mm(
+    a_qdata: torch.Tensor,
+    a_scale: torch.Tensor,
+    a_per_tensor_scale: torch.Tensor,
+    b_q: _QuantizedMatrix,
+    *,
+    out_dtype: torch.dtype = torch.bfloat16,
+    out: torch.Tensor | None = None,
+) -> torch.Tensor:
+    """Run ``sm_120`` QuACK NVFP4 GEMM ``A @ B^T`` from pre-packed NVFP4 operands (``B`` already transposed)."""
+    if out is not None and _quack_gemm_accepts_out():
+        import quack.gemm_interface as gi  # noqa: PLC0415
+        from quack.blockscaled.operand import NVFP4, BlockScaledOperand  # noqa: PLC0415
+
+        op_a = BlockScaledOperand(
+            qdata=a_qdata.view(NVFP4.qdata_dtype),
+            scale=a_scale,
+            format=NVFP4,
+            per_tensor_scale=a_per_tensor_scale,
+            orig_dtype=out_dtype,
+            quant_dim=-1,
+        )
+        op_b = BlockScaledOperand(
+            qdata=b_q.qdata.view(NVFP4.qdata_dtype),
+            scale=b_q.scale,
+            format=NVFP4,
+            per_tensor_scale=b_q.per_tensor_scale,
+            orig_dtype=out_dtype,
+            quant_dim=-1,
+        ).mT
+        return gi.gemm(op_a, op_b, out=out, bias=None, out_dtype=out_dtype, tuned=False)
+    a_q = _QuantizedMatrix(
+        qdata=a_qdata,
+        scale=a_scale,
+        quant_format="nvfp4",
+        per_tensor_scale=a_per_tensor_scale,
+    )
+    return _quack_blockscaled_mm(a_q, b_q, out_dtype=out_dtype, bias=None)
+
+
+def warm_sm120_nvfp4_bwd_gemm(device: torch.device, *, out_dtype: torch.dtype = torch.bfloat16) -> bool:
+    """Precompile the shape-polymorphic SM120 QuACK NVFP4 GEMM on tiny 128x128 tiles before CUDA Graph capture."""
+    if (
+        device.type != "cuda"
+        or not torch.cuda.is_available()
+        or torch.cuda.is_current_stream_capturing()
+        or not _HAS_TRITON
+        or not _has_quack_blockscaled()
+        or not is_sm120_cuda_device(device)
+    ):
+        return False
+    dev_idx = device.index if device.index is not None else torch.cuda.current_device()
+    sig = (dev_idx, out_dtype)
+    if sig in _warmed_nvfp4_bwd_only_variants:
+        return True
+    with torch.no_grad(), preserve_sm120_sr_seed_counter(device):
+        x = torch.ones((_SF_ROW_TILE, _OUT_ALIGN), dtype=out_dtype, device=device)
+        w = torch.ones((_OUT_ALIGN, _OUT_ALIGN), dtype=out_dtype, device=device)
+        a_q = _quantize_2d_cuda(x, "nvfp4", use_sr=True, use_four_six=False)
+        w_q = _quantize_2d_cuda(w, "nvfp4", use_sr=False, use_four_six=sm120_dense_lowp_four_six())
+        _quack_blockscaled_mm(a_q, w_q, out_dtype=out_dtype, bias=None)
+    _warmed_nvfp4_bwd_only_variants.add(sig)
+    return True
+
+
+def is_sm120_mxfp8_fwd_ready(
+    device: torch.device,
+    dtype: torch.dtype,
+    rows: int,
+    cols: int,
+    weight: torch.Tensor,
+    bias: torch.Tensor | None = None,
+) -> bool:
+    """Whether ``weight`` has a live SM120 MXFP8 forward cache so a fused producer can emit ``(q_f8, sf_u8)`` directly
+    and skip materializing a BF16 activation tensor in HBM. Graph-safe (zero allocations on cache hit)."""
+    if (
+        torch.is_inference_mode_enabled()
+        or dtype != torch.bfloat16
+        or rows <= 0
+        or cols <= 0
+        or cols % _MXFP8_K_ALIGN != 0
+        or weight.ndim != 2
+        or int(weight.shape[1]) != cols
+        or weight.requires_grad
+        or not is_sm120_dense_lowp_active(device)
+        or sm120_dense_lowp_mode() not in ("hybrid", "mxfp8")
+    ):
+        return False
+    if device.type == "cuda":
+        exec_device = _resolve_weight_exec_device(weight)
+        if exec_device != device:
+            return False
+    if bias is not None and (
+        bias.ndim != 1
+        or bias.requires_grad
+        or bias.device != device
+        or bias.dtype != torch.bfloat16
+        or bias.shape[0] != weight.shape[0]
+    ):
+        return False
+    cached = get_or_build_sm120_dense_weight_cache(weight)
+    return cached is not None and cached.fwd.quant_format == "mxfp8"
+
+
+def sm120_dense_linear_fwd_prequantized(
+    q_f8: torch.Tensor,
+    sf_u8: torch.Tensor,
+    weight: torch.Tensor,
+    bias: torch.Tensor | None = None,
+    *,
+    out_dtype: torch.dtype = torch.bfloat16,
+) -> torch.Tensor:
+    """Compute ``x @ weight.T [+ bias]`` directly from a producer-emitted SM120 blocked MXFP8 activation pair
+    ``(q_f8, sf_u8)`` without re-quantizing or reading a BF16 activation tensor."""
+    cached = get_or_build_sm120_dense_weight_cache(weight)
+    if cached is None or cached.fwd.quant_format != "mxfp8":
+        raise RuntimeError(
+            "sm120_dense_linear_fwd_prequantized called without an active MXFP8 cached weight; "
+            "guard with is_sm120_mxfp8_fwd_ready before skipping BF16 activation materialization."
+        )
+    scale = sf_u8.view(torch.float8_e8m0fnu) if sf_u8.dtype != torch.float8_e8m0fnu else sf_u8
+    a_q = _QuantizedMatrix(qdata=q_f8, scale=scale, quant_format="mxfp8")
+    return _quack_blockscaled_mm(a_q, cached.fwd, out_dtype=out_dtype, bias=bias)
 
 
 def sm120_dense_linear_fwd(

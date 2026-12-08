@@ -12,7 +12,11 @@ from typing import Any, Literal
 import torch
 from transformers.modeling_layers import GradientCheckpointingLayer
 
-from halo.kernels.coat_actcomp import is_coat_actcomp_context_active, preserve_coat_checkpoint_input
+from halo.env import coat_lazy_norm_enabled, single_gpu_budget_fraction
+from halo.kernels.coat_actcomp import (
+    is_coat_actcomp_context_active,
+    preserve_coat_checkpoint_input,
+)
 from halo.models.gradient_checkpointing import in_backward_pass
 from halo.models.introspection.loops import layer_passes as config_layer_passes
 from halo.models.introspection.module_tree import backbone_with_layers, decoder_layers
@@ -23,23 +27,25 @@ CHECKPOINTING_OFF = 0
 # Device share a prediction may fill. Dropless EP routing moves the hot rank's receive count from step to
 # step, so an EP group plans with more headroom than its measured step showed. Multi-rank non-EP runs keep
 # headroom for NCCL and FSDP2 collective buffers; a single non-EP GPU has neither, so it can fill closer to
-# the device ceiling while keeping a >=10% unpacked safety margin. Unpacked runs carry an extra headroom
-# margin over packed runs because variable padding and allocator fragmentation fluctuate more across steps.
+# the device ceiling while keeping the fixed allocator headroom floor intact. Multi-GPU unpacked runs carry an
+# extra headroom margin over packed runs because variable padding and allocator fragmentation fluctuate more.
 DENSE_BUDGET_FRACTION = 0.85
 EP_BUDGET_FRACTION = 0.75
 UNPACKED_DENSE_BUDGET_FRACTION = 0.80
 UNPACKED_EP_BUDGET_FRACTION = 0.70
-SINGLE_GPU_DENSE_BUDGET_FRACTION = 0.92
-SINGLE_GPU_UNPACKED_DENSE_BUDGET_FRACTION = 0.90
+SINGLE_GPU_DENSE_BUDGET_FRACTION = 0.94
+SINGLE_GPU_UNPACKED_DENSE_BUDGET_FRACTION = 0.94
 # Fixed allocator headroom left above deterministic allocated peaks (capped proportionally on small synthetic totals).
 ALLOCATOR_HEADROOM_BYTES = 2 * 2**30
 ALLOCATOR_HEADROOM_MAX_SHARE = 0.05
 # Emergency reserved-VRAM ceiling above which Step-3 safety tightening re-checkpoints layers.
-RUNTIME_TIGHTEN_RESERVED_FRACTION = 0.955
+RUNTIME_TIGHTEN_RESERVED_FRACTION = 0.97
 # Closed-loop Step-3 activation-scale clamps and conservative buffer above the empirical ratio.
 STEP3_SCALE_MIN = 0.55
+# Lower clamp used only when lazy centered-norm COAT references are active on top of COAT FP8 compression.
+STEP3_LAZY_NORM_COAT_SCALE_MIN = 0.40
 STEP3_SCALE_MAX = 1.0
-STEP3_SCALE_BUFFER = 0.05
+STEP3_SCALE_BUFFER = 0.01
 PLAN_OFF_REMEDY = (
     "Set gradient_checkpointing_plan: off (with gradient_checkpointing_kwargs.every_n_layers for a fixed policy)"
 )
@@ -218,6 +224,9 @@ def _budget_fraction(ep_group_size: int, *, packed_rows: bool, world_size: int |
     if ep_group_size > 1:
         return EP_BUDGET_FRACTION if packed_rows else UNPACKED_EP_BUDGET_FRACTION
     if world_size == 1:
+        override = single_gpu_budget_fraction()
+        if override is not None:
+            return override
         return SINGLE_GPU_DENSE_BUDGET_FRACTION if packed_rows else SINGLE_GPU_UNPACKED_DENSE_BUDGET_FRACTION
     return DENSE_BUDGET_FRACTION if packed_rows else UNPACKED_DENSE_BUDGET_FRACTION
 
@@ -668,6 +677,8 @@ def calibrate_step3_activation_scale(
     activation_base_peak: int | None = None,
     head_phase_peak: int | None = None,
     expected_activation_delta: int | None = None,
+    retained_input_bytes: int = 0,
+    min_scale: float = STEP3_SCALE_MIN,
 ) -> float:
     """Empirical Step-3 / Step-2 activation scale derived strictly from deterministic allocated peaks.
 
@@ -677,7 +688,7 @@ def calibrate_step3_activation_scale(
     """
     activation_base = full_ckpt_peak if activation_base_peak is None else activation_base_peak
     if step3_actual_alloc_peak <= activation_base:
-        return 1.0
+        return STEP3_SCALE_MAX
     baseline = (
         activation_base if head_phase_peak is None or head_phase_peak <= 0 else min(head_phase_peak, activation_base)
     )
@@ -685,12 +696,72 @@ def calibrate_step3_activation_scale(
         expected_activation_delta if expected_activation_delta is not None else step2_predicted_peak - activation_base
     )
     if pred_delta <= 0:
-        return 1.0
-    actual_delta = max(step3_actual_alloc_peak - baseline, 0)
+        return STEP3_SCALE_MAX
+    actual_delta = max(step3_actual_alloc_peak - baseline, 0) + max(retained_input_bytes, 0)
     raw = actual_delta / pred_delta
-    if raw >= 0.92:
-        return 1.0
-    return max(STEP3_SCALE_MIN, min(STEP3_SCALE_MAX, raw + STEP3_SCALE_BUFFER))
+    if raw >= STEP3_SCALE_MAX - STEP3_SCALE_BUFFER:
+        return STEP3_SCALE_MAX
+    return max(min_scale, min(STEP3_SCALE_MAX, raw + STEP3_SCALE_BUFFER))
+
+
+def _is_backward_recompute_dominated(step: StepMemory) -> bool:
+    """Whether Step 2's backward peak sits strictly above ``head_phase_peak`` by at most one recompute spike."""
+    return (
+        step.layer_recompute_bytes > 0
+        and step.backward_peak > step.head_phase_peak
+        and step.backward_peak - step.layer_recompute_bytes <= step.head_phase_peak
+    )
+
+
+def _calibrate_step3_scale(
+    step2_step: StepMemory,
+    step2_plan: InvocationCheckpointingPlan,
+    *,
+    step3_allocated_peak: int,
+    step3_backward_peak: int | None,
+    min_scale: float = STEP3_SCALE_MIN,
+) -> float:
+    """Calibrate per-layer activation scale anchored on the Step-2 backward baseline without its uncompressed
+    recompute spike when backward-recompute-dominated, keeping head/forward-dominated peaks and optimizer-masked
+    readings conservatively anchored."""
+    if step2_plan.skipped_invocations <= 0:
+        return STEP3_SCALE_MAX
+    step2_act_base = max(step2_step.head_phase_peak, step2_step.backward_peak)
+    recomp_dominated = _is_backward_recompute_dominated(step2_step)
+    step2_bwd_base = (
+        max(step2_step.backward_peak - step2_step.layer_recompute_bytes, 0) if recomp_dominated else step2_act_base
+    )
+    active_slots = step2_plan.skipped_invocations + (
+        1 if recomp_dominated and step2_plan.checkpointed_invocations > 0 else 0
+    )
+    if step3_backward_peak is not None:
+        calib_peak = step3_backward_peak
+        calib_base = step2_bwd_base
+        expected_delta = active_slots * step2_step.layer_recompute_bytes
+        retained_inputs = step2_plan.skipped_invocations * step2_step.layer_input_bytes
+    elif step2_step.peak > step2_act_base:
+        # Whole-step peak includes the optimizer phase, which can hide activation growth without a pre-opt reading.
+        calib_peak = step3_allocated_peak
+        calib_base = step2_step.peak
+        expected_delta = step2_plan.skipped_invocations * max(
+            step2_step.layer_recompute_bytes - step2_step.layer_input_bytes, 0
+        )
+        retained_inputs = 0
+    else:
+        calib_peak = step3_allocated_peak
+        calib_base = step2_bwd_base
+        expected_delta = active_slots * step2_step.layer_recompute_bytes
+        retained_inputs = step2_plan.skipped_invocations * step2_step.layer_input_bytes
+    return calibrate_step3_activation_scale(
+        full_ckpt_peak=step2_step.peak,
+        step2_predicted_peak=step2_plan.predicted_peak_bytes,
+        step3_actual_alloc_peak=calib_peak,
+        activation_base_peak=calib_base,
+        head_phase_peak=step2_step.head_phase_peak,
+        expected_activation_delta=expected_delta,
+        retained_input_bytes=retained_inputs,
+        min_scale=min_scale,
+    )
 
 
 def resolve_step3_refinement(
@@ -713,6 +784,7 @@ def resolve_step3_refinement(
     step3_backward_peak: int | None = None,
     allocator_headroom_bytes: int = ALLOCATOR_HEADROOM_BYTES,
     baseline_reserve_gap_bytes: int = 0,
+    lazy_norm_coat_active: bool = False,
 ) -> Step3RefinementResult:
     """Closed-loop Step-3 planner refinement sized strictly from deterministic ``step3_allocated_peak`` with an
     independent ``step3_reserved_peak`` safety veto.
@@ -771,31 +843,34 @@ def resolve_step3_refinement(
     floor = min(max(min_checkpointed_invocations, 0), step2_plan.total_invocations)
 
     # 3. Deterministic allocated-peak relaxation: calibrate activation scale and re-solve if layers remain checkpointed.
+    effective_lazy_norm_coat = bool(coat_active and lazy_norm_coat_active and coat_lazy_norm_enabled())
+    scale_min = STEP3_LAZY_NORM_COAT_SCALE_MIN if effective_lazy_norm_coat else STEP3_SCALE_MIN
+    scale = STEP3_SCALE_MAX
+    candidate_plan = step2_plan
+    compressed_recompute = step2_step.layer_recompute_bytes
+    relaxed = False
     if step2_plan.checkpointed_invocations > floor:
-        step2_act_base = max(step2_step.head_phase_peak, step2_step.backward_peak)
-        expected_delta = step2_plan.skipped_invocations * max(
-            step2_step.layer_recompute_bytes - step2_step.layer_input_bytes, 0
-        )
-        if step3_backward_peak is not None:
-            calib_peak, calib_base = step3_backward_peak, step2_act_base
-        elif step2_step.peak > step2_act_base:
-            # Whole-step peak includes the optimizer phase, which can hide activation growth without a pre-opt reading.
-            calib_peak, calib_base = step3_allocated_peak, step2_step.peak
-        else:
-            calib_peak, calib_base = step3_allocated_peak, step2_act_base
-        scale = calibrate_step3_activation_scale(
-            full_ckpt_peak=step2_step.peak,
-            step2_predicted_peak=step2_plan.predicted_peak_bytes,
-            step3_actual_alloc_peak=calib_peak,
-            activation_base_peak=calib_base,
-            head_phase_peak=step2_step.head_phase_peak,
-            expected_activation_delta=expected_delta,
+        scale = _calibrate_step3_scale(
+            step2_step,
+            step2_plan,
+            step3_allocated_peak=step3_allocated_peak,
+            step3_backward_peak=step3_backward_peak,
+            min_scale=scale_min,
         )
         calibrated_recompute = max(
             int(math.ceil(step2_step.layer_recompute_bytes * scale)),
             step2_step.layer_input_bytes,
         )
-        calibrated_step = replace(step2_step, layer_recompute_bytes=calibrated_recompute)
+        recompute_reduction = (
+            max(step2_step.layer_recompute_bytes - calibrated_recompute, 0)
+            if _is_backward_recompute_dominated(step2_step)
+            else 0
+        )
+        calibrated_step = replace(
+            step2_step,
+            layer_recompute_bytes=calibrated_recompute,
+            backward_peak=max(step2_step.backward_peak - recompute_reduction, 0),
+        )
         refined = resolve_invocation_plan(
             calibrated_step,
             step2_plan.layer_passes,
@@ -803,53 +878,76 @@ def resolve_step3_refinement(
             min_checkpointed_invocations=floor,
             full_attn_layers=full_attn_layers,
         )
+        compressed_recompute = calibrated_recompute
         if (
             refined.checkpointed_invocations < step2_plan.checkpointed_invocations
             and refined.predicted_peak_bytes <= allocated_budget
         ):
-            return Step3RefinementResult(
-                plan=refined,
-                disable_coat=False,
-                action="relax",
-                scale=scale,
-                allocated_budget_bytes=allocated_budget,
-            )
-        return Step3RefinementResult(
-            plan=step2_plan,
-            disable_coat=False,
-            action="keep",
-            scale=scale,
-            allocated_budget_bytes=allocated_budget,
-        )
+            candidate_plan = refined
+            relaxed = True
 
-    # 4. At 0/N checkpointed with auto-COAT active, release COAT if uncompressed activations fit deterministically.
+    # 4. At 0/N checkpointed with auto-COAT active, release COAT if uncompressed activations fit deterministically
+    #    inside ``allocated_budget`` (keeping full ``effective_headroom >= ALLOCATOR_HEADROOM_BYTES`` below
+    #    ``safe_reserved``).
     if (
-        step2_plan.checkpointed_invocations == 0
+        candidate_plan.checkpointed_invocations == 0
         and coat_active
         and coat_mode == "auto"
         and uncompressed_layer_recompute_bytes is not None
     ):
-        per_inv_delta = max(uncompressed_layer_recompute_bytes - step2_step.layer_recompute_bytes, 0)
-        extra_uncompressed = step2_plan.total_invocations * per_inv_delta
-        if extra_uncompressed > 0 and step3_allocated_peak + extra_uncompressed <= allocated_budget:
-            released = replace(
+        if not relaxed and compressed_recompute >= uncompressed_layer_recompute_bytes:
+            scale = _calibrate_step3_scale(
+                step2_step,
                 step2_plan,
-                predicted_peak_bytes=step3_allocated_peak + extra_uncompressed,
+                step3_allocated_peak=step3_allocated_peak,
+                step3_backward_peak=step3_backward_peak,
+                min_scale=scale_min,
+            )
+            compressed_recompute = max(
+                int(math.ceil(step2_step.layer_recompute_bytes * scale)),
+                step2_step.layer_input_bytes,
+            )
+        per_inv_delta = max(uncompressed_layer_recompute_bytes - compressed_recompute, 0)
+        extra_uncompressed = candidate_plan.total_invocations * per_inv_delta
+        base_coat_peak = (
+            max(candidate_plan.predicted_peak_bytes, step3_allocated_peak) if relaxed else step3_allocated_peak
+        )
+        recompute_increase = max(uncompressed_layer_recompute_bytes - step2_step.layer_recompute_bytes, 0)
+        uncompressed_step = replace(
+            step2_step,
+            layer_recompute_bytes=uncompressed_layer_recompute_bytes,
+            backward_peak=step2_step.backward_peak + recompute_increase,
+        )
+        step2_uncompressed_peak = predict_invocation_peak(uncompressed_step, candidate_plan.total_invocations, 0)
+        uncompressed_peak = max(base_coat_peak + extra_uncompressed, step2_uncompressed_peak)
+        if uncompressed_peak <= allocated_budget:
+            released = replace(
+                candidate_plan,
+                predicted_peak_bytes=uncompressed_peak,
                 budget_bytes=allocated_budget,
             )
             return Step3RefinementResult(
                 plan=released,
                 disable_coat=True,
                 action="disable_coat",
-                scale=1.0,
+                scale=scale,
                 allocated_budget_bytes=allocated_budget,
             )
+
+    if relaxed:
+        return Step3RefinementResult(
+            plan=candidate_plan,
+            disable_coat=False,
+            action="relax",
+            scale=scale,
+            allocated_budget_bytes=allocated_budget,
+        )
 
     return Step3RefinementResult(
         plan=step2_plan,
         disable_coat=False,
         action="keep",
-        scale=1.0,
+        scale=scale,
         allocated_budget_bytes=allocated_budget,
     )
 

@@ -21,12 +21,17 @@ from halo.checkpoint.format import RUN_PLAN_FILE
 from halo.distributed.parallelism_config import ParallelismConfig
 from halo.env import (
     coat_actcomp_mode,
+    coat_lazy_norm_enabled,
     gradient_checkpointing_plan_auto,
     gradient_checkpointing_step3_refine,
     muse_stream_wt_pcie_mode,
 )
 from halo.hardware import detect_gpu_model
-from halo.kernels.coat_actcomp import should_enable_coat_actcomp, warm_coat_actcomp_kernels
+from halo.kernels.coat_actcomp import (
+    get_lazy_centered_norm_hit_count,
+    should_enable_coat_actcomp,
+    warm_coat_actcomp_kernels,
+)
 from halo.kernels.sm120_dense_lowp import activate_sm120_wt_pcie_streaming
 from halo.kernels.sm120_wt_stream import is_sm120_wt_streaming_active, should_enable_sm120_wt_streaming
 from halo.models.gradient_checkpointing import in_backward_pass
@@ -400,6 +405,7 @@ class GradientCheckpointingPlanCallback(TrainerCallback):
         self._step3_baseline_reserve_gap = 0
         self._step3_backward_peak: int | None = None
         self._step3_measured_tokens = 0
+        self._step3_lazy_norm_hits_start = 0
         self._step3_token_hook: Any = None
 
     @property
@@ -431,6 +437,7 @@ class GradientCheckpointingPlanCallback(TrainerCallback):
             )
             self._step3_backward_peak = None
             self._step3_measured_tokens = 0
+            self._step3_lazy_norm_hits_start = get_lazy_centered_norm_hit_count()
             self._install_step3_token_hook(model)
             self.reader.reset_peak()
 
@@ -673,7 +680,14 @@ class GradientCheckpointingPlanCallback(TrainerCallback):
         raw_alloc, world_bwd, step3_reserved, step3_non_torch = rank_max(
             [self.reader.peak(), raw_bwd, self.reader.reserved_peak(), self.reader.non_torch()]
         )
-        world_has_bwd = bool(rank_min([int(has_bwd_mark)])[0])
+        local_lazy_norm_coat = (
+            self.coat_actcomp_active
+            and coat_lazy_norm_enabled()
+            and get_lazy_centered_norm_hit_count() > self._step3_lazy_norm_hits_start
+        )
+        world_has_bwd_i, world_lazy_norm_i = rank_min([int(has_bwd_mark), int(local_lazy_norm_coat)])
+        world_has_bwd = bool(world_has_bwd_i)
+        world_lazy_norm_coat = bool(world_lazy_norm_i)
         scaled_alloc = raw_alloc
         scaled_bwd: int | None = world_bwd if world_has_bwd else None
         if not self.context.packed_rows and self.context.max_tokens_per_micro_batch is not None:
@@ -715,6 +729,7 @@ class GradientCheckpointingPlanCallback(TrainerCallback):
             raw_step3_allocated_peak=raw_alloc,
             step3_backward_peak=scaled_bwd,
             baseline_reserve_gap_bytes=self._step3_baseline_reserve_gap,
+            lazy_norm_coat_active=world_lazy_norm_coat,
         )
         if result.action in ("keep", "veto"):
             if result.action == "veto" and is_global_main_process():
@@ -727,6 +742,7 @@ class GradientCheckpointingPlanCallback(TrainerCallback):
                 )
             return
         old_ckpt = self.invocation_plan.checkpointed_invocations
+        old_checkpoints = self.invocation_plan.invocation_checkpoints
         self.invocation_plan = result.plan
         if result.disable_coat:
             self.coat_actcomp_active = False
@@ -737,7 +753,7 @@ class GradientCheckpointingPlanCallback(TrainerCallback):
             checkpointed_invocations=result.plan.checkpointed_invocations,
         )
         agree_plan(self.plan)
-        if result.action in ("relax", "tighten"):
+        if result.action in ("relax", "tighten") or result.plan.invocation_checkpoints != old_checkpoints:
             apply_invocation_plan(model, result.plan)
         save_gradient_checkpointing_plan(args.output_dir, self.plan)
         if is_global_main_process():

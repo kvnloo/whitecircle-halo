@@ -230,6 +230,12 @@ def sm120_bwd_amax_fusion_enabled() -> bool:
     return env_flag("HALO_SM120_BWD_AMAX_FUSION", default=True)
 
 
+def sm120_prefer_fa2_enabled() -> bool:
+    """Prefer FlashAttention-2 over FlashAttention-4 by default on ``sm_120`` when ``flash_attn`` is installed and the
+    model does not require FlashAttention-4-only features such as learnable attention sinks."""
+    return env_flag("HALO_SM120_PREFER_FA2", default=True)
+
+
 def nccl_timeout() -> timedelta:
     return timedelta(minutes=env_positive_int("DIST_NCCL_TIMEOUT_MINUTES", DEFAULT_NCCL_TIMEOUT_MINUTES))
 
@@ -255,6 +261,12 @@ def muse_fused_triton_ce_enabled() -> bool:
     return env_flag("HALO_MUSE_FUSED_TRITON_CE", default=True)
 
 
+def muse_lm_head_nvfp4_bwd_enabled() -> bool:
+    """Opt-in exact-target-split NVFP4 stochastic-rounding backward ``dH`` for frozen Muse Glimmer LM heads on
+    SM120, keeping forward logits and target-row correction in exact BF16 (default ``False`` keeps BF16 backward)."""
+    return env_flag("HALO_MUSE_LM_HEAD_NVFP4_BWD", default=False)
+
+
 def muse_loss_chunk_rows() -> int | None:
     """Optional explicit row chunk size for Muse Glimmer's chunked LM-head loss; ``0`` or unset selects the
     automatic dtype- and vocabulary-bounded chunk size."""
@@ -277,6 +289,18 @@ def muse_direct_coat_enabled() -> bool:
     return env_flag("HALO_MUSE_DIRECT_COAT", default=True)
 
 
+def muse_mlp_midpass_fusion_enabled() -> bool:
+    """Fuse Muse Glimmer elementwise MLP mid-pass (SwiGLU + Direct-COAT FP8 + down_proj MXFP8 + 4-lane Philox4x32-7
+    dropout) in forward and fold down_proj LoRA-A Philox4x32-7 dropout into SwiGLU backward recompute."""
+    return env_flag("HALO_MUSE_MLP_MIDPASS_FUSION", default=True)
+
+
+def muse_sigmoid_gate_fuse_oproj_enabled() -> bool:
+    """Fuse Muse Glimmer attention sigmoid-gate with o_proj MXFP8 activation quantization and 4-lane Philox4x32-7
+    LoRA-A dropout in forward and backward recompute."""
+    return env_flag("HALO_MUSE_SIGMOID_GATE_FUSE_OPROJ", default=True)
+
+
 def muse_1pass_norm_enabled() -> bool:
     """Use single-pass row-cached ``BLOCK_H`` Triton kernels for Muse Glimmer centered RMSNorm forward and backward
     when ``width <= 8192`` instead of the 128-column strip loop."""
@@ -293,6 +317,30 @@ def muse_residual_add_norm_enabled() -> bool:
     """Fuse bit-exact ``residual + norm_out.to(dtype)`` into Muse Glimmer ``post_attention_layernorm`` and
     ``post_feedforward_layernorm`` inside the decoder layer."""
     return env_flag("HALO_MUSE_RESIDUAL_ADD_NORM", default=True)
+
+
+def muse_bwd_residual_add_norm_enabled() -> bool:
+    """Fuse bit-exact residual gradient addition into Muse Glimmer ``input_layernorm`` and
+    ``pre_feedforward_layernorm`` centered RMSNorm backward kernels."""
+    return env_flag("HALO_MUSE_BWD_RESIDUAL_ADD_NORM", default=True)
+
+
+def muse_pack_kv_base_enabled() -> bool:
+    """Pack frozen ``k_proj`` and ``v_proj`` base weights into one shared ``[Dk + Dv, H]`` storage for a single
+    combined forward and backward base GEMM with independent LoRA branches."""
+    return env_flag("HALO_MUSE_PACK_KV_BASE", default=True)
+
+
+def muse_lorafusion_bwd_enabled() -> bool:
+    """Fuse LoRA backward ``dH = scaling * (dY @ W_B)`` and ``dW_B = scaling * (dY^T @ h)`` into a single-read
+    wide-``dY`` Triton kernel with register-fused scaling."""
+    return env_flag("HALO_MUSE_LORAFUSION_BWD", default=True)
+
+
+def muse_grouped_philox_fanin_enabled() -> bool:
+    """Group sibling Muse projections sharing an input into one backward Philox ``dX`` + base fan-in accumulation
+    kernel per sibling group."""
+    return env_flag("HALO_MUSE_GROUPED_PHILOX_FANIN", default=True)
 
 
 def muse_stream_wt_pcie_mode() -> str:
@@ -334,6 +382,33 @@ def gradient_checkpointing_step3_refine() -> bool:
     return env_flag("HALO_GRADIENT_CHECKPOINTING_STEP3_REFINE", default=True)
 
 
+def single_gpu_budget_fraction() -> float | None:
+    """Optional override for the single-GPU non-EP safe reserved-memory ceiling fraction (strictly inside
+    ``(0.0, 0.98]``); unset uses the planner's built-in default."""
+    raw = env_str("HALO_SINGLE_GPU_BUDGET_FRACTION")
+    if not _is_set(raw):
+        return None
+    try:
+        value = float(raw)
+    except ValueError:
+        if "HALO_SINGLE_GPU_BUDGET_FRACTION" not in _warned_flags:
+            _warned_flags.add("HALO_SINGLE_GPU_BUDGET_FRACTION")
+            logger.warning(
+                f"Ignoring invalid HALO_SINGLE_GPU_BUDGET_FRACTION={raw!r} (expected a float in (0.0, 0.98]); "
+                "using default."
+            )
+        return None
+    if not (0.0 < value <= 0.98):
+        if "HALO_SINGLE_GPU_BUDGET_FRACTION" not in _warned_flags:
+            _warned_flags.add("HALO_SINGLE_GPU_BUDGET_FRACTION")
+            logger.warning(
+                f"Ignoring out-of-range HALO_SINGLE_GPU_BUDGET_FRACTION={raw!r} (expected a float in (0.0, 0.98]); "
+                "using default."
+            )
+        return None
+    return value
+
+
 def coat_actcomp_mode() -> str:
     """Dynamic per-group FP8 saved-activation compression policy: ``auto`` (activates only when uncompressed
     training would require activation checkpointing or exceed the VRAM budget), ``on``, or ``off``."""
@@ -352,6 +427,18 @@ def coat_actcomp_mode() -> str:
 def coat_sibling_dedup_enabled() -> bool:
     """Memoize COAT FP8 packed activations across sibling projections sharing the same live autograd activation."""
     return env_flag("HALO_COAT_SIBLING_DEDUP", default=True)
+
+
+def coat_lazy_norm_enabled() -> bool:
+    """Replace redundant COAT packs of centered RMSNorm outputs with zero-byte references to the upstream COAT norm
+    input, deduplicate shared COAT backward unpacks, and share pack-cache entries with direct-COAT producers."""
+    return env_flag("HALO_COAT_LAZY_NORM", default=True)
+
+
+def lora_multibranch_dropout_enabled() -> bool:
+    """Opt-in multi-branch Philox4x32-7 LoRA dropout across sibling projections sharing one input (e.g. QKV and
+    gate/up) in forward and direct-unpack backward (default off)."""
+    return env_flag("HALO_LORA_MULTIBRANCH_DROPOUT", default=False)
 
 
 def cuda_graph_sft_enabled() -> bool:

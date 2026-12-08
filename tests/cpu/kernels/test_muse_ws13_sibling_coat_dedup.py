@@ -183,7 +183,11 @@ def test_four_sibling_qkv_gate_and_two_sibling_mlp_pack_unpack_reduction_and_bit
     def _run4(mod: nn.Module, flag: str):
         stats = CoatActCompStats()
         x = x_init.clone().requires_grad_(True)
-        with _count_coat_calls() as (counts, _, _), env_pinned("HALO_COAT_SIBLING_DEDUP", flag):
+        with (
+            _count_coat_calls() as (counts, _, _),
+            env_pinned("HALO_COAT_SIBLING_DEDUP", flag),
+            env_pinned("HALO_COAT_LAZY_NORM", "0"),
+        ):
             with coat_actcomp_context(mod, enabled=True, min_numel=1, min_last_dim=16, stats=stats):
                 out = mod(x)
                 out.float().square().mean().backward()
@@ -254,6 +258,7 @@ def test_muse_glimmer_decoder_layer_lora_sibling_dedup_parity_and_direct_coat_co
             _count_coat_calls() as (counts, _, _),
             env_pinned("HALO_MUSE_DIRECT_COAT", direct_coat),
             env_pinned("HALO_COAT_SIBLING_DEDUP", dedup_flag),
+            env_pinned("HALO_COAT_LAZY_NORM", "0"),
             coat_actcomp_context(layer, enabled=True, group_size=32, min_numel=1, min_last_dim=16, stats=stats),
         ):
             out = layer(x, position_embeddings=(cos, sin))
@@ -299,7 +304,11 @@ def test_inplace_mutation_set_alias_safety_and_independent_backward_unpacks():
         s1 = torch.tensor(1.5, dtype=torch.bfloat16, requires_grad=True)
         s2 = torch.tensor(0.75, dtype=torch.bfloat16, requires_grad=True)
         g_out = torch.ones(16, 256, dtype=torch.bfloat16)
-        with _count_coat_calls() as (counts, _, _), env_pinned("HALO_COAT_SIBLING_DEDUP", flag):
+        with (
+            _count_coat_calls() as (counts, _, _),
+            env_pinned("HALO_COAT_SIBLING_DEDUP", flag),
+            env_pinned("HALO_COAT_LAZY_NORM", "0"),
+        ):
             with coat_actcomp_context(None, enabled=True, min_numel=1, min_last_dim=16, stats=stats):
                 y1 = _SaveAndScale.apply(buf, s1)
                 with torch.no_grad():
@@ -329,7 +338,11 @@ def test_inplace_mutation_set_alias_safety_and_independent_backward_unpacks():
         )
         scales = [torch.tensor(1.0 + 0.1 * i, dtype=torch.bfloat16, requires_grad=True) for i in range(4)]
         g_out = torch.ones(16, 256, dtype=torch.bfloat16)
-        with _count_coat_calls() as (counts, _, _), env_pinned("HALO_COAT_SIBLING_DEDUP", flag):
+        with (
+            _count_coat_calls() as (counts, _, _),
+            env_pinned("HALO_COAT_SIBLING_DEDUP", flag),
+            env_pinned("HALO_COAT_LAZY_NORM", "0"),
+        ):
             with coat_actcomp_context(None, enabled=True, min_numel=1, min_last_dim=16, stats=stats):
                 # Non-grad buffer mutated via set_ alias without bumping raw_buf._version.
                 y0 = _SaveAndScale.apply(raw_buf, scales[0])
@@ -379,7 +392,11 @@ def test_inplace_mutation_set_alias_safety_and_independent_backward_unpacks():
         x = x_base.clone().requires_grad_(True)
         w1 = w1_base.clone().requires_grad_(True)
         w2 = w2_base.clone().requires_grad_(True)
-        with _count_coat_calls() as (counts, _, _), env_pinned("HALO_COAT_SIBLING_DEDUP", flag):
+        with (
+            _count_coat_calls() as (counts, _, _),
+            env_pinned("HALO_COAT_SIBLING_DEDUP", flag),
+            env_pinned("HALO_COAT_LAZY_NORM", "0"),
+        ):
             with coat_actcomp_context(None, enabled=True, min_numel=1, min_last_dim=16, stats=stats):
                 y1 = _MutatingBackwardConsumer.apply(x, w1, False)
                 y2 = _MutatingBackwardConsumer.apply(x, w2, True)
@@ -434,7 +451,11 @@ def test_freed_storage_address_reuse_never_produces_false_cache_hit(monkeypatch)
         w1_c = w1.detach().clone().requires_grad_(True)
         w2_c = w2.detach().clone().requires_grad_(True)
         g_out = torch.ones(16, 64, dtype=torch.bfloat16)
-        with _count_coat_calls() as (counts, _, _), env_pinned("HALO_COAT_SIBLING_DEDUP", flag):
+        with (
+            _count_coat_calls() as (counts, _, _),
+            env_pinned("HALO_COAT_SIBLING_DEDUP", flag),
+            env_pinned("HALO_COAT_LAZY_NORM", "0"),
+        ):
             with coat_actcomp_context(None, enabled=True, min_numel=1, min_last_dim=16, stats=stats):
                 t1 = torch.full((16, 256), 1.25, dtype=torch.bfloat16, requires_grad=True)
                 tracked_cdatas.add(t1.untyped_storage()._cdata)
@@ -467,7 +488,11 @@ def test_distinct_views_offset_stride_and_shape_never_collide():
     def _run(flag: str):
         stats = CoatActCompStats()
         ws = [nn.Parameter(w_base.clone()) for _ in range(4)]
-        with _count_coat_calls() as (counts, _, _), env_pinned("HALO_COAT_SIBLING_DEDUP", flag):
+        with (
+            _count_coat_calls() as (counts, _, _),
+            env_pinned("HALO_COAT_SIBLING_DEDUP", flag),
+            env_pinned("HALO_COAT_LAZY_NORM", "0"),
+        ):
             with coat_actcomp_context(None, enabled=True, min_numel=1, min_last_dim=16, stats=stats):
                 # 4 distinct views of the SAME live storage: offset 0, offset > 0, 3D reshape, and zero-stride expand.
                 v_head = base[:16]
@@ -509,7 +534,11 @@ def test_checkpoint_boundary_bf16_protection_and_recompute_scope_interaction(use
             with recompute_scope:
                 return ckpt_mod(inp)
 
-        with _count_coat_calls() as (counts, _, _), env_pinned("HALO_COAT_SIBLING_DEDUP", flag):
+        with (
+            _count_coat_calls() as (counts, _, _),
+            env_pinned("HALO_COAT_SIBLING_DEDUP", flag),
+            env_pinned("HALO_COAT_LAZY_NORM", "0"),
+        ):
             with coat_actcomp_context(
                 nn.ModuleList([ckpt_mod, tail_mod]), enabled=True, min_numel=1, min_last_dim=16, stats=stats
             ):
@@ -557,7 +586,11 @@ def test_zero_tensor_retention_on_context_exit_and_after_last_sibling_backward()
 
     # 2. Every backward unpack returns a fresh uncached BF16 tensor that is freed immediately once consumed.
     x2 = torch.randn(2, 16, 256, dtype=torch.bfloat16, requires_grad=True)
-    with _count_coat_calls() as (counts, packed_items, unpacked_refs), env_pinned("HALO_COAT_SIBLING_DEDUP", "1"):
+    with (
+        _count_coat_calls() as (counts, packed_items, unpacked_refs),
+        env_pinned("HALO_COAT_SIBLING_DEDUP", "1"),
+        env_pinned("HALO_COAT_LAZY_NORM", "0"),
+    ):
         with coat_actcomp_context(mod, enabled=True, min_numel=1, min_last_dim=16):
             out2 = mod(x2)
             packed_items.clear()

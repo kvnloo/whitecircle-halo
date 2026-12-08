@@ -13,7 +13,8 @@ import torch
 from transformers import AutoModel, AutoModelForCausalLM, AutoModelForImageTextToText
 from transformers.utils import is_flash_attn_2_available
 
-from halo.hardware import is_blackwell_gpu, is_hopper_gpu, supports_flash_attention
+from halo.env import sm120_prefer_fa2_enabled
+from halo.hardware import is_blackwell_gpu, is_hopper_gpu, is_sm120_gpu, supports_flash_attention
 from halo.kernels.jit_cache import ensure_fa4_kernel_cache_env
 from halo.models.attention.gpt_oss_sinks import (
     RESOLVED_SINKS_RESET_ATTR,
@@ -102,6 +103,34 @@ def _flash_build_imports(attn_impl: str) -> bool:
     return True
 
 
+def _has_usable_fa2() -> bool:
+    """Whether FlashAttention-2 is installed and imports its kernel entry point."""
+    return is_flash_attn_2_available() and _flash_build_imports("flash_attention_2")
+
+
+def _uses_sm120_fa2_default() -> bool:
+    """Workstation Blackwell (SM120) defaults to FA2 when enabled and installed, leaving SM100/SM103 on FA4."""
+    return is_blackwell_gpu() and is_sm120_gpu() and sm120_prefer_fa2_enabled() and _has_usable_fa2()
+
+
+def _has_declared_attention_sinks(model_config) -> bool:
+    """True for GptOss and configs declaring learnable attention sinks, which FA2 does not carry."""
+    if uses_gpt_oss_sinks(model_config):
+        return True
+    cfg = text_config(model_config)
+    tp_plan = getattr(cfg, "base_model_tp_plan", None)
+    if isinstance(tp_plan, dict) and any(key.endswith(".sinks") for key in tp_plan):
+        return True
+    return bool(getattr(cfg, "use_attention_sinks", False) or getattr(cfg, "attention_sinks", False))
+
+
+def _uses_fa4_only_features(model_config) -> bool:
+    """Whether ``model_config`` relies on FA4-only features (such as attention sinks) and should keep FA4 on SM120."""
+    if model_config is None:
+        return False
+    return _has_declared_attention_sinks(model_config)
+
+
 def preferred_flash_impl(*, allow_fa4: bool = True) -> str:
     """By GPU architecture alone; whether its build imports is each caller's own probe."""
     if allow_fa4 and is_blackwell_gpu():
@@ -111,20 +140,22 @@ def preferred_flash_impl(*, allow_fa4: bool = True) -> str:
     return "flash_attention_2"
 
 
-def _detect_attention_impl() -> str:
-    """``sdpa`` below SM80, where no FlashAttention build runs. A broken (not absent) build warns, since nothing else
-    would report the slower kernel."""
-    if not torch.cuda.is_available():
-        return "flash_attention_2"  # CPU host; the choice is re-validated against the model downstream
-    preferred = preferred_flash_impl()
-    if preferred == "flash_attention_2" and not supports_flash_attention():
+def _detect_flash_backend(preferred: str, *, sm120_default: bool = False) -> str:
+    if preferred == "flash_attention_4" and is_sm120_gpu() and flash_attention_deterministic():
+        if _has_usable_fa2():
+            if is_global_main_process():
+                logger.warning(
+                    "FlashAttention-4 on SM120 is not validated with a deterministic backward "
+                    "(FLASH_ATTENTION_DETERMINISTIC=1); falling back to flash_attention_2."
+                )
+            return "flash_attention_2"
         if is_global_main_process():
-            logger.info(
-                "sdpa is this GPU's attention backend (FlashAttention needs SM80 or newer); model-level checks may "
-                "move a model off it."
+            logger.warning(
+                "FlashAttention-4 on SM120 is not validated with a deterministic backward "
+                "(FLASH_ATTENTION_DETERMINISTIC=1) and flash_attn (FA2) is not installed; falling back to sdpa."
             )
         return "sdpa"
-    detected, build_note = preferred, ""
+    detected, build_note = preferred, " (flash_attn installed on SM120)" if sm120_default else ""
     if preferred != "flash_attention_2":
         build = _FLASH_KERNEL_MODULES[preferred][-1]
         try:
@@ -143,6 +174,24 @@ def _detect_attention_impl() -> str:
     if is_global_main_process():
         logger.info(f"{detected} is this GPU's flash backend{build_note}; model-level checks may move a model off it.")
     return detected
+
+
+def _detect_attention_impl() -> str:
+    """``sdpa`` below SM80, where no FlashAttention build runs. A broken (not absent) build warns, since nothing else
+    would report the slower kernel."""
+    if not torch.cuda.is_available():
+        return "flash_attention_2"  # CPU host; the choice is re-validated against the model downstream
+    if _uses_sm120_fa2_default():
+        return _detect_flash_backend("flash_attention_2", sm120_default=True)
+    preferred = preferred_flash_impl()
+    if preferred == "flash_attention_2" and not supports_flash_attention():
+        if is_global_main_process():
+            logger.info(
+                "sdpa is this GPU's attention backend (FlashAttention needs SM80 or newer); model-level checks may "
+                "move a model off it."
+            )
+        return "sdpa"
+    return _detect_flash_backend(preferred)
 
 
 def effective_attn_implementation(model_config) -> str | None:
@@ -210,16 +259,24 @@ def enable_flash_attention_deterministic() -> None:
     os.environ[FLASH_ATTENTION_DETERMINISTIC_ENV] = "1"
 
 
+def _is_fa4_deterministic_unsupported(model_config) -> bool:
+    """FA4's head_dim-256 kernel and SM120's b37 backward path are not validated with deterministic backward."""
+    return flash_attention_deterministic() and (uses_fa4_dedicated_head_dim(model_config) or is_sm120_gpu())
+
+
 def supports_fa4_backward(model_config) -> bool:
-    """The dedicated kernel's deterministic mode is unvalidated, so a run asking for it takes FA4 off that kernel."""
+    """The dedicated kernel's deterministic mode is unvalidated, so a run asking for it takes FA4 off that kernel;
+    on SM120, an auto-resolved ``flash_attention_2`` config also keeps CP off FA4 without overriding an explicit pin."""
     if fa4_dedicated_kernel_refusal(model_config) is not None:
         return False
-    return not (flash_attention_deterministic() and uses_fa4_dedicated_head_dim(model_config))
+    if _is_fa4_deterministic_unsupported(model_config):
+        return False
+    return not (_uses_sm120_fa2_default() and effective_attn_implementation(model_config) == "flash_attention_2")
 
 
 def is_fa4_demoted_by_determinism(model_config) -> bool:
     """Whether the deterministic backward alone takes FA4 off; a dedicated-kernel refusal moves it to FA2 instead."""
-    return fa4_dedicated_kernel_refusal(model_config) is None and not supports_fa4_backward(model_config)
+    return fa4_dedicated_kernel_refusal(model_config) is None and _is_fa4_deterministic_unsupported(model_config)
 
 
 def _attn_impl_handles_sinks(attn_impl: str) -> bool:
@@ -457,7 +514,19 @@ def resolve_attn_implementation(
     place of FA4 where :func:`supports_fa4_backward` refuses it. FA4's varlen limit and the kernel taken in place of a
     deterministic FA4 on multi-document rows depend on the rows, so the scripts' requests apply them."""
     pinned = attn_implementation
-    attn_implementation = attn_implementation or _detect_attention_impl()
+    if not attn_implementation:
+        if _uses_fa4_only_features(model_config) and _uses_sm120_fa2_default():
+            attn_implementation = _detect_flash_backend("flash_attention_4")
+        else:
+            attn_implementation = _detect_attention_impl()
+        if (
+            is_sm120_gpu()
+            and flash_attention_deterministic()
+            and uses_gpt_oss_sinks(model_config)
+            and sinks_policy.live
+            and not _attn_impl_handles_sinks(attn_implementation)
+        ):
+            attn_implementation = "flex_attention"
 
     if dtype == torch.float32 and is_flash_attn_implementation(attn_implementation):
         # flex carries the sinks SDPA drops and the softcap it refuses.
@@ -495,8 +564,13 @@ def resolve_attn_implementation(
         )
     elif runs_fa4 and is_fa4_demoted_by_determinism(model_config):
         if is_global_main_process():
+            reason = (
+                "FlashAttention-4 on SM120"
+                if is_sm120_gpu() and not uses_fa4_dedicated_head_dim(model_config)
+                else f"FlashAttention-4's head_dim-{FA4_DEDICATED_HEAD_DIM} kernel"
+            )
             logger.warning(
-                "FlashAttention-4's head_dim-256 kernel is not validated with a deterministic backward, which this "
+                f"{reason} is not validated with a deterministic backward, which this "
                 "run asks for (FLASH_ATTENTION_DETERMINISTIC=1, full_determinism); falling back to "
                 f"attn_implementation='{fa4_fallback}'."
             )

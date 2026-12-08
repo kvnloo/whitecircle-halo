@@ -17,7 +17,7 @@ from typing import Any, NamedTuple
 import torch
 import torch.nn as nn
 
-from halo.env import coat_actcomp_mode, coat_sibling_dedup_enabled
+from halo.env import coat_actcomp_mode, coat_lazy_norm_enabled, coat_sibling_dedup_enabled
 
 try:
     import triton
@@ -60,12 +60,33 @@ _CAST_OR_VIEW_GRAD_FN_PREFIXES = (
 _MAX_PARAM_TRACE_DEPTH = 8
 # Wide enough to span attention intermediates between Q/K/V and post-SDPA attention gates without holding strong refs.
 _COAT_SIBLING_CACHE_MAX_ENTRIES = 16
+# Small bounded LRU for in-flight backward sibling unpacks; entries evict immediately once remaining_unpacks hits 0.
+_COAT_UNPACK_CACHE_MAX_ENTRIES = 4
 _COAT_CAPTURE_TRACKED_ATTR = "_halo_coat_capture_tracked"
 
 _coat_scope_local = threading.local()
 _capture_epoch_counter = itertools.count(1)
 _capture_epoch_local = threading.local()
 _protected_storage_providers: list[Callable[[], Iterable[int]]] = []
+_lazy_norm_hit_count = 0
+
+
+def get_lazy_centered_norm_hit_count() -> int:
+    """Monotonic count of live :class:`LazyCenteredNormCoatRef` consumer hits under active COAT."""
+    return _lazy_norm_hit_count
+
+
+def reset_lazy_centered_norm_hit_count() -> None:
+    global _lazy_norm_hit_count
+    _lazy_norm_hit_count = 0
+
+
+def has_observed_lazy_centered_norm() -> bool:
+    """Whether any consumer has hit a :class:`LazyCenteredNormCoatRef` under active COAT."""
+    return _lazy_norm_hit_count > 0 and coat_lazy_norm_enabled()
+
+
+_reset_observed_lazy_centered_norm = reset_lazy_centered_norm_hit_count
 
 
 class PackedCoatActivation(NamedTuple):
@@ -75,6 +96,27 @@ class PackedCoatActivation(NamedTuple):
     scales: torch.Tensor
     orig_shape: tuple[int, ...]
     group_size: int
+
+
+class LazyCenteredNormCoatRef(NamedTuple):
+    """Zero-byte reference to a centered RMSNorm output reconstructed on demand from the upstream COAT input."""
+
+    q_x: torch.Tensor
+    s_x: torch.Tensor
+    rstd: torch.Tensor
+    weight: torch.Tensor
+    orig_shape: tuple[int, ...]
+    group_size: int
+    weight_version: int
+
+
+@dataclass
+class _SharedUnpackSlot:
+    """Refcounted unpack cache slot shared by sibling saved tensors within one backward pass."""
+
+    remaining_unpacks: int = 1
+    cached_tensor: torch.Tensor | None = None
+    cached_version: int = 0
 
 
 @dataclass(frozen=True)
@@ -88,10 +130,14 @@ class _CoatActCompScope:
     protected_cast_weight_shapes: frozenset[tuple[int, int]]
     pack_hook: Callable[[torch.Tensor], Any]
     unpack_hook: Callable[[Any], torch.Tensor]
+    lookup_packed: Callable[[torch.Tensor, int], PackedCoatActivation | None]
+    register_packed: Callable[[torch.Tensor, PackedCoatActivation], None]
+    register_lazy_norm: Callable[[torch.Tensor, PackedCoatActivation, torch.Tensor, torch.Tensor], None]
+    lookup_lazy_norm: Callable[[torch.Tensor], LazyCenteredNormCoatRef | None]
     stats: CoatActCompStats | None = None
 
 
-@dataclass(frozen=True)
+@dataclass
 class _PackMemoEntry:
     """Weakref-verified forward sibling-dedup record holding zero strong references to GPU tensors."""
 
@@ -106,6 +152,29 @@ class _PackMemoEntry:
     s_version: int
     orig_shape: tuple[int, ...]
     group_size: int
+    unpack_slot_ref: weakref.ReferenceType[_SharedUnpackSlot] | None = None
+
+
+@dataclass
+class _LazyNormMemoEntry:
+    """Weakref-verified forward record mapping a centered RMSNorm output back to its upstream COAT input."""
+
+    owner_ref: weakref.ReferenceType[torch.Tensor]
+    owner_version: int
+    storage_ref: weakref.ReferenceType[torch.UntypedStorage]
+    storage_cdata: int
+    data_ptr: int
+    q_ref: weakref.ReferenceType[torch.Tensor]
+    s_ref: weakref.ReferenceType[torch.Tensor]
+    rstd_ref: weakref.ReferenceType[torch.Tensor]
+    weight_ref: weakref.ReferenceType[torch.Tensor]
+    q_version: int
+    s_version: int
+    rstd_version: int
+    weight_version: int
+    width: int
+    group_size: int
+    unpack_slot_ref: weakref.ReferenceType[_SharedUnpackSlot] | None = None
 
 
 @dataclass
@@ -118,6 +187,9 @@ class CoatActCompStats:
     compressed_bytes: int = 0
     dedup_hit_count: int = 0
     dedup_saved_bytes: int = 0
+    lazy_norm_hit_count: int = 0
+    lazy_norm_saved_bytes: int = 0
+    unpack_dedup_hit_count: int = 0
 
     @property
     def compression_ratio(self) -> float:
@@ -236,6 +308,38 @@ if _HAS_TRITON:
 
         tl.store(out_ptr + e_offs, out, mask=g_mask[:, None])
 
+    @triton.jit(do_not_specialize=["n_rows", "width", "groups_per_row"])
+    def _lazy_centered_norm_unpack_kernel(
+        q_ptr,
+        s_ptr,
+        rstd_ptr,
+        weight_ptr,
+        out_ptr,
+        n_rows,
+        width,
+        groups_per_row,
+        GROUP_SIZE: tl.constexpr,
+        BLOCK_GROUPS: tl.constexpr,
+    ):
+        """Reconstruct BF16 centered RMSNorm output directly from COAT FP8 ``(q_x, s_x)``, ``rstd``, and ``weight``."""
+        pid_row = tl.program_id(0).to(tl.int64)
+        pid_g = tl.program_id(1).to(tl.int64)
+        g_cols = pid_g * BLOCK_GROUPS + tl.arange(0, BLOCK_GROUPS).to(tl.int64)
+        g_mask = g_cols < groups_per_row
+        cols = g_cols[:, None] * GROUP_SIZE + tl.arange(0, GROUP_SIZE)[None, :]
+        mask = g_mask[:, None]
+
+        row_x_base = pid_row * tl.cast(width, tl.int64)
+        row_s_base = pid_row * tl.cast(groups_per_row, tl.int64)
+        rstd = tl.load(rstd_ptr + pid_row)
+        q = tl.load(q_ptr + row_x_base + cols, mask=mask, other=0.0).to(tl.float32)
+        scale = tl.load(s_ptr + row_s_base + g_cols, mask=g_mask, other=0.0)
+        x = (q * scale[:, None]).to(tl.bfloat16).to(tl.float32)
+        w = tl.load(weight_ptr + cols, mask=mask, other=0.0).to(tl.float32)
+        out = ((x * rstd) * (1.0 + w)).to(tl.bfloat16)
+
+        tl.store(out_ptr + row_x_base + cols, out, mask=mask)
+
 
 def _triton_block_groups(group_size: int) -> int:
     return max(1, _TRITON_BLOCK_ELEMS // group_size)
@@ -306,6 +410,43 @@ def unpack_coat_fp8_to_bf16(packed: PackedCoatActivation) -> torch.Tensor:
 
     out = (q_data.float() * scales.unsqueeze(-1)).to(torch.bfloat16)
     return out.view(orig_shape).contiguous()
+
+
+def unpack_lazy_centered_norm_to_bf16(ref: LazyCenteredNormCoatRef) -> torch.Tensor:
+    """Reconstruct a BF16 centered RMSNorm output from its upstream COAT FP8 input, ``rstd``, and ``weight``."""
+    q_x, s_x, rstd, weight, orig_shape, group_size, weight_version = ref
+    if weight._version != weight_version:
+        raise RuntimeError(
+            "LazyCenteredNormCoatRef detected in-place mutation of centered RMSNorm weight before backward unpack."
+        )
+    width = int(orig_shape[-1])
+    n_rows = math.prod(orig_shape) // width if width > 0 else 0
+    groups_per_row = width // group_size
+    if _HAS_TRITON and q_x.is_cuda:
+        out = torch.empty(orig_shape, device=q_x.device, dtype=torch.bfloat16)
+        if n_rows > 0:
+            block_groups = _triton_block_groups(group_size)
+            grid = (n_rows, triton.cdiv(groups_per_row, block_groups))
+            _lazy_centered_norm_unpack_kernel[grid](
+                q_x.contiguous(),
+                s_x.contiguous(),
+                rstd.contiguous(),
+                weight.contiguous(),
+                out,
+                n_rows,
+                width,
+                groups_per_row,
+                GROUP_SIZE=group_size,
+                BLOCK_GROUPS=block_groups,
+                num_warps=4,
+            )
+        return out
+
+    x_bf16 = unpack_coat_fp8_to_bf16(
+        PackedCoatActivation(q_data=q_x, scales=s_x, orig_shape=(n_rows, width), group_size=group_size)
+    )
+    y = ((x_bf16.float() * rstd.reshape(n_rows, 1).float()) * (1.0 + weight.float())).to(torch.bfloat16)
+    return y.view(orig_shape).contiguous()
 
 
 def collect_protected_storage_ptrs(
@@ -379,6 +520,7 @@ def resolve_pack_group_size(
     min_numel: int = COAT_DEFAULT_MIN_NUMEL,
     min_last_dim: int = COAT_DEFAULT_MIN_LAST_DIM,
     group_size: int = COAT_DEFAULT_GROUP_SIZE,
+    is_activation: bool = False,
 ) -> int | None:
     """Return the per-token group size to compress ``tensor`` with, or ``None`` if it must bypass compression."""
     if isinstance(tensor, nn.Parameter):
@@ -403,7 +545,8 @@ def resolve_pack_group_size(
     if _is_cast_or_view_of_protected_param(tensor, protected_storage_ptrs):
         return None
     if (
-        not tensor.requires_grad
+        not is_activation
+        and not tensor.requires_grad
         and tensor.grad_fn is None
         and tensor.ndim == 2
         and (int(tensor.shape[0]), int(tensor.shape[1])) in protected_cast_weight_shapes
@@ -427,9 +570,23 @@ def warm_coat_actcomp_kernels(
     sizes = (group_size,) if group_size == COAT_FALLBACK_GROUP_SIZE else (group_size, COAT_FALLBACK_GROUP_SIZE)
     with torch.no_grad():
         for gs in sizes:
-            probe = torch.zeros((4, max(COAT_DEFAULT_MIN_LAST_DIM, gs)), device=device, dtype=torch.bfloat16)
+            width = max(COAT_DEFAULT_MIN_LAST_DIM, gs)
+            probe = torch.zeros((4, width), device=device, dtype=torch.bfloat16)
             packed = pack_bf16_to_coat_fp8(probe, group_size=gs)
             _ = unpack_coat_fp8_to_bf16(packed)
+            if coat_lazy_norm_enabled():
+                rstd = torch.ones((4,), device=device, dtype=torch.float32)
+                weight = torch.zeros((width,), device=device, dtype=torch.bfloat16)
+                lazy_ref = LazyCenteredNormCoatRef(
+                    q_x=packed.q_data,
+                    s_x=packed.scales,
+                    rstd=rstd,
+                    weight=weight,
+                    orig_shape=(4, width),
+                    group_size=gs,
+                    weight_version=weight._version,
+                )
+                _ = unpack_lazy_centered_norm_to_bf16(lazy_ref)
 
 
 def _is_coat_innermost_saved_tensors_hook(scope: _CoatActCompScope) -> bool:
@@ -465,17 +622,23 @@ def preserve_coat_checkpoint_input(tensor: torch.Tensor) -> Iterator[None]:
             and saved.shape == shape
             and saved.untyped_storage().data_ptr() == ptr
         ):
-            return (False, saved.detach())
+            return (0, saved.detach(), None)
         return scope.pack_hook(saved)
 
     with torch.autograd.graph.saved_tensors_hooks(pack, scope.unpack_hook):
         yield
 
 
+def has_enclosing_coat_actcomp_scope() -> bool:
+    """Whether a ``coat_actcomp_context`` is currently open on this thread, even beneath an inner checkpoint hook."""
+    return getattr(_coat_scope_local, "active", None) is not None
+
+
 def resolve_active_coat_group_size(
     tensor: torch.Tensor,
     *,
     align_dim: int | None = None,
+    is_activation: bool = False,
 ) -> int | None:
     """Return the active COAT FP8 group size for ``tensor`` when COAT owns the innermost ``saved_tensors_hooks`` and
     ``tensor`` is eligible (plus ``align_dim``, when given, is a positive multiple of that group size), else ``None``."""
@@ -489,6 +652,7 @@ def resolve_active_coat_group_size(
         min_numel=scope.min_numel,
         min_last_dim=scope.min_last_dim,
         group_size=scope.group_size,
+        is_activation=is_activation,
     )
     if active_gs is None:
         return None
@@ -506,6 +670,69 @@ def record_active_coat_packed(tensor: torch.Tensor, packed: PackedCoatActivation
         scope.stats.compressed_bytes += (
             packed.q_data.numel() * packed.q_data.element_size() + packed.scales.numel() * packed.scales.element_size()
         )
+
+
+def record_active_coat_dedup_hit(packed: PackedCoatActivation) -> None:
+    """Record one direct-COAT pack-cache reuse hit in the active scope's diagnostics, if attached."""
+    scope: _CoatActCompScope | None = getattr(_coat_scope_local, "active", None)
+    if scope is not None and scope.stats is not None:
+        scope.stats.dedup_hit_count += 1
+        scope.stats.dedup_saved_bytes += (
+            packed.q_data.numel() * packed.q_data.element_size() + packed.scales.numel() * packed.scales.element_size()
+        )
+
+
+def record_active_coat_lazy_norm_hit(tensor: torch.Tensor, *, group_size: int) -> None:
+    """Record one zero-byte lazy centered RMSNorm COAT reference hit in the active scope's diagnostics."""
+    global _lazy_norm_hit_count
+    _lazy_norm_hit_count += 1
+    scope: _CoatActCompScope | None = getattr(_coat_scope_local, "active", None)
+    if scope is not None and scope.stats is not None:
+        n_groups = tensor.numel() // group_size
+        scope.stats.lazy_norm_hit_count += 1
+        scope.stats.lazy_norm_saved_bytes += tensor.numel() + n_groups * 4
+
+
+def lookup_active_coat_packed(tensor: torch.Tensor, *, group_size: int) -> PackedCoatActivation | None:
+    """Look up a live COAT FP8 packed activation for ``tensor`` in the active scope's forward pack cache."""
+    scope: _CoatActCompScope | None = getattr(_coat_scope_local, "active", None)
+    if scope is None or not _is_coat_innermost_saved_tensors_hook(scope):
+        return None
+    return scope.lookup_packed(tensor, group_size)
+
+
+def register_active_coat_packed(tensor: torch.Tensor, packed: PackedCoatActivation) -> None:
+    """Publish a direct-COAT producer's ``packed`` activation into the active scope's weakref forward pack cache."""
+    scope: _CoatActCompScope | None = getattr(_coat_scope_local, "active", None)
+    if scope is None or not _is_coat_innermost_saved_tensors_hook(scope):
+        return
+    scope.register_packed(tensor, packed)
+
+
+def register_active_lazy_centered_norm(
+    out: torch.Tensor,
+    *,
+    packed_x: PackedCoatActivation,
+    rstd: torch.Tensor | None,
+    weight: torch.Tensor,
+) -> None:
+    """Register centered RMSNorm output ``out`` as a zero-byte lazy reference to its upstream COAT input ``packed_x``."""
+    if rstd is None or not coat_lazy_norm_enabled():
+        return
+    scope: _CoatActCompScope | None = getattr(_coat_scope_local, "active", None)
+    if scope is None or not _is_coat_innermost_saved_tensors_hook(scope):
+        return
+    scope.register_lazy_norm(out, packed_x, rstd, weight)
+
+
+def lookup_active_lazy_centered_norm(tensor: torch.Tensor) -> LazyCenteredNormCoatRef | None:
+    """Look up a live :class:`LazyCenteredNormCoatRef` for ``tensor`` in the active COAT scope."""
+    if not coat_lazy_norm_enabled():
+        return None
+    scope: _CoatActCompScope | None = getattr(_coat_scope_local, "active", None)
+    if scope is None or not _is_coat_innermost_saved_tensors_hook(scope):
+        return None
+    return scope.lookup_lazy_norm(tensor)
 
 
 def pack_active_coat_activation(
@@ -616,9 +843,282 @@ def coat_actcomp_context(
         else protected_cast_weight_shapes
     )
     dedup_enabled = coat_sibling_dedup_enabled()
+    lazy_norm_enabled = coat_lazy_norm_enabled()
     pack_cache: OrderedDict[tuple[Any, ...], _PackMemoEntry] = OrderedDict()
+    lazy_norm_cache: OrderedDict[tuple[Any, ...], _LazyNormMemoEntry] = OrderedDict()
+    unpack_lru: OrderedDict[int, _SharedUnpackSlot] = OrderedDict()
+    unpack_cleanup_queued = False
 
-    def _pack_hook(tensor: torch.Tensor) -> tuple[bool, PackedCoatActivation | torch.Tensor]:
+    def _clear_unpack_lru() -> None:
+        nonlocal unpack_cleanup_queued
+        unpack_cleanup_queued = False
+        for cached_slot in unpack_lru.values():
+            cached_slot.cached_tensor = None
+        unpack_lru.clear()
+
+    def _build_memo_context(
+        tensor: torch.Tensor,
+    ) -> tuple[torch.Tensor, torch.UntypedStorage, int, int, int, tuple[int, int, int] | None] | None:
+        owner = _root_owner(tensor)
+        cuda_ctx = _active_cuda_execution_context(tensor)
+        if (
+            not owner.requires_grad
+            or torch.is_inference_mode_enabled()
+            or tensor.is_inference()
+            or owner.is_inference()
+            or (cuda_ctx is not None and cuda_ctx[2] < 0)
+        ):
+            return None
+        storage = tensor.untyped_storage()
+        return owner, storage, storage.data_ptr(), storage._cdata, owner._version, cuda_ctx
+
+    def _pack_memo_key(
+        tensor: torch.Tensor,
+        owner: torch.Tensor,
+        storage_ptr: int,
+        owner_version: int,
+        cuda_ctx: tuple[int, int, int] | None,
+        active_gs: int,
+    ) -> tuple[Any, ...]:
+        shape_key: tuple[Any, ...] = (
+            ("contig", tensor.numel())
+            if tensor.is_contiguous()
+            else ("strided", tuple(tensor.shape), tuple(tensor.stride()))
+        )
+        return (
+            id(owner),
+            storage_ptr,
+            tensor.storage_offset(),
+            shape_key,
+            tensor.dtype,
+            tensor.device,
+            cuda_ctx,
+            tensor._version,
+            owner_version,
+            active_gs,
+        )
+
+    def _lazy_norm_memo_key(
+        tensor: torch.Tensor,
+        owner: torch.Tensor,
+        storage_ptr: int,
+        owner_version: int,
+        cuda_ctx: tuple[int, int, int] | None,
+    ) -> tuple[Any, ...]:
+        return (
+            id(owner),
+            storage_ptr,
+            tensor.storage_offset(),
+            tensor.numel(),
+            int(tensor.shape[-1]),
+            tensor.dtype,
+            tensor.device,
+            cuda_ctx,
+            tensor._version,
+            owner_version,
+        )
+
+    def _validate_pack_entry(
+        entry: _PackMemoEntry,
+        owner: torch.Tensor,
+        storage: torch.UntypedStorage,
+        storage_cdata: int,
+    ) -> tuple[torch.Tensor, torch.Tensor] | None:
+        live_owner = entry.owner_ref()
+        live_storage = entry.storage_ref()
+        live_q = entry.q_ref()
+        live_s = entry.s_ref()
+        if (
+            live_owner is owner
+            and live_owner._version == entry.owner_version
+            and live_storage is storage
+            and live_storage._cdata == entry.storage_cdata == storage_cdata
+            and live_storage.data_ptr() == entry.data_ptr
+            and live_q is not None
+            and live_s is not None
+            and not (live_q.is_inference() or live_s.is_inference())
+            and live_q._version == entry.q_version
+            and live_s._version == entry.s_version
+            and live_q.untyped_storage().nbytes() > 0
+            and live_s.untyped_storage().nbytes() > 0
+        ):
+            return live_q, live_s
+        return None
+
+    def _validate_lazy_norm_entry(
+        entry: _LazyNormMemoEntry,
+        owner: torch.Tensor,
+        storage: torch.UntypedStorage,
+        storage_cdata: int,
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor] | None:
+        live_owner = entry.owner_ref()
+        live_storage = entry.storage_ref()
+        live_q = entry.q_ref()
+        live_s = entry.s_ref()
+        live_rstd = entry.rstd_ref()
+        live_weight = entry.weight_ref()
+        if (
+            live_owner is owner
+            and live_owner._version == entry.owner_version
+            and live_storage is storage
+            and live_storage._cdata == entry.storage_cdata == storage_cdata
+            and live_storage.data_ptr() == entry.data_ptr
+            and live_q is not None
+            and live_s is not None
+            and live_rstd is not None
+            and live_weight is not None
+            and not (live_q.is_inference() or live_s.is_inference() or live_rstd.is_inference())
+            and live_q._version == entry.q_version
+            and live_s._version == entry.s_version
+            and live_rstd._version == entry.rstd_version
+            and live_weight._version == entry.weight_version
+            and live_q.untyped_storage().nbytes() > 0
+            and live_s.untyped_storage().nbytes() > 0
+            and live_rstd.untyped_storage().nbytes() > 0
+            and live_weight.untyped_storage().nbytes() > 0
+        ):
+            return live_q, live_s, live_rstd, live_weight
+        return None
+
+    def _lookup_packed(tensor: torch.Tensor, active_gs: int) -> PackedCoatActivation | None:
+        if not (dedup_enabled and lazy_norm_enabled) or not tensor.is_contiguous():
+            return None
+        if tensor.ndim < 2 or tensor.shape[-1] % active_gs != 0:
+            return None
+        ctx = _build_memo_context(tensor)
+        if ctx is None:
+            return None
+        owner, storage, storage_ptr, storage_cdata, owner_version, cuda_ctx = ctx
+        memo_key = _pack_memo_key(tensor, owner, storage_ptr, owner_version, cuda_ctx, active_gs)
+        entry = pack_cache.get(memo_key)
+        if entry is None:
+            return None
+        validated = _validate_pack_entry(entry, owner, storage, storage_cdata)
+        if validated is None:
+            pack_cache.pop(memo_key, None)
+            return None
+        live_q, live_s = validated
+        pack_cache.move_to_end(memo_key)
+        return PackedCoatActivation(
+            q_data=live_q,
+            scales=live_s,
+            orig_shape=tuple(tensor.shape),
+            group_size=entry.group_size,
+        )
+
+    def _register_packed(tensor: torch.Tensor, packed: PackedCoatActivation) -> None:
+        if not (dedup_enabled and lazy_norm_enabled):
+            return
+        if packed.q_data.is_inference() or packed.scales.is_inference():
+            return
+        ctx = _build_memo_context(tensor)
+        if ctx is None:
+            return
+        owner, storage, storage_ptr, storage_cdata, owner_version, cuda_ctx = ctx
+        memo_key = _pack_memo_key(tensor, owner, storage_ptr, owner_version, cuda_ctx, packed.group_size)
+        if memo_key in pack_cache:
+            pack_cache.move_to_end(memo_key)
+            return
+        pack_cache[memo_key] = _PackMemoEntry(
+            owner_ref=weakref.ref(owner),
+            owner_version=owner_version,
+            storage_ref=weakref.ref(storage),
+            storage_cdata=storage_cdata,
+            data_ptr=storage_ptr,
+            q_ref=weakref.ref(packed.q_data),
+            s_ref=weakref.ref(packed.scales),
+            q_version=packed.q_data._version,
+            s_version=packed.scales._version,
+            orig_shape=tuple(tensor.shape),
+            group_size=packed.group_size,
+            unpack_slot_ref=None,
+        )
+        pack_cache.move_to_end(memo_key)
+        while len(pack_cache) > _COAT_SIBLING_CACHE_MAX_ENTRIES:
+            pack_cache.popitem(last=False)
+
+    def _register_lazy_norm(
+        out: torch.Tensor,
+        packed_x: PackedCoatActivation,
+        rstd: torch.Tensor,
+        weight: torch.Tensor,
+    ) -> None:
+        if not lazy_norm_enabled or not out.is_contiguous() or out.ndim < 2 or out.dtype != torch.bfloat16:
+            return
+        width = int(out.shape[-1])
+        if width <= 0 or weight.ndim != 1 or int(weight.numel()) != width or width % packed_x.group_size != 0:
+            return
+        if (
+            packed_x.q_data.is_inference()
+            or packed_x.scales.is_inference()
+            or rstd.is_inference()
+            or packed_x.q_data.numel() != out.numel()
+        ):
+            return
+        ctx = _build_memo_context(out)
+        if ctx is None:
+            return
+        owner, storage, storage_ptr, storage_cdata, owner_version, cuda_ctx = ctx
+        memo_key = _lazy_norm_memo_key(out, owner, storage_ptr, owner_version, cuda_ctx)
+        lazy_norm_cache[memo_key] = _LazyNormMemoEntry(
+            owner_ref=weakref.ref(owner),
+            owner_version=owner_version,
+            storage_ref=weakref.ref(storage),
+            storage_cdata=storage_cdata,
+            data_ptr=storage_ptr,
+            q_ref=weakref.ref(packed_x.q_data),
+            s_ref=weakref.ref(packed_x.scales),
+            rstd_ref=weakref.ref(rstd),
+            weight_ref=weakref.ref(weight),
+            q_version=packed_x.q_data._version,
+            s_version=packed_x.scales._version,
+            rstd_version=rstd._version,
+            weight_version=weight._version,
+            width=width,
+            group_size=packed_x.group_size,
+            unpack_slot_ref=None,
+        )
+        lazy_norm_cache.move_to_end(memo_key)
+        while len(lazy_norm_cache) > _COAT_SIBLING_CACHE_MAX_ENTRIES:
+            lazy_norm_cache.popitem(last=False)
+
+    def _lookup_lazy_norm_with_entry(
+        tensor: torch.Tensor,
+    ) -> tuple[LazyCenteredNormCoatRef, _LazyNormMemoEntry] | None:
+        if not lazy_norm_enabled or not lazy_norm_cache or not tensor.is_contiguous() or tensor.ndim < 2:
+            return None
+        ctx = _build_memo_context(tensor)
+        if ctx is None:
+            return None
+        owner, storage, storage_ptr, storage_cdata, owner_version, cuda_ctx = ctx
+        memo_key = _lazy_norm_memo_key(tensor, owner, storage_ptr, owner_version, cuda_ctx)
+        entry = lazy_norm_cache.get(memo_key)
+        if entry is None:
+            return None
+        validated = _validate_lazy_norm_entry(entry, owner, storage, storage_cdata)
+        if validated is None:
+            lazy_norm_cache.pop(memo_key, None)
+            return None
+        live_q, live_s, live_rstd, live_weight = validated
+        lazy_norm_cache.move_to_end(memo_key)
+        ref = LazyCenteredNormCoatRef(
+            q_x=live_q,
+            s_x=live_s,
+            rstd=live_rstd,
+            weight=live_weight,
+            orig_shape=tuple(tensor.shape),
+            group_size=entry.group_size,
+            weight_version=entry.weight_version,
+        )
+        return ref, entry
+
+    def _lookup_lazy_norm(tensor: torch.Tensor) -> LazyCenteredNormCoatRef | None:
+        found = _lookup_lazy_norm_with_entry(tensor)
+        return None if found is None else found[0]
+
+    def _pack_hook(
+        tensor: torch.Tensor,
+    ) -> tuple[int, PackedCoatActivation | LazyCenteredNormCoatRef | torch.Tensor, _SharedUnpackSlot | None]:
         active_gs = resolve_pack_group_size(
             tensor,
             protected_storage_ptrs=protected,
@@ -630,65 +1130,49 @@ def coat_actcomp_context(
         if active_gs is None:
             if stats is not None:
                 stats.bypassed_count += 1
-            # Return a detached alias so an op saving its own output cannot create a graph-retaining cycle.
-            return (False, tensor.detach())
+            # Return a detached alias for grad-tracking tensors so an op saving its own output cannot form a
+            # graph-retaining cycle; non-grad tensors (e.g. direct-COAT FP8 q_data/scales/rstd) keep their identity.
+            kept = tensor.detach() if (tensor.requires_grad or tensor.grad_fn is not None) else tensor
+            return (0, kept, None)
 
-        owner = _root_owner(tensor) if dedup_enabled else tensor
-        cuda_ctx = _active_cuda_execution_context(tensor) if dedup_enabled else None
-        can_memoize = (
-            dedup_enabled
-            and owner.requires_grad
-            and not (torch.is_inference_mode_enabled() or tensor.is_inference() or owner.is_inference())
-            and (cuda_ctx is None or cuda_ctx[2] >= 0)
-        )
+        lazy_hit = _lookup_lazy_norm_with_entry(tensor)
+        if lazy_hit is not None:
+            lazy_ref, lazy_entry = lazy_hit
+            slot = lazy_entry.unpack_slot_ref() if lazy_entry.unpack_slot_ref is not None else None
+            if slot is None:
+                slot = _SharedUnpackSlot(remaining_unpacks=1)
+                lazy_entry.unpack_slot_ref = weakref.ref(slot)
+            else:
+                slot.remaining_unpacks += 1
+            global _lazy_norm_hit_count
+            _lazy_norm_hit_count += 1
+            if stats is not None:
+                n_groups = tensor.numel() // lazy_ref.group_size
+                stats.lazy_norm_hit_count += 1
+                stats.lazy_norm_saved_bytes += tensor.numel() + n_groups * 4
+            return (2, lazy_ref, slot)
+
+        memo_ctx = _build_memo_context(tensor) if dedup_enabled else None
         memo_key: tuple[Any, ...] | None = None
-        storage: torch.UntypedStorage | None = None
-        storage_ptr = 0
-        storage_cdata = 0
-        owner_version = 0
-        if can_memoize:
-            storage = tensor.untyped_storage()
-            storage_ptr = storage.data_ptr()
-            storage_cdata = storage._cdata
-            owner_version = owner._version
-            memo_key = (
-                id(owner),
-                storage_ptr,
-                tensor.storage_offset(),
-                tuple(tensor.shape),
-                tuple(tensor.stride()),
-                tensor.dtype,
-                tensor.device,
-                cuda_ctx,
-                tensor._version,
-                owner_version,
-                active_gs,
-            )
+        if memo_ctx is not None:
+            owner, storage, storage_ptr, storage_cdata, owner_version, cuda_ctx = memo_ctx
+            memo_key = _pack_memo_key(tensor, owner, storage_ptr, owner_version, cuda_ctx, active_gs)
             entry = pack_cache.get(memo_key)
             if entry is not None:
-                live_owner = entry.owner_ref()
-                live_storage = entry.storage_ref()
-                live_q = entry.q_ref()
-                live_s = entry.s_ref()
-                if (
-                    live_owner is owner
-                    and live_owner._version == entry.owner_version
-                    and live_storage is storage
-                    and live_storage._cdata == entry.storage_cdata == storage_cdata
-                    and live_storage.data_ptr() == entry.data_ptr
-                    and live_q is not None
-                    and live_s is not None
-                    and not (live_q.is_inference() or live_s.is_inference())
-                    and live_q._version == entry.q_version
-                    and live_s._version == entry.s_version
-                    and live_q.untyped_storage().nbytes() > 0
-                    and live_s.untyped_storage().nbytes() > 0
-                ):
+                validated = _validate_pack_entry(entry, owner, storage, storage_cdata)
+                if validated is not None:
+                    live_q, live_s = validated
                     pack_cache.move_to_end(memo_key)
+                    slot = entry.unpack_slot_ref() if entry.unpack_slot_ref is not None else None
+                    if slot is None:
+                        slot = _SharedUnpackSlot(remaining_unpacks=1)
+                        entry.unpack_slot_ref = weakref.ref(slot)
+                    else:
+                        slot.remaining_unpacks += 1
                     reused = PackedCoatActivation(
                         q_data=live_q,
                         scales=live_s,
-                        orig_shape=entry.orig_shape,
+                        orig_shape=tuple(tensor.shape),
                         group_size=entry.group_size,
                     )
                     if stats is not None:
@@ -696,16 +1180,18 @@ def coat_actcomp_context(
                         stats.dedup_saved_bytes += (
                             live_q.numel() * live_q.element_size() + live_s.numel() * live_s.element_size()
                         )
-                    return (True, reused)
+                    return (1, reused, slot)
                 pack_cache.pop(memo_key, None)
 
         packed = pack_bf16_to_coat_fp8(tensor, group_size=active_gs)
+        slot: _SharedUnpackSlot | None = None
         if (
-            can_memoize
+            memo_ctx is not None
             and memo_key is not None
-            and storage is not None
             and not (packed.q_data.is_inference() or packed.scales.is_inference())
         ):
+            owner, storage, storage_ptr, storage_cdata, owner_version, _ = memo_ctx
+            slot = _SharedUnpackSlot(remaining_unpacks=1) if lazy_norm_enabled else None
             pack_cache[memo_key] = _PackMemoEntry(
                 owner_ref=weakref.ref(owner),
                 owner_version=owner_version,
@@ -718,6 +1204,7 @@ def coat_actcomp_context(
                 s_version=packed.scales._version,
                 orig_shape=packed.orig_shape,
                 group_size=packed.group_size,
+                unpack_slot_ref=weakref.ref(slot) if slot is not None else None,
             )
             pack_cache.move_to_end(memo_key)
             while len(pack_cache) > _COAT_SIBLING_CACHE_MAX_ENTRIES:
@@ -729,12 +1216,61 @@ def coat_actcomp_context(
                 packed.q_data.numel() * packed.q_data.element_size()
                 + packed.scales.numel() * packed.scales.element_size()
             )
-        return (True, packed)
+        return (1, packed, slot)
 
-    def _unpack_hook(item: tuple[bool, PackedCoatActivation | torch.Tensor]) -> torch.Tensor:
-        is_packed, payload = item
-        if not is_packed:
+    def _unpack_hook(
+        item: tuple[int, PackedCoatActivation | LazyCenteredNormCoatRef | torch.Tensor, _SharedUnpackSlot | None],
+    ) -> torch.Tensor:
+        nonlocal unpack_cleanup_queued
+        tag, payload, slot = item
+        if tag == 0:
             return payload  # type: ignore[return-value]
+        if tag == 2 and payload.weight._version != payload.weight_version:  # type: ignore[union-attr]
+            if slot is not None:
+                slot.cached_tensor = None
+                unpack_lru.pop(id(slot), None)
+            raise RuntimeError(
+                "LazyCenteredNormCoatRef detected in-place mutation of centered RMSNorm weight before backward unpack."
+            )
+        if slot is not None and lazy_norm_enabled:
+            slot.remaining_unpacks -= 1
+            cached = slot.cached_tensor
+            orig_shape = payload.orig_shape  # type: ignore[union-attr]
+            if (
+                cached is not None
+                and cached._version == slot.cached_version
+                and cached.numel() == math.prod(orig_shape)
+            ):
+                out = cached if tuple(cached.shape) == orig_shape else cached.view(orig_shape)
+                if slot.remaining_unpacks <= 0:
+                    slot.cached_tensor = None
+                    unpack_lru.pop(id(slot), None)
+                if stats is not None:
+                    stats.unpack_dedup_hit_count += 1
+                return out
+            out = (
+                unpack_lazy_centered_norm_to_bf16(payload)  # type: ignore[arg-type]
+                if tag == 2
+                else unpack_coat_fp8_to_bf16(payload)  # type: ignore[arg-type]
+            )
+            if slot.remaining_unpacks > 0:
+                slot.cached_tensor = out
+                slot.cached_version = out._version
+                slot_key = id(slot)
+                unpack_lru[slot_key] = slot
+                unpack_lru.move_to_end(slot_key)
+                while len(unpack_lru) > _COAT_UNPACK_CACHE_MAX_ENTRIES:
+                    _, evicted = unpack_lru.popitem(last=False)
+                    evicted.cached_tensor = None
+                if not unpack_cleanup_queued and torch._C._current_graph_task_id() != -1:
+                    unpack_cleanup_queued = True
+                    torch.autograd.Variable._execution_engine.queue_callback(_clear_unpack_lru)
+            else:
+                slot.cached_tensor = None
+                unpack_lru.pop(id(slot), None)
+            return out
+        if tag == 2:
+            return unpack_lazy_centered_norm_to_bf16(payload)  # type: ignore[arg-type]
         return unpack_coat_fp8_to_bf16(payload)  # type: ignore[arg-type]
 
     scope = _CoatActCompScope(
@@ -745,6 +1281,10 @@ def coat_actcomp_context(
         protected_cast_weight_shapes=cast_shapes,
         pack_hook=_pack_hook,
         unpack_hook=_unpack_hook,
+        lookup_packed=_lookup_packed,
+        register_packed=_register_packed,
+        register_lazy_norm=_register_lazy_norm,
+        lookup_lazy_norm=_lookup_lazy_norm,
         stats=stats,
     )
     prev_scope = getattr(_coat_scope_local, "active", None)
@@ -754,6 +1294,8 @@ def coat_actcomp_context(
             yield
     finally:
         pack_cache.clear()
+        lazy_norm_cache.clear()
+        _clear_unpack_lru()
         _coat_scope_local.active = prev_scope
 
 
