@@ -422,6 +422,20 @@ def build_per_layer_schedules(
     return tuple(tuple(schedule) for schedule in per_layer)
 
 
+def adjust_step_memory_for_freed_static_bytes(step: StepMemory, freed_bytes: int) -> StepMemory:
+    """Adjust a measured ``StepMemory`` after freeing ``freed_bytes`` of static GPU allocations (such as moving
+    frozen backward ``W^T`` weights to pinned host streaming slots) while preserving allocator reserve headroom."""
+    if freed_bytes <= 0:
+        return step
+    return replace(
+        step,
+        peak=max(step.peak - freed_bytes, 0),
+        head_phase_peak=max(step.head_phase_peak - freed_bytes, 0),
+        backward_peak=max(step.backward_peak - freed_bytes, 0),
+        reserved_peak=max(step.reserved_peak - freed_bytes, 0),
+    )
+
+
 def scale_step_memory_for_tokens(
     step: StepMemory,
     *,
@@ -698,6 +712,7 @@ def resolve_step3_refinement(
     raw_step3_allocated_peak: int | None = None,
     step3_backward_peak: int | None = None,
     allocator_headroom_bytes: int = ALLOCATOR_HEADROOM_BYTES,
+    baseline_reserve_gap_bytes: int = 0,
 ) -> Step3RefinementResult:
     """Closed-loop Step-3 planner refinement sized strictly from deterministic ``step3_allocated_peak`` with an
     independent ``step3_reserved_peak`` safety veto.
@@ -732,12 +747,17 @@ def resolve_step3_refinement(
             allocated_budget_bytes=allocated_budget,
         )
 
-    # 2. Independent reserved-peak safety veto: block relaxation if allocator overhead exceeds the fixed allowance
-    #    or if either the projected or measured reserved peak reaches the safe ceiling.
+    # 2. Independent reserved-peak safety veto: block relaxation if Step-3 allocator overhead exceeds the fixed
+    #    allowance (beyond any pre-existing reserve gap inherited from a Step-2 static weight offload) or if either
+    #    the projected or measured reserved peak reaches the safe ceiling.
     raw_alloc = step3_allocated_peak if raw_step3_allocated_peak is None else raw_step3_allocated_peak
+    measured_gap = max(step3_reserved_peak - raw_alloc, 0)
+    inherited_gap = max(baseline_reserve_gap_bytes, 0)
+    effective_headroom = max(headroom, measured_gap) if inherited_gap > 0 else headroom
+    allocated_budget = max(safe_reserved - effective_headroom, 0)
     if (
-        step3_allocated_peak + headroom >= safe_reserved
-        or step3_reserved_peak > raw_alloc + headroom
+        step3_allocated_peak + effective_headroom >= safe_reserved
+        or measured_gap > headroom + inherited_gap
         or step3_reserved_peak > safe_reserved
     ):
         return Step3RefinementResult(

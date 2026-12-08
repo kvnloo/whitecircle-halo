@@ -17,6 +17,7 @@ import torch.nn as nn
 import torch.nn.functional as F
 
 from halo.env import (
+    muse_stream_wt_pcie_mode,
     sm120_bwd_amax_fusion_enabled,
     sm120_dense_lowp_bwd_sr,
     sm120_dense_lowp_four_six,
@@ -26,6 +27,19 @@ from halo.env import (
     sm120_dense_lowp_mxfp8_bwd_projs,
     sm120_dense_lowp_offload_bf16_enabled,
     sm120_norm_quant_fusion_enabled,
+)
+from halo.kernels.sm120_wt_stream import (
+    QuantizedMatrix,
+    build_sm120_wt_streamer,
+    clear_sm120_wt_streamers,
+    estimate_packed_layer_bytes,
+    invalidate_streamed_sm120_weight,
+    is_sm120_wt_streaming_active,
+    register_sm120_wt_streamer,
+    rekey_streamed_sm120_weight,
+    resolve_streamed_sm120_bwd_t,
+    resolve_text_decoder_backbone_and_layers,
+    unregister_sm120_wt_streamer,
 )
 
 try:
@@ -80,41 +94,27 @@ _packed_member_offloads: dict[int, tuple[weakref.ReferenceType[torch.Tensor], in
 _sr_seed_counters: dict[int, torch.Tensor] = {}
 # Per-(device, stream) static L2-coherent reduction scratch: (device_idx, stream_id) -> (partial_amax[256], done[1]).
 _nvfp4_amax_scratch: dict[tuple[int, int], tuple[torch.Tensor, torch.Tensor]] = {}
+# Temporary per-device warmup streams isolating streamable bwd_t allocations from permanent fwd segments.
+_bwd_alloc_streams: dict[int, torch.cuda.Stream] = {}
 _warmed_gemm_variants: set[tuple[int, str, str, bool, bool, bool, bool]] = set()
 # Single-slot per-thread handoff for fused norm->MXFP8 and sibling-input MXFP8 deduplication (zero dynamic dicts).
 _prequant_mxfp8_local = threading.local()
 
 
-@dataclass(frozen=True)
-class _QuantizedMatrix:
-    """Blocked-SF quantized 2-D matrix ``[rows, cols]`` quantized along ``cols`` (``quant_dim=-1``)."""
-
-    qdata: torch.Tensor
-    scale: torch.Tensor
-    quant_format: str
-    per_tensor_scale: torch.Tensor | None = None
-
-    @property
-    def nbytes(self) -> int:
-        extra = (
-            0
-            if self.per_tensor_scale is None
-            else self.per_tensor_scale.numel() * self.per_tensor_scale.element_size()
-        )
-        return self.qdata.numel() * self.qdata.element_size() + self.scale.numel() * self.scale.element_size() + extra
+_QuantizedMatrix = QuantizedMatrix
 
 
 @dataclass(frozen=True)
 class _CachedDenseWeight:
-    """Single-pack pre-quantized forward ``W [N, K]`` and transposed backward ``W^T [K, N]``."""
+    """Single-pack pre-quantized forward ``W [N, K]`` and transposed backward ``W^T [K, N]`` (``None`` when streamed)."""
 
     fingerprint: tuple
     fwd: _QuantizedMatrix
-    bwd_t: _QuantizedMatrix
+    bwd_t: _QuantizedMatrix | None
 
     @property
     def nbytes(self) -> int:
-        return self.fwd.nbytes + self.bwd_t.nbytes
+        return self.fwd.nbytes + (0 if self.bwd_t is None else self.bwd_t.nbytes)
 
 
 @dataclass(frozen=True)
@@ -532,6 +532,7 @@ def register_sm120_mutable_storage_alias(weight: torch.Tensor) -> None:
     """Mark frozen ``weight`` as sharing storage with a trainable parameter and evict any stale quantized cache."""
     wid = id(weight)
     _dense_weight_cache.pop(wid, None)
+    invalidate_streamed_sm120_weight(wid)
     if weight.device.type == "meta":
         return
     storage = weight.untyped_storage()
@@ -1550,6 +1551,7 @@ def _rekey_cached_weight_entry(owner_weight: torch.Tensor) -> None:
         new_fp,
         _CachedDenseWeight(fingerprint=new_fp, fwd=entry.fwd, bwd_t=entry.bwd_t),
     )
+    rekey_streamed_sm120_weight(key, new_fp)
 
 
 def restore_offloaded_sm120_weight(weight: torch.Tensor, *, target_device: torch.device | None = None) -> bool:
@@ -1567,6 +1569,7 @@ def restore_offloaded_sm120_weight(weight: torch.Tensor, *, target_device: torch
         )
     # Evict GPU low-precision packs before allocating GPU BF16 storage to guarantee zero double-residency.
     _dense_weight_cache.pop(id(owner), None)
+    invalidate_streamed_sm120_weight(id(owner))
     _offloaded_bf16_records.pop(id(owner), None)
     with torch.no_grad():
         if owner.device != dest:
@@ -1605,6 +1608,7 @@ def _install_offload_hooks(linear: nn.Linear) -> None:
         if resolved is not None:
             # Keep the CPU-offload execution-device record intact for in-place loads; invalidate only the stale pack.
             _dense_weight_cache.pop(id(resolved[0]), None)
+            invalidate_streamed_sm120_weight(id(resolved[0]))
 
     def _load_state_dict_post_hook(mod: nn.Linear, _incompatible_keys: object) -> None:
         weight = getattr(mod, "weight", None)
@@ -1808,7 +1812,17 @@ def get_or_build_sm120_dense_weight_cache(
         w_fwd = _quantize_2d_cuda(w_dev, fwd_fmt, use_sr=False, use_four_six=four_six)
         wt_bf16 = w_dev.t().contiguous()
         del w_dev
-        w_bwd_t = _quantize_2d_cuda(wt_bf16, bwd_fmt, use_sr=False, use_four_six=four_six)
+        dev_idx = exec_device.index if exec_device.index is not None else torch.cuda.current_device()
+        bwd_stream = _bwd_alloc_streams.get(dev_idx) if exec_device.type == "cuda" else None
+        if bwd_stream is not None:
+            cur_stream = torch.cuda.current_stream(exec_device)
+            bwd_stream.wait_stream(cur_stream)
+            wt_bf16.record_stream(bwd_stream)
+            with torch.cuda.stream(bwd_stream):
+                w_bwd_t = _quantize_2d_cuda(wt_bf16, bwd_fmt, use_sr=False, use_four_six=four_six)
+            cur_stream.wait_stream(bwd_stream)
+        else:
+            w_bwd_t = _quantize_2d_cuda(wt_bf16, bwd_fmt, use_sr=False, use_four_six=four_six)
         del wt_bf16
     entry = _CachedDenseWeight(fingerprint=fp, fwd=w_fwd, bwd_t=w_bwd_t)
     _dense_weight_cache[key] = (fp, entry)
@@ -1820,8 +1834,147 @@ def clear_sm120_dense_weight_cache(weight: torch.Tensor | None = None) -> None:
     """Drop cached ``sm_120`` quantized frozen base weights (one tensor, or all when ``weight`` is ``None``)."""
     if weight is None:
         _dense_weight_cache.clear()
+        clear_sm120_wt_streamers()
     else:
         _dense_weight_cache.pop(id(weight), None)
+        invalidate_streamed_sm120_weight(id(weight))
+
+
+def _collect_streamable_layer_bwd_entries(
+    model: nn.Module,
+    *,
+    allow_cpu: bool = False,
+) -> (
+    tuple[
+        nn.Module, list[nn.Module], list[tuple[int, list[tuple[torch.Tensor, tuple, _QuantizedMatrix]]]], torch.device
+    ]
+    | None
+):
+    """Collect cached resident ``bwd_t`` weights grouped by text decoder layer index for single-device PCIe streaming."""
+    resolved = resolve_text_decoder_backbone_and_layers(model)
+    if resolved is None:
+        return None
+    backbone, layers = resolved
+    layer_entries: list[tuple[int, list[tuple[torch.Tensor, tuple, _QuantizedMatrix]]]] = []
+    seen_wids: set[int] = set()
+    common_device: torch.device | None = None
+    for layer_idx, layer in enumerate(layers):
+        per_layer: list[tuple[torch.Tensor, tuple, _QuantizedMatrix]] = []
+        for param in layer.parameters():
+            wid = id(param)
+            if wid in seen_wids:
+                continue
+            record = _dense_weight_cache.get(wid)
+            if record is None or record[1] is None or record[1].bwd_t is None:
+                continue
+            fp, entry = record
+            bwd_t = entry.bwd_t
+            assert bwd_t is not None
+            bwd_dev = bwd_t.qdata.device
+            if not allow_cpu and bwd_dev.type != "cuda":
+                return None
+            if common_device is None:
+                common_device = bwd_dev
+            elif bwd_dev != common_device:
+                return None
+            seen_wids.add(wid)
+            per_layer.append((param, fp, bwd_t))
+        if per_layer:
+            layer_entries.append((layer_idx, per_layer))
+    if not layer_entries or common_device is None:
+        return None
+    return backbone, layers, layer_entries, common_device
+
+
+def estimate_sm120_wt_pcie_savings_bytes(model: nn.Module, *, allow_cpu: bool = False) -> int:
+    """Estimated net GPU bytes freed by streaming ``model``'s cached ``bwd_t`` weights through two static GPU slots."""
+    if is_sm120_wt_streaming_active(model):
+        return 0
+    collected = _collect_streamable_layer_bwd_entries(model, allow_cpu=allow_cpu)
+    if collected is None:
+        return 0
+    _, _, layer_entries, _ = collected
+    total_bwd_bytes = sum(mat.nbytes for _, entries in layer_entries for _, _, mat in entries)
+    max_layer_packed = max(estimate_packed_layer_bytes([mat for _, _, mat in entries]) for _, entries in layer_entries)
+    return max(0, total_bwd_bytes - 2 * max_layer_packed)
+
+
+def activate_sm120_wt_pcie_streaming(
+    model: nn.Module,
+    *,
+    allow_cpu: bool = False,
+    min_savings_bytes: int = 1,
+) -> int:
+    """Move ``model``'s cached SM120 backward ``W^T`` weights into pinned host RAM, free their resident GPU storage,
+    and allocate two static GPU streaming slots. Returns net GPU bytes freed (``0`` if skipped or fallback)."""
+    if is_sm120_wt_streaming_active(model):
+        return 0
+    if torch.cuda.is_available() and torch.cuda.is_current_stream_capturing():
+        return 0
+    collected = _collect_streamable_layer_bwd_entries(model, allow_cpu=allow_cpu)
+    if collected is None:
+        return 0
+    backbone, layers, layer_entries, device = collected
+    streamed_wids = [id(weight) for _, entries in layer_entries for weight, _, _ in entries]
+    use_pinned = device.type == "cuda"
+
+    released_bwd = False
+
+    def _release_resident_bwd_t() -> None:
+        nonlocal released_bwd
+        for wid in streamed_wids:
+            record = _dense_weight_cache.get(wid)
+            if record is not None and record[1] is not None and record[1].bwd_t is not None:
+                fp, entry = record
+                _dense_weight_cache[wid] = (fp, _CachedDenseWeight(fingerprint=fp, fwd=entry.fwd, bwd_t=None))
+        record = entry = None
+        released_bwd = True
+        # Drop local strong references to old GPU bwd_t tensors before empty_cache() and 2-slot allocation.
+        layer_entries.clear()
+        if device.type == "cuda" and torch.cuda.is_available() and not torch.cuda.is_current_stream_capturing():
+            torch.cuda.empty_cache()
+
+    try:
+        streamer, net_saved = build_sm120_wt_streamer(
+            model,
+            layer_cached_entries=layer_entries,
+            backbone=backbone,
+            layer_modules=layers,
+            device=device,
+            use_pinned=use_pinned,
+            min_savings_bytes=min_savings_bytes,
+            on_packed_before_slot_alloc=_release_resident_bwd_t,
+        )
+    except Exception:
+        if released_bwd:
+            for wid in streamed_wids:
+                record = _dense_weight_cache.get(wid)
+                if record is not None and record[1] is not None and record[1].bwd_t is None:
+                    _dense_weight_cache.pop(wid, None)
+        raise
+    if streamer is None:
+        return 0
+    register_sm120_wt_streamer(backbone, streamer)
+    return max(0, net_saved)
+
+
+def deactivate_sm120_wt_pcie_streaming(model: nn.Module, *, restore_to_gpu: bool = True) -> bool:
+    """Disable PCIe ``W^T`` streaming on ``model``, detaching hooks and optionally restoring ``bwd_t`` to GPU."""
+    streamer = unregister_sm120_wt_streamer(model)
+    if streamer is None:
+        return False
+    if restore_to_gpu:
+        restored = streamer.materialize_gpu_bwd_t()
+        for wid, (_weight, fp, bwd_t) in restored.items():
+            record = _dense_weight_cache.get(wid)
+            if record is not None and record[1] is not None and record[0] == fp:
+                _dense_weight_cache[wid] = (fp, _CachedDenseWeight(fingerprint=fp, fwd=record[1].fwd, bwd_t=bwd_t))
+    else:
+        for wid in streamer.weight_ids:
+            record = _dense_weight_cache.get(wid)
+            if record is not None and record[1] is not None and record[1].bwd_t is None:
+                _dense_weight_cache.pop(wid, None)
+    return True
 
 
 def sm120_dense_weight_cache_stats() -> tuple[int, int]:
@@ -1904,24 +2057,29 @@ def sm120_dense_linear_bwd_dx(
         cached = get_or_build_sm120_dense_weight_cache(weight)
         if cached is not None:
             bwd_pack = cached.bwd_t
-            use_sr = bwd_pack.quant_format == "nvfp4" and sm120_dense_lowp_bwd_sr()
-            use_four_six = not use_sr and sm120_dense_lowp_four_six()
-            if amax_bits is not None and bwd_pack.quant_format == "nvfp4":
-                dy_q = _quantize_2d_cuda(
-                    grad_out_2d,
-                    bwd_pack.quant_format,
-                    use_sr=use_sr,
-                    use_four_six=use_four_six,
-                    amax_bits=amax_bits,
+            if bwd_pack is None:
+                bwd_pack = resolve_streamed_sm120_bwd_t(
+                    weight, grad_out_2d.device, expected_fingerprint=cached.fingerprint
                 )
-            else:
-                dy_q = _quantize_2d_cuda(
-                    grad_out_2d,
-                    bwd_pack.quant_format,
-                    use_sr=use_sr,
-                    use_four_six=use_four_six,
-                )
-            return _quack_blockscaled_mm(dy_q, bwd_pack, out_dtype=grad_out_2d.dtype)
+            if bwd_pack is not None:
+                use_sr = bwd_pack.quant_format == "nvfp4" and sm120_dense_lowp_bwd_sr()
+                use_four_six = not use_sr and sm120_dense_lowp_four_six()
+                if amax_bits is not None and bwd_pack.quant_format == "nvfp4":
+                    dy_q = _quantize_2d_cuda(
+                        grad_out_2d,
+                        bwd_pack.quant_format,
+                        use_sr=use_sr,
+                        use_four_six=use_four_six,
+                        amax_bits=amax_bits,
+                    )
+                else:
+                    dy_q = _quantize_2d_cuda(
+                        grad_out_2d,
+                        bwd_pack.quant_format,
+                        use_sr=use_sr,
+                        use_four_six=use_four_six,
+                    )
+                return _quack_blockscaled_mm(dy_q, bwd_pack, out_dtype=grad_out_2d.dtype)
     if weight.device != grad_out_2d.device:
         w_tmp = weight.detach().to(device=grad_out_2d.device, dtype=grad_out_2d.dtype, non_blocking=False)
         grad_x = torch.mm(grad_out_2d, w_tmp)
@@ -2040,30 +2198,51 @@ def warm_sm120_dense_lowp_weights(
     cached_bytes = 0
     offloaded_any = False
     kernel_variants: set[tuple[torch.device, str, str, bool]] = set()
-    for weight, has_bias in weights:
-        wid = id(weight)
-        if wid in seen_ids:
-            continue
-        seen_ids.add(wid)
-        if not supports_sm120_dense_lowp_weight(weight, mode=mode):
-            continue
-        entry = get_or_build_sm120_dense_weight_cache(weight, mode=mode)
-        if entry is not None:
-            cached_count += 1
-            cached_bytes += entry.nbytes
-            exec_device = _resolve_weight_exec_device(weight) or weight.device
-            kernel_variants.add((exec_device, entry.fwd.quant_format, entry.bwd_t.quant_format, has_bias))
-            if (
-                offload_members is not None
-                and storage_refcounts is not None
-                and wid in offload_members
-                and offload_frozen_bf16_weight(weight, offload_members[wid], storage_refcounts)
-            ):
-                offloaded_any = True
-                if on_offloaded is not None and wid in on_offloaded:
-                    on_offloaded[wid]()
-            if on_cached is not None and wid in on_cached:
-                on_cached[wid]()
+    isolate_bwd_segments = (
+        muse_stream_wt_pcie_mode() != "off"
+        and torch.cuda.is_available()
+        and not torch.cuda.is_current_stream_capturing()
+    )
+    created_bwd_streams: list[tuple[int, torch.cuda.Stream]] = []
+    try:
+        for weight, has_bias in weights:
+            wid = id(weight)
+            if wid in seen_ids:
+                continue
+            seen_ids.add(wid)
+            if not supports_sm120_dense_lowp_weight(weight, mode=mode):
+                continue
+            if isolate_bwd_segments:
+                exec_dev = _resolve_weight_exec_device(weight)
+                if exec_dev is not None and exec_dev.type == "cuda":
+                    dev_idx = exec_dev.index if exec_dev.index is not None else torch.cuda.current_device()
+                    if dev_idx not in _bwd_alloc_streams:
+                        bwd_stream = torch.cuda.Stream(device=exec_dev)
+                        _bwd_alloc_streams[dev_idx] = bwd_stream
+                        created_bwd_streams.append((dev_idx, bwd_stream))
+            entry = get_or_build_sm120_dense_weight_cache(weight, mode=mode)
+            if entry is not None:
+                cached_count += 1
+                cached_bytes += entry.nbytes
+                exec_device = _resolve_weight_exec_device(weight) or weight.device
+                bwd_fmt = entry.bwd_t.quant_format if entry.bwd_t is not None else entry.fingerprint[6]
+                kernel_variants.add((exec_device, entry.fwd.quant_format, bwd_fmt, has_bias))
+                if (
+                    offload_members is not None
+                    and storage_refcounts is not None
+                    and wid in offload_members
+                    and offload_frozen_bf16_weight(weight, offload_members[wid], storage_refcounts)
+                ):
+                    offloaded_any = True
+                    if on_offloaded is not None and wid in on_offloaded:
+                        on_offloaded[wid]()
+                if on_cached is not None and wid in on_cached:
+                    on_cached[wid]()
+    finally:
+        for dev_idx, bwd_stream in created_bwd_streams:
+            bwd_stream.synchronize()
+            _nvfp4_amax_scratch.pop((dev_idx, int(bwd_stream.cuda_stream)), None)
+            _bwd_alloc_streams.pop(dev_idx, None)
     if offloaded_any and torch.cuda.is_available() and not torch.cuda.is_current_stream_capturing():
         torch.cuda.empty_cache()
     for device, fwd_fmt, bwd_fmt, has_bias in kernel_variants:

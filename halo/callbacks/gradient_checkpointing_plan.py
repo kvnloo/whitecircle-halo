@@ -19,9 +19,16 @@ from transformers import TrainerCallback
 from halo.checkpoint.atomic import staged_file
 from halo.checkpoint.format import RUN_PLAN_FILE
 from halo.distributed.parallelism_config import ParallelismConfig
-from halo.env import coat_actcomp_mode, gradient_checkpointing_plan_auto, gradient_checkpointing_step3_refine
+from halo.env import (
+    coat_actcomp_mode,
+    gradient_checkpointing_plan_auto,
+    gradient_checkpointing_step3_refine,
+    muse_stream_wt_pcie_mode,
+)
 from halo.hardware import detect_gpu_model
 from halo.kernels.coat_actcomp import should_enable_coat_actcomp, warm_coat_actcomp_kernels
+from halo.kernels.sm120_dense_lowp import activate_sm120_wt_pcie_streaming
+from halo.kernels.sm120_wt_stream import is_sm120_wt_streaming_active, should_enable_sm120_wt_streaming
 from halo.models.gradient_checkpointing import in_backward_pass
 from halo.models.gradient_checkpointing_plan import (
     CHECKPOINTING_OFF,
@@ -31,6 +38,7 @@ from halo.models.gradient_checkpointing_plan import (
     InvocationCheckpointingPlan,
     PlanContext,
     StepMemory,
+    adjust_step_memory_for_freed_static_bytes,
     apply_checkpointing_policy,
     apply_invocation_plan,
     candidate_policies,
@@ -82,6 +90,7 @@ class MemoryReader:
     reserved_peak: Callable[[], int]
     reset_peak: Callable[[], None]
     non_torch: Callable[[], int]
+    reserved: Callable[[], int] | None = None
 
 
 def _cuda_non_torch_bytes() -> int:
@@ -95,6 +104,7 @@ CUDA_MEMORY = MemoryReader(
     torch.cuda.max_memory_reserved,
     torch.cuda.reset_peak_memory_stats,
     _cuda_non_torch_bytes,
+    torch.cuda.memory_reserved,
 )
 
 
@@ -382,10 +392,12 @@ class GradientCheckpointingPlanCallback(TrainerCallback):
         self._probe: StepMemoryProbe | None = None
         self._step2_effective_step: StepMemory | None = None
         self._step2_uncompressed_recompute: int | None = None
+        self._step2_wt_stream_freed_bytes: int = 0
         self._full_attn_layers: frozenset[int] = frozenset()
         self._awaiting_step3_refine = False
         self._step3_active = False
         self._step3_static_bytes = 0
+        self._step3_baseline_reserve_gap = 0
         self._step3_backward_peak: int | None = None
         self._step3_measured_tokens = 0
         self._step3_token_hook: Any = None
@@ -412,6 +424,11 @@ class GradientCheckpointingPlanCallback(TrainerCallback):
             self._awaiting_step3_refine = False
             self._step3_active = True
             self._step3_static_bytes = self.reader.allocated()
+            self._step3_baseline_reserve_gap = (
+                max(self.reader.reserved() - self._step3_static_bytes, 0)
+                if self._step2_wt_stream_freed_bytes > 0 and self.reader.reserved is not None
+                else 0
+            )
             self._step3_backward_peak = None
             self._step3_measured_tokens = 0
             self._install_step3_token_hook(model)
@@ -470,14 +487,52 @@ class GradientCheckpointingPlanCallback(TrainerCallback):
             self._step3_token_hook.remove()
             self._step3_token_hook = None
 
+    def _maybe_activate_wt_pcie_streaming(
+        self, model, *, need_ckpt: int, predicted_peak_bytes: int, budget_bytes: int
+    ) -> int:
+        if (
+            not isinstance(model, torch.nn.Module)
+            or self.context.world_size != 1
+            or get_global_world_size() != 1
+            or self.context.looped_layers
+            or self.context.pp_size > 1
+            or self.context.torch_compile
+            or is_sm120_wt_streaming_active(model)
+        ):
+            return 0
+        if not should_enable_sm120_wt_streaming(
+            muse_stream_wt_pcie_mode(),
+            need_ckpt=need_ckpt,
+            predicted_peak_bytes=predicted_peak_bytes,
+            budget_bytes=budget_bytes,
+        ):
+            return 0
+        return activate_sm120_wt_pcie_streaming(model)
+
     def _apply_layer_step_plan(self, args, state, model, world: StepMemory) -> None:
+        effective_world = world
         budget = plan_budget_bytes(
-            world,
+            effective_world,
             self.total_device_bytes,
             self.context.ep_group_size,
             world_size=self.context.world_size,
         )
-        every_n, predicted = resolve_policy(world, self.context.num_layers, budget, self.floor_index)
+        every_n, predicted = resolve_policy(effective_world, self.context.num_layers, budget, self.floor_index)
+        wt_saved = self._maybe_activate_wt_pcie_streaming(
+            model,
+            need_ckpt=0 if every_n == CHECKPOINTING_OFF else (self.context.num_layers + every_n - 1) // every_n,
+            predicted_peak_bytes=predicted,
+            budget_bytes=budget,
+        )
+        if wt_saved > 0:
+            effective_world = adjust_step_memory_for_freed_static_bytes(effective_world, wt_saved)
+            budget = plan_budget_bytes(
+                effective_world,
+                self.total_device_bytes,
+                self.context.ep_group_size,
+                world_size=self.context.world_size,
+            )
+            every_n, predicted = resolve_policy(effective_world, self.context.num_layers, budget, self.floor_index)
         if self.allow_coat_actcomp and not self.coat_actcomp_active:
             need_ckpt = 0 if every_n == CHECKPOINTING_OFF else 1
             if should_enable_coat_actcomp(
@@ -501,11 +556,12 @@ class GradientCheckpointingPlanCallback(TrainerCallback):
                 if self.floor_index
                 else ""
             )
+            wt_note = f", PCIe W^T stream=ON (-{wt_saved / gb:.2f} GB)" if wt_saved > 0 else ""
             coat_note = ", COAT FP8 actcomp=ON" if self.coat_actcomp_active else ""
             logger.info(
                 f"Checkpointing plan at step {state.global_step}: every_n_layers={every_n} (0 = off{floor}"
-                f"{coat_note}), predicted peak {predicted / gb:.2f} GB allocated against a {budget / gb:.2f} GB "
-                f"budget (fully checkpointed: peak {world.peak / gb:.2f} GB, reserved "
+                f"{wt_note}{coat_note}), predicted peak {predicted / gb:.2f} GB allocated against a "
+                f"{budget / gb:.2f} GB budget (fully checkpointed: peak {world.peak / gb:.2f} GB, reserved "
                 f"{world.reserved_peak / gb:.2f} GB, one layer's activations "
                 f"{world.layer_recompute_bytes / gb:.3f} GB)."
             )
@@ -536,6 +592,28 @@ class GradientCheckpointingPlanCallback(TrainerCallback):
             min_checkpointed_invocations=self.floor_index,
             full_attn_layers=full_attn,
         )
+        wt_saved = self._maybe_activate_wt_pcie_streaming(
+            model,
+            need_ckpt=inv_plan.checkpointed_invocations,
+            predicted_peak_bytes=inv_plan.predicted_peak_bytes,
+            budget_bytes=budget,
+        )
+        if wt_saved > 0:
+            budget_step = adjust_step_memory_for_freed_static_bytes(budget_step, wt_saved)
+            budget = plan_budget_bytes(
+                budget_step,
+                self.total_device_bytes,
+                self.context.ep_group_size,
+                packed_rows=self.context.packed_rows,
+                world_size=self.context.world_size,
+            )
+            inv_plan = resolve_invocation_plan(
+                budget_step,
+                self.context.layer_passes,
+                budget,
+                min_checkpointed_invocations=self.floor_index,
+                full_attn_layers=full_attn,
+            )
         effective_step = budget_step
         uncompressed_recompute = None if self.coat_actcomp_active else budget_step.layer_recompute_bytes
         if (
@@ -562,6 +640,7 @@ class GradientCheckpointingPlanCallback(TrainerCallback):
         self.invocation_plan = inv_plan
         self._step2_effective_step = effective_step
         self._step2_uncompressed_recompute = uncompressed_recompute
+        self._step2_wt_stream_freed_bytes = wt_saved
         self._full_attn_layers = full_attn
         agree_plan(self.plan)
         apply_invocation_plan(model, inv_plan)
@@ -574,12 +653,13 @@ class GradientCheckpointingPlanCallback(TrainerCallback):
         if is_global_main_process():
             gb = 1e9
             floor = f", floored at {self.floor_index}/{inv_plan.total_invocations}" if self.floor_index else ""
+            wt_note = f", PCIe W^T stream=ON (-{wt_saved / gb:.2f} GB)" if wt_saved > 0 else ""
             coat_note = ", COAT FP8 actcomp=ON" if self.coat_actcomp_active else ""
             full_note = f", {len(full_attn)} full-attn prioritized" if full_attn else ""
             logger.info(
                 f"Checkpointing plan at step {state.global_step}: {inv_plan.checkpointed_invocations}/"
                 f"{inv_plan.total_invocations} invocations checkpointed ({inv_plan.skipped_invocations} skipped"
-                f"{floor}{coat_note}{full_note}), predicted peak {inv_plan.predicted_peak_bytes / gb:.2f} GB "
+                f"{floor}{wt_note}{coat_note}{full_note}), predicted peak {inv_plan.predicted_peak_bytes / gb:.2f} GB "
                 f"allocated against a {budget / gb:.2f} GB budget (fully checkpointed: peak {world.peak / gb:.2f} GB, "
                 f"reserved {world.reserved_peak / gb:.2f} GB, one invocation's activations "
                 f"{world.layer_recompute_bytes / gb:.3f} GB)."
@@ -634,6 +714,7 @@ class GradientCheckpointingPlanCallback(TrainerCallback):
             uncompressed_layer_recompute_bytes=self._step2_uncompressed_recompute,
             raw_step3_allocated_peak=raw_alloc,
             step3_backward_peak=scaled_bwd,
+            baseline_reserve_gap_bytes=self._step3_baseline_reserve_gap,
         )
         if result.action in ("keep", "veto"):
             if result.action == "veto" and is_global_main_process():

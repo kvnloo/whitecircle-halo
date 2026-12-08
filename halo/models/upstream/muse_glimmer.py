@@ -29,6 +29,7 @@ from halo.kernels.muse_glimmer_ce import (
     supports_muse_fused_triton_ce,
     warm_muse_fused_ce_kernels,
 )
+from halo.kernels.sm120_wt_stream import notify_sm120_wt_backward_start
 from halo.models.head_transform import HeadTransform, resolve_head_transform_spec
 
 # Bound the working set of the head, softcap and fp32 cross-entropy, not just one logits tensor.
@@ -400,6 +401,7 @@ class _ChunkedMuseLoss(torch.autograd.Function):
     @torch.autograd.function.once_differentiable
     def backward(ctx, grad_loss, _grad_hits, _grad_entropy):
         hidden, weight, targets = ctx.saved_tensors
+        notify_sm120_wt_backward_start(hidden.device)
         grad_hidden, grad_weight = _chunked_muse_loss_backward(
             hidden,
             weight,
@@ -515,8 +517,10 @@ class _SinglePassChunkedMuseLoss(torch.autograd.Function):
                     f"({tuple(grad_loss.shape)}, {grad_loss.dtype}) differs from the declared expected_grad "
                     f"({tuple(expected_grad.shape)}, {expected_grad.dtype})."
                 )
+            notify_sm120_wt_backward_start(grad_hidden.device)
             return grad_hidden, None, None, None, None, None, None, None
         grad_hidden, hidden, weight, targets = ctx.saved_tensors
+        notify_sm120_wt_backward_start(hidden.device)
         if (
             expected_grad._version == ctx.expected_grad_version
             and grad_loss.shape == expected_grad.shape

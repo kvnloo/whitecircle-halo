@@ -16,6 +16,7 @@ from transformers.models.muse_glimmer.modeling_muse_glimmer import MuseGlimmerFo
 import halo.kernels.fused_lora as fused_lora_mod
 import halo.kernels.muse_glimmer as muse_kernels_mod
 import halo.kernels.sm120_dense_lowp as lowp_mod
+import halo.kernels.sm120_wt_stream as wt_stream_mod
 import halo.models.families.muse_glimmer as muse_family_mod
 import halo.models.upstream.muse_glimmer as muse_upstream_mod
 from halo.callbacks.gradient_checkpointing_plan import (
@@ -30,6 +31,9 @@ from halo.env import (
     muse_persistent_bwd_amax_enabled,
     muse_residual_add_norm_enabled,
     muse_single_pass_lm_head_enabled,
+    muse_stream_wt_auto_min_ckpt,
+    muse_stream_wt_min_host_free_gb,
+    muse_stream_wt_pcie_mode,
 )
 from halo.kernels.coat_actcomp import CoatActCompStats, coat_actcomp_context
 from halo.kernels.fused_lora import (
@@ -1354,6 +1358,240 @@ def test_stack_muse_v4_cuda_graph_runner_composes_ws10b_scale_and_ws13_cache_flu
     # Disabling single-pass via fp16/scaler returns None cleanly.
     trainer.args.fp16 = True
     assert runner._resolve_single_pass_lm_head_scale(scale) is None
+
+
+def test_stack_muse_v5_full_composition_ws10b_ws12v3_ws13_ws15_prefetch_and_mem_guard(monkeypatch):
+    """Verify full stack-muse-v5 composition (WS10B + WS12 v3 + WS13 + WS15):
+    1. WS15 default switches (HALO_MUSE_STREAM_WT_PCIE=auto, AUTO_MIN_CKPT=12, MIN_HOST_FREE_GB=12.0).
+    2. WS10B single-pass LM-head backward (guaranteed=True AND guaranteed=False mismatch fallback) AND two-pass
+       _ChunkedMuseLoss backward (both fused Triton CE and PyTorch fallback) all trigger WS15 layer-(K-1) async
+       H2D prefetch at LM-head backward entry BEFORE final_norm and decoder backward, with zero double-fork.
+    3. Full WS10B + WS12 v3 + WS13 + WS15 backward matches resident W^T bit-for-bit on loss & LoRA grads.
+    4. Low host MemAvailable guard cleanly skips pinning without touching resident W^T or crashing.
+    """
+    for env_var in (
+        "HALO_MUSE_SINGLE_PASS_LM_HEAD",
+        "HALO_MUSE_FUSED_TRITON_CE",
+        "HALO_MUSE_LOSS_CHUNK_ROWS",
+        "HALO_COAT_SIBLING_DEDUP",
+        "HALO_MUSE_1PASS_NORM",
+        "HALO_MUSE_RESIDUAL_ADD_NORM",
+        "HALO_MUSE_PERSISTENT_BWD_AMAX",
+        "HALO_MUSE_DIRECT_COAT",
+        "HALO_MUSE_STREAM_WT_PCIE",
+        "HALO_MUSE_STREAM_WT_AUTO_MIN_CKPT",
+        "HALO_MUSE_STREAM_WT_MIN_HOST_FREE_GB",
+    ):
+        monkeypatch.delenv(env_var, raising=False)
+
+    assert muse_stream_wt_pcie_mode() == "auto"
+    assert muse_stream_wt_auto_min_ckpt() == 12
+    assert muse_stream_wt_min_host_free_gb() == 12.0
+
+    lowp_mod.clear_sm120_dense_weight_cache()
+    try:
+
+        def _build_v5_model():
+            base = _tiny_muse_model(num_layers=4)
+            apply_muse_glimmer_pointwise(base)
+            base.lm_head.weight.requires_grad_(False)
+            model = (
+                get_peft_model(
+                    base,
+                    LoraConfig(r=4, lora_alpha=8, lora_dropout=0.0, target_modules=_LORA_TEXT_REGEX),
+                )
+                .to(torch.bfloat16)
+                .train()
+            )
+            patch_peft_lora_linear()
+            install_muse_chunked_loss(base)
+            return base, model
+
+        base_res, model_res = _build_v5_model()
+        base_str, model_str = _build_v5_model()
+        model_str.load_state_dict(model_res.state_dict())
+
+        # Populate synthetic cached bwd_t on all 4 decoder layers of model_str so WS15 activates over 4 layers.
+        resolved = wt_stream_mod.resolve_text_decoder_backbone_and_layers(model_str)
+        assert resolved is not None
+        backbone, layers = resolved
+        assert len(layers) == 4
+        for layer in layers:
+            for param in layer.parameters():
+                if param.requires_grad or param.ndim != 2:
+                    continue
+                q_dummy = torch.zeros((128, 64), dtype=torch.uint8)
+                s_dummy = torch.ones((128, 8), dtype=torch.float8_e4m3fn)
+                pts_dummy = torch.ones((1,), dtype=torch.float32)
+                mat = wt_stream_mod.QuantizedMatrix(
+                    qdata=q_dummy, scale=s_dummy, quant_format="nvfp4", per_tensor_scale=pts_dummy
+                )
+                fp = (id(param), param.shape, param.dtype, "mxfp8", "nvfp4")
+                lowp_mod._dense_weight_cache[id(param)] = (
+                    fp,
+                    lowp_mod._CachedDenseWeight(fingerprint=fp, fwd=mat, bwd_t=mat),
+                )
+
+        # Verify MemAvailable safety guard skips activation cleanly when host RAM is below pinned + 6 GB headroom.
+        collected = lowp_mod._collect_streamable_layer_bwd_entries(model_str, allow_cpu=True)
+        assert collected is not None
+        _bb, _ls, _le, _dev = collected
+        with monkeypatch.context() as mp:
+            mp.setattr(wt_stream_mod, "find_host_mem_available_bytes", lambda: 4_000_000_000)
+            skipped_streamer, skipped_saved = wt_stream_mod.build_sm120_wt_streamer(
+                model_str,
+                layer_cached_entries=_le,
+                backbone=_bb,
+                layer_modules=_ls,
+                device=_dev,
+                use_pinned=True,
+            )
+        assert skipped_streamer is None and skipped_saved == 0
+        assert not wt_stream_mod.is_sm120_wt_streaming_active(model_str)
+
+        # Activate WS15 streaming on model_str (allow_cpu=True for deterministic CPU composition test).
+        saved_bytes = lowp_mod.activate_sm120_wt_pcie_streaming(model_str, allow_cpu=True)
+        assert saved_bytes > 0
+        streamer = wt_stream_mod.find_sm120_wt_streamer(model_str)
+        assert streamer is not None and streamer.num_layers == 4
+
+        vocab = base_str.config.text_config.vocab_size
+        ids = torch.randint(0, vocab, (2, 16), generator=torch.Generator().manual_seed(77))
+        labels = ids.clone()
+        labels[:, :4] = -100
+        valid_tokens = int((labels[:, 1:] != -100).sum().item())
+        num_items = torch.tensor(float(valid_tokens), dtype=torch.float32)
+
+        # Track exact ordering: LM-head notify_sm120_wt_backward_start MUST fire before final_norm backward!
+        order_log: list[str] = []
+        orig_notify = muse_upstream_mod.notify_sm120_wt_backward_start
+
+        def _traced_notify(device=None):
+            order_log.append("lm_head_notify")
+            return orig_notify(device)
+
+        monkeypatch.setattr(muse_upstream_mod, "notify_sm120_wt_backward_start", _traced_notify)
+
+        def _norm_fwd_hook(_mod, _args, out):
+            if isinstance(out, torch.Tensor) and out.requires_grad:
+                out.register_hook(lambda _g: order_log.append("final_norm_bwd"))
+
+        norm_handle = backbone.norm.register_forward_hook(_norm_fwd_hook)
+        try:
+            # --- Case A: WS10B single-pass guaranteed=True + WS13 sibling COAT dedup + WS12 v3 + WS15 ---
+            order_log.clear()
+            trace_a = streamer.enable_trace(clear=True)
+            stats_str = CoatActCompStats()
+            with (
+                static_muse_chunked_loss(True),
+                coat_actcomp_context(
+                    model_str, enabled=True, group_size=16, min_numel=1, min_last_dim=64, stats=stats_str
+                ),
+                muse_single_pass_lm_head_scale(0.5, guaranteed=True),
+            ):
+                out_str = model_str(input_ids=ids, labels=labels, num_items_in_batch=num_items, use_cache=False)
+                (out_str.loss * 0.5).backward()
+
+            assert order_log[:2] == ["lm_head_notify", "final_norm_bwd"], f"unexpected order: {order_log}"
+            assert trace_a[:2] == [("fork", -1, -1), ("copy_h2d", 3, 1)], f"layer-3 prefetch missed: {trace_a[:4]}"
+            assert sum(1 for op, _, _ in trace_a if op == "fork") == 1
+            assert wt_stream_mod.join_sm120_wt_copy_streams(torch.device("cpu")) == 0
+            assert stats_str.dedup_hit_count > 0
+
+            # Parity check vs resident model_res under identical WS10B + WS12 v3 + WS13 setup.
+            stats_res = CoatActCompStats()
+            with (
+                static_muse_chunked_loss(True),
+                coat_actcomp_context(
+                    model_res, enabled=True, group_size=16, min_numel=1, min_last_dim=64, stats=stats_res
+                ),
+                muse_single_pass_lm_head_scale(0.5, guaranteed=True),
+            ):
+                out_res = model_res(input_ids=ids, labels=labels, num_items_in_batch=num_items, use_cache=False)
+                (out_res.loss * 0.5).backward()
+
+            torch.testing.assert_close(out_str.loss, out_res.loss, atol=0, rtol=0)
+            for name, p_str in model_str.named_parameters():
+                if p_str.requires_grad:
+                    torch.testing.assert_close(
+                        p_str.grad, model_res.get_parameter(name).grad, atol=0, rtol=0, msg=f"v5 mismatch: {name}"
+                    )
+
+            # --- Case B: WS10B single-pass guaranteed=False with grad_loss mismatch fallback ---
+            model_str.zero_grad(set_to_none=True)
+            order_log.clear()
+            trace_b = streamer.enable_trace(clear=True)
+            with (
+                static_muse_chunked_loss(True),
+                muse_single_pass_lm_head_scale(0.5, guaranteed=False),
+            ):
+                out_b = model_str(input_ids=ids, labels=labels, num_items_in_batch=num_items, use_cache=False)
+                (out_b.loss * 0.25).backward()  # mismatches 0.5 -> triggers fallback _chunked_muse_loss_backward
+
+            assert order_log[:2] == ["lm_head_notify", "final_norm_bwd"], f"fallback order wrong: {order_log}"
+            assert trace_b[:2] == [("fork", -1, -1), ("copy_h2d", 3, 1)]
+            assert sum(1 for op, _, _ in trace_b if op == "fork") == 1
+
+            # --- Case C: Two-pass _ChunkedMuseLoss backward (PyTorch fallback AND mocked fused Triton CE) ---
+            model_str.zero_grad(set_to_none=True)
+            order_log.clear()
+            trace_c = streamer.enable_trace(clear=True)
+            with monkeypatch.context() as mp:
+                mp.setenv("HALO_MUSE_SINGLE_PASS_LM_HEAD", "0")
+                mp.setenv("HALO_MUSE_FUSED_TRITON_CE", "0")
+                out_c = model_str(input_ids=ids, labels=labels, num_items_in_batch=num_items, use_cache=False)
+                out_c.loss.backward()
+
+            assert order_log[:2] == ["lm_head_notify", "final_norm_bwd"], f"two-pass order wrong: {order_log}"
+            assert trace_c[:2] == [("fork", -1, -1), ("copy_h2d", 3, 1)]
+            assert sum(1 for op, _, _ in trace_c if op == "fork") == 1
+
+            # Mocked fused Triton CE inside _SinglePassChunkedMuseLoss + _ChunkedMuseLoss verifies prefetch fires
+            # BEFORE _run_fused_triton_ce_chunks backward executes.
+            model_str.zero_grad(set_to_none=True)
+            order_log.clear()
+            trace_d = streamer.enable_trace(clear=True)
+            orig_run_fused = muse_upstream_mod._run_fused_triton_ce_chunks
+
+            def _fake_fused_chunks(
+                hidden,
+                weight,
+                targets,
+                transform,
+                chunk_rows,
+                *,
+                out_dtype,
+                grad_scale=None,
+                need_metrics=False,
+                need_hidden_grad=False,
+                need_weight_grad=False,
+            ):
+                if need_hidden_grad and not need_metrics:
+                    order_log.append("fused_triton_ce_bwd")
+                total = hidden.new_zeros((), dtype=torch.float32) if need_metrics else None
+                hits = targets.new_zeros(()) if need_metrics else None
+                entropy = hidden.new_zeros((targets.numel(),), dtype=torch.float32) if need_metrics else None
+                gh = torch.ones_like(hidden) if need_hidden_grad else None
+                gw = torch.zeros_like(weight) if need_weight_grad else None
+                return total, hits, entropy, gh, gw
+
+            with monkeypatch.context() as mp:
+                mp.setenv("HALO_MUSE_SINGLE_PASS_LM_HEAD", "0")
+                mp.setenv("HALO_MUSE_FUSED_TRITON_CE", "1")
+                mp.setattr(muse_upstream_mod, "supports_muse_fused_triton_ce", lambda *_a, **_kw: True)
+                mp.setattr(muse_upstream_mod, "_run_fused_triton_ce_chunks", _fake_fused_chunks)
+                assert orig_run_fused is not None
+                out_d = model_str(input_ids=ids, labels=labels, num_items_in_batch=num_items, use_cache=False)
+                out_d.loss.backward()
+
+            assert order_log[:3] == ["lm_head_notify", "fused_triton_ce_bwd", "final_norm_bwd"], (
+                f"fused Triton CE backward must see WS15 prefetch first: {order_log}"
+            )
+            assert trace_d[:2] == [("fork", -1, -1), ("copy_h2d", 3, 1)]
+        finally:
+            norm_handle.remove()
+    finally:
+        lowp_mod.clear_sm120_dense_weight_cache()
 
 
 if __name__ == "__main__":

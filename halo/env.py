@@ -41,7 +41,7 @@ _SM120_DENSE_LOWP_ALIASES = {
     "w4a4": "nvfp4",
     "fp4": "nvfp4",
 }
-_COAT_ACTCOMP_ALIASES = {
+_TRI_STATE_MODE_ALIASES = {
     "auto": "auto",
     "1": "on",
     "true": "on",
@@ -295,6 +295,33 @@ def muse_residual_add_norm_enabled() -> bool:
     return env_flag("HALO_MUSE_RESIDUAL_ADD_NORM", default=True)
 
 
+def muse_stream_wt_pcie_mode() -> str:
+    """Two-slot async PCIe streaming policy for frozen SM120 backward ``W^T`` weights: ``auto`` (activates only when
+    VRAM pressure forces activation checkpointing or exceeds budget), ``on`` (always stream), or ``off``."""
+    raw = env_str("HALO_MUSE_STREAM_WT_PCIE")
+    if not _is_set(raw):
+        return "auto"
+    resolved = _TRI_STATE_MODE_ALIASES.get(raw.strip().lower())
+    if resolved is not None:
+        return resolved
+    if "HALO_MUSE_STREAM_WT_PCIE" not in _warned_flags:
+        _warned_flags.add("HALO_MUSE_STREAM_WT_PCIE")
+        logger.warning(f"Ignoring HALO_MUSE_STREAM_WT_PCIE={raw!r} (expected auto, on, or off); using 'auto'.")
+    return "auto"
+
+
+def muse_stream_wt_min_host_free_gb() -> float:
+    """Minimum host ``MemAvailable`` headroom (decimal GB) preserved above pinned ``W^T`` host slabs before
+    activating PCIe ``W^T`` streaming (default ``12.0``); ``0`` disables the pre-pin host memory check."""
+    return env_non_negative_float("HALO_MUSE_STREAM_WT_MIN_HOST_FREE_GB", 12.0)
+
+
+def muse_stream_wt_auto_min_ckpt() -> int:
+    """Minimum Step-2 checkpointed layer count required before ``HALO_MUSE_STREAM_WT_PCIE=auto`` activates
+    pinned-host ``W^T`` streaming (default ``12``); ``1`` activates on any checkpointed layer."""
+    return env_positive_int("HALO_MUSE_STREAM_WT_AUTO_MIN_CKPT", 12)
+
+
 def gradient_checkpointing_plan_auto() -> bool:
     """Implicit activation of the gradient-checkpointing planner on eligible CUDA SFT runs with
     ``gradient_checkpointing: true`` and no explicit ``every_n_layers``; ``0`` requires ``gradient_checkpointing_plan: auto``."""
@@ -313,7 +340,7 @@ def coat_actcomp_mode() -> str:
     raw = env_str("HALO_COAT_ACTCOMP")
     if not _is_set(raw):
         return "auto"
-    resolved = _COAT_ACTCOMP_ALIASES.get(raw.strip().lower())
+    resolved = _TRI_STATE_MODE_ALIASES.get(raw.strip().lower())
     if resolved is not None:
         return resolved
     if "HALO_COAT_ACTCOMP" not in _warned_flags:

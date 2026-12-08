@@ -42,6 +42,7 @@ from halo.kernels.lora_dropout import (
     warm_lora_dropout_kernels,
 )
 from halo.kernels.sm120_dense_lowp import preserve_sm120_sr_seed_counter
+from halo.kernels.sm120_wt_stream import is_sm120_wt_streaming_active, join_sm120_wt_copy_streams
 from halo.models.gradient_checkpointing import scoped_checkpoint_func
 from halo.models.introspection.module_tree import media_module_names
 from halo.models.moe.balancing import BALANCING_BIASES_ATTR
@@ -145,6 +146,7 @@ class _CapturedGraph:
     static_grad_scale: torch.Tensor | None = None
     max_grad_norm: float = 0.0
     coat_active: bool = False
+    wt_stream_active: bool = False
 
 
 @dataclass
@@ -634,6 +636,8 @@ def _vram_headroom_insufficient_reason(
             f"min_free={min_free_gb:.2f} GB)"
         )
     if int(free_bytes) < required_bytes:
+        if empty_cache is torch.cuda.empty_cache and device.type == "cuda" and torch.cuda.is_available():
+            torch.cuda.current_stream(device).synchronize()
         empty_cache()
         free_after, _ = mem_get_info(device)
         if int(free_after) < required_bytes:
@@ -1230,10 +1234,12 @@ class CudaGraphSftRunner:
 
         checkpoint_signature = self._fast_checkpointing_signature(model)
         coat_active = is_coat_actcomp_active(self._trainer)
+        wt_stream_active = is_sm120_wt_streaming_active(model)
         entry = self._graphs.get(key)
         if entry is not None and (
             not _same_checkpointing_signature(entry.checkpoint_signature, checkpoint_signature)
             or entry.coat_active != coat_active
+            or entry.wt_stream_active != wt_stream_active
             or (entry.mega_graph is not None and not self._can_use_fullstep())
         ):
             self.flush_deferred_zero_grad()
@@ -1505,6 +1511,7 @@ class CudaGraphSftRunner:
             loss_is_scaled_for_ga=loss_is_scaled_for_ga,
         )
         captured_loss.backward()
+        join_sm120_wt_copy_streams(device)
         total_norm = local_grad_norm_sq(grad_buffers, device=device).sqrt()
         static_grad_norm.copy_(total_norm)
         static_skip.copy_(torch.isfinite(total_norm).logical_not())
@@ -1555,8 +1562,8 @@ class CudaGraphSftRunner:
         static_loss_scale = torch.tensor(scale_val, device=device, dtype=torch.float32)
         static_ga_divisor = torch.tensor(float(ga_steps), device=device, dtype=torch.float32)
 
-        # Flush cached default-stream blocks before switching to a fresh capture_stream: CUDACachingAllocator
-        # segregates free blocks by stream, so unreleased eager-step segments would double-reserve up to VRAM ceiling.
+        # Drain and flush default-stream cached blocks before switching to a fresh capture_stream: CUDACachingAllocator
+        # segregates free blocks by stream, so unreleased eager-step or offloaded-W^T segments would double-reserve.
         if device.type == "cuda" and torch.cuda.is_available():
             torch.cuda.current_stream(device).synchronize()
             torch.cuda.empty_cache()
@@ -1705,6 +1712,7 @@ class CudaGraphSftRunner:
                             bwd_graph, pool=pool, stream=capture_stream, capture_error_mode="thread_local"
                         ):
                             captured_loss.backward()
+                            join_sm120_wt_copy_streams(device)
 
             torch.cuda.current_stream(device).wait_stream(capture_stream)
             static_loss = captured_loss.detach()
@@ -1741,6 +1749,7 @@ class CudaGraphSftRunner:
                 static_grad_scale=static_grad_scale,
                 max_grad_norm=max_grad_norm,
                 coat_active=coat_active,
+                wt_stream_active=is_sm120_wt_streaming_active(model),
             )
         except Exception as exc:
             self.capture_failures += 1

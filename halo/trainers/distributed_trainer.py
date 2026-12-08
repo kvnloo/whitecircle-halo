@@ -25,9 +25,14 @@ from halo.distributed.parallelism_rules import (
     reject_custom_parallelism_under_accelerate,
 )
 from halo.distributed.rank_uniform_env import agree_rank_uniform_env
-from halo.env import sm120_dense_lowp_mode
+from halo.env import muse_stream_wt_pcie_mode, sm120_dense_lowp_mode
 from halo.kernels.fused_lora import warm_sm120_dense_lora_model
-from halo.kernels.sm120_dense_lowp import offloaded_bf16_weight_stats, sm120_dense_weight_cache_stats
+from halo.kernels.sm120_dense_lowp import (
+    activate_sm120_wt_pcie_streaming,
+    offloaded_bf16_weight_stats,
+    sm120_dense_weight_cache_stats,
+)
+from halo.kernels.sm120_wt_stream import sm120_wt_stream_stats
 from halo.model_loading.liger.dispatch import (
     sanitize_liger_config,
     trl_reapplication_config,
@@ -53,7 +58,8 @@ from halo.models.introspection.config_access import (
     snapshot_config_fields,
 )
 from halo.models.introspection.context_window import bounded_row_length
-from halo.models.introspection.unwrapping import find_peft_model, unwrap_framework_wrappers
+from halo.models.introspection.loops import is_looped
+from halo.models.introspection.unwrapping import base_transformers_model, find_peft_model, unwrap_framework_wrappers
 from halo.models.moe.config_fields import resolve_active_router_aux_loss_coef
 from halo.models.moe.router_logits import mark_router_logits_forced_off
 from halo.models.peft_adapters import patch_peft_lora_linear
@@ -599,6 +605,27 @@ class DistributedTrainerMixin(
                     offloaded_count,
                     offloaded_bytes / 1e9,
                 )
+            if (
+                muse_stream_wt_pcie_mode() == "on"
+                and not self._fsdp_wrapped
+                and config.world_size == 1
+                and config.pp_size == 1
+                and not config.is_tp_mode
+                and not self.args.torch_compile
+                and not is_looped(base_transformers_model(peft_model).config)
+            ):
+                saved_bytes = activate_sm120_wt_pcie_streaming(peft_model)
+                if saved_bytes > 0 and is_global_main_process():
+                    s_layers, s_weights, slot_bytes, pinned_bytes = sm120_wt_stream_stats(peft_model)
+                    logger.info(
+                        "Activated two-slot async PCIe W^T streaming across %d layers (%d weights, "
+                        "%.2f GB pinned host, %.1f MB GPU slots, -%.2f GB net GPU VRAM)",
+                        s_layers,
+                        s_weights,
+                        pinned_bytes / 1e9,
+                        slot_bytes / 1e6,
+                        saved_bytes / 1e9,
+                    )
         self._apply_torch_compile()
 
     def _move_model_to_device(self, model, device):
