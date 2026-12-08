@@ -814,7 +814,7 @@ def test_cuda_direct_coat_bitwise_parity_and_zero_hook_calls(group_size: int):
     g_q = torch.randn(2, 4, 16, 128, device=device, dtype=torch.bfloat16)
     g_k = torch.randn(2, 2, 16, 128, device=device, dtype=torch.bfloat16)
 
-    def _run(direct_flag: str):
+    def _run(direct_flag: str, *, sibling_dedup_flag: str):
         x = x_init.clone().requires_grad_(True)
         y = y_init.clone().requires_grad_(True)
         w_norm = w_norm_init.clone().requires_grad_(True)
@@ -829,6 +829,7 @@ def test_cuda_direct_coat_bitwise_parity_and_zero_hook_calls(group_size: int):
         with (
             _count_coat_calls(record_shapes=True) as counts,
             env_pinned("HALO_MUSE_DIRECT_COAT", direct_flag),
+            env_pinned("HALO_COAT_SIBLING_DEDUP", sibling_dedup_flag),
             coat_actcomp_context(
                 None,
                 enabled=True,
@@ -850,18 +851,33 @@ def test_cuda_direct_coat_bitwise_parity_and_zero_hook_calls(group_size: int):
             counts,
         )
 
-    outs_off, grads_off, counts_off = _run("0")
-    outs_on, grads_on, counts_on = _run("1")
-
-    # 7 direct-COAT pointwise saves (norm, 2x sigmoid_gate, 2x SwiGLU, 2x QK) plus the lowered-min_last_dim LoRA h.
     lora_h_shape = (2 * 16, 16)
-    assert counts_off["pack"] == 8 and counts_off["unpack"] == 8, counts_off
-    assert counts_on["pack_shapes"] == [lora_h_shape], counts_on
-    assert counts_on["unpack_shapes"] == [lora_h_shape], counts_on
-    for i, (o_on, o_off) in enumerate(zip(outs_on, outs_off, strict=True)):
-        _assert_bits_equal(o_on, o_off, f"cuda out[{i}]")
-    for i, (g_on, g_off) in enumerate(zip(grads_on, grads_off, strict=True)):
-        _assert_bits_equal(g_on, g_off, f"cuda grad[{i}]")
+
+    # 1) Isolated WS8 (WS13 sibling COAT dedup disabled): 7 pointwise saves + lowered-min_last_dim LoRA h = 8/8.
+    outs_off_nodedup, grads_off_nodedup, counts_off_nodedup = _run("0", sibling_dedup_flag="0")
+    outs_on_nodedup, grads_on_nodedup, counts_on_nodedup = _run("1", sibling_dedup_flag="0")
+
+    assert counts_off_nodedup["pack"] == 8 and counts_off_nodedup["unpack"] == 8, counts_off_nodedup
+    assert counts_on_nodedup["pack_shapes"] == [lora_h_shape], counts_on_nodedup
+    assert counts_on_nodedup["unpack_shapes"] == [lora_h_shape], counts_on_nodedup
+    for i, (o_on, o_off) in enumerate(zip(outs_on_nodedup, outs_off_nodedup, strict=True)):
+        _assert_bits_equal(o_on, o_off, f"cuda nodedup out[{i}]")
+    for i, (g_on, g_off) in enumerate(zip(grads_on_nodedup, grads_off_nodedup, strict=True)):
+        _assert_bits_equal(g_on, g_off, f"cuda nodedup grad[{i}]")
+
+    # 2) WS8 + default-on WS13 sibling COAT dedup: deduplicates 1 shared-x sibling pack (7 packs, 8 unpacks).
+    outs_off_dedup, grads_off_dedup, counts_off_dedup = _run("0", sibling_dedup_flag="")
+    outs_on_dedup, grads_on_dedup, counts_on_dedup = _run("1", sibling_dedup_flag="")
+
+    assert counts_off_dedup["pack"] == 7 and counts_off_dedup["unpack"] == 8, counts_off_dedup
+    assert counts_on_dedup["pack_shapes"] == [lora_h_shape], counts_on_dedup
+    assert counts_on_dedup["unpack_shapes"] == [lora_h_shape], counts_on_dedup
+    for i, (o_on, o_off) in enumerate(zip(outs_on_dedup, outs_off_dedup, strict=True)):
+        _assert_bits_equal(o_on, o_off, f"cuda dedup out[{i}]")
+        _assert_bits_equal(o_on, outs_on_nodedup[i], f"cuda dedup vs nodedup out[{i}]")
+    for i, (g_on, g_off) in enumerate(zip(grads_on_dedup, grads_off_dedup, strict=True)):
+        _assert_bits_equal(g_on, g_off, f"cuda dedup grad[{i}]")
+        _assert_bits_equal(g_on, grads_on_nodedup[i], f"cuda dedup vs nodedup grad[{i}]")
 
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required")
