@@ -45,7 +45,7 @@ from halo.kernels.sm120_dense_lowp import preserve_sm120_sr_seed_counter
 from halo.models.gradient_checkpointing import scoped_checkpoint_func
 from halo.models.introspection.module_tree import media_module_names
 from halo.models.moe.balancing import BALANCING_BIASES_ATTR
-from halo.models.upstream.muse_glimmer import static_muse_chunked_loss
+from halo.models.upstream.muse_glimmer import muse_single_pass_lm_head_scale, static_muse_chunked_loss
 from halo.runtime.ranks import is_global_main_process, is_multi_rank_run
 from halo.trainers.metrics.world_metrics import WorldMetrics
 from halo.trainers.parallelism.grad_norm import clip_coefficient, is_clipping_enabled, local_grad_norm_sq
@@ -1415,6 +1415,22 @@ class CudaGraphSftRunner:
             )
         return static, scalar_kwargs
 
+    def _resolve_single_pass_lm_head_scale(self, static_loss_scale: torch.Tensor) -> torch.Tensor | None:
+        """Return ``static_loss_scale`` when ``_forward_and_scale`` guarantees it is the exact incoming ``grad_loss``."""
+        trainer = self._trainer
+        args = getattr(trainer, "args", None)
+        acc = getattr(trainer, "accelerator", None)
+        if (
+            getattr(args, "n_gpu", 1) > 1
+            or getattr(args, "fp16", False)
+            or getattr(acc, "num_processes", 1) != 1
+            or getattr(acc, "scaler", None) is not None
+            or getattr(trainer, "label_smoother", None) is not None
+            or getattr(trainer, "compute_loss_func", None) is not None
+        ):
+            return None
+        return static_loss_scale
+
     def _forward_and_scale(
         self,
         model: nn.Module,
@@ -1431,7 +1447,11 @@ class CudaGraphSftRunner:
         if static_scalar_kwargs:
             call_inputs.update(static_scalar_kwargs)
         trainer._add_trl_forward_inputs(call_inputs, None)
-        with trainer.compute_loss_context_manager():
+        single_pass_scale = self._resolve_single_pass_lm_head_scale(static_loss_scale)
+        with (
+            trainer.compute_loss_context_manager(),
+            muse_single_pass_lm_head_scale(single_pass_scale, guaranteed=True),
+        ):
             loss, outputs = trainer._forward_sft_loss(
                 model,
                 call_inputs,
@@ -1534,6 +1554,12 @@ class CudaGraphSftRunner:
         scale_val = 1.0 if key.loss_is_scaled_for_ga else (1.0 / ga_steps)
         static_loss_scale = torch.tensor(scale_val, device=device, dtype=torch.float32)
         static_ga_divisor = torch.tensor(float(ga_steps), device=device, dtype=torch.float32)
+
+        # Flush cached default-stream blocks before switching to a fresh capture_stream: CUDACachingAllocator
+        # segregates free blocks by stream, so unreleased eager-step segments would double-reserve up to VRAM ceiling.
+        if device.type == "cuda" and torch.cuda.is_available():
+            torch.cuda.current_stream(device).synchronize()
+            torch.cuda.empty_cache()
 
         capture_stream = torch.cuda.Stream(device=device)
         pool = torch.cuda.graph_pool_handle()

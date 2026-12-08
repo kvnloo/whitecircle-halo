@@ -9,6 +9,7 @@ from typing import ClassVar
 
 import datasets
 import torch
+from accelerate.utils import DistributedType
 from transformers import Trainer
 from transformers.models.muse_glimmer.configuration_muse_glimmer import MuseGlimmerConfig
 from transformers.models.muse_glimmer.modeling_muse_glimmer import MuseGlimmerForConditionalGeneration
@@ -27,7 +28,11 @@ from halo.models.introspection.unwrapping import base_transformers_model
 from halo.models.moe.balancing import expert_load_token_weights
 from halo.models.moe.config_fields import require_router_aux_loss_coef
 from halo.models.mtp.acceptance import MTP_ACCEPTANCE_GREEDY, MTP_ACCEPTANCE_TV, MTP_SCORED_POSITIONS, MTP_TOP1
-from halo.models.upstream.muse_glimmer import install_frozen_vision_residency, install_muse_chunked_loss
+from halo.models.upstream.muse_glimmer import (
+    install_frozen_vision_residency,
+    install_muse_chunked_loss,
+    muse_single_pass_lm_head_scale,
+)
 from halo.runtime.ranks import is_global_main_process
 from halo.trainers.construction.ctor_slots import get_ctor_arg, get_ctor_config, resolve_ctor_positions
 from halo.trainers.construction.trainer_rules import reject_cp_packed_collator, reject_multi_document_collator
@@ -223,6 +228,38 @@ class DistributedSFTTrainer(DistributedTrainerMixin, SFTTrainer):
                 self._cuda_graph_runner = build_cuda_graph_runner(self)
         return self._cuda_graph_runner
 
+    def _resolve_eager_muse_single_pass_scale(self, num_items_in_batch) -> float | None:
+        """Exact incoming ``grad_loss`` for eager single-GPU SFT, or ``None`` when another scaling path applies."""
+        if (
+            type(self).compute_loss is not DistributedSFTTrainer.compute_loss
+            or type(self).training_step is not DistributedTrainerMixin.training_step
+            or self.parallelism_config.is_cp_mode
+            or self.accelerator.num_processes != 1
+            or getattr(self.args, "n_gpu", 1) > 1
+            or getattr(self.args, "fp16", False)
+            or getattr(self.args, "torch_compile", False)
+            or getattr(self.args, "optim", "") in ("lomo", "adalomo")
+            or getattr(self.accelerator, "scaler", None) is not None
+            or getattr(self.accelerator, "distributed_type", DistributedType.NO) != DistributedType.NO
+            or self.is_deepspeed_enabled
+            or self.label_smoother is not None
+            or self.compute_loss_func is not None
+        ):
+            return None
+        flag = getattr(self, "loss_is_scaled_for_ga", None)
+        loss_is_scaled_for_ga = (
+            bool(flag)
+            if flag is not None
+            else bool(getattr(self, "model_accepts_loss_kwargs", False) and num_items_in_batch is not None)
+        )
+        acc_ga = max(1, int(getattr(self.accelerator, "gradient_accumulation_steps", 1)))
+        trainer_ga = (
+            1 if loss_is_scaled_for_ga else max(1, int(getattr(self, "current_gradient_accumulation_steps", 1)))
+        )
+        if acc_ga > 1 and trainer_ga > 1:
+            return None
+        return 1.0 / (acc_ga * trainer_ga)
+
     def _run_training_step(self, model, inputs, num_items_in_batch=None):
         runner = self._ensure_cuda_graph_runner()
         eager = super()._run_training_step
@@ -236,7 +273,12 @@ class DistributedSFTTrainer(DistributedTrainerMixin, SFTTrainer):
                 and self.args.device.type == "cuda"
                 else num_items_in_batch
             )
-            with coat_actcomp_context(model, enabled=is_coat_actcomp_active(self)):
+            with (
+                coat_actcomp_context(model, enabled=is_coat_actcomp_active(self)),
+                muse_single_pass_lm_head_scale(
+                    self._resolve_eager_muse_single_pass_scale(step_num_items), guaranteed=True
+                ),
+            ):
                 return eager(model, inputs, step_num_items)
 
         if runner is None:

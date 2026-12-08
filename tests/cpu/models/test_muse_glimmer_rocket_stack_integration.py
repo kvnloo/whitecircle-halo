@@ -1,5 +1,6 @@
-"""Integration tests verifying WS1 (chunked CE + vision offload), WS2 (fused pointwise), WS3 (SM120 dense LoRA),
-WS4 (selective GC + COAT FP8 actcomp), and WS5 (static CUDA Graph runner) compose cleanly on Muse Glimmer."""
+"""Integration tests verifying WS1-WS5, WS6-WS9, WS10/WS10B (single-pass LM-head + fused Triton CE), WS12 v3
+(1-pass centered RMSNorm + bit-exact fused post-norm residual add, non-persistent bwd amax), and WS13 (sibling COAT
+FP8 dedup + pre-capture CUDA cache flush) compose cleanly on Muse Glimmer."""
 
 from __future__ import annotations
 
@@ -15,9 +16,20 @@ from transformers.models.muse_glimmer.modeling_muse_glimmer import MuseGlimmerFo
 import halo.kernels.fused_lora as fused_lora_mod
 import halo.kernels.muse_glimmer as muse_kernels_mod
 import halo.kernels.sm120_dense_lowp as lowp_mod
+import halo.models.families.muse_glimmer as muse_family_mod
+import halo.models.upstream.muse_glimmer as muse_upstream_mod
 from halo.callbacks.gradient_checkpointing_plan import (
     GradientCheckpointingPlanCallback,
     MemoryReader,
+)
+from halo.env import (
+    coat_sibling_dedup_enabled,
+    muse_1pass_norm_enabled,
+    muse_fused_triton_ce_enabled,
+    muse_loss_chunk_rows,
+    muse_persistent_bwd_amax_enabled,
+    muse_residual_add_norm_enabled,
+    muse_single_pass_lm_head_enabled,
 )
 from halo.kernels.coat_actcomp import CoatActCompStats, coat_actcomp_context
 from halo.kernels.fused_lora import (
@@ -52,6 +64,7 @@ from halo.models.peft_adapters import patch_peft_lora_linear
 from halo.models.upstream.muse_glimmer import (
     install_frozen_vision_residency,
     install_muse_chunked_loss,
+    muse_single_pass_lm_head_scale,
     static_muse_chunked_loss,
 )
 from halo.trainers.cuda_graph_runner import (
@@ -1159,6 +1172,188 @@ def test_generic_cpu_backward_inside_active_coat_matches_direct_coat_and_preserv
     with torch.autograd.graph.disable_saved_tensors_hooks("disabled during backward"):
         out2.backward(go)
     assert a2.grad is not None and g2.grad is not None
+
+
+def test_stack_muse_v4_default_switches_and_full_composition_parity(monkeypatch):
+    """Verify all stack-muse-v4 default switches (WS10B fused Triton CE + single-pass LM-head, WS13 sibling COAT
+    dedup, WS12 v3 1-pass centered RMSNorm + fused post-norm residual add with HALO_MUSE_PERSISTENT_BWD_AMAX=0)
+    are active together by default and compose with exact parity on Muse Glimmer LoRA."""
+    for env_var in (
+        "HALO_MUSE_SINGLE_PASS_LM_HEAD",
+        "HALO_MUSE_FUSED_TRITON_CE",
+        "HALO_MUSE_LOSS_CHUNK_ROWS",
+        "HALO_COAT_SIBLING_DEDUP",
+        "HALO_MUSE_1PASS_NORM",
+        "HALO_MUSE_RESIDUAL_ADD_NORM",
+        "HALO_MUSE_PERSISTENT_BWD_AMAX",
+        "HALO_MUSE_DIRECT_COAT",
+    ):
+        monkeypatch.delenv(env_var, raising=False)
+
+    # 1) Default-on switches and explicit non-persistent backward amax default.
+    assert muse_single_pass_lm_head_enabled() is True
+    assert muse_fused_triton_ce_enabled() is True
+    assert muse_loss_chunk_rows() is None
+    assert coat_sibling_dedup_enabled() is True
+    assert muse_1pass_norm_enabled() is True
+    assert muse_residual_add_norm_enabled() is True
+    assert muse_persistent_bwd_amax_enabled() is False
+
+    # 2) WS12 v3 kernel policy defaults (1-pass up to 8192 width, non-persistent bwd amax grid).
+    assert muse_kernels_mod._resolve_norm_1pass_block(5120) == 8192
+    assert muse_kernels_mod._norm_1pass_num_warps(8192) == 32
+    assert muse_kernels_mod._bwd_amax_grid_size(4096, torch.device("cpu")) == 4096
+
+    # 3) WS10B aligned chunk-row policy for BF16 V=202048 under fused Triton CE.
+    fake_head_weight = SimpleNamespace(shape=(202_048, 5120))
+    assert muse_upstream_mod._resolve_chunk_rows(fake_head_weight, torch.bfloat16, use_fused_triton=True) == 1024
+
+    # 4) End-to-end 2-layer Muse Glimmer LoRA composition: WS10B single-pass LM-head + WS13 sibling COAT dedup
+    #    + WS12 v3 patched decoder layer + post-norm residual fusion all active simultaneously under static loss.
+    def _build_model():
+        base = _tiny_muse_model(num_layers=2)
+        apply_muse_glimmer_pointwise(base)
+        base.lm_head.weight.requires_grad_(False)
+        model = (
+            get_peft_model(
+                base,
+                LoraConfig(r=4, lora_alpha=8, lora_dropout=0.0, target_modules=_LORA_TEXT_REGEX),
+            )
+            .to(torch.bfloat16)
+            .train()
+        )
+        patch_peft_lora_linear()
+        install_muse_chunked_loss(base)
+        return base, model
+
+    base_on, model_on = _build_model()
+    base_nodedup, model_nodedup = _build_model()
+    base_off, model_off = _build_model()
+    model_nodedup.load_state_dict(model_on.state_dict())
+    model_off.load_state_dict(model_on.state_dict())
+
+    # Decoder layer class carries WS12 v3 fused residual-add-norm patch.
+    layer0 = base_on.model.language_model.layers[0]
+    assert getattr(type(layer0).forward, muse_family_mod._DECODER_CLASS_PATCHED_ATTR, False) is True
+
+    vocab = base_on.config.text_config.vocab_size
+    ids = torch.randint(0, vocab, (2, 16), generator=torch.Generator().manual_seed(42))
+    labels = ids.clone()
+    labels[:, :4] = -100
+    valid_tokens = int((labels[:, 1:] != -100).sum().item())
+    num_items = torch.tensor(float(valid_tokens), dtype=torch.float32)
+
+    single_pass_calls = 0
+    orig_single_pass_fwd = muse_upstream_mod._SinglePassChunkedMuseLoss.forward
+
+    def _counting_single_pass_fwd(*args, **kwargs):
+        nonlocal single_pass_calls
+        single_pass_calls += 1
+        return orig_single_pass_fwd(*args, **kwargs)
+
+    monkeypatch.setattr(
+        muse_upstream_mod._SinglePassChunkedMuseLoss, "forward", staticmethod(_counting_single_pass_fwd)
+    )
+
+    # Run with ALL v4 features enabled (defaults) + guaranteed single-pass scale 0.5 + COAT actcomp.
+    stats_on = CoatActCompStats()
+    with (
+        static_muse_chunked_loss(True),
+        coat_actcomp_context(model_on, enabled=True, group_size=16, min_numel=1, min_last_dim=64, stats=stats_on),
+        muse_single_pass_lm_head_scale(0.5, guaranteed=True),
+    ):
+        out_on = model_on(input_ids=ids, labels=labels, num_items_in_batch=num_items, use_cache=False)
+        (out_on.loss * 0.5).backward()
+
+    assert single_pass_calls == 1
+    assert stats_on.packed_count > 0
+    assert stats_on.dedup_hit_count > 0
+    assert stats_on.dedup_saved_bytes > 0
+
+    # Disabling only WS13 sibling COAT dedup keeps WS10B + WS12 active and must be bit-exact (atol=0, rtol=0).
+    stats_nodedup = CoatActCompStats()
+    with monkeypatch.context() as mp:
+        mp.setenv("HALO_COAT_SIBLING_DEDUP", "0")
+        with (
+            static_muse_chunked_loss(True),
+            coat_actcomp_context(
+                model_nodedup, enabled=True, group_size=16, min_numel=1, min_last_dim=64, stats=stats_nodedup
+            ),
+            muse_single_pass_lm_head_scale(0.5, guaranteed=True),
+        ):
+            out_nodedup = model_nodedup(input_ids=ids, labels=labels, num_items_in_batch=num_items, use_cache=False)
+            (out_nodedup.loss * 0.5).backward()
+
+    assert single_pass_calls == 2
+    assert stats_nodedup.dedup_hit_count == 0
+    assert stats_nodedup.packed_count == stats_on.packed_count + stats_on.dedup_hit_count
+    torch.testing.assert_close(out_on.loss, out_nodedup.loss, atol=0, rtol=0)
+    for name, p_on in model_on.named_parameters():
+        if p_on.requires_grad:
+            torch.testing.assert_close(
+                p_on.grad, model_nodedup.get_parameter(name).grad, atol=0, rtol=0, msg=f"dedup mismatch: {name}"
+            )
+
+    # Run with all v4 kill switches OFF -> zero sibling dedup hits, two-pass CE, separate norm+residual.
+    stats_off = CoatActCompStats()
+    with monkeypatch.context() as mp:
+        mp.setenv("HALO_MUSE_SINGLE_PASS_LM_HEAD", "0")
+        mp.setenv("HALO_MUSE_FUSED_TRITON_CE", "0")
+        mp.setenv("HALO_COAT_SIBLING_DEDUP", "0")
+        mp.setenv("HALO_MUSE_1PASS_NORM", "0")
+        mp.setenv("HALO_MUSE_RESIDUAL_ADD_NORM", "0")
+        with (
+            static_muse_chunked_loss(True),
+            coat_actcomp_context(
+                model_off, enabled=True, group_size=16, min_numel=1, min_last_dim=64, stats=stats_off
+            ),
+            muse_single_pass_lm_head_scale(0.5, guaranteed=True),
+        ):
+            out_off = model_off(input_ids=ids, labels=labels, num_items_in_batch=num_items, use_cache=False)
+            (out_off.loss * 0.5).backward()
+
+    assert single_pass_calls == 2  # off run did not enter single-pass LM-head
+    assert stats_off.dedup_hit_count == 0
+    assert stats_off.packed_count > stats_on.packed_count
+
+    # Exact parity on loss & chunked metrics; BF16 grad parity (two-pass CE packs lm_head hidden through COAT FP8).
+    torch.testing.assert_close(out_on.loss, out_off.loss, atol=0, rtol=0)
+    hits_on, ent_on, tok_on = out_on.chunked_loss_metrics
+    hits_off, ent_off, tok_off = out_off.chunked_loss_metrics
+    assert int(hits_on.item()) == int(hits_off.item())
+    assert int(tok_on.item()) == int(tok_off.item()) == valid_tokens
+    torch.testing.assert_close(ent_on, ent_off, atol=0, rtol=0)
+
+    grads_on = {n: p.grad for n, p in model_on.named_parameters() if p.requires_grad}
+    grads_off = {n: p.grad for n, p in model_off.named_parameters() if p.requires_grad}
+    assert grads_on.keys() == grads_off.keys() and len(grads_on) > 0
+    for name in sorted(grads_on):
+        assert grads_on[name] is not None and grads_off[name] is not None
+        assert torch.isfinite(grads_on[name]).all() and torch.isfinite(grads_off[name]).all()
+        torch.testing.assert_close(grads_on[name], grads_off[name], atol=5e-4, rtol=5e-2, msg=f"grad mismatch: {name}")
+
+
+def test_stack_muse_v4_cuda_graph_runner_composes_ws10b_scale_and_ws13_cache_flush():
+    """CudaGraphSftRunner wires both WS10B single-pass LM-head scale and WS13 pre-capture empty_cache cleanly."""
+    trainer = SimpleNamespace(
+        args=_make_args(),
+        accelerator=SimpleNamespace(num_processes=1, scaler=None),
+        label_smoother=None,
+        compute_loss_func=None,
+        model=None,
+        parallelism_config=_make_parallelism(),
+        callback_handler=SimpleNamespace(callbacks=[]),
+        optimizer=SimpleNamespace(),
+        current_gradient_accumulation_steps=1,
+        loss_is_scaled_for_ga=False,
+    )
+    runner = CudaGraphSftRunner(trainer, warmup_steps=2)
+    scale = torch.tensor(0.25, dtype=torch.float32)
+    assert runner._resolve_single_pass_lm_head_scale(scale) is scale
+
+    # Disabling single-pass via fp16/scaler returns None cleanly.
+    trainer.args.fp16 = True
+    assert runner._resolve_single_pass_lm_head_scale(scale) is None
 
 
 if __name__ == "__main__":

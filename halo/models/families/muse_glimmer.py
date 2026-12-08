@@ -13,6 +13,7 @@ from transformers.models.muse_glimmer import modeling_muse_glimmer
 from halo.env import (
     muse_direct_coat_enabled,
     muse_glimmer_pointwise_enabled,
+    muse_residual_add_norm_enabled,
     sm120_bwd_amax_fusion_enabled,
     sm120_dense_lowp_mode,
     sm120_dense_lowp_plain_linear_enabled,
@@ -48,13 +49,24 @@ from halo.kernels.sm120_dense_lowp import (
     resolve_sm120_dense_formats,
     share_mxfp8_input,
 )
+from halo.models.gradient_checkpointing import patch_layer_forward
 from halo.models.introspection.config_access import model_type_matches
 from halo.models.kernel_warmups import register_kernel_warmup
 from halo.models.upstream.upstream_guard import takes_legacy_cache_names, verify_upstream_parameters
 
 _PATCHED_ATTR = "_halo_muse_glimmer_pointwise"
+_DECODER_CLASS_PATCHED_ATTR = "_halo_muse_glimmer_decoder_patched"
 _SUPPORTED_DTYPES = (torch.bfloat16, torch.float16, torch.float32)
 _ATTENTION_PARAMETERS = ("self", "hidden_states", "position_embeddings", "attention_mask", "cache", "kwargs")
+_DECODER_LAYER_PARAMETERS = (
+    "self",
+    "hidden_states",
+    "position_embeddings",
+    "attention_mask",
+    "position_ids",
+    "cache",
+    "kwargs",
+)
 
 
 def _uses_kernels(x: torch.Tensor) -> bool:
@@ -260,6 +272,109 @@ def _build_attention_forward(original):
     return forward
 
 
+def _can_fuse_residual_add_norm(norm_mod: nn.Module | None, x: torch.Tensor, residual: torch.Tensor) -> bool:
+    return (
+        norm_mod is not None
+        and muse_residual_add_norm_enabled()
+        and _uses_kernels(x)
+        and not torch.compiler.is_compiling()
+        and type(norm_mod).__name__ == "MuseGlimmerTextCenteredRMSNorm"
+        and getattr(norm_mod, _PATCHED_ATTR, False)
+        and not _has_module_hooks(norm_mod)
+        and _is_plain_tensor_param(norm_mod.weight)
+        and residual.shape == x.shape
+        and residual.dtype == x.dtype
+        and residual.device == x.device
+    )
+
+
+def _apply_post_norm_residual(
+    norm_mod: nn.Module,
+    x: torch.Tensor,
+    residual: torch.Tensor,
+    *,
+    consumer_parent: nn.Module | None,
+    consumer_attrs: tuple[str, ...],
+) -> torch.Tensor:
+    if _can_fuse_residual_add_norm(norm_mod, x, residual):
+        emit_bwd_amax = _should_emit_bwd_nvfp4_amax(x, consumer_parent, consumer_attrs)
+        return centered_rms_norm(x, norm_mod.weight, norm_mod.eps, residual=residual, emit_bwd_amax=emit_bwd_amax)
+    return residual + norm_mod(x)
+
+
+def _build_decoder_layer_forward(original):
+    @takes_legacy_cache_names
+    @functools.wraps(original)
+    def forward(
+        self,
+        hidden_states,
+        position_embeddings=None,
+        attention_mask=None,
+        position_ids=None,
+        cache=None,
+        **kwargs,
+    ):
+        if (
+            not getattr(self, _PATCHED_ATTR, False)
+            or not muse_glimmer_pointwise_enabled()
+            or not muse_residual_add_norm_enabled()
+            or not _uses_kernels(hidden_states)
+            or torch.compiler.is_compiling()
+        ):
+            return original(
+                self,
+                hidden_states,
+                position_embeddings=position_embeddings,
+                attention_mask=attention_mask,
+                position_ids=position_ids,
+                cache=cache,
+                **kwargs,
+            )
+
+        residual = hidden_states
+        hidden_states = self.input_layernorm(hidden_states)
+
+        hidden_states, _ = self.self_attn(
+            hidden_states=hidden_states,
+            position_embeddings=position_embeddings,
+            attention_mask=attention_mask,
+            position_ids=position_ids,
+            cache=cache,
+            **kwargs,
+        )
+        hidden_states = _apply_post_norm_residual(
+            self.post_attention_layernorm,
+            hidden_states,
+            residual,
+            consumer_parent=self.self_attn,
+            consumer_attrs=("o_proj",),
+        )
+
+        residual = hidden_states
+        hidden_states = self.pre_feedforward_layernorm(hidden_states)
+        hidden_states = self.mlp(hidden_states)
+        hidden_states = _apply_post_norm_residual(
+            self.post_feedforward_layernorm,
+            hidden_states,
+            residual,
+            consumer_parent=self.mlp,
+            consumer_attrs=("down_proj",),
+        )
+        return hidden_states
+
+    return forward
+
+
+def _patch_decoder_layer_class(layer_cls: type[nn.Module]) -> None:
+    if getattr(layer_cls.forward, _DECODER_CLASS_PATCHED_ATTR, False):
+        return
+    original = layer_cls.forward
+    verify_upstream_parameters(original, _DECODER_LAYER_PARAMETERS, "apply_muse_glimmer_pointwise")
+    replacement = _build_decoder_layer_forward(original)
+    setattr(replacement, _DECODER_CLASS_PATCHED_ATTR, True)
+    patch_layer_forward(layer_cls, replacement)
+
+
 def _patch_instance(module: nn.Module, builder) -> None:
     if getattr(module, _PATCHED_ATTR, False):
         return
@@ -280,7 +395,9 @@ def apply_muse_glimmer_pointwise(model: nn.Module) -> None:
     )
     norm_roles: dict[int, tuple[nn.Module, tuple[str, ...], bool, bool]] = {}
     for module in model.modules():
-        if type(module).__name__ == "MuseGlimmerTextDecoderLayer":
+        if isinstance(module, modeling_muse_glimmer.MuseGlimmerTextDecoderLayer):
+            _patch_decoder_layer_class(type(module))
+            setattr(module, _PATCHED_ATTR, True)
             attn = getattr(module, "self_attn", None)
             mlp = getattr(module, "mlp", None)
             if isinstance(attn, nn.Module):
@@ -342,6 +459,7 @@ def _compute_dtype(model: nn.Module) -> torch.dtype:
 def _warm_centered_norms(model: nn.Module) -> None:
     compute_dtype = _compute_dtype(model)
     direct_coat = compute_dtype == torch.bfloat16 and muse_direct_coat_enabled()
+    fuse_residual = muse_residual_add_norm_enabled()
     layouts = {
         (module.weight.device, module.weight.dtype, module.weight.numel(), module.weight.requires_grad, module.eps)
         for module in _cuda_layouts(model, "MuseGlimmerTextCenteredRMSNorm")
@@ -350,12 +468,16 @@ def _warm_centered_norms(model: nn.Module) -> None:
         x = torch.randn(2, width, device=device, dtype=compute_dtype, requires_grad=True)
         weight = torch.zeros(width, device=device, dtype=weight_dtype, requires_grad=trainable)
         centered_rms_norm(x, weight, eps).sum().backward()
+        if fuse_residual:
+            centered_rms_norm(x, weight, eps, residual=x.detach()).sum().backward()
         if direct_coat:
             for gs in (COAT_DEFAULT_GROUP_SIZE, COAT_FALLBACK_GROUP_SIZE):
                 if width % gs != 0:
                     continue
                 with coat_actcomp_context(None, enabled=True, group_size=gs, min_numel=1, min_last_dim=16):
                     centered_rms_norm(x, weight, eps).sum().backward()
+                    if fuse_residual:
+                        centered_rms_norm(x, weight, eps, residual=x.detach()).sum().backward()
         if compute_dtype == torch.bfloat16 and is_sm120_dense_lowp_active(device):
             emit_mxfp8 = sm120_norm_quant_fusion_enabled() and width % 128 == 0
             emit_bwd_amax = sm120_bwd_amax_fusion_enabled()
@@ -364,6 +486,8 @@ def _warm_centered_norms(model: nn.Module) -> None:
                 w2 = torch.zeros(width, device=device, dtype=weight_dtype, requires_grad=trainable)
                 centered_rms_norm(x2, w2, eps, emit_mxfp8=emit_mxfp8, emit_bwd_amax=emit_bwd_amax).sum().backward()
                 clear_prequantized_mxfp8()
+                if fuse_residual and emit_bwd_amax:
+                    centered_rms_norm(x2, w2, eps, residual=x2.detach(), emit_bwd_amax=True).sum().backward()
                 if direct_coat:
                     for gs in (COAT_DEFAULT_GROUP_SIZE, COAT_FALLBACK_GROUP_SIZE):
                         if width % gs != 0:
@@ -373,6 +497,10 @@ def _warm_centered_norms(model: nn.Module) -> None:
                                 x2, w2, eps, emit_mxfp8=emit_mxfp8, emit_bwd_amax=emit_bwd_amax
                             ).sum().backward()
                             clear_prequantized_mxfp8()
+                            if fuse_residual and emit_bwd_amax:
+                                centered_rms_norm(
+                                    x2, w2, eps, residual=x2.detach(), emit_bwd_amax=True
+                                ).sum().backward()
 
 
 def _warm_attention(model: nn.Module) -> None:

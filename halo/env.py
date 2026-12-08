@@ -243,6 +243,25 @@ def muse_chunked_ce_enabled() -> bool:
     return env_flag("HALO_MUSE_CHUNKED_CE", default=True)
 
 
+def muse_single_pass_lm_head_enabled() -> bool:
+    """Compute frozen-head ``dH`` in the same forward chunk loop as Muse Glimmer's chunked CE when the caller
+    supplies the exact incoming loss scale, eliminating backward logit recomputation."""
+    return env_flag("HALO_MUSE_SINGLE_PASS_LM_HEAD", default=True)
+
+
+def muse_fused_triton_ce_enabled() -> bool:
+    """Fuse Muse Glimmer's logit scaling, softcap, online FP32 cross-entropy, per-row entropy, argmax, and
+    in-place ``dRaw`` into one zero-sync Triton kernel."""
+    return env_flag("HALO_MUSE_FUSED_TRITON_CE", default=True)
+
+
+def muse_loss_chunk_rows() -> int | None:
+    """Optional explicit row chunk size for Muse Glimmer's chunked LM-head loss; ``0`` or unset selects the
+    automatic dtype- and vocabulary-bounded chunk size."""
+    value = env_non_negative_int("HALO_MUSE_LOSS_CHUNK_ROWS", 0)
+    return None if value == 0 else value
+
+
 def muse_vision_cpu_offload_enabled() -> bool:
     return env_flag("HALO_MUSE_VISION_CPU_OFFLOAD", default=True)
 
@@ -256,6 +275,24 @@ def muse_direct_coat_enabled() -> bool:
     """Fuse COAT FP8 activation packing into Muse Glimmer forward kernels and consume packed FP8 activations directly
     in their backward kernels without materializing unpacked BF16 tensors in HBM."""
     return env_flag("HALO_MUSE_DIRECT_COAT", default=True)
+
+
+def muse_1pass_norm_enabled() -> bool:
+    """Use single-pass row-cached ``BLOCK_H`` Triton kernels for Muse Glimmer centered RMSNorm forward and backward
+    when ``width <= 8192`` instead of the 128-column strip loop."""
+    return env_flag("HALO_MUSE_1PASS_NORM", default=True)
+
+
+def muse_persistent_bwd_amax_enabled() -> bool:
+    """Opt-in persistent ``2 * num_sms`` grid-stride backward amax kernels (one relaxed ``atomic_max`` per CTA at exit)
+    for Muse Glimmer backward NVFP4 amax producers; default ``0`` launches one CTA per row or tile."""
+    return env_flag("HALO_MUSE_PERSISTENT_BWD_AMAX", default=False)
+
+
+def muse_residual_add_norm_enabled() -> bool:
+    """Fuse bit-exact ``residual + norm_out.to(dtype)`` into Muse Glimmer ``post_attention_layernorm`` and
+    ``post_feedforward_layernorm`` inside the decoder layer."""
+    return env_flag("HALO_MUSE_RESIDUAL_ADD_NORM", default=True)
 
 
 def gradient_checkpointing_plan_auto() -> bool:
@@ -283,6 +320,11 @@ def coat_actcomp_mode() -> str:
         _warned_flags.add("HALO_COAT_ACTCOMP")
         logger.warning(f"Ignoring HALO_COAT_ACTCOMP={raw!r} (expected auto, on, or off); using 'auto'.")
     return "auto"
+
+
+def coat_sibling_dedup_enabled() -> bool:
+    """Memoize COAT FP8 packed activations across sibling projections sharing the same live autograd activation."""
+    return env_flag("HALO_COAT_SIBLING_DEDUP", default=True)
 
 
 def cuda_graph_sft_enabled() -> bool:

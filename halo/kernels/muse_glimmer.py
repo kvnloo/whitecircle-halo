@@ -15,7 +15,9 @@ import triton.language as tl
 from torch.autograd.function import once_differentiable
 
 from halo.env import (
+    muse_1pass_norm_enabled,
     muse_direct_coat_enabled,
+    muse_persistent_bwd_amax_enabled,
     skip_checkpoint_down_proj_recompute,
     sm120_bwd_amax_fusion_enabled,
     sm120_norm_quant_fusion_enabled,
@@ -49,14 +51,74 @@ from halo.kernels.sm120_dense_lowp import (
 )
 
 _NORM_COLUMNS = 128
+_NORM_SINGLE_PASS_MAX_WIDTH = 8192
+_PERSISTENT_CTA_FACTOR = 2
+_DEFAULT_SM_COUNT = 188
 _POINTWISE_BLOCK = 1024
 _SUPPORTED_DTYPES = (torch.bfloat16, torch.float16, torch.float32)
+
+_sm_count_cache: dict[int, int] = {}
+
+
+def _resolve_norm_1pass_block(width: int) -> int | None:
+    """Return power-of-two single-pass ``BLOCK_H`` when ``width <= 8192`` and ``HALO_MUSE_1PASS_NORM=1``, else ``None``."""
+    if not muse_1pass_norm_enabled() or width <= 0 or width > _NORM_SINGLE_PASS_MAX_WIDTH:
+        return None
+    return max(_NORM_COLUMNS, triton.next_power_of_2(width))
+
+
+def _norm_1pass_num_warps(block_h: int) -> int:
+    """Warp count keeping ``BLOCK_H <= 8192`` row-cached kernels within SM120 register budget (``STACK:0, LOCAL:0``).
+    Uses 32 warps (8 elements/thread, 1 CTA/SM with no 64-register 2-CTA occupancy cliff) for ``BLOCK_H == 8192``."""
+    if block_h <= 1024:
+        return 4
+    if block_h <= 2048:
+        return 8
+    if block_h <= 4096:
+        return 16
+    return 32
+
+
+def _device_sm_count(device: torch.device) -> int:
+    """Cached SM count per CUDA device so persistent grid sizing issues zero CUDA driver queries during graph capture."""
+    if device.type != "cuda":
+        return _DEFAULT_SM_COUNT
+    idx = device.index if device.index is not None else torch.cuda.current_device()
+    cached = _sm_count_cache.get(idx)
+    if cached is None:
+        cached = int(torch.cuda.get_device_properties(idx).multi_processor_count)
+        _sm_count_cache[idx] = cached
+    return cached
+
+
+def _bwd_amax_grid_size(total_work: int, device: torch.device) -> int:
+    """Grid size for fused backward amax producers: ``min(total_work, 2 * num_sms)`` when persistent mode is enabled."""
+    if total_work <= 0:
+        return 0
+    if not muse_persistent_bwd_amax_enabled():
+        return total_work
+    return min(total_work, _PERSISTENT_CTA_FACTOR * _device_sm_count(device))
+
+
+def _validate_residual(x: torch.Tensor, residual: torch.Tensor) -> None:
+    if residual.shape != x.shape or residual.dtype != x.dtype or residual.device != x.device:
+        raise ValueError(
+            f"centered_rms_norm residual must match x shape/dtype/device "
+            f"({tuple(x.shape)}, {x.dtype}, {x.device}), got "
+            f"({tuple(residual.shape)}, {residual.dtype}, {residual.device})."
+        )
 
 
 def _centered_norm_eager(x: torch.Tensor, weight: torch.Tensor, eps: float) -> torch.Tensor:
     output = x.float()
     output = output * torch.rsqrt(output.pow(2).mean(-1, keepdim=True) + eps)
     return (output * (1.0 + weight.float())).type_as(x)
+
+
+def _centered_norm_residual_eager(
+    x: torch.Tensor, residual: torch.Tensor, weight: torch.Tensor, eps: float
+) -> torch.Tensor:
+    return residual + _centered_norm_eager(x, weight, eps)
 
 
 def _weightless_norm_eager(x: torch.Tensor, eps: float) -> torch.Tensor:
@@ -284,39 +346,190 @@ def _centered_norm_bwd_kernel(grad_ptr, x_ptr, weight_ptr, rstd_ptr, dx_ptr, n_r
         tl.store(dx_ptr + row * width + cols, dx, mask=in_col)
 
 
+@triton.jit
+def _add_rn_f32(a, b):
+    """Non-contracted IEEE fp32 addition so PTX/LLVM cannot fuse residual addition into a preceding norm multiply."""
+    return tl.inline_asm_elementwise(
+        "add.rn.f32 $0, $1, $2;", "=r,r,r", [a, b], dtype=tl.float32, is_pure=True, pack=1
+    )
+
+
+@triton.jit(do_not_specialize=["n_rows", "width", "eps"])
+def _centered_norm_fwd_1pass_kernel(
+    x_ptr,
+    weight_ptr,
+    residual_ptr,
+    out_ptr,
+    rstd_ptr,
+    n_rows,
+    width,
+    eps,
+    BLOCK_H: tl.constexpr,
+    HAS_RESIDUAL: tl.constexpr,
+):
+    """Single-pass row-cached centered RMSNorm (``width <= 8192``) with optional bit-exact post-cast residual add."""
+    row = tl.program_id(0).to(tl.int64)
+    row_x_base = row * tl.cast(width, tl.int64)
+    cols = tl.arange(0, BLOCK_H)
+    in_col = cols < width
+    x = tl.load((x_ptr + row_x_base) + cols, mask=in_col, other=0.0).to(tl.float32)
+    rstd = tl.rsqrt(tl.sum(x * x, axis=0) / width + eps)
+    tl.store(rstd_ptr + row, rstd)
+    weight = tl.load(weight_ptr + cols, mask=in_col, other=0.0).to(tl.float32)
+    out_dtype = out_ptr.dtype.element_ty
+    y_norm = ((x * rstd) * (1.0 + weight)).to(out_dtype)
+    if HAS_RESIDUAL:
+        residual = tl.load((residual_ptr + row_x_base) + cols, mask=in_col, other=0.0).to(tl.float32)
+        output = _add_rn_f32(residual, y_norm.to(tl.float32)).to(out_dtype)
+    else:
+        output = y_norm
+    tl.store((out_ptr + row_x_base) + cols, output, mask=in_col)
+
+
+@triton.jit(do_not_specialize=["n_rows", "width", "rk", "eps"])
+def _centered_norm_fwd_mxfp8_1pass_kernel(
+    x_ptr,
+    weight_ptr,
+    residual_ptr,
+    out_ptr,
+    rstd_ptr,
+    q_ptr,
+    sf_ptr,
+    n_rows,
+    width,
+    rk,
+    eps,
+    BLOCK_H: tl.constexpr,
+    BLOCK_RK: tl.constexpr,
+    HAS_RESIDUAL: tl.constexpr,
+):
+    """Single-pass row-cached centered RMSNorm + block-local MXFP8 (E4M3FN + ``sm_120`` blocked E8M0 SF)."""
+    row = tl.program_id(0).to(tl.int64)
+    rk_i64 = tl.cast(rk, tl.int64)
+    rm_idx = row // 128
+    row_in_128 = row % 128
+    r4 = row_in_128 // 32
+    r32 = row_in_128 % 32
+    sf_row_ptr = sf_ptr + (rm_idx * rk_i64) * 512 + r32 * 16 + r4 * 4
+    if row >= n_rows:
+        rk_offs = tl.arange(0, BLOCK_RK)
+        rk_mask = rk_offs < rk
+        offs_k4 = tl.arange(0, 4)
+        sf_ptrs = sf_row_ptr + rk_offs[:, None] * 512 + offs_k4[None, :]
+        tl.store(sf_ptrs, tl.zeros((BLOCK_RK, 4), dtype=tl.uint8), mask=rk_mask[:, None])
+    else:
+        row_x_base = row * tl.cast(width, tl.int64)
+        cols = tl.arange(0, BLOCK_H)
+        in_col = cols < width
+        x = tl.load((x_ptr + row_x_base) + cols, mask=in_col, other=0.0).to(tl.float32)
+        rstd = tl.rsqrt(tl.sum(x * x, axis=0) / width + eps)
+        tl.store(rstd_ptr + row, rstd)
+        weight = tl.load(weight_ptr + cols, mask=in_col, other=0.0).to(tl.float32)
+        y_bf16 = ((x * rstd) * (1.0 + weight)).to(tl.bfloat16)
+        if HAS_RESIDUAL:
+            residual = tl.load((residual_ptr + row_x_base) + cols, mask=in_col, other=0.0).to(tl.float32)
+            y_bf16 = _add_rn_f32(residual, y_bf16.to(tl.float32)).to(tl.bfloat16)
+        tl.store((out_ptr + row_x_base) + cols, y_bf16, mask=in_col)
+        y_f32 = tl.where(in_col, y_bf16.to(tl.float32), 0.0)
+        y_blk = tl.reshape(y_f32, (BLOCK_RK * 4, 32))
+        amax = tl.max(tl.abs(y_blk), axis=1)
+        code_u8, inv_scale = e8m0_rceil_scale_and_inv(amax)
+        q_f8 = tl.reshape(
+            tl.minimum(tl.maximum(y_blk * inv_scale[:, None], -448.0), 448.0),
+            (BLOCK_H,),
+        ).to(tl.float8e4nv)
+        tl.store((q_ptr + row_x_base) + cols, q_f8, mask=in_col)
+        rk_offs = tl.arange(0, BLOCK_RK)
+        rk_mask = rk_offs < rk
+        offs_k4 = tl.arange(0, 4)
+        sf_ptrs = sf_row_ptr + rk_offs[:, None] * 512 + offs_k4[None, :]
+        tl.store(sf_ptrs, tl.reshape(code_u8, (BLOCK_RK, 4)), mask=rk_mask[:, None])
+
+
+@triton.jit(do_not_specialize=["n_rows", "width"])
+def _centered_norm_bwd_1pass_kernel(
+    grad_ptr, x_ptr, weight_ptr, rstd_ptr, dx_ptr, n_rows, width, BLOCK_H: tl.constexpr
+):
+    """Single-pass row-cached centered RMSNorm backward (``width <= 8192``)."""
+    row = tl.program_id(0).to(tl.int64)
+    row_x_base = row * tl.cast(width, tl.int64)
+    cols = tl.arange(0, BLOCK_H)
+    in_col = cols < width
+    rstd = tl.load(rstd_ptr + row)
+    grad = tl.load((grad_ptr + row_x_base) + cols, mask=in_col, other=0.0).to(tl.float32)
+    weight = tl.load(weight_ptr + cols, mask=in_col, other=0.0).to(tl.float32)
+    gw = grad * (1.0 + weight)
+    x = tl.load((x_ptr + row_x_base) + cols, mask=in_col, other=0.0).to(tl.float32)
+    total = tl.sum(gw * x, axis=0)
+    correction = rstd * rstd * rstd * total / width
+    dx = gw * rstd - x * correction
+    tl.store((dx_ptr + row_x_base) + cols, dx, mask=in_col)
+
+
+@triton.jit(do_not_specialize=["n_rows", "width"])
+def _centered_norm_bwd_amax_1pass_kernel(
+    grad_ptr, x_ptr, weight_ptr, rstd_ptr, dx_ptr, amax_bits_ptr, n_rows, width, BLOCK_H: tl.constexpr
+):
+    """Loop-free single-pass row-cached centered RMSNorm backward with one relaxed ``atomic_max`` per row CTA."""
+    row = tl.program_id(0).to(tl.int64)
+    row_x_base = row * tl.cast(width, tl.int64)
+    cols = tl.arange(0, BLOCK_H)
+    in_col = cols < width
+    rstd = tl.load(rstd_ptr + row)
+    grad = tl.load((grad_ptr + row_x_base) + cols, mask=in_col, other=0.0).to(tl.float32)
+    weight = tl.load(weight_ptr + cols, mask=in_col, other=0.0).to(tl.float32)
+    gw = grad * (1.0 + weight)
+    x = tl.load((x_ptr + row_x_base) + cols, mask=in_col, other=0.0).to(tl.float32)
+    total = tl.sum(gw * x, axis=0)
+    correction = rstd * rstd * rstd * total / width
+    out_dtype = dx_ptr.dtype.element_ty
+    dx_out = (gw * rstd - x * correction).to(out_dtype)
+    tl.store((dx_ptr + row_x_base) + cols, dx_out, mask=in_col)
+    dx_f32 = tl.where(in_col, dx_out.to(tl.float32), 0.0)
+    abs_bits = dx_f32.to(tl.int32, bitcast=True) & 0x7FFFFFFF
+    row_bits = tl.max(abs_bits, axis=0)
+    local_bits = tl.where(row_bits > 0x7F800000, 0x7FC00000, row_bits)
+    tl.atomic_max(amax_bits_ptr, local_bits, sem="relaxed", scope="gpu")
+
+
 @triton.jit(do_not_specialize=["n_rows", "width"])
 def _centered_norm_bwd_amax_kernel(
     grad_ptr, x_ptr, weight_ptr, rstd_ptr, dx_ptr, amax_bits_ptr, n_rows, width, BLOCK: tl.constexpr
 ):
-    """Centered RMSNorm backward with fused post-BF16 ordered-int32 global amax reduction on ``dx``."""
-    row = tl.program_id(0).to(tl.int64)
+    """Centered RMSNorm backward with persistent grid-stride post-BF16 ordered-int32 global amax reduction on ``dx``."""
+    pid = tl.program_id(0).to(tl.int64)
+    num_progs = tl.num_programs(0).to(tl.int64)
+    n_rows_i64 = tl.cast(n_rows, tl.int64)
     width_i64 = tl.cast(width, tl.int64)
-    rstd = tl.load(rstd_ptr + row)
     out_dtype = dx_ptr.dtype.element_ty
-    total = 0.0
-    for start in range(0, width, BLOCK):
-        cols = start + tl.arange(0, BLOCK)
-        in_col = cols < width
-        grad = tl.load(grad_ptr + row * width_i64 + cols, mask=in_col, other=0.0).to(tl.float32)
-        x = tl.load(x_ptr + row * width_i64 + cols, mask=in_col, other=0.0).to(tl.float32)
-        weight = tl.load(weight_ptr + cols, mask=in_col, other=0.0).to(tl.float32)
-        total += tl.sum(grad * (1.0 + weight) * x, axis=0)
-    correction = rstd * rstd * rstd * total / width
-    row_max = tl.zeros((), dtype=tl.float32)
-    row_nan = tl.zeros((), dtype=tl.int32)
-    for start in range(0, width, BLOCK):
-        cols = start + tl.arange(0, BLOCK)
-        in_col = cols < width
-        grad = tl.load(grad_ptr + row * width_i64 + cols, mask=in_col, other=0.0).to(tl.float32)
-        x = tl.load(x_ptr + row * width_i64 + cols, mask=in_col, other=0.0).to(tl.float32)
-        weight = tl.load(weight_ptr + cols, mask=in_col, other=0.0).to(tl.float32)
-        dx = grad * (1.0 + weight) * rstd - x * correction
-        dx_out = dx.to(out_dtype)
-        tl.store(dx_ptr + row * width_i64 + cols, dx_out, mask=in_col)
-        dx_f32 = tl.where(in_col, dx_out.to(tl.float32), 0.0)
-        row_nan = row_nan | (tl.sum((dx_f32 != dx_f32).to(tl.int32), axis=0) > 0).to(tl.int32)
-        row_max = tl.maximum(row_max, tl.max(tl.abs(dx_f32), axis=0))
-    local_bits = tl.where(row_nan != 0, 0x7FC00000, row_max.to(tl.int32, bitcast=True))
+    cta_max = tl.zeros((), dtype=tl.float32)
+    cta_nan = tl.zeros((), dtype=tl.int32)
+    row = pid
+    while row < n_rows_i64:
+        rstd = tl.load(rstd_ptr + row)
+        total = 0.0
+        for start in range(0, width, BLOCK):
+            cols = start + tl.arange(0, BLOCK)
+            in_col = cols < width
+            grad = tl.load(grad_ptr + row * width_i64 + cols, mask=in_col, other=0.0).to(tl.float32)
+            x = tl.load(x_ptr + row * width_i64 + cols, mask=in_col, other=0.0).to(tl.float32)
+            weight = tl.load(weight_ptr + cols, mask=in_col, other=0.0).to(tl.float32)
+            total += tl.sum(grad * (1.0 + weight) * x, axis=0)
+        correction = rstd * rstd * rstd * total / width
+        for start in range(0, width, BLOCK):
+            cols = start + tl.arange(0, BLOCK)
+            in_col = cols < width
+            grad = tl.load(grad_ptr + row * width_i64 + cols, mask=in_col, other=0.0).to(tl.float32)
+            x = tl.load(x_ptr + row * width_i64 + cols, mask=in_col, other=0.0).to(tl.float32)
+            weight = tl.load(weight_ptr + cols, mask=in_col, other=0.0).to(tl.float32)
+            dx = grad * (1.0 + weight) * rstd - x * correction
+            dx_out = dx.to(out_dtype)
+            tl.store(dx_ptr + row * width_i64 + cols, dx_out, mask=in_col)
+            dx_f32 = tl.where(in_col, dx_out.to(tl.float32), 0.0)
+            cta_nan = cta_nan | (tl.sum((dx_f32 != dx_f32).to(tl.int32), axis=0) > 0).to(tl.int32)
+            cta_max = tl.maximum(cta_max, tl.max(tl.abs(dx_f32), axis=0))
+        row += num_progs
+    local_bits = tl.where(cta_nan != 0, 0x7FC00000, cta_max.to(tl.int32, bitcast=True))
     tl.atomic_max(amax_bits_ptr, local_bits, sem="relaxed", scope="gpu")
 
 
@@ -335,21 +548,55 @@ def _centered_norm_weight_bwd_kernel(grad_ptr, x_ptr, rstd_ptr, dweight_ptr, n_r
 
 
 def _launch_centered_norm(
-    x: torch.Tensor, weight: torch.Tensor, eps: float
+    x: torch.Tensor,
+    weight: torch.Tensor,
+    eps: float,
+    *,
+    residual: torch.Tensor | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    if residual is not None:
+        _validate_residual(x, residual)
+        residual = residual.contiguous()
     x = x.contiguous()
     weight = weight.contiguous()
     width = x.shape[-1]
     n_rows = x.numel() // width
     out = torch.empty_like(x)
     rstd = torch.empty(n_rows, device=x.device, dtype=torch.float32)
-    _centered_norm_fwd_kernel[(n_rows,)](x, weight, out, rstd, n_rows, width, eps, BLOCK=_NORM_COLUMNS)
+    if n_rows > 0:
+        block_h = _resolve_norm_1pass_block(width)
+        if block_h is not None:
+            _centered_norm_fwd_1pass_kernel[(n_rows,)](
+                x,
+                weight,
+                residual if residual is not None else x,
+                out,
+                rstd,
+                n_rows,
+                width,
+                eps,
+                BLOCK_H=block_h,
+                HAS_RESIDUAL=residual is not None,
+                num_warps=_norm_1pass_num_warps(block_h),
+                num_stages=1,
+            )
+        else:
+            _centered_norm_fwd_kernel[(n_rows,)](x, weight, out, rstd, n_rows, width, eps, BLOCK=_NORM_COLUMNS)
+            if residual is not None:
+                out = residual + out
     return out, x, rstd
 
 
 def _launch_centered_norm_mxfp8(
-    x: torch.Tensor, weight: torch.Tensor, eps: float
+    x: torch.Tensor,
+    weight: torch.Tensor,
+    eps: float,
+    *,
+    residual: torch.Tensor | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+    if residual is not None:
+        _validate_residual(x, residual)
+        residual = residual.contiguous()
     x = x.contiguous()
     weight = weight.contiguous()
     width = x.shape[-1]
@@ -361,9 +608,34 @@ def _launch_centered_norm_mxfp8(
     q_f8 = torch.empty((n_rows, width), device=x.device, dtype=torch.float8_e4m3fn)
     sf_u8 = torch.empty((rm, rk, 32, 4, 4), device=x.device, dtype=torch.uint8)
     if n_rows > 0:
-        _centered_norm_fwd_mxfp8_kernel[(rm * 128,)](
-            x, weight, out, rstd, q_f8, sf_u8, n_rows, width, rk, eps, BLOCK=_NORM_COLUMNS
-        )
+        block_h = _resolve_norm_1pass_block(width)
+        if block_h is not None:
+            _centered_norm_fwd_mxfp8_1pass_kernel[(rm * 128,)](
+                x,
+                weight,
+                residual if residual is not None else x,
+                out,
+                rstd,
+                q_f8,
+                sf_u8,
+                n_rows,
+                width,
+                rk,
+                eps,
+                BLOCK_H=block_h,
+                BLOCK_RK=block_h // _NORM_COLUMNS,
+                HAS_RESIDUAL=residual is not None,
+                num_warps=_norm_1pass_num_warps(block_h),
+                num_stages=1,
+            )
+        else:
+            if residual is not None:
+                raise ValueError(
+                    "Strip-loop MXFP8 centered_rms_norm fallback does not support fused residual addition."
+                )
+            _centered_norm_fwd_mxfp8_kernel[(rm * 128,)](
+                x, weight, out, rstd, q_f8, sf_u8, n_rows, width, rk, eps, BLOCK=_NORM_COLUMNS
+            )
     return out, x, rstd, q_f8, sf_u8
 
 
@@ -381,20 +653,54 @@ def _launch_centered_norm_backward(
     width = x.shape[-1]
     n_rows = x.numel() // width
     dx = torch.empty_like(x)
-    if emit_amax and dx.dtype == torch.bfloat16 and n_rows > 0:
-        amax_bits = torch.zeros((1,), dtype=torch.int32, device=dx.device)
-        _centered_norm_bwd_amax_kernel[(n_rows,)](
-            grad, x, weight, rstd, dx, amax_bits, n_rows, width, BLOCK=_NORM_COLUMNS
-        )
-        attach_nvfp4_amax_bits(dx, amax_bits)
-    else:
-        _centered_norm_bwd_kernel[(n_rows,)](grad, x, weight, rstd, dx, n_rows, width, BLOCK=_NORM_COLUMNS)
+    block_h = _resolve_norm_1pass_block(width)
+    if n_rows > 0:
+        if emit_amax and dx.dtype == torch.bfloat16:
+            amax_bits = torch.zeros((1,), dtype=torch.int32, device=dx.device)
+            if block_h is not None and not muse_persistent_bwd_amax_enabled():
+                _centered_norm_bwd_amax_1pass_kernel[(n_rows,)](
+                    grad,
+                    x,
+                    weight,
+                    rstd,
+                    dx,
+                    amax_bits,
+                    n_rows,
+                    width,
+                    BLOCK_H=block_h,
+                    num_warps=_norm_1pass_num_warps(block_h),
+                    num_stages=1,
+                )
+            else:
+                grid = _bwd_amax_grid_size(n_rows, dx.device)
+                _centered_norm_bwd_amax_kernel[(grid,)](
+                    grad, x, weight, rstd, dx, amax_bits, n_rows, width, BLOCK=_NORM_COLUMNS
+                )
+            attach_nvfp4_amax_bits(dx, amax_bits)
+        elif block_h is not None:
+            _centered_norm_bwd_1pass_kernel[(n_rows,)](
+                grad,
+                x,
+                weight,
+                rstd,
+                dx,
+                n_rows,
+                width,
+                BLOCK_H=block_h,
+                num_warps=_norm_1pass_num_warps(block_h),
+                num_stages=1,
+            )
+        else:
+            _centered_norm_bwd_kernel[(n_rows,)](grad, x, weight, rstd, dx, n_rows, width, BLOCK=_NORM_COLUMNS)
     if not weight_grad:
         return dx, None
     dweight = torch.empty_like(weight)
-    _centered_norm_weight_bwd_kernel[(triton.cdiv(width, _NORM_COLUMNS),)](
-        grad, x, rstd, dweight, n_rows, width, BLOCK=_NORM_COLUMNS
-    )
+    if n_rows > 0:
+        _centered_norm_weight_bwd_kernel[(triton.cdiv(width, _NORM_COLUMNS),)](
+            grad, x, rstd, dweight, n_rows, width, BLOCK=_NORM_COLUMNS
+        )
+    else:
+        dweight.zero_()
     return dx, dweight
 
 
@@ -564,6 +870,208 @@ def _centered_norm_bwd_coat_fp8_kernel(
         tl.store(dx_ptr + row_x_base + cols, dx, mask=mask)
 
 
+@triton.jit(do_not_specialize=["n_rows", "width", "groups_per_row", "eps"])
+def _centered_norm_fwd_coat_fp8_1pass_kernel(
+    x_ptr,
+    weight_ptr,
+    residual_ptr,
+    out_ptr,
+    rstd_ptr,
+    q_ptr,
+    s_ptr,
+    n_rows,
+    width,
+    groups_per_row,
+    eps,
+    GROUP_SIZE: tl.constexpr,
+    BLOCK_GROUPS: tl.constexpr,
+    BLOCK_H: tl.constexpr,
+    HAS_RESIDUAL: tl.constexpr,
+):
+    """Single-pass row-cached centered RMSNorm + direct-COAT FP8 input pack with optional bit-exact residual add."""
+    row = tl.program_id(0).to(tl.int64)
+    row_x_base = row * tl.cast(width, tl.int64)
+    row_s_base = row * tl.cast(groups_per_row, tl.int64)
+    cols = tl.arange(0, BLOCK_H)
+    in_col = cols < width
+    x = tl.load((x_ptr + row_x_base) + cols, mask=in_col, other=0.0).to(tl.float32)
+    rstd = tl.rsqrt(tl.sum(x * x, axis=0) / width + eps)
+    tl.store(rstd_ptr + row, rstd)
+
+    x_2d = tl.reshape(x, (BLOCK_GROUPS, GROUP_SIZE))
+    amax_coat = tl.max(tl.abs(x_2d), axis=1)
+    scale_coat = tl.maximum(amax_coat * (1.0 / 448.0), 1e-12)
+    g_cols = tl.arange(0, BLOCK_GROUPS)
+    g_mask = g_cols < groups_per_row
+    tl.store((s_ptr + row_s_base) + g_cols, scale_coat, mask=g_mask)
+    inv_scale_coat = 1.0 / scale_coat
+    q_coat_f = x_2d * inv_scale_coat[:, None]
+    q_coat_f = tl.where(q_coat_f > 448.0, 448.0, tl.where(q_coat_f < -448.0, -448.0, q_coat_f))
+    tl.store((q_ptr + row_x_base) + cols, tl.reshape(q_coat_f, (BLOCK_H,)).to(tl.float8e4nv), mask=in_col)
+
+    weight = tl.load(weight_ptr + cols, mask=in_col, other=0.0).to(tl.float32)
+    out_dtype = out_ptr.dtype.element_ty
+    y_norm = ((x * rstd) * (1.0 + weight)).to(out_dtype)
+    if HAS_RESIDUAL:
+        residual = tl.load((residual_ptr + row_x_base) + cols, mask=in_col, other=0.0).to(tl.float32)
+        output = _add_rn_f32(residual, y_norm.to(tl.float32)).to(out_dtype)
+    else:
+        output = y_norm
+    tl.store((out_ptr + row_x_base) + cols, output, mask=in_col)
+
+
+@triton.jit(do_not_specialize=["n_rows", "width", "rk", "groups_per_row", "eps"])
+def _centered_norm_fwd_coat_fp8_mxfp8_1pass_kernel(
+    x_ptr,
+    weight_ptr,
+    residual_ptr,
+    out_ptr,
+    rstd_ptr,
+    q_coat_ptr,
+    s_coat_ptr,
+    q_mx_ptr,
+    sf_mx_ptr,
+    n_rows,
+    width,
+    rk,
+    groups_per_row,
+    eps,
+    GROUP_SIZE: tl.constexpr,
+    BLOCK_GROUPS: tl.constexpr,
+    BLOCK_H: tl.constexpr,
+    BLOCK_RK: tl.constexpr,
+    HAS_RESIDUAL: tl.constexpr,
+):
+    """Single-pass row-cached centered RMSNorm emitting BOTH direct-COAT FP8 saved ``(q_coat, s_coat)`` for input
+    ``x`` AND ``sm_120`` blocked MXFP8 ``(q_mx, sf_mx)`` for post-BF16 output ``y`` in one pass."""
+    row = tl.program_id(0).to(tl.int64)
+    rk_i64 = tl.cast(rk, tl.int64)
+    rm_idx = row // 128
+    row_in_128 = row % 128
+    r4 = row_in_128 // 32
+    r32 = row_in_128 % 32
+    sf_row_ptr = sf_mx_ptr + (rm_idx * rk_i64) * 512 + r32 * 16 + r4 * 4
+    if row >= n_rows:
+        rk_offs = tl.arange(0, BLOCK_RK)
+        rk_mask = rk_offs < rk
+        offs_k4 = tl.arange(0, 4)
+        sf_ptrs = sf_row_ptr + rk_offs[:, None] * 512 + offs_k4[None, :]
+        tl.store(sf_ptrs, tl.zeros((BLOCK_RK, 4), dtype=tl.uint8), mask=rk_mask[:, None])
+    else:
+        row_x_base = row * tl.cast(width, tl.int64)
+        row_s_base = row * tl.cast(groups_per_row, tl.int64)
+        cols = tl.arange(0, BLOCK_H)
+        in_col = cols < width
+        x = tl.load((x_ptr + row_x_base) + cols, mask=in_col, other=0.0).to(tl.float32)
+        rstd = tl.rsqrt(tl.sum(x * x, axis=0) / width + eps)
+        tl.store(rstd_ptr + row, rstd)
+
+        x_2d = tl.reshape(x, (BLOCK_GROUPS, GROUP_SIZE))
+        amax_coat = tl.max(tl.abs(x_2d), axis=1)
+        scale_coat = tl.maximum(amax_coat * (1.0 / 448.0), 1e-12)
+        g_cols = tl.arange(0, BLOCK_GROUPS)
+        g_mask = g_cols < groups_per_row
+        tl.store((s_coat_ptr + row_s_base) + g_cols, scale_coat, mask=g_mask)
+        inv_scale_coat = 1.0 / scale_coat
+        q_coat_f = x_2d * inv_scale_coat[:, None]
+        q_coat_f = tl.where(q_coat_f > 448.0, 448.0, tl.where(q_coat_f < -448.0, -448.0, q_coat_f))
+        tl.store((q_coat_ptr + row_x_base) + cols, tl.reshape(q_coat_f, (BLOCK_H,)).to(tl.float8e4nv), mask=in_col)
+
+        weight = tl.load(weight_ptr + cols, mask=in_col, other=0.0).to(tl.float32)
+        y_bf16 = ((x * rstd) * (1.0 + weight)).to(tl.bfloat16)
+        if HAS_RESIDUAL:
+            residual = tl.load((residual_ptr + row_x_base) + cols, mask=in_col, other=0.0).to(tl.float32)
+            y_bf16 = _add_rn_f32(residual, y_bf16.to(tl.float32)).to(tl.bfloat16)
+        tl.store((out_ptr + row_x_base) + cols, y_bf16, mask=in_col)
+        y_f32 = tl.where(in_col, y_bf16.to(tl.float32), 0.0)
+        y_blk = tl.reshape(y_f32, (BLOCK_RK * 4, 32))
+        amax = tl.max(tl.abs(y_blk), axis=1)
+        code_u8, inv_scale = e8m0_rceil_scale_and_inv(amax)
+        q_f8 = tl.reshape(
+            tl.minimum(tl.maximum(y_blk * inv_scale[:, None], -448.0), 448.0),
+            (BLOCK_H,),
+        ).to(tl.float8e4nv)
+        tl.store((q_mx_ptr + row_x_base) + cols, q_f8, mask=in_col)
+        rk_offs = tl.arange(0, BLOCK_RK)
+        rk_mask = rk_offs < rk
+        offs_k4 = tl.arange(0, 4)
+        sf_ptrs = sf_row_ptr + rk_offs[:, None] * 512 + offs_k4[None, :]
+        tl.store(sf_ptrs, tl.reshape(code_u8, (BLOCK_RK, 4)), mask=rk_mask[:, None])
+
+
+@triton.jit(do_not_specialize=["n_rows", "width", "groups_per_row"])
+def _centered_norm_bwd_coat_fp8_1pass_kernel(
+    grad_ptr,
+    q_ptr,
+    s_ptr,
+    weight_ptr,
+    rstd_ptr,
+    dx_ptr,
+    n_rows,
+    width,
+    groups_per_row,
+    GROUP_SIZE: tl.constexpr,
+    BLOCK_H: tl.constexpr,
+):
+    """Single-pass row-cached direct-COAT FP8 centered RMSNorm backward (``width <= 8192``)."""
+    row = tl.program_id(0).to(tl.int64)
+    row_x_base = row * tl.cast(width, tl.int64)
+    row_s_base = row * tl.cast(groups_per_row, tl.int64)
+    cols = tl.arange(0, BLOCK_H)
+    in_col = cols < width
+    rstd = tl.load(rstd_ptr + row)
+    grad = tl.load((grad_ptr + row_x_base) + cols, mask=in_col, other=0.0).to(tl.float32)
+    weight = tl.load(weight_ptr + cols, mask=in_col, other=0.0).to(tl.float32)
+    gw = grad * (1.0 + weight)
+    q = tl.load((q_ptr + row_x_base) + cols, mask=in_col, other=0.0).to(tl.float32)
+    scale = tl.load((s_ptr + row_s_base) + (cols // GROUP_SIZE), mask=in_col, other=0.0)
+    x = (q * scale).to(tl.bfloat16).to(tl.float32)
+    total = tl.sum(gw * x, axis=0)
+    correction = rstd * rstd * rstd * total / width
+    dx = gw * rstd - x * correction
+    tl.store((dx_ptr + row_x_base) + cols, dx, mask=in_col)
+
+
+@triton.jit(do_not_specialize=["n_rows", "width", "groups_per_row"])
+def _centered_norm_bwd_coat_fp8_amax_1pass_kernel(
+    grad_ptr,
+    q_ptr,
+    s_ptr,
+    weight_ptr,
+    rstd_ptr,
+    dx_ptr,
+    amax_bits_ptr,
+    n_rows,
+    width,
+    groups_per_row,
+    GROUP_SIZE: tl.constexpr,
+    BLOCK_H: tl.constexpr,
+):
+    """Loop-free single-pass direct-COAT FP8 centered RMSNorm backward with one relaxed ``atomic_max`` per row CTA."""
+    row = tl.program_id(0).to(tl.int64)
+    row_x_base = row * tl.cast(width, tl.int64)
+    row_s_base = row * tl.cast(groups_per_row, tl.int64)
+    cols = tl.arange(0, BLOCK_H)
+    in_col = cols < width
+    rstd = tl.load(rstd_ptr + row)
+    grad = tl.load((grad_ptr + row_x_base) + cols, mask=in_col, other=0.0).to(tl.float32)
+    weight = tl.load(weight_ptr + cols, mask=in_col, other=0.0).to(tl.float32)
+    gw = grad * (1.0 + weight)
+    q = tl.load((q_ptr + row_x_base) + cols, mask=in_col, other=0.0).to(tl.float32)
+    scale = tl.load((s_ptr + row_s_base) + (cols // GROUP_SIZE), mask=in_col, other=0.0)
+    x = (q * scale).to(tl.bfloat16).to(tl.float32)
+    total = tl.sum(gw * x, axis=0)
+    correction = rstd * rstd * rstd * total / width
+    out_dtype = dx_ptr.dtype.element_ty
+    dx_out = (gw * rstd - x * correction).to(out_dtype)
+    tl.store((dx_ptr + row_x_base) + cols, dx_out, mask=in_col)
+    dx_f32 = tl.where(in_col, dx_out.to(tl.float32), 0.0)
+    abs_bits = dx_f32.to(tl.int32, bitcast=True) & 0x7FFFFFFF
+    row_bits = tl.max(abs_bits, axis=0)
+    local_bits = tl.where(row_bits > 0x7F800000, 0x7FC00000, row_bits)
+    tl.atomic_max(amax_bits_ptr, local_bits, sem="relaxed", scope="gpu")
+
+
 @triton.jit(do_not_specialize=["n_rows", "width", "groups_per_row"])
 def _centered_norm_bwd_coat_fp8_amax_kernel(
     grad_ptr,
@@ -580,44 +1088,51 @@ def _centered_norm_bwd_coat_fp8_amax_kernel(
     BLOCK_GROUPS: tl.constexpr,
     BLOCK: tl.constexpr,
 ):
-    """Direct-COAT FP8 centered RMSNorm backward with fused post-BF16 ordered-int32 global amax on ``dx``."""
-    row = tl.program_id(0).to(tl.int64)
-    row_x_base = row * tl.cast(width, tl.int64)
-    row_s_base = row * tl.cast(groups_per_row, tl.int64)
-    rstd = tl.load(rstd_ptr + row)
+    """Direct-COAT FP8 centered RMSNorm backward with persistent grid-stride post-BF16 ordered-int32 global amax."""
+    pid = tl.program_id(0).to(tl.int64)
+    num_progs = tl.num_programs(0).to(tl.int64)
+    n_rows_i64 = tl.cast(n_rows, tl.int64)
+    width_i64 = tl.cast(width, tl.int64)
+    groups_i64 = tl.cast(groups_per_row, tl.int64)
     out_dtype = dx_ptr.dtype.element_ty
-    total = 0.0
-    for g_start in range(0, groups_per_row, BLOCK_GROUPS):
-        g_cols = g_start + tl.arange(0, BLOCK_GROUPS).to(tl.int64)
-        g_mask = g_cols < groups_per_row
-        cols = g_cols[:, None] * GROUP_SIZE + tl.arange(0, GROUP_SIZE)[None, :]
-        mask = g_mask[:, None]
-        grad = tl.load(grad_ptr + row_x_base + cols, mask=mask, other=0.0).to(tl.float32)
-        q = tl.load(q_ptr + row_x_base + cols, mask=mask, other=0.0).to(tl.float32)
-        scale = tl.load(s_ptr + row_s_base + g_cols, mask=g_mask, other=0.0)
-        x = (q * scale[:, None]).to(tl.bfloat16).to(tl.float32)
-        weight = tl.load(weight_ptr + cols, mask=mask, other=0.0).to(tl.float32)
-        total += tl.sum(tl.reshape(grad * (1.0 + weight) * x, (BLOCK,)), axis=0)
-    correction = rstd * rstd * rstd * total / width
-    row_max = tl.zeros((), dtype=tl.float32)
-    row_nan = tl.zeros((), dtype=tl.int32)
-    for g_start in range(0, groups_per_row, BLOCK_GROUPS):
-        g_cols = g_start + tl.arange(0, BLOCK_GROUPS).to(tl.int64)
-        g_mask = g_cols < groups_per_row
-        cols = g_cols[:, None] * GROUP_SIZE + tl.arange(0, GROUP_SIZE)[None, :]
-        mask = g_mask[:, None]
-        grad = tl.load(grad_ptr + row_x_base + cols, mask=mask, other=0.0).to(tl.float32)
-        q = tl.load(q_ptr + row_x_base + cols, mask=mask, other=0.0).to(tl.float32)
-        scale = tl.load(s_ptr + row_s_base + g_cols, mask=g_mask, other=0.0)
-        x = (q * scale[:, None]).to(tl.bfloat16).to(tl.float32)
-        weight = tl.load(weight_ptr + cols, mask=mask, other=0.0).to(tl.float32)
-        dx = grad * (1.0 + weight) * rstd - x * correction
-        dx_out = dx.to(out_dtype)
-        tl.store(dx_ptr + row_x_base + cols, dx_out, mask=mask)
-        dx_f32 = tl.reshape(tl.where(mask, dx_out.to(tl.float32), 0.0), (BLOCK,))
-        row_nan = row_nan | (tl.sum((dx_f32 != dx_f32).to(tl.int32), axis=0) > 0).to(tl.int32)
-        row_max = tl.maximum(row_max, tl.max(tl.abs(dx_f32), axis=0))
-    local_bits = tl.where(row_nan != 0, 0x7FC00000, row_max.to(tl.int32, bitcast=True))
+    cta_max = tl.zeros((), dtype=tl.float32)
+    cta_nan = tl.zeros((), dtype=tl.int32)
+    row = pid
+    while row < n_rows_i64:
+        row_x_base = row * width_i64
+        row_s_base = row * groups_i64
+        rstd = tl.load(rstd_ptr + row)
+        total = 0.0
+        for g_start in range(0, groups_per_row, BLOCK_GROUPS):
+            g_cols = g_start + tl.arange(0, BLOCK_GROUPS).to(tl.int64)
+            g_mask = g_cols < groups_per_row
+            cols = g_cols[:, None] * GROUP_SIZE + tl.arange(0, GROUP_SIZE)[None, :]
+            mask = g_mask[:, None]
+            grad = tl.load(grad_ptr + row_x_base + cols, mask=mask, other=0.0).to(tl.float32)
+            q = tl.load(q_ptr + row_x_base + cols, mask=mask, other=0.0).to(tl.float32)
+            scale = tl.load(s_ptr + row_s_base + g_cols, mask=g_mask, other=0.0)
+            x = (q * scale[:, None]).to(tl.bfloat16).to(tl.float32)
+            weight = tl.load(weight_ptr + cols, mask=mask, other=0.0).to(tl.float32)
+            total += tl.sum(tl.reshape(grad * (1.0 + weight) * x, (BLOCK,)), axis=0)
+        correction = rstd * rstd * rstd * total / width
+        for g_start in range(0, groups_per_row, BLOCK_GROUPS):
+            g_cols = g_start + tl.arange(0, BLOCK_GROUPS).to(tl.int64)
+            g_mask = g_cols < groups_per_row
+            cols = g_cols[:, None] * GROUP_SIZE + tl.arange(0, GROUP_SIZE)[None, :]
+            mask = g_mask[:, None]
+            grad = tl.load(grad_ptr + row_x_base + cols, mask=mask, other=0.0).to(tl.float32)
+            q = tl.load(q_ptr + row_x_base + cols, mask=mask, other=0.0).to(tl.float32)
+            scale = tl.load(s_ptr + row_s_base + g_cols, mask=g_mask, other=0.0)
+            x = (q * scale[:, None]).to(tl.bfloat16).to(tl.float32)
+            weight = tl.load(weight_ptr + cols, mask=mask, other=0.0).to(tl.float32)
+            dx = grad * (1.0 + weight) * rstd - x * correction
+            dx_out = dx.to(out_dtype)
+            tl.store(dx_ptr + row_x_base + cols, dx_out, mask=mask)
+            dx_f32 = tl.reshape(tl.where(mask, dx_out.to(tl.float32), 0.0), (BLOCK,))
+            cta_nan = cta_nan | (tl.sum((dx_f32 != dx_f32).to(tl.int32), axis=0) > 0).to(tl.int32)
+            cta_max = tl.maximum(cta_max, tl.max(tl.abs(dx_f32), axis=0))
+        row += num_progs
+    local_bits = tl.where(cta_nan != 0, 0x7FC00000, cta_max.to(tl.int32, bitcast=True))
     tl.atomic_max(amax_bits_ptr, local_bits, sem="relaxed", scope="gpu")
 
 
@@ -651,7 +1166,12 @@ def _centered_norm_weight_bwd_coat_fp8_kernel(
 
 
 def _launch_centered_norm_pack_coat_fp8(
-    x: torch.Tensor, weight: torch.Tensor, eps: float, group_size: int
+    x: torch.Tensor,
+    weight: torch.Tensor,
+    eps: float,
+    group_size: int,
+    *,
+    residual: torch.Tensor | None = None,
 ) -> tuple[torch.Tensor, PackedCoatActivation, torch.Tensor]:
     if x.dtype != torch.bfloat16:
         raise ValueError(f"Direct COAT centered_rms_norm expects torch.bfloat16, got {x.dtype}.")
@@ -660,6 +1180,9 @@ def _launch_centered_norm_pack_coat_fp8(
             f"Direct COAT centered_rms_norm requires group_size={group_size} to divide both {_NORM_COLUMNS} and "
             f"width={x.shape[-1]}."
         )
+    if residual is not None:
+        _validate_residual(x, residual)
+        residual = residual.contiguous()
     orig_shape = tuple(x.shape)
     x_c = x.contiguous()
     weight = weight.contiguous()
@@ -672,26 +1195,55 @@ def _launch_centered_norm_pack_coat_fp8(
     q_data = torch.empty((n_groups, group_size), device=x_c.device, dtype=COAT_FP8_DTYPE)
     scales = torch.empty((n_groups,), device=x_c.device, dtype=torch.float32)
     if n_rows > 0:
-        _centered_norm_fwd_coat_fp8_kernel[(n_rows,)](
-            x_c,
-            weight,
-            out,
-            rstd,
-            q_data,
-            scales,
-            n_rows,
-            width,
-            groups_per_row,
-            eps,
-            GROUP_SIZE=group_size,
-            BLOCK_GROUPS=_NORM_COLUMNS // group_size,
-            BLOCK=_NORM_COLUMNS,
-        )
+        block_h = _resolve_norm_1pass_block(width)
+        if block_h is not None:
+            _centered_norm_fwd_coat_fp8_1pass_kernel[(n_rows,)](
+                x_c,
+                weight,
+                residual if residual is not None else x_c,
+                out,
+                rstd,
+                q_data,
+                scales,
+                n_rows,
+                width,
+                groups_per_row,
+                eps,
+                GROUP_SIZE=group_size,
+                BLOCK_GROUPS=block_h // group_size,
+                BLOCK_H=block_h,
+                HAS_RESIDUAL=residual is not None,
+                num_warps=_norm_1pass_num_warps(block_h),
+                num_stages=1,
+            )
+        else:
+            _centered_norm_fwd_coat_fp8_kernel[(n_rows,)](
+                x_c,
+                weight,
+                out,
+                rstd,
+                q_data,
+                scales,
+                n_rows,
+                width,
+                groups_per_row,
+                eps,
+                GROUP_SIZE=group_size,
+                BLOCK_GROUPS=_NORM_COLUMNS // group_size,
+                BLOCK=_NORM_COLUMNS,
+            )
+            if residual is not None:
+                out = residual + out
     return out, PackedCoatActivation(q_data=q_data, scales=scales, orig_shape=orig_shape, group_size=group_size), rstd
 
 
 def _launch_centered_norm_pack_coat_fp8_mxfp8(
-    x: torch.Tensor, weight: torch.Tensor, eps: float, group_size: int
+    x: torch.Tensor,
+    weight: torch.Tensor,
+    eps: float,
+    group_size: int,
+    *,
+    residual: torch.Tensor | None = None,
 ) -> tuple[torch.Tensor, PackedCoatActivation, torch.Tensor, torch.Tensor, torch.Tensor]:
     if x.dtype != torch.bfloat16:
         raise ValueError(f"Direct COAT+MXFP8 centered_rms_norm expects torch.bfloat16, got {x.dtype}.")
@@ -700,6 +1252,9 @@ def _launch_centered_norm_pack_coat_fp8_mxfp8(
             f"Direct COAT+MXFP8 centered_rms_norm requires group_size={group_size} dividing {_NORM_COLUMNS} and "
             f"width={x.shape[-1]} divisible by {_NORM_COLUMNS}."
         )
+    if residual is not None:
+        _validate_residual(x, residual)
+        residual = residual.contiguous()
     orig_shape = tuple(x.shape)
     x_c = x.contiguous()
     weight = weight.contiguous()
@@ -716,24 +1271,54 @@ def _launch_centered_norm_pack_coat_fp8_mxfp8(
     q_mx = torch.empty((n_rows, width), device=x_c.device, dtype=torch.float8_e4m3fn)
     sf_mx = torch.empty((rm, rk, 32, 4, 4), device=x_c.device, dtype=torch.uint8)
     if n_rows > 0:
-        _centered_norm_fwd_coat_fp8_mxfp8_kernel[(rm * 128,)](
-            x_c,
-            weight,
-            out,
-            rstd,
-            q_coat,
-            s_coat,
-            q_mx,
-            sf_mx,
-            n_rows,
-            width,
-            rk,
-            groups_per_row,
-            eps,
-            GROUP_SIZE=group_size,
-            BLOCK_GROUPS=_NORM_COLUMNS // group_size,
-            BLOCK=_NORM_COLUMNS,
-        )
+        block_h = _resolve_norm_1pass_block(width)
+        if block_h is not None:
+            _centered_norm_fwd_coat_fp8_mxfp8_1pass_kernel[(rm * 128,)](
+                x_c,
+                weight,
+                residual if residual is not None else x_c,
+                out,
+                rstd,
+                q_coat,
+                s_coat,
+                q_mx,
+                sf_mx,
+                n_rows,
+                width,
+                rk,
+                groups_per_row,
+                eps,
+                GROUP_SIZE=group_size,
+                BLOCK_GROUPS=block_h // group_size,
+                BLOCK_H=block_h,
+                BLOCK_RK=block_h // _NORM_COLUMNS,
+                HAS_RESIDUAL=residual is not None,
+                num_warps=_norm_1pass_num_warps(block_h),
+                num_stages=1,
+            )
+        else:
+            if residual is not None:
+                raise ValueError(
+                    "Strip-loop COAT+MXFP8 centered_rms_norm fallback does not support fused residual addition."
+                )
+            _centered_norm_fwd_coat_fp8_mxfp8_kernel[(rm * 128,)](
+                x_c,
+                weight,
+                out,
+                rstd,
+                q_coat,
+                s_coat,
+                q_mx,
+                sf_mx,
+                n_rows,
+                width,
+                rk,
+                groups_per_row,
+                eps,
+                GROUP_SIZE=group_size,
+                BLOCK_GROUPS=_NORM_COLUMNS // group_size,
+                BLOCK=_NORM_COLUMNS,
+            )
     return (
         out,
         PackedCoatActivation(q_data=q_coat, scales=s_coat, orig_shape=orig_shape, group_size=group_size),
@@ -767,25 +1352,61 @@ def _launch_centered_norm_backward_coat_fp8(
     groups_per_row = width // group_size
     block_groups = _NORM_COLUMNS // group_size
     dx = torch.empty(x_shape, device=q_x.device, dtype=torch.bfloat16)
+    block_h = _resolve_norm_1pass_block(width)
     if n_rows > 0:
         if emit_amax and dx.dtype == torch.bfloat16:
             amax_bits = torch.zeros((1,), dtype=torch.int32, device=dx.device)
-            _centered_norm_bwd_coat_fp8_amax_kernel[(n_rows,)](
+            if block_h is not None and not muse_persistent_bwd_amax_enabled():
+                _centered_norm_bwd_coat_fp8_amax_1pass_kernel[(n_rows,)](
+                    grad,
+                    q_x,
+                    s_x,
+                    weight,
+                    rstd,
+                    dx,
+                    amax_bits,
+                    n_rows,
+                    width,
+                    groups_per_row,
+                    GROUP_SIZE=group_size,
+                    BLOCK_H=block_h,
+                    num_warps=_norm_1pass_num_warps(block_h),
+                    num_stages=1,
+                )
+            else:
+                grid = _bwd_amax_grid_size(n_rows, dx.device)
+                _centered_norm_bwd_coat_fp8_amax_kernel[(grid,)](
+                    grad,
+                    q_x,
+                    s_x,
+                    weight,
+                    rstd,
+                    dx,
+                    amax_bits,
+                    n_rows,
+                    width,
+                    groups_per_row,
+                    GROUP_SIZE=group_size,
+                    BLOCK_GROUPS=block_groups,
+                    BLOCK=_NORM_COLUMNS,
+                )
+            attach_nvfp4_amax_bits(dx, amax_bits)
+        elif block_h is not None:
+            _centered_norm_bwd_coat_fp8_1pass_kernel[(n_rows,)](
                 grad,
                 q_x,
                 s_x,
                 weight,
                 rstd,
                 dx,
-                amax_bits,
                 n_rows,
                 width,
                 groups_per_row,
                 GROUP_SIZE=group_size,
-                BLOCK_GROUPS=block_groups,
-                BLOCK=_NORM_COLUMNS,
+                BLOCK_H=block_h,
+                num_warps=_norm_1pass_num_warps(block_h),
+                num_stages=1,
             )
-            attach_nvfp4_amax_bits(dx, amax_bits)
         else:
             _centered_norm_bwd_coat_fp8_kernel[(n_rows,)](
                 grad,
@@ -1447,23 +2068,33 @@ def _sigmoid_gate_bwd_amax_kernel(
     n_elements,
     BLOCK: tl.constexpr,
 ):
-    """Sigmoid-gate backward with fused post-BF16 ordered-int32 global amax reduction on ``dgate``."""
-    cells = tl.program_id(0).to(tl.int64) * BLOCK + tl.arange(0, BLOCK)
-    in_cell = cells < n_elements
-    grad = tl.load(grad_ptr + cells, mask=in_cell, other=0.0)
-    attention = tl.load(attention_ptr + cells, mask=in_cell, other=0.0)
-    gate = tl.load(gate_ptr + cells, mask=in_cell, other=0.0).to(tl.float32)
+    """Sigmoid-gate backward with persistent grid-stride post-BF16 ordered-int32 global amax on ``dgate``."""
+    n_elems_i64 = tl.cast(n_elements, tl.int64)
+    pid = tl.program_id(0).to(tl.int64)
+    stride = tl.num_programs(0).to(tl.int64) * BLOCK
     dtype = grad_ptr.dtype.element_ty
-    sigmoid = tl.sigmoid(gate).to(dtype)
-    dattention = (grad.to(tl.float32) * sigmoid.to(tl.float32)).to(dtype)
-    tl.store(dattention_ptr + cells, dattention, mask=in_cell)
-    grad_sigmoid = (grad.to(tl.float32) * attention.to(tl.float32)).to(dtype).to(tl.float32)
-    sigmoid = sigmoid.to(tl.float32)
-    dgate_out = (grad_sigmoid * (1.0 - sigmoid) * sigmoid).to(dtype)
-    tl.store(dgate_ptr + cells, dgate_out, mask=in_cell)
-    dgate_f32 = tl.where(in_cell, dgate_out.to(tl.float32), 0.0)
-    dgate_nan = tl.sum((dgate_f32 != dgate_f32).to(tl.int32), axis=0) > 0
-    dgate_max = tl.max(tl.abs(dgate_f32), axis=0)
+    cta_dgate_max = tl.zeros((BLOCK,), dtype=tl.float32)
+    offs = tl.arange(0, BLOCK)
+    base = pid * BLOCK
+    while base < n_elems_i64:
+        cells = base + offs
+        in_cell = cells < n_elems_i64
+        grad = tl.load(grad_ptr + cells, mask=in_cell, other=0.0)
+        attention = tl.load(attention_ptr + cells, mask=in_cell, other=0.0)
+        gate = tl.load(gate_ptr + cells, mask=in_cell, other=0.0).to(tl.float32)
+        sigmoid = tl.sigmoid(gate).to(dtype)
+        dattention = (grad.to(tl.float32) * sigmoid.to(tl.float32)).to(dtype)
+        tl.store(dattention_ptr + cells, dattention, mask=in_cell)
+        grad_sigmoid = (grad.to(tl.float32) * attention.to(tl.float32)).to(dtype).to(tl.float32)
+        sigmoid = sigmoid.to(tl.float32)
+        dgate_out = (grad_sigmoid * (1.0 - sigmoid) * sigmoid).to(dtype)
+        tl.store(dgate_ptr + cells, dgate_out, mask=in_cell)
+        dgate_abs = tl.where(in_cell, tl.abs(dgate_out.to(tl.float32)), 0.0)
+        dgate_is_nan = (cta_dgate_max != cta_dgate_max) | (dgate_abs != dgate_abs)
+        cta_dgate_max = tl.where(dgate_is_nan, cta_dgate_max + dgate_abs, tl.maximum(cta_dgate_max, dgate_abs))
+        base += stride
+    dgate_nan = tl.sum((cta_dgate_max != cta_dgate_max).to(tl.int32), axis=0) > 0
+    dgate_max = tl.max(cta_dgate_max, axis=0)
     local_bits = tl.where(dgate_nan, 0x7FC00000, dgate_max.to(tl.int32, bitcast=True))
     tl.atomic_max(dgate_amax_bits_ptr, local_bits, sem="relaxed", scope="gpu")
 
@@ -1494,7 +2125,8 @@ def _launch_sigmoid_gate_backward(
     n_elements = attention.numel()
     if emit_gate_amax and dgate.dtype == torch.bfloat16 and grad.dtype == torch.bfloat16 and n_elements > 0:
         amax_bits = torch.zeros((1,), dtype=torch.int32, device=dgate.device)
-        _sigmoid_gate_bwd_amax_kernel[(triton.cdiv(n_elements, _POINTWISE_BLOCK),)](
+        n_tiles = triton.cdiv(n_elements, _POINTWISE_BLOCK)
+        _sigmoid_gate_bwd_amax_kernel[(_bwd_amax_grid_size(n_tiles, dgate.device),)](
             grad, attention, gate, dattention, dgate, amax_bits, n_elements, BLOCK=_POINTWISE_BLOCK
         )
         attach_nvfp4_amax_bits(dgate, amax_bits)
@@ -1602,33 +2234,44 @@ def _sigmoid_gate_bwd_coat_fp8_amax_kernel(
     BLOCK_GROUPS: tl.constexpr,
     BLOCK: tl.constexpr,
 ):
-    """Direct-COAT FP8 sigmoid-gate backward with fused post-BF16 ordered-int32 global amax on ``dgate``."""
+    """Direct-COAT FP8 sigmoid-gate backward with persistent grid-stride post-BF16 ordered-int32 global amax."""
+    n_groups_i64 = tl.cast(n_groups, tl.int64)
     pid = tl.program_id(0).to(tl.int64)
-    g_offs = pid * BLOCK_GROUPS + tl.arange(0, BLOCK_GROUPS).to(tl.int64)
-    g_mask = g_offs < n_groups
-    e_offs = g_offs[:, None] * GROUP_SIZE + tl.arange(0, GROUP_SIZE)[None, :]
-    mask = g_mask[:, None]
-
-    grad = tl.load(grad_ptr + e_offs, mask=mask, other=0.0)
-    qa = tl.load(q_attn_ptr + e_offs, mask=mask, other=0.0).to(tl.float32)
-    sa = tl.load(s_attn_ptr + g_offs, mask=g_mask, other=0.0)
-    attention = (qa * sa[:, None]).to(tl.bfloat16)
-
-    qg = tl.load(q_gate_ptr + e_offs, mask=mask, other=0.0).to(tl.float32)
-    sg = tl.load(s_gate_ptr + g_offs, mask=g_mask, other=0.0)
-    gate = (qg * sg[:, None]).to(tl.bfloat16).to(tl.float32)
-
+    g_stride = tl.num_programs(0).to(tl.int64) * BLOCK_GROUPS
     dtype = grad_ptr.dtype.element_ty
-    sigmoid = tl.sigmoid(gate).to(dtype)
-    dattention = (grad.to(tl.float32) * sigmoid.to(tl.float32)).to(dtype)
-    tl.store(dattention_ptr + e_offs, dattention, mask=mask)
-    grad_sigmoid = (grad.to(tl.float32) * attention.to(tl.float32)).to(dtype).to(tl.float32)
-    sigmoid = sigmoid.to(tl.float32)
-    dgate_out = (grad_sigmoid * (1.0 - sigmoid) * sigmoid).to(dtype)
-    tl.store(dgate_ptr + e_offs, dgate_out, mask=mask)
-    dgate_f32 = tl.reshape(tl.where(mask, dgate_out.to(tl.float32), 0.0), (BLOCK,))
-    dgate_nan = tl.sum((dgate_f32 != dgate_f32).to(tl.int32), axis=0) > 0
-    dgate_max = tl.max(tl.abs(dgate_f32), axis=0)
+    cta_dgate_max = tl.zeros((BLOCK_GROUPS, GROUP_SIZE), dtype=tl.float32)
+    g_arange = tl.arange(0, BLOCK_GROUPS).to(tl.int64)
+    e_arange = tl.arange(0, GROUP_SIZE)
+    g_base = pid * BLOCK_GROUPS
+    while g_base < n_groups_i64:
+        g_offs = g_base + g_arange
+        g_mask = g_offs < n_groups_i64
+        e_offs = g_offs[:, None] * GROUP_SIZE + e_arange[None, :]
+        mask = g_mask[:, None]
+
+        grad = tl.load(grad_ptr + e_offs, mask=mask, other=0.0)
+        qa = tl.load(q_attn_ptr + e_offs, mask=mask, other=0.0).to(tl.float32)
+        sa = tl.load(s_attn_ptr + g_offs, mask=g_mask, other=0.0)
+        attention = (qa * sa[:, None]).to(tl.bfloat16)
+
+        qg = tl.load(q_gate_ptr + e_offs, mask=mask, other=0.0).to(tl.float32)
+        sg = tl.load(s_gate_ptr + g_offs, mask=g_mask, other=0.0)
+        gate = (qg * sg[:, None]).to(tl.bfloat16).to(tl.float32)
+
+        sigmoid = tl.sigmoid(gate).to(dtype)
+        dattention = (grad.to(tl.float32) * sigmoid.to(tl.float32)).to(dtype)
+        tl.store(dattention_ptr + e_offs, dattention, mask=mask)
+        grad_sigmoid = (grad.to(tl.float32) * attention.to(tl.float32)).to(dtype).to(tl.float32)
+        sigmoid = sigmoid.to(tl.float32)
+        dgate_out = (grad_sigmoid * (1.0 - sigmoid) * sigmoid).to(dtype)
+        tl.store(dgate_ptr + e_offs, dgate_out, mask=mask)
+        dgate_abs = tl.where(mask, tl.abs(dgate_out.to(tl.float32)), 0.0)
+        dgate_is_nan = (cta_dgate_max != cta_dgate_max) | (dgate_abs != dgate_abs)
+        cta_dgate_max = tl.where(dgate_is_nan, cta_dgate_max + dgate_abs, tl.maximum(cta_dgate_max, dgate_abs))
+        g_base += g_stride
+    dgate_flat = tl.reshape(cta_dgate_max, (BLOCK,))
+    dgate_nan = tl.sum((dgate_flat != dgate_flat).to(tl.int32), axis=0) > 0
+    dgate_max = tl.max(dgate_flat, axis=0)
     local_bits = tl.where(dgate_nan, 0x7FC00000, dgate_max.to(tl.int32, bitcast=True))
     tl.atomic_max(dgate_amax_bits_ptr, local_bits, sem="relaxed", scope="gpu")
 
@@ -1699,7 +2342,8 @@ def _launch_sigmoid_gate_backward_coat_fp8(
     if n_groups > 0:
         if emit_gate_amax and dgate.dtype == torch.bfloat16 and grad.dtype == torch.bfloat16:
             amax_bits = torch.zeros((1,), dtype=torch.int32, device=dgate.device)
-            _sigmoid_gate_bwd_coat_fp8_amax_kernel[(triton.cdiv(n_groups, block_groups),)](
+            n_tiles = triton.cdiv(n_groups, block_groups)
+            _sigmoid_gate_bwd_coat_fp8_amax_kernel[(_bwd_amax_grid_size(n_tiles, dgate.device),)](
                 grad,
                 q_attn,
                 s_attn,
@@ -2180,7 +2824,10 @@ class _CenteredRMSNorm(torch.autograd.Function):
         eps: float,
         emit_mxfp8: bool = False,
         emit_bwd_amax: bool = False,
+        residual: torch.Tensor | None = None,
     ) -> torch.Tensor:
+        if residual is not None:
+            _validate_residual(x, residual)
         can_emit_mxfp8 = (
             emit_mxfp8
             and sm120_norm_quant_fusion_enabled()
@@ -2190,6 +2837,7 @@ class _CenteredRMSNorm(torch.autograd.Function):
             and x.ndim >= 2
             and x.numel() > 0
             and int(x.shape[-1]) % _NORM_COLUMNS == 0
+            and (residual is None or not x.is_cuda or _resolve_norm_1pass_block(int(x.shape[-1])) is not None)
         )
         gs: int | None = None
         if bool(ctx.next_functions) and any(ctx.needs_input_grad[:2]) and muse_direct_coat_enabled():
@@ -2199,12 +2847,18 @@ class _CenteredRMSNorm(torch.autograd.Function):
         if gs is not None:
             if x.is_cuda:
                 if can_emit_mxfp8:
-                    out, packed_x, rstd, q_f8, sf_u8 = _launch_centered_norm_pack_coat_fp8_mxfp8(x, weight, eps, gs)
+                    out, packed_x, rstd, q_f8, sf_u8 = _launch_centered_norm_pack_coat_fp8_mxfp8(
+                        x, weight, eps, gs, residual=residual
+                    )
                     publish_prequantized_mxfp8(out, q_f8, sf_u8)
                 else:
-                    out, packed_x, rstd = _launch_centered_norm_pack_coat_fp8(x, weight, eps, gs)
+                    out, packed_x, rstd = _launch_centered_norm_pack_coat_fp8(x, weight, eps, gs, residual=residual)
             else:
-                out = _centered_norm_eager(x, weight, eps)
+                out = (
+                    _centered_norm_residual_eager(x, residual, weight, eps)
+                    if residual is not None
+                    else _centered_norm_eager(x, weight, eps)
+                )
                 if can_emit_mxfp8:
                     out = out.contiguous()
                     q_f8, sf_u8 = quantize_mxfp8_blocked_ref(out.reshape(-1, out.shape[-1]))
@@ -2218,18 +2872,23 @@ class _CenteredRMSNorm(torch.autograd.Function):
         else:
             if x.is_cuda:
                 if can_emit_mxfp8:
-                    out, x, rstd, q_f8, sf_u8 = _launch_centered_norm_mxfp8(x, weight, eps)
+                    out, x, rstd, q_f8, sf_u8 = _launch_centered_norm_mxfp8(x, weight, eps, residual=residual)
                     publish_prequantized_mxfp8(out, q_f8, sf_u8)
                 else:
-                    out, x, rstd = _launch_centered_norm(x, weight, eps)
+                    out, x, rstd = _launch_centered_norm(x, weight, eps, residual=residual)
             else:
-                out = _centered_norm_eager(x, weight, eps)
+                out = (
+                    _centered_norm_residual_eager(x, residual, weight, eps)
+                    if residual is not None
+                    else _centered_norm_eager(x, weight, eps)
+                )
                 if can_emit_mxfp8:
                     out = out.contiguous()
                     q_f8, sf_u8 = quantize_mxfp8_blocked_ref(out.reshape(-1, out.shape[-1]))
                     publish_prequantized_mxfp8(out, q_f8, sf_u8)
                 rstd = None
-            ctx.save_for_backward(x, weight, rstd)
+            if any(ctx.needs_input_grad[:2]):
+                ctx.save_for_backward(x, weight, rstd)
             ctx.x_coat_group_size = None
             ctx.x_shape = tuple(x.shape)
         ctx.eps = eps
@@ -2239,6 +2898,9 @@ class _CenteredRMSNorm(torch.autograd.Function):
     @staticmethod
     @once_differentiable
     def backward(ctx, grad: torch.Tensor):
+        dresidual = grad if ctx.needs_input_grad[5] else None
+        if not (ctx.needs_input_grad[0] or ctx.needs_input_grad[1]):
+            return None, None, None, None, None, dresidual
         if ctx.x_coat_group_size is not None:
             q_x, s_x, weight, rstd = ctx.saved_tensors
             emit_amax = bool(
@@ -2270,7 +2932,7 @@ class _CenteredRMSNorm(torch.autograd.Function):
                 if emit_amax and dx is not None and dx.dtype == torch.bfloat16:
                     dx = dx.contiguous()
                     attach_nvfp4_amax_bits(dx, encode_nvfp4_amax_bits_ref(dx))
-            return dx, dweight, None, None, None
+            return dx, dweight, None, None, None, dresidual
         x, weight, rstd = ctx.saved_tensors
         emit_amax = bool(
             ctx.emit_bwd_amax
@@ -2293,7 +2955,7 @@ class _CenteredRMSNorm(torch.autograd.Function):
             if emit_amax and dx is not None and dx.dtype == torch.bfloat16:
                 dx = dx.contiguous()
                 attach_nvfp4_amax_bits(dx, encode_nvfp4_amax_bits_ref(dx))
-        return dx, dweight, None, None, None
+        return dx, dweight, None, None, None, dresidual
 
 
 class _QKNormRoPE(torch.autograd.Function):
@@ -2587,10 +3249,11 @@ def centered_rms_norm(
     weight: torch.Tensor,
     eps: float,
     *,
+    residual: torch.Tensor | None = None,
     emit_mxfp8: bool = False,
     emit_bwd_amax: bool = False,
 ) -> torch.Tensor:
-    return _CenteredRMSNorm.apply(x, weight, eps, emit_mxfp8, emit_bwd_amax)
+    return _CenteredRMSNorm.apply(x, weight, eps, emit_mxfp8, emit_bwd_amax, residual)
 
 
 def qk_norm_rope(

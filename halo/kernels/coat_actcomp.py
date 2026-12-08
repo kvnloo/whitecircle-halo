@@ -4,8 +4,12 @@
 from __future__ import annotations
 
 import contextlib
+import functools
+import itertools
 import math
 import threading
+import weakref
+from collections import OrderedDict
 from collections.abc import Callable, Iterable, Iterator
 from dataclasses import dataclass
 from typing import Any, NamedTuple
@@ -13,7 +17,7 @@ from typing import Any, NamedTuple
 import torch
 import torch.nn as nn
 
-from halo.env import coat_actcomp_mode
+from halo.env import coat_actcomp_mode, coat_sibling_dedup_enabled
 
 try:
     import triton
@@ -54,8 +58,13 @@ _CAST_OR_VIEW_GRAD_FN_PREFIXES = (
     "AliasBackward",
 )
 _MAX_PARAM_TRACE_DEPTH = 8
+# Wide enough to span attention intermediates between Q/K/V and post-SDPA attention gates without holding strong refs.
+_COAT_SIBLING_CACHE_MAX_ENTRIES = 16
+_COAT_CAPTURE_TRACKED_ATTR = "_halo_coat_capture_tracked"
 
 _coat_scope_local = threading.local()
+_capture_epoch_counter = itertools.count(1)
+_capture_epoch_local = threading.local()
 _protected_storage_providers: list[Callable[[], Iterable[int]]] = []
 
 
@@ -82,6 +91,23 @@ class _CoatActCompScope:
     stats: CoatActCompStats | None = None
 
 
+@dataclass(frozen=True)
+class _PackMemoEntry:
+    """Weakref-verified forward sibling-dedup record holding zero strong references to GPU tensors."""
+
+    owner_ref: weakref.ReferenceType[torch.Tensor]
+    owner_version: int
+    storage_ref: weakref.ReferenceType[torch.UntypedStorage]
+    storage_cdata: int
+    data_ptr: int
+    q_ref: weakref.ReferenceType[torch.Tensor]
+    s_ref: weakref.ReferenceType[torch.Tensor]
+    q_version: int
+    s_version: int
+    orig_shape: tuple[int, ...]
+    group_size: int
+
+
 @dataclass
 class CoatActCompStats:
     """Optional diagnostic counters populated while a :func:`coat_actcomp_context` scope runs."""
@@ -90,6 +116,8 @@ class CoatActCompStats:
     bypassed_count: int = 0
     orig_bytes: int = 0
     compressed_bytes: int = 0
+    dedup_hit_count: int = 0
+    dedup_saved_bytes: int = 0
 
     @property
     def compression_ratio(self) -> float:
@@ -498,6 +526,71 @@ def pack_active_coat_activation(
     return packed
 
 
+def _capture_epochs() -> dict[tuple[int, int], int]:
+    epochs: dict[tuple[int, int], int] | None = getattr(_capture_epoch_local, "epochs", None)
+    if epochs is None:
+        epochs = {}
+        _capture_epoch_local.epochs = epochs
+    return epochs
+
+
+def _patch_cuda_graph_capture_tracking() -> None:
+    """Attach a per-stream monotonic capture epoch to ``torch.cuda.CUDAGraph.capture_begin``/``capture_end`` so
+    separate CUDA graph captures on the same stream never share forward COAT memo entries."""
+    graph_cls = getattr(torch.cuda, "CUDAGraph", None)
+    if graph_cls is None:
+        return
+    orig_begin = getattr(graph_cls, "capture_begin", None)
+    orig_end = getattr(graph_cls, "capture_end", None)
+    if orig_begin is None or orig_end is None or getattr(orig_begin, _COAT_CAPTURE_TRACKED_ATTR, False):
+        return
+
+    @functools.wraps(orig_begin)
+    def _tracked_capture_begin(self, *args, **kwargs):
+        result = orig_begin(self, *args, **kwargs)
+        key = (int(torch.cuda.current_device()), int(torch.cuda.current_stream().cuda_stream))
+        _capture_epochs()[key] = next(_capture_epoch_counter)
+        return result
+
+    @functools.wraps(orig_end)
+    def _tracked_capture_end(self, *args, **kwargs):
+        key = (int(torch.cuda.current_device()), int(torch.cuda.current_stream().cuda_stream))
+        try:
+            return orig_end(self, *args, **kwargs)
+        finally:
+            _capture_epochs().pop(key, None)
+
+    setattr(_tracked_capture_begin, _COAT_CAPTURE_TRACKED_ATTR, True)
+    setattr(_tracked_capture_end, _COAT_CAPTURE_TRACKED_ATTR, True)
+    graph_cls.capture_begin = _tracked_capture_begin
+    graph_cls.capture_end = _tracked_capture_end
+
+
+def _active_cuda_execution_context(tensor: torch.Tensor) -> tuple[int, int, int] | None:
+    """Return ``(device_index, stream_id, capture_id)`` for CUDA tensors, or ``None`` for non-CUDA tensors.
+
+    ``capture_id`` is ``0`` outside capture, a positive epoch unique to each tracked ``CUDAGraph.capture_begin`` call,
+    and ``-1`` if capture began outside Python tracking (in which case memoization is skipped conservatively).
+    """
+    if not tensor.is_cuda:
+        return None
+    dev_idx = tensor.device.index if tensor.device.index is not None else int(torch.cuda.current_device())
+    stream_id = int(torch.cuda.current_stream(tensor.device).cuda_stream)
+    if not torch.cuda.is_current_stream_capturing():
+        return (dev_idx, stream_id, 0)
+    capture_id = _capture_epochs().get((dev_idx, stream_id))
+    return (dev_idx, stream_id, -1 if capture_id is None else capture_id)
+
+
+def _root_owner(tensor: torch.Tensor) -> torch.Tensor:
+    """Return the outermost autograd base tensor so sibling views share one owner while detached or ``set_``-aliased
+    tensors stay distinct."""
+    cur = tensor
+    while cur._base is not None:
+        cur = cur._base
+    return cur
+
+
 @contextlib.contextmanager
 def coat_actcomp_context(
     model: nn.Module | None = None,
@@ -522,6 +615,8 @@ def coat_actcomp_context(
         if protected_cast_weight_shapes is None
         else protected_cast_weight_shapes
     )
+    dedup_enabled = coat_sibling_dedup_enabled()
+    pack_cache: OrderedDict[tuple[Any, ...], _PackMemoEntry] = OrderedDict()
 
     def _pack_hook(tensor: torch.Tensor) -> tuple[bool, PackedCoatActivation | torch.Tensor]:
         active_gs = resolve_pack_group_size(
@@ -537,7 +632,96 @@ def coat_actcomp_context(
                 stats.bypassed_count += 1
             # Return a detached alias so an op saving its own output cannot create a graph-retaining cycle.
             return (False, tensor.detach())
+
+        owner = _root_owner(tensor) if dedup_enabled else tensor
+        cuda_ctx = _active_cuda_execution_context(tensor) if dedup_enabled else None
+        can_memoize = (
+            dedup_enabled
+            and owner.requires_grad
+            and not (torch.is_inference_mode_enabled() or tensor.is_inference() or owner.is_inference())
+            and (cuda_ctx is None or cuda_ctx[2] >= 0)
+        )
+        memo_key: tuple[Any, ...] | None = None
+        storage: torch.UntypedStorage | None = None
+        storage_ptr = 0
+        storage_cdata = 0
+        owner_version = 0
+        if can_memoize:
+            storage = tensor.untyped_storage()
+            storage_ptr = storage.data_ptr()
+            storage_cdata = storage._cdata
+            owner_version = owner._version
+            memo_key = (
+                id(owner),
+                storage_ptr,
+                tensor.storage_offset(),
+                tuple(tensor.shape),
+                tuple(tensor.stride()),
+                tensor.dtype,
+                tensor.device,
+                cuda_ctx,
+                tensor._version,
+                owner_version,
+                active_gs,
+            )
+            entry = pack_cache.get(memo_key)
+            if entry is not None:
+                live_owner = entry.owner_ref()
+                live_storage = entry.storage_ref()
+                live_q = entry.q_ref()
+                live_s = entry.s_ref()
+                if (
+                    live_owner is owner
+                    and live_owner._version == entry.owner_version
+                    and live_storage is storage
+                    and live_storage._cdata == entry.storage_cdata == storage_cdata
+                    and live_storage.data_ptr() == entry.data_ptr
+                    and live_q is not None
+                    and live_s is not None
+                    and not (live_q.is_inference() or live_s.is_inference())
+                    and live_q._version == entry.q_version
+                    and live_s._version == entry.s_version
+                    and live_q.untyped_storage().nbytes() > 0
+                    and live_s.untyped_storage().nbytes() > 0
+                ):
+                    pack_cache.move_to_end(memo_key)
+                    reused = PackedCoatActivation(
+                        q_data=live_q,
+                        scales=live_s,
+                        orig_shape=entry.orig_shape,
+                        group_size=entry.group_size,
+                    )
+                    if stats is not None:
+                        stats.dedup_hit_count += 1
+                        stats.dedup_saved_bytes += (
+                            live_q.numel() * live_q.element_size() + live_s.numel() * live_s.element_size()
+                        )
+                    return (True, reused)
+                pack_cache.pop(memo_key, None)
+
         packed = pack_bf16_to_coat_fp8(tensor, group_size=active_gs)
+        if (
+            can_memoize
+            and memo_key is not None
+            and storage is not None
+            and not (packed.q_data.is_inference() or packed.scales.is_inference())
+        ):
+            pack_cache[memo_key] = _PackMemoEntry(
+                owner_ref=weakref.ref(owner),
+                owner_version=owner_version,
+                storage_ref=weakref.ref(storage),
+                storage_cdata=storage_cdata,
+                data_ptr=storage_ptr,
+                q_ref=weakref.ref(packed.q_data),
+                s_ref=weakref.ref(packed.scales),
+                q_version=packed.q_data._version,
+                s_version=packed.scales._version,
+                orig_shape=packed.orig_shape,
+                group_size=packed.group_size,
+            )
+            pack_cache.move_to_end(memo_key)
+            while len(pack_cache) > _COAT_SIBLING_CACHE_MAX_ENTRIES:
+                pack_cache.popitem(last=False)
         if stats is not None:
             stats.packed_count += 1
             stats.orig_bytes += tensor.numel() * tensor.element_size()
@@ -569,4 +753,8 @@ def coat_actcomp_context(
         with torch.autograd.graph.saved_tensors_hooks(_pack_hook, _unpack_hook):
             yield
     finally:
+        pack_cache.clear()
         _coat_scope_local.active = prev_scope
+
+
+_patch_cuda_graph_capture_tracking()
