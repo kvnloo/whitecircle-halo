@@ -92,6 +92,10 @@ _MODE_FORMATS: dict[str, tuple[str, str]] = {
 _dense_weight_cache: dict[int, tuple[tuple, _CachedDenseWeight | None]] = {}
 # Weakref-finalized backward-only transposed NVFP4 weight cache (e.g. frozen LM heads with BF16 forward).
 _nvfp4_bwd_only_weight_cache: dict[int, tuple[tuple, _QuantizedMatrix | None]] = {}
+# Strong pins for backward-only NVFP4 packs referenced by captured CUDA Graphs, keyed by id(weight) and released on
+# weight GC or explicit teardown so eager opt-out never frees a live graph pack and teardown never leaks 0.89 GB.
+_nvfp4_bwd_only_captured_pins: dict[int, list[_QuantizedMatrix]] = {}
+_nvfp4_bwd_only_captured_pin_ids: set[int] = set()
 _NVFP4_BWD_WEIGHT_STRIP_ROWS = 1024
 # Weakref-finalized forward-only MXFP8 weight cache (e.g. frozen unpadded LM heads with untouched backward).
 _mxfp8_fwd_only_weight_cache: dict[int, tuple[tuple, _QuantizedMatrix | None]] = {}
@@ -2229,6 +2233,38 @@ def _quantize_transposed_nvfp4_stripped_cuda(
     return _QuantizedMatrix(qdata=q_u8, scale=sf_fp8, quant_format="nvfp4", per_tensor_scale=pts)
 
 
+def _release_nvfp4_bwd_captured_pins_by_id(weight_id: int) -> None:
+    entries = _nvfp4_bwd_only_captured_pins.pop(weight_id, None)
+    if entries:
+        for entry in entries:
+            _nvfp4_bwd_only_captured_pin_ids.discard(id(entry))
+
+
+def pin_sm120_nvfp4_bwd_weight(weight: torch.Tensor, entry: _QuantizedMatrix) -> None:
+    """Pin a cached NVFP4 backward-only weight pack referenced by a captured CUDA Graph to ``weight``'s lifetime so
+    eager opt-out cannot free its GPU memory while the graph is live, and model/weight GC frees it cleanly."""
+    eid = id(entry)
+    if eid in _nvfp4_bwd_only_captured_pin_ids:
+        return
+    wid = id(weight)
+    is_new = wid not in _nvfp4_bwd_only_captured_pins
+    _nvfp4_bwd_only_captured_pins.setdefault(wid, []).append(entry)
+    _nvfp4_bwd_only_captured_pin_ids.add(eid)
+    if is_new:
+        weakref.finalize(weight, _release_nvfp4_bwd_captured_pins_by_id, wid)
+
+
+def release_sm120_nvfp4_bwd_captured_pins(weight: torch.Tensor | None = None) -> None:
+    """Release captured-graph NVFP4 backward weight pins for ``weight`` (or all weights) during graph teardown."""
+    if torch.cuda.is_available() and torch.cuda.is_current_stream_capturing():
+        return
+    if weight is None:
+        _nvfp4_bwd_only_captured_pins.clear()
+        _nvfp4_bwd_only_captured_pin_ids.clear()
+    else:
+        _release_nvfp4_bwd_captured_pins_by_id(id(weight))
+
+
 def has_sm120_nvfp4_bwd_weight(weight: torch.Tensor) -> bool:
     """Whether ``weight`` currently has a live matching NVFP4 backward-only pack in cache."""
     four_six = sm120_dense_lowp_four_six()
@@ -2248,18 +2284,29 @@ def get_or_build_sm120_nvfp4_bwd_weight(
     """Return a lazily cached transposed NVFP4 pack of frozen BF16 ``weight [V, H]`` (``W^T [H, V]``).
 
     Leaves the resident BF16 ``weight`` untouched for exact target + top-K row gathers and BF16 fallback. Never
-    allocates or queries CUDA memory info during stream capture (returns ``None`` on a capture-time miss) and
-    skips caching if building (plus any caller-supplied ``extra_bytes`` such as chunk scratch) would breach the
-    configured minimum free VRAM floor.
+    allocates or queries CUDA memory info during stream capture (returns ``None`` on a capture-time miss; pins hits
+    to ``weight``'s lifetime so eager opt-out cannot free a captured pack) and checks ``extra_bytes`` (newly needed
+    chunk scratch plus live logits tile) against the minimum free VRAM floor on both cache hits and misses.
     """
     if weight.requires_grad or is_sm120_weight_mutable_alias(weight):
         return None
     four_six = sm120_dense_lowp_four_six()
     key = id(weight)
     fp = _nvfp4_bwd_only_weight_fingerprint(weight, four_six)
+    extra = max(0, int(extra_bytes))
     record = _nvfp4_bwd_only_weight_cache.get(key)
     if record is not None and record[0] == fp:
-        return record[1]
+        entry = record[1]
+        if entry is not None:
+            capturing = weight.is_cuda and torch.cuda.is_current_stream_capturing()
+            if extra > 0 and not capturing:
+                min_free = int(sm120_dense_lowp_min_free_gb() * _DECIMAL_GB)
+                driver_free, _ = torch.cuda.mem_get_info(weight.device)
+                if driver_free - extra < min_free:
+                    return None
+            if capturing:
+                pin_sm120_nvfp4_bwd_weight(weight, entry)
+        return entry
     if not supports_sm120_nvfp4_bwd_only_weight(weight):
         return None
     if torch.cuda.is_current_stream_capturing():
@@ -2270,7 +2317,7 @@ def get_or_build_sm120_nvfp4_bwd_weight(
     transient = min(hidden_dim, _NVFP4_BWD_WEIGHT_STRIP_ROWS) * vocab_size * weight.element_size()
     min_free = int(sm120_dense_lowp_min_free_gb() * _DECIMAL_GB)
     driver_free, _ = torch.cuda.mem_get_info(device)
-    if driver_free - (needed + transient + max(0, int(extra_bytes))) < min_free:
+    if driver_free - (needed + transient + extra) < min_free:
         _nvfp4_bwd_only_weight_cache[key] = (fp, None)
         weakref.finalize(weight, _nvfp4_bwd_only_weight_cache.pop, key, None)
         return None
@@ -2287,10 +2334,18 @@ def get_or_build_sm120_nvfp4_bwd_weight(
 
 
 def evict_sm120_nvfp4_bwd_weight(weight: torch.Tensor) -> bool:
-    """Evict a cached backward-only NVFP4 weight pack when opted out (no-op during CUDA Graph capture)."""
+    """Evict an unpinned backward-only NVFP4 weight pack when opted out (no-op during CUDA Graph capture or if
+    pinned by a prior CUDA Graph capture)."""
     if weight.is_cuda and torch.cuda.is_current_stream_capturing():
         return False
-    return _nvfp4_bwd_only_weight_cache.pop(id(weight), None) is not None
+    key = id(weight)
+    record = _nvfp4_bwd_only_weight_cache.get(key)
+    if record is None:
+        return False
+    entry = record[1]
+    if entry is not None and id(entry) in _nvfp4_bwd_only_captured_pin_ids:
+        return False
+    return _nvfp4_bwd_only_weight_cache.pop(key, None) is not None
 
 
 def supports_sm120_mxfp8_fwd_only_weight(weight: torch.Tensor) -> bool:
@@ -2410,11 +2465,19 @@ def get_or_build_sm120_mxfp8_fwd_weight(
         return None
     key = id(weight)
     fp = _mxfp8_fwd_only_weight_fingerprint(weight)
+    extra = max(0, int(extra_bytes))
     record = _mxfp8_fwd_only_weight_cache.get(key)
     if record is not None and record[0] == fp:
         entry = record[1]
-        if entry is not None and weight.is_cuda and torch.cuda.is_current_stream_capturing():
-            pin_sm120_mxfp8_fwd_weight(weight, entry)
+        if entry is not None:
+            capturing = weight.is_cuda and torch.cuda.is_current_stream_capturing()
+            if extra > 0 and not capturing:
+                min_free = int(sm120_dense_lowp_min_free_gb() * _DECIMAL_GB)
+                driver_free, _ = torch.cuda.mem_get_info(weight.device)
+                if driver_free - extra < min_free:
+                    return None
+            if capturing:
+                pin_sm120_mxfp8_fwd_weight(weight, entry)
         return entry
     if not supports_sm120_mxfp8_fwd_only_weight(weight):
         return None
@@ -2430,7 +2493,7 @@ def get_or_build_sm120_mxfp8_fwd_weight(
     )
     min_free = int(sm120_dense_lowp_min_free_gb() * _DECIMAL_GB)
     driver_free, _ = torch.cuda.mem_get_info(device)
-    if driver_free - (needed + transient + max(0, int(extra_bytes))) < min_free:
+    if driver_free - (needed + transient + extra) < min_free:
         _mxfp8_fwd_only_weight_cache[key] = (fp, None)
         weakref.finalize(weight, _mxfp8_fwd_only_weight_cache.pop, key, None)
         return None
@@ -2530,16 +2593,18 @@ def clear_sm120_dense_weight_cache(weight: torch.Tensor | None = None) -> None:
     capturing = torch.cuda.is_available() and torch.cuda.is_current_stream_capturing()
     if weight is None:
         _dense_weight_cache.clear()
-        _nvfp4_bwd_only_weight_cache.clear()
         if not capturing:
+            _nvfp4_bwd_only_weight_cache.clear()
+            _nvfp4_bwd_only_captured_pins.clear()
+            _nvfp4_bwd_only_captured_pin_ids.clear()
             _mxfp8_fwd_only_weight_cache.clear()
             _mxfp8_fwd_only_captured_pins.clear()
             _mxfp8_fwd_only_captured_pin_ids.clear()
         clear_sm120_wt_streamers()
     else:
         _dense_weight_cache.pop(id(weight), None)
-        _nvfp4_bwd_only_weight_cache.pop(id(weight), None)
         if not capturing:
+            _nvfp4_bwd_only_weight_cache.pop(id(weight), None)
             _mxfp8_fwd_only_weight_cache.pop(id(weight), None)
         invalidate_streamed_sm120_weight(id(weight))
 

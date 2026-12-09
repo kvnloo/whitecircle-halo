@@ -2202,6 +2202,11 @@ def discover_sm120_dense_lora_modules(
     seen_weight_ids: set[int] = set()
     min_params = sm120_dense_lowp_min_params() if respect_min_params else 0
     is_muse = _is_muse_glimmer_model(model)
+    muse_text_decoder_ids: set[int] | None = None
+    if is_muse:
+        resolved_layers = _resolve_text_decoder_layers(model)
+        if resolved_layers is not None:
+            muse_text_decoder_ids = {id(child) for child in resolved_layers[1].modules()}
     for mod_name, module in model.named_modules():
         base = _frozen_base_layer(module)
         if base is None or id(base.weight) in seen_weight_ids:
@@ -2214,7 +2219,7 @@ def discover_sm120_dense_lora_modules(
         leaf_name = mod_name.rsplit(".", 1)[-1]
         if leaf_name:
             register_sm120_weight_proj_names(base.weight, leaf_name)
-        if is_muse:
+        if is_muse and muse_text_decoder_ids is not None and id(module) in muse_text_decoder_ids:
             register_sm120_w6a8_fwd_weight(base.weight)
         discovered.append((mod_name, leaf_name, base))
     return discovered

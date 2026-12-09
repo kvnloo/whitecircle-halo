@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import gc
 import inspect
 from unittest.mock import patch
 
@@ -944,14 +945,29 @@ def test_bwd_only_weight_cache_headroom_guard_and_capture_miss_behavior(monkeypa
         sm120_dense_lowp._nvfp4_bwd_only_weight_fingerprint(w, True),
         w_pack,
     )
-    # Pinning captured graph buffers keeps strong refs alive across per-device opt-out eviction.
-    muse_glimmer._pin_nvfp4_captured_buffers(torch.device("cpu"), w_pack, s1)
-    assert sm120_dense_lowp.evict_sm120_nvfp4_bwd_weight(w) is True
-    assert id(w) not in sm120_dense_lowp._nvfp4_bwd_only_weight_cache
+    # Pinning captured graph buffers keeps strong refs alive across opt-out and frees cleanly on release or weight GC.
+    sm120_dense_lowp.pin_sm120_nvfp4_bwd_weight(w, w_pack)
+    muse_glimmer._pin_nvfp4_captured_buffers(w, w_pack, s1)
+    assert sm120_dense_lowp.evict_sm120_nvfp4_bwd_weight(w) is False
+    assert id(w) in sm120_dense_lowp._nvfp4_bwd_only_weight_cache
     muse_glimmer._clear_nvfp4_chunk_scratch(torch.device("cpu"))
     assert torch.device("cpu") not in muse_glimmer._nvfp4_chunk_scratch_cache
-    pinned = muse_glimmer._nvfp4_captured_graph_pins.get(torch.device("cpu"), [])
+    pinned = muse_glimmer._nvfp4_captured_graph_pins.get(id(w), [])
     assert w_pack in pinned and s1 in pinned
+    muse_glimmer.release_muse_nvfp4_bwd_captured_pins(w)
+    assert id(w) not in muse_glimmer._nvfp4_captured_graph_pins
+    assert sm120_dense_lowp.evict_sm120_nvfp4_bwd_weight(w) is True
+    # Weight GC automatically drops weakref-finalized NVFP4 capture pins without leaking ~0.89 GB packs.
+    w_tmp = torch.randn((192, 128), dtype=torch.bfloat16)
+    wid_tmp = id(w_tmp)
+    sm120_dense_lowp.pin_sm120_nvfp4_bwd_weight(w_tmp, w_pack)
+    muse_glimmer._pin_nvfp4_captured_buffers(w_tmp, w_pack, s1)
+    assert wid_tmp in muse_glimmer._nvfp4_captured_graph_pins
+    assert wid_tmp in sm120_dense_lowp._nvfp4_bwd_only_captured_pins
+    del w_tmp
+    gc.collect()
+    assert wid_tmp not in muse_glimmer._nvfp4_captured_graph_pins
+    assert wid_tmp not in sm120_dense_lowp._nvfp4_bwd_only_captured_pins
     muse_glimmer._clear_nvfp4_chunk_scratch()
     assert not muse_glimmer._nvfp4_captured_graph_pins
 

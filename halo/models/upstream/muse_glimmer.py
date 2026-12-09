@@ -48,11 +48,13 @@ from halo.kernels.sm120_dense_lowp import (
     has_sm120_nvfp4_bwd_weight,
     has_trainable_storage_alias,
     pin_sm120_mxfp8_fwd_weight,
+    pin_sm120_nvfp4_bwd_weight,
     quack_mxfp8_mm,
     quack_nvfp4_mm,
     quantize_2d_mxfp8_cuda,
     register_sm120_mutable_storage_alias,
     release_sm120_mxfp8_fwd_captured_pins,
+    release_sm120_nvfp4_bwd_captured_pins,
     supports_sm120_mxfp8_fwd_only_weight,
     supports_sm120_nvfp4_bwd_only_weight,
     warm_sm120_mxfp8_fwd_gemm,
@@ -94,17 +96,32 @@ class _NVFP4ChunkScratch:
 
 _NVFP4ScratchKey = tuple[int, int, int, torch.dtype]
 _nvfp4_chunk_scratch_cache: dict[torch.device, dict[_NVFP4ScratchKey, _NVFP4ChunkScratch]] = {}
-# Retain strong refs to NVFP4 weights and scratch referenced by captured CUDA Graphs so eager opt-out cannot free them.
-_nvfp4_captured_graph_pins: dict[torch.device, list[object]] = {}
+# Keyed by id(weight) and finalized on weight GC so model teardown releases captured packs/scratch automatically.
+_nvfp4_captured_graph_pins: dict[int, list[object]] = {}
 
 
-def _pin_nvfp4_captured_buffers(device: torch.device, *objs: object) -> None:
-    pinned = _nvfp4_captured_graph_pins.setdefault(device, [])
+def _pin_nvfp4_captured_buffers(weight: torch.Tensor, *objs: object) -> None:
+    wid = id(weight)
+    is_new = wid not in _nvfp4_captured_graph_pins
+    pinned = _nvfp4_captured_graph_pins.setdefault(wid, [])
     existing = {id(obj) for obj in pinned}
     for obj in objs:
         if obj is not None and id(obj) not in existing:
             pinned.append(obj)
             existing.add(id(obj))
+    if is_new:
+        weakref.finalize(weight, _nvfp4_captured_graph_pins.pop, wid, None)
+
+
+def release_muse_nvfp4_bwd_captured_pins(weight: torch.Tensor | None = None) -> None:
+    """Release captured-graph NVFP4 LM-head pins for ``weight`` (or all weights) when graphs are torn down."""
+    if torch.cuda.is_available() and torch.cuda.is_current_stream_capturing():
+        return
+    if weight is None:
+        _nvfp4_captured_graph_pins.clear()
+    else:
+        _nvfp4_captured_graph_pins.pop(id(weight), None)
+    release_sm120_nvfp4_bwd_captured_pins(weight)
 
 
 def _find_cached_nvfp4_chunk_scratch(
@@ -196,7 +213,8 @@ def _get_or_alloc_nvfp4_chunk_scratch(
 def _clear_nvfp4_chunk_scratch(device: torch.device | None = None) -> None:
     if device is None:
         _nvfp4_chunk_scratch_cache.clear()
-        _nvfp4_captured_graph_pins.clear()
+        if not (torch.cuda.is_available() and torch.cuda.is_current_stream_capturing()):
+            _nvfp4_captured_graph_pins.clear()
     elif not (device.type == "cuda" and torch.cuda.is_current_stream_capturing()):
         _nvfp4_chunk_scratch_cache.pop(device, None)
 
@@ -341,11 +359,9 @@ def _resolve_mxfp8_fwd_plan(
         return False, None, None
     had_pack = has_sm120_mxfp8_fwd_weight(weight)
     scratch_bytes = _estimate_new_mxfp8_fwd_scratch_bytes(hidden.device, max_chunk, hidden_dim)
-    w_fwd_mxfp8 = (
-        get_or_build_sm120_mxfp8_fwd_weight(weight, extra_bytes=scratch_bytes)
-        if scratch_bytes > 0
-        else get_or_build_sm120_mxfp8_fwd_weight(weight)
-    )
+    logits_tile_bytes = max_chunk * int(weight.shape[0]) * max(1, out_dtype.itemsize)
+    extra_bytes = scratch_bytes + logits_tile_bytes
+    w_fwd_mxfp8 = get_or_build_sm120_mxfp8_fwd_weight(weight, extra_bytes=extra_bytes)
     if w_fwd_mxfp8 is None:
         return False, None, None
     mxfp8_fwd_scratch = _get_or_alloc_mxfp8_fwd_chunk_scratch(hidden.device, max_chunk, hidden_dim)
@@ -590,14 +606,10 @@ def _run_fused_triton_ce_chunks(
         if nvfp4_eligible
         else 0
     )
+    logits_tile_bytes = max_chunk * vocab_size * max(1, out_dtype.itemsize)
+    nvfp4_extra_bytes = nvfp4_scratch_bytes + logits_tile_bytes
     w_bwd_nvfp4 = (
-        (
-            get_or_build_sm120_nvfp4_bwd_weight(weight, extra_bytes=nvfp4_scratch_bytes)
-            if nvfp4_scratch_bytes > 0
-            else get_or_build_sm120_nvfp4_bwd_weight(weight)
-        )
-        if nvfp4_eligible
-        else None
+        get_or_build_sm120_nvfp4_bwd_weight(weight, extra_bytes=nvfp4_extra_bytes) if nvfp4_eligible else None
     )
     nvfp4_scratch = (
         _get_or_alloc_nvfp4_chunk_scratch(hidden.device, max_chunk, vocab_size, hidden_dim, out_dtype)
@@ -629,7 +641,8 @@ def _run_fused_triton_ce_chunks(
     if w_bwd_nvfp4 is not None and nvfp4_scratch is not None:
         assert grad_hidden is not None and grad_scale is not None
         if hidden.is_cuda and torch.cuda.is_current_stream_capturing():
-            _pin_nvfp4_captured_buffers(hidden.device, w_bwd_nvfp4, nvfp4_scratch)
+            pin_sm120_nvfp4_bwd_weight(weight, w_bwd_nvfp4)
+            _pin_nvfp4_captured_buffers(weight, w_bwd_nvfp4, nvfp4_scratch)
         with torch.no_grad():
             for i in range(0, num_rows, chunk_rows):
                 end = min(i + chunk_rows, num_rows)
@@ -787,7 +800,10 @@ def _chunked_muse_loss_backward(
 class _ChunkedMuseLoss(torch.autograd.Function):
     @staticmethod
     def forward(ctx, hidden, weight, targets, denominator, transform, chunk_rows):
-        ctx.save_for_backward(hidden, weight, targets)
+        # Preserve final hidden activations losslessly under COAT so two-pass backward recomputes exact logits/top-K.
+        save_hidden_as_int16 = is_coat_actcomp_context_active() and hidden.dtype == torch.bfloat16
+        ctx.hidden_saved_as_int16 = save_hidden_as_int16
+        ctx.save_for_backward(hidden.view(torch.int16) if save_hidden_as_int16 else hidden, weight, targets)
         ctx.denominator, ctx.transform, ctx.chunk_rows = denominator, transform, chunk_rows
         ctx.autocast = torch.is_autocast_enabled(hidden.device.type)
         ctx.autocast_dtype = torch.get_autocast_dtype(hidden.device.type)
@@ -850,6 +866,8 @@ class _ChunkedMuseLoss(torch.autograd.Function):
     @torch.autograd.function.once_differentiable
     def backward(ctx, grad_loss, _grad_hits, _grad_entropy):
         hidden, weight, targets = ctx.saved_tensors
+        if ctx.hidden_saved_as_int16:
+            hidden = hidden.view(torch.bfloat16)
         notify_sm120_wt_backward_start(hidden.device)
         grad_hidden, grad_weight = _chunked_muse_loss_backward(
             hidden,
@@ -1023,7 +1041,8 @@ def _apply_chunked_muse_loss(
             return _SinglePassChunkedMuseLoss.apply(
                 active_hidden, weight, active_targets, denominator, transform, chunk_rows, expected_grad, guaranteed
             )
-    return _ChunkedMuseLoss.apply(active_hidden, weight, active_targets, denominator, transform, chunk_rows)
+    with _bypass_coat_saved_tensors_hooks():
+        return _ChunkedMuseLoss.apply(active_hidden, weight, active_targets, denominator, transform, chunk_rows)
 
 
 def _chunked_causal_loss(hidden, weight, labels, transform: HeadTransform, num_items_in_batch=None):

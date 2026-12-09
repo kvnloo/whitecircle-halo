@@ -1789,9 +1789,9 @@ def test_stack_muse_v6_full_composition_cross_feature_interactions(monkeypatch):
     assert res_nolazy.scale == pytest.approx(0.55)
 
 
-def test_stack_muse_v7_defaults_and_w6a8_vs_lmhead_scope(monkeypatch):
-    """Verify all five v7 feature defaults are active together and W6A8 forward packing stays strictly scoped to
-    Muse Glimmer's frozen decoder dense projections without touching lm_head."""
+def test_muse_glimmer_lowp_lmhead_and_w6a8_defaults_and_text_decoder_scope(monkeypatch):
+    """Verify Muse Glimmer's SM120 low-precision defaults are active together and W6A8 forward packing stays strictly
+    scoped to frozen text-decoder dense projections without touching lm_head or vision adapters."""
     for var in (
         "HALO_MUSE_LORAFUSION_BWD_MIN_DY_BYTES",
         "HALO_MUSE_LM_HEAD_NVFP4_BWD",
@@ -1829,15 +1829,24 @@ def test_stack_muse_v7_defaults_and_w6a8_vs_lmhead_scope(monkeypatch):
         assert lowp_mod.is_sm120_w6a8_fwd_weight(lin.weight) is True
         assert resolve_sm120_dense_formats(proj_names=(leaf,), weight=lin.weight) == ("mxfp6_e2m3_packed", "nvfp4")
 
-    # lm_head must never be opted into W6A8; it uses the dedicated unpadded MXFP8 forward + NVFP4-SR backward path.
+    # lm_head and vision adapters must never be opted into W6A8 even when respect_min_params=False.
     assert lowp_mod.is_sm120_w6a8_fwd_weight(base.lm_head.weight) is False
     assert resolve_sm120_dense_formats(proj_names=("lm_head",), weight=base.lm_head.weight) == ("mxfp8", "nvfp4")
+    vis_base = _tiny_muse_model(num_layers=2).to(torch.bfloat16)
+    vis_model = get_peft_model(
+        vis_base,
+        LoraConfig(r=4, lora_alpha=8, target_modules=r".*vision_tower\..*(q_proj|k_proj|v_proj|out_proj)"),
+    ).train()
+    vis_discovered = discover_sm120_dense_lora_modules(vis_model, respect_min_params=False)
+    assert len(vis_discovered) > 0
+    for _, _, lin in vis_discovered:
+        assert lowp_mod.is_sm120_w6a8_fwd_weight(lin.weight) is False
 
 
-def test_stack_muse_v7_combined_mxfp8_fwd_and_nvfp4_topk8_bwd(monkeypatch):
+def test_muse_glimmer_combined_mxfp8_fwd_and_nvfp4_topk8_bwd_composition(monkeypatch):
     """Verify unpadded MXFP8 LM-head forward and exact target + top-8 NVFP4-SR backward execute together cleanly
-    in both single-pass and two-pass chunked CE, preserve ctx forward-plan pinning across env opt-out, pass
-    scratch headroom bytes into NVFP4 admission, and evict fresh NVFP4 packs if scratch allocation fails."""
+    in both single-pass and two-pass chunked CE, keep two-pass saved hidden lossless under COAT, check extra_bytes
+    headroom on cache hits as well as misses, and evict fresh NVFP4 packs if scratch allocation fails."""
     monkeypatch.delenv("HALO_MUSE_LM_HEAD_FWD_LOWP", raising=False)
     monkeypatch.delenv("HALO_MUSE_LM_HEAD_NVFP4_BWD", raising=False)
     monkeypatch.delenv("HALO_MUSE_FUSED_TRITON_CE", raising=False)
@@ -1911,7 +1920,7 @@ def test_stack_muse_v7_combined_mxfp8_fwd_and_nvfp4_topk8_bwd(monkeypatch):
         calls.append("split_nvfp4_ce")
         assert topk_idx_out.shape == (raw.shape[0], MUSE_CE_SPLIT_TOP_K)
         assert topk_coeff_out.shape == (raw.shape[0], MUSE_CE_SPLIT_TOP_K)
-        with torch.enable_grad():
+        with torch.enable_grad(), muse_upstream_mod._bypass_coat_saved_tensors_hooks():
             raw_leaf = raw.detach().requires_grad_()
             logits = transform.scale_logits(raw_leaf)
             losses = torch.nn.functional.cross_entropy(
@@ -1971,7 +1980,7 @@ def test_stack_muse_v7_combined_mxfp8_fwd_and_nvfp4_topk8_bwd(monkeypatch):
         hits_out,
     ):
         calls.append("inplace_ce_fwd" if not compute_grad else "inplace_ce_bwd")
-        with torch.enable_grad():
+        with torch.enable_grad(), muse_upstream_mod._bypass_coat_saved_tensors_hooks():
             raw_leaf = raw.detach().requires_grad_()
             logits = transform.scale_logits(raw_leaf)
             losses = torch.nn.functional.cross_entropy(
@@ -2032,41 +2041,73 @@ def test_stack_muse_v7_combined_mxfp8_fwd_and_nvfp4_topk8_bwd(monkeypatch):
             "nvfp4_bwd_mm",
             "add_target_rows",
         ]
-        # First call must pass positive scratch headroom bytes into NVFP4 admission.
-        assert len(nvfp4_extra_bytes_seen) == 1 and nvfp4_extra_bytes_seen[0] > 0
+        # First call must pass scratch + logits-tile headroom bytes into NVFP4 admission.
+        logits_tile_bytes = 8 * vocab_size * torch.bfloat16.itemsize
+        assert len(nvfp4_extra_bytes_seen) == 1 and nvfp4_extra_bytes_seen[0] > logits_tile_bytes
 
-        # 2. Two-pass combined MXFP8 fwd + top-8 NVFP4-SR bwd, opting out of MXFP8 between fwd and bwd:
-        # ctx.mxfp8_fwd_plan must still recompute backward logits with the exact MXFP8 forward plan!
+        # 2. Two-pass combined MXFP8 fwd + top-8 NVFP4-SR bwd under active COAT, opting out of MXFP8 between fwd and
+        # bwd: saved hidden must stay lossless (uncompressed by COAT) and ctx.mxfp8_fwd_plan must lock backward logits.
         calls.clear()
-        loss_tp, hits_tp, ent_tp = muse_upstream_mod._ChunkedMuseLoss.apply(
-            hidden_tp, weight, targets, denominator, transform, 8
-        )
+        coat_stats_tp = CoatActCompStats()
+        with coat_actcomp_context(
+            None,
+            enabled=True,
+            group_size=16,
+            min_numel=1,
+            min_last_dim=16,
+            protected_storage_ptrs={weight.untyped_storage().data_ptr()},
+            stats=coat_stats_tp,
+        ):
+            loss_tp, hits_tp, ent_tp = muse_upstream_mod._ChunkedMuseLoss.apply(
+                hidden_tp, weight, targets, denominator, transform, 8
+            )
+            assert coat_stats_tp.packed_count == 0
+            assert calls == [
+                "mxfp8_quant",
+                "mxfp8_mm",
+                "inplace_ce_fwd",
+                "mxfp8_quant",
+                "mxfp8_mm",
+                "inplace_ce_fwd",
+            ]
+            calls.clear()
+            with monkeypatch.context() as mp:
+                mp.setenv("HALO_MUSE_LM_HEAD_FWD_LOWP", "off")
+                loss_tp.backward()
         assert calls == [
             "mxfp8_quant",
             "mxfp8_mm",
-            "inplace_ce_fwd",
+            "split_nvfp4_ce",
+            "nvfp4_bwd_mm",
+            "add_target_rows",
             "mxfp8_quant",
             "mxfp8_mm",
-            "inplace_ce_fwd",
+            "split_nvfp4_ce",
+            "nvfp4_bwd_mm",
+            "add_target_rows",
         ]
-        calls.clear()
+        # Second call reused cached NVFP4 scratch -> extra_bytes equals the live logits tile only.
+        assert nvfp4_extra_bytes_seen[-1] == logits_tile_bytes
+
+        # Cache-hit extra_bytes headroom check must reject both cached MXFP8 and NVFP4 head packs when VRAM is tight.
         with monkeypatch.context() as mp:
-            mp.setenv("HALO_MUSE_LM_HEAD_FWD_LOWP", "off")
-            loss_tp.backward()
-        assert calls == [
-            "mxfp8_quant",
-            "mxfp8_mm",
-            "split_nvfp4_ce",
-            "nvfp4_bwd_mm",
-            "add_target_rows",
-            "mxfp8_quant",
-            "mxfp8_mm",
-            "split_nvfp4_ce",
-            "nvfp4_bwd_mm",
-            "add_target_rows",
-        ]
-        # Second call reused cached NVFP4 scratch -> extra_bytes == 0.
-        assert nvfp4_extra_bytes_seen[-1] == 0
+            lowp_mod.clear_sm120_dense_weight_cache(weight)
+            mp.setattr(lowp_mod, "supports_sm120_mxfp8_fwd_only_weight", lambda _w: True)
+            mp.setattr(lowp_mod, "supports_sm120_nvfp4_bwd_only_weight", lambda _w: True)
+            mp.setattr(lowp_mod, "_quantize_mxfp8_fwd_weight_cuda", lambda _w: fake_w_fwd)
+            mp.setattr(lowp_mod, "_quantize_transposed_nvfp4_stripped_cuda", lambda _w, **_kw: fake_w_bwd)
+            mp.setattr(torch.cuda, "is_current_stream_capturing", lambda: False)
+            mp.setenv("HALO_SM120_DENSE_LOWP_MIN_FREE_GB", "0")
+            mp.setattr(torch.cuda, "mem_get_info", lambda _dev: (40_000_000_000, 80_000_000_000))
+            assert lowp_mod.get_or_build_sm120_mxfp8_fwd_weight(weight) is fake_w_fwd
+            assert lowp_mod.get_or_build_sm120_nvfp4_bwd_weight(weight) is fake_w_bwd
+            mp.setattr(torch.cuda, "mem_get_info", lambda _dev: (1_024, 80_000_000_000))
+            assert lowp_mod.get_or_build_sm120_mxfp8_fwd_weight(weight, extra_bytes=2_048) is None
+            assert lowp_mod.get_or_build_sm120_nvfp4_bwd_weight(weight, extra_bytes=2_048) is None
+            mp.setattr(torch.cuda, "mem_get_info", lambda _dev: (40_000_000_000, 80_000_000_000))
+            assert lowp_mod.get_or_build_sm120_mxfp8_fwd_weight(weight, extra_bytes=2_048) is fake_w_fwd
+            assert lowp_mod.get_or_build_sm120_nvfp4_bwd_weight(weight, extra_bytes=2_048) is fake_w_bwd
+            lowp_mod.clear_sm120_dense_weight_cache(weight)
 
         torch.testing.assert_close(loss_sp, loss_tp, atol=0.0, rtol=0.0)
         assert int(hits_sp.item()) == int(hits_tp.item())
@@ -2103,9 +2144,9 @@ def test_stack_muse_v7_combined_mxfp8_fwd_and_nvfp4_topk8_bwd(monkeypatch):
         muse_upstream_mod._clear_nvfp4_chunk_scratch()
 
 
-def test_stack_muse_v7_packed_kv_nocopy_and_fused_qk_rope_bhsd_composition(monkeypatch):
+def test_muse_glimmer_packed_kv_nocopy_and_fused_qk_rope_bhsd_composition(monkeypatch):
     """Verify zero-copy packed KV slices feed directly into fused BHSD qk_norm_rope with head-dim-aligned strides
-    and compose cleanly with all v7 defaults active in a full Muse Glimmer LoRA forward+backward step."""
+    and compose cleanly with default Muse Glimmer optimizations in a full LoRA forward+backward step."""
     for var in (
         "HALO_MUSE_LORAFUSION_BWD_MIN_DY_BYTES",
         "HALO_MUSE_LM_HEAD_NVFP4_BWD",
@@ -2138,7 +2179,7 @@ def test_stack_muse_v7_packed_kv_nocopy_and_fused_qk_rope_bhsd_composition(monke
     assert q_bhsd.grad is not None and k_bhsd.grad is not None
     assert torch.isfinite(q_bhsd.grad).all() and torch.isfinite(k_bhsd.grad).all()
 
-    # 2. Full Muse Glimmer LoRA forward+backward parity with all v7 features enabled vs kill-switched reference.
+    # 2. Full Muse Glimmer LoRA forward+backward parity with default optimizations enabled vs kill-switched reference.
     torch.manual_seed(709)
     base = _tiny_muse_model(num_layers=2).to(torch.bfloat16)
     lora_cfg = LoraConfig(
@@ -2147,16 +2188,16 @@ def test_stack_muse_v7_packed_kv_nocopy_and_fused_qk_rope_bhsd_composition(monke
         lora_dropout=0.05,
         target_modules=["q_proj", "k_proj", "v_proj", "o_proj", "gate_proj", "up_proj", "down_proj"],
     )
-    model_v7 = get_peft_model(base, lora_cfg)
+    model_opt = get_peft_model(base, lora_cfg)
     with torch.no_grad():
-        for name, param in model_v7.named_parameters():
+        for name, param in model_opt.named_parameters():
             if "lora_B" in name:
                 param.normal_(0.0, 0.02)
-    model_ref = copy.deepcopy(model_v7)
+    model_ref = copy.deepcopy(model_opt)
     patch_peft_lora_linear()
-    apply_muse_glimmer_pointwise(model_v7)
+    apply_muse_glimmer_pointwise(model_opt)
     apply_muse_glimmer_pointwise(model_ref)
-    assert fused_lora_mod.pack_model_frozen_kv_base_weights(model_v7) == 2
+    assert fused_lora_mod.pack_model_frozen_kv_base_weights(model_opt) == 2
 
     vocab_size = int(base.config.text_config.vocab_size)
     ids = torch.randint(0, vocab_size, (2, 8), generator=torch.Generator().manual_seed(711))
@@ -2169,8 +2210,8 @@ def test_stack_muse_v7_packed_kv_nocopy_and_fused_qk_rope_bhsd_composition(monke
         static_muse_chunked_loss(True),
         muse_single_pass_lm_head_scale(1.0, guaranteed=True),
     ):
-        out_v7 = model_v7(input_ids=ids, labels=labels, num_items_in_batch=num_items, use_cache=False)
-        out_v7.loss.backward()
+        out_opt = model_opt(input_ids=ids, labels=labels, num_items_in_batch=num_items, use_cache=False)
+        out_opt.loss.backward()
 
     torch.manual_seed(909)
     reset_lora_dropout_seed_counter(torch.device("cpu"), 909)
@@ -2189,18 +2230,18 @@ def test_stack_muse_v7_packed_kv_nocopy_and_fused_qk_rope_bhsd_composition(monke
             out_ref = model_ref(input_ids=ids, labels=labels, num_items_in_batch=num_items, use_cache=False)
             out_ref.loss.backward()
 
-    torch.testing.assert_close(out_v7.loss, out_ref.loss, atol=1e-2, rtol=1e-2)
+    torch.testing.assert_close(out_opt.loss, out_ref.loss, atol=1e-2, rtol=1e-2)
     checked = 0
-    for name, p_v7 in model_v7.named_parameters():
-        if not p_v7.requires_grad:
+    for name, p_opt in model_opt.named_parameters():
+        if not p_opt.requires_grad:
             continue
         p_ref = model_ref.get_parameter(name)
         if p_ref.grad is None:
-            assert p_v7.grad is None, f"unexpected grad on unused param: {name}"
+            assert p_opt.grad is None, f"unexpected grad on unused param: {name}"
             continue
-        assert p_v7.grad is not None and torch.isfinite(p_v7.grad).all(), f"non-finite grad: {name}"
+        assert p_opt.grad is not None and torch.isfinite(p_opt.grad).all(), f"non-finite grad: {name}"
         cos_sim = torch.nn.functional.cosine_similarity(
-            p_v7.grad.float().flatten(), p_ref.grad.float().flatten(), dim=0
+            p_opt.grad.float().flatten(), p_ref.grad.float().flatten(), dim=0
         )
         assert float(cos_sim.item()) > 0.999, f"grad mismatch for {name}: cos={cos_sim.item()}"
         checked += 1
