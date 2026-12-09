@@ -9,7 +9,11 @@ from collections.abc import Sequence
 
 import torch
 
-from halo.env import muse_grouped_philox_fanin_enabled, muse_lorafusion_bwd_enabled
+from halo.env import (
+    muse_grouped_philox_fanin_enabled,
+    muse_lorafusion_bwd_enabled,
+    muse_lorafusion_bwd_min_dy_bytes,
+)
 from halo.kernels.lora_dropout import (
     PHILOX_CHUNK,
     PHILOX_GROUP,
@@ -33,6 +37,8 @@ _LORAFUSION_BLOCK_M = 64
 _LORAFUSION_DY_BLOCK_M_WIDE_RANK = 32
 _LORAFUSION_BLOCK_N = 128
 _LORAFUSION_REDUCE_BLOCK_ROW = 64
+_LORAFUSION_TARGET_CTAS = 256
+_LORAFUSION_MAX_SPLIT_M = 32
 # Keep FP32 dH partial buffers inside the GPU L2 cache budget; wider shapes route to cuBLAS split-K.
 _LORAFUSION_MAX_DH_PART_BYTES = 96 * 10**6
 _DX_FANIN_BLOCK_M = 32
@@ -918,6 +924,7 @@ def supports_muse_lorafusion_bwd_dy_dh_db(
     lora_b_dtype: torch.dtype,
     compute_dh: bool = True,
     compute_db: bool = True,
+    enforce_l2_gate: bool = True,
 ) -> bool:
     """Whether ``(dH, dW_B)`` qualifies for single-read wide-``dY`` Triton fusion on CUDA."""
     if not (muse_lorafusion_bwd_enabled() and _HAS_TRITON and grad_out_2d.is_cuda):
@@ -939,6 +946,13 @@ def supports_muse_lorafusion_bwd_dy_dh_db(
     r_pad = max(16, _next_power_of_2(rank))
     _, group_n = _resolve_dy_group_n(r_pad, n_out, lora_dtype)
     split_n = math.ceil(n_out / group_n)
+    if enforce_l2_gate:
+        min_dy_bytes = muse_lorafusion_bwd_min_dy_bytes()
+        if min_dy_bytes > 0:
+            # Keep L2-resident dY tensors and narrow low-occupancy grids on cuBLAS instead of spilling FP32 partials.
+            dy_bytes = n_rows * n_out * lora_dtype.itemsize
+            if dy_bytes < min_dy_bytes or split_n * _LORAFUSION_MAX_SPLIT_M < _LORAFUSION_TARGET_CTAS:
+                return False
     dh_part_bytes = split_n * n_rows * rank * 4
     return not (split_n > 1 and dh_part_bytes > _LORAFUSION_MAX_DH_PART_BYTES)
 
@@ -982,6 +996,7 @@ def fused_lora_bwd_dy_dh_db(
     compute_dh: bool = True,
     compute_db: bool = True,
     split_m_override: int | None = None,
+    enforce_l2_gate: bool = True,
 ) -> tuple[torch.Tensor | None, torch.Tensor | None]:
     """Compute ``dH = scaling * (dY @ W_B)`` and ``dW_B = scaling * (dY^T @ h)`` in a single wide-``dY`` HBM pass
     on CUDA when eligible, falling back cleanly to exact cuBLAS/CPU ``torch.mm`` otherwise."""
@@ -996,6 +1011,7 @@ def fused_lora_bwd_dy_dh_db(
         lora_b_dtype=lora_b_dtype,
         compute_dh=compute_dh,
         compute_db=compute_db,
+        enforce_l2_gate=enforce_l2_gate,
     ):
         return _eager_lora_bwd_dy_dh_db(
             grad_out_2d,
@@ -1032,7 +1048,13 @@ def fused_lora_bwd_dy_dh_db(
         split_m = max(1, int(split_m_override))
         m_chunk = max(block_m, math.ceil(math.ceil(n_rows / block_m) / split_m) * block_m)
     else:
-        split_m, m_chunk = _choose_split_m(n_rows, block_m, split_n, target_ctas=256, max_splits=32)
+        split_m, m_chunk = _choose_split_m(
+            n_rows,
+            block_m,
+            split_n,
+            target_ctas=_LORAFUSION_TARGET_CTAS,
+            max_splits=_LORAFUSION_MAX_SPLIT_M,
+        )
 
     direct_dh = split_n == 1
     direct_db = split_m == 1
@@ -1350,6 +1372,7 @@ def warm_muse_lora_bwd_kernels(
                             lora_dtype=lora_dtype,
                             lora_b_dtype=weight_dtype,
                             split_m_override=split_m,
+                            enforce_l2_gate=False,
                         )
                     _warmed_b2_sigs.add(sig)
 

@@ -33,9 +33,18 @@ _MIN_BLOCK_SIZE = 128
 _MAX_BLOCK_SIZE = 4096
 _SPLIT_PASS1_MAX_BLOCK_SIZE = 2048
 _TARGET_ROW_ADD_BLOCK_H = 1024
+MUSE_CE_SPLIT_TOP_K = 8
 
 _warmed_ce_variants: set[tuple[int, torch.dtype, int, bool, bool]] = set()
-_warmed_split_nvfp4_variants: set[tuple[int, torch.dtype, int, bool, bool, bool]] = set()
+_warmed_split_nvfp4_variants: set[tuple[int, torch.dtype, int, bool, bool, bool, bool]] = set()
+
+
+def _can_use_inv_softcap(dtype: torch.dtype, cap_f: float) -> bool:
+    """Whether ``x * float32(1 / cap)`` matches ``div_rn(x, cap)`` after rounding to ``dtype`` for all finite values."""
+    if not (math.isfinite(cap_f) and cap_f > 0.0):
+        return False
+    # Exact powers of two have exact reciprocals in IEEE 754; BF16 cap=20.0 is exhaustively bit-exact across all BF16s.
+    return math.frexp(cap_f)[0] == 0.5 or (dtype == torch.bfloat16 and cap_f == 20.0)
 
 
 def _resolve_block_size(vocab_size: int) -> tuple[int, int]:
@@ -255,6 +264,10 @@ def _muse_ce_check_target_bounds_kernel(
         "stride_x_row",
         "stride_x_col",
         "stride_y",
+        "stride_topk_idx_row",
+        "stride_topk_idx_k",
+        "stride_topk_coeff_row",
+        "stride_topk_coeff_k",
         "ignore_index",
         "logit_scale",
         "softcap",
@@ -272,11 +285,15 @@ def _muse_softcap_ce_split_pass1_kernel(
     row_log_d_ptr,
     row_amax_ptr,
     target_coeff_ptr,
-    argmax_idx_ptr,
-    argmax_coeff_ptr,
+    topk_idx_ptr,
+    topk_coeff_ptr,
     stride_x_row,
     stride_x_col,
     stride_y,
+    stride_topk_idx_row,
+    stride_topk_idx_k,
+    stride_topk_coeff_row,
+    stride_topk_coeff_k,
     n_cols,
     ignore_index,
     logit_scale,
@@ -284,24 +301,34 @@ def _muse_softcap_ce_split_pass1_kernel(
     inv_softcap,
     HAS_LOGIT_SCALE: tl.constexpr,
     HAS_SOFTCAP: tl.constexpr,
+    USE_INV_CAP: tl.constexpr,
     RETURN_ENTROPY: tl.constexpr,
     RETURN_HITS: tl.constexpr,
     BLOCK_SIZE: tl.constexpr,
 ):
-    """Exact-target-split Pass 1: exact forward CE/entropy/hits, online exact ``row_amax(abs(dRaw_smooth))``,
-    per-row ``(m, log_d)`` metadata, and exact signed ``target_coeff = -row_scale * s'_target``."""
+    """Exact target + top-8 split Pass 1: exact forward CE/entropy/hits, online top-8 off-target ``(idx, coeff)``,
+    exact ``row_amax`` excluding target and top-8, per-row ``(m, log_d)`` metadata, and exact signed
+    ``target_coeff = (p_y - 1) * eff_scale * s'_y``."""
     zero_i64 = tl.zeros((), dtype=tl.int64)
+    zero_i32 = tl.zeros((), dtype=tl.int32)
+    neg1_i32 = tl.full((), -1, dtype=tl.int32)
     zero_f = tl.zeros((), dtype=tl.float32)
     row = tl.program_id(0).to(tl.int64)
     stride_row_i64 = zero_i64 + stride_x_row
     stride_col_i64 = zero_i64 + stride_x_col
     stride_y_i64 = zero_i64 + stride_y
+    stride_ti_row = zero_i64 + stride_topk_idx_row
+    stride_ti_k = zero_i64 + stride_topk_idx_k
+    stride_tc_row = zero_i64 + stride_topk_coeff_row
+    stride_tc_k = zero_i64 + stride_topk_coeff_k
     n_cols_i64 = zero_i64 + n_cols
     ignore_i64 = zero_i64 + ignore_index
     scale_f32 = (zero_f + logit_scale).to(tl.float32)
     cap_f32 = (zero_f + softcap).to(tl.float32)
     inv_cap_f32 = (zero_f + inv_softcap).to(tl.float32)
     dtype = x_ptr.dtype.element_ty
+    idx_dtype = topk_idx_ptr.dtype.element_ty
+    neg1_idx = neg1_i32.to(idx_dtype)
 
     row_ptr = x_ptr + row * stride_row_i64
     y = tl.load(y_ptr + row * stride_y_i64).to(tl.int64)
@@ -316,14 +343,21 @@ def _muse_softcap_ce_split_pass1_kernel(
         tl.store(row_log_d_ptr + row, zero_f)
         tl.store(row_amax_ptr + row, zero_f)
         tl.store(target_coeff_ptr + row, zero_f)
-        tl.store(argmax_idx_ptr + row, ignore_i64)
-        tl.store(argmax_coeff_ptr + row, zero_f)
+        idx_base = topk_idx_ptr + row * stride_ti_row
+        coeff_base = topk_coeff_ptr + row * stride_tc_row
+        for k in tl.static_range(8):
+            tl.store(idx_base + k * stride_ti_k, neg1_idx)
+            tl.store(coeff_base + k * stride_tc_k, zero_f)
     else:
         in_bounds = (y >= 0) & (y < n_cols_i64)
         target_raw = tl.load(row_ptr + y * stride_col_i64, mask=in_bounds, other=0.0).to(tl.float32)
         target_xs = (target_raw * scale_f32).to(dtype).to(tl.float32) if HAS_LOGIT_SCALE else target_raw
         if HAS_SOFTCAP:
-            target_u = (target_xs * inv_cap_f32).to(dtype).to(tl.float32)
+            target_u = (
+                ((target_xs * inv_cap_f32) if USE_INV_CAP else tl.math.div_rn(target_xs, cap_f32))
+                .to(dtype)
+                .to(tl.float32)
+            )
             target_t = tanh(target_u).to(dtype).to(tl.float32)
             target_logit = (target_t * cap_f32).to(dtype).to(tl.float32)
         else:
@@ -335,14 +369,34 @@ def _muse_softcap_ce_split_pass1_kernel(
         u_max = zero_f
         w_ent = zero_f
         argmax_idx = zero_i64
+        v0 = zero_f
+        v1 = zero_f
+        v2 = zero_f
+        v3 = zero_f
+        v4 = zero_f
+        v5 = zero_f
+        v6 = zero_f
+        v7 = zero_f
+        i0 = neg1_i32
+        i1 = neg1_i32
+        i2 = neg1_i32
+        i3 = neg1_i32
+        i4 = neg1_i32
+        i5 = neg1_i32
+        i6 = neg1_i32
+        i7 = neg1_i32
+        block_size_i32 = tl.full((), BLOCK_SIZE, dtype=tl.int32)
+        one_i32 = tl.full((), 1, dtype=tl.int32)
+        eight_i32 = tl.full((), 8, dtype=tl.int32)
 
         for col0 in range(0, n_cols, BLOCK_SIZE):
-            offs = (zero_i64 + col0) + tl.arange(0, BLOCK_SIZE).to(tl.int64)
+            local_offs = tl.arange(0, BLOCK_SIZE)
+            offs = (zero_i64 + col0) + local_offs.to(tl.int64)
             mask = offs < n_cols_i64
             x_raw = tl.load(row_ptr + offs * stride_col_i64, mask=mask, other=0.0).to(tl.float32)
             x_s = (x_raw * scale_f32).to(dtype).to(tl.float32) if HAS_LOGIT_SCALE else x_raw
             if HAS_SOFTCAP:
-                u_cap = (x_s * inv_cap_f32).to(dtype).to(tl.float32)
+                u_cap = ((x_s * inv_cap_f32) if USE_INV_CAP else tl.math.div_rn(x_s, cap_f32)).to(dtype).to(tl.float32)
                 t = _fast_tanh_f32(u_cap).to(dtype).to(tl.float32)
                 z = (t * cap_f32).to(dtype).to(tl.float32)
             else:
@@ -350,9 +404,10 @@ def _muse_softcap_ce_split_pass1_kernel(
                 z = x_s
             z_masked = tl.where(mask, z, float("-inf"))
             block_max = tl.max(z_masked, axis=0)
-            is_max = mask & (z == block_max)
-            first_idx = tl.min(tl.where(is_max, offs, n_cols_i64), axis=0)
-            argmax_idx = tl.where(block_max > m, first_idx, argmax_idx)
+            if RETURN_HITS:
+                is_max = mask & (z == block_max)
+                first_idx = tl.min(tl.where(is_max, offs, n_cols_i64), axis=0)
+                argmax_idx = tl.where(block_max > m, first_idx, argmax_idx)
             m_new = tl.maximum(m, block_max)
             has_finite_max = m_new > float("-inf")
             delta = tl.where(d > 0.0, m_new - m, 0.0)
@@ -362,15 +417,103 @@ def _muse_softcap_ce_split_pass1_kernel(
             if RETURN_ENTROPY:
                 diff = tl.where(probs_unnorm > 0.0, m_new - z, 0.0)
                 w_ent = alpha * (w_ent + delta * d) + tl.sum(probs_unnorm * diff, axis=0)
+            d = d * alpha + tl.sum(probs_unnorm, axis=0)
+            m = m_new
+
             off_target = mask & (offs != y)
             smooth_unnorm = tl.where(
                 off_target,
                 probs_unnorm * tl.maximum(1.0 - t * t, 0.0) if HAS_SOFTCAP else probs_unnorm,
                 0.0,
             )
-            u_max = tl.maximum(u_max * alpha, tl.max(smooth_unnorm, axis=0))
-            d = d * alpha + tl.sum(probs_unnorm, axis=0)
-            m = m_new
+
+            v0 = v0 * alpha
+            v1 = v1 * alpha
+            v2 = v2 * alpha
+            v3 = v3 * alpha
+            v4 = v4 * alpha
+            v5 = v5 * alpha
+            v6 = v6 * alpha
+            v7 = v7 * alpha
+            u_max = u_max * alpha
+
+            blk_max = tl.max(smooth_unnorm, axis=0)
+            if blk_max > v7:
+                rem = smooth_unnorm
+                rem_max = blk_max
+                it = zero_i32
+                while (rem_max > v7) & (it < eight_i32):
+                    first_loc = tl.min(tl.where(rem == rem_max, local_offs, block_size_i32), axis=0)
+                    cand_idx = (zero_i32 + col0).to(tl.int32) + first_loc
+                    u_max = tl.maximum(u_max, v7)
+                    c_v = rem_max
+                    c_i = cand_idx
+
+                    gt0 = c_v > v0
+                    nv0 = tl.where(gt0, c_v, v0)
+                    ni0 = tl.where(gt0, c_i, i0)
+                    c_v = tl.where(gt0, v0, c_v)
+                    c_i = tl.where(gt0, i0, c_i)
+                    v0 = nv0
+                    i0 = ni0
+
+                    gt1 = c_v > v1
+                    nv1 = tl.where(gt1, c_v, v1)
+                    ni1 = tl.where(gt1, c_i, i1)
+                    c_v = tl.where(gt1, v1, c_v)
+                    c_i = tl.where(gt1, i1, c_i)
+                    v1 = nv1
+                    i1 = ni1
+
+                    gt2 = c_v > v2
+                    nv2 = tl.where(gt2, c_v, v2)
+                    ni2 = tl.where(gt2, c_i, i2)
+                    c_v = tl.where(gt2, v2, c_v)
+                    c_i = tl.where(gt2, i2, c_i)
+                    v2 = nv2
+                    i2 = ni2
+
+                    gt3 = c_v > v3
+                    nv3 = tl.where(gt3, c_v, v3)
+                    ni3 = tl.where(gt3, c_i, i3)
+                    c_v = tl.where(gt3, v3, c_v)
+                    c_i = tl.where(gt3, i3, c_i)
+                    v3 = nv3
+                    i3 = ni3
+
+                    gt4 = c_v > v4
+                    nv4 = tl.where(gt4, c_v, v4)
+                    ni4 = tl.where(gt4, c_i, i4)
+                    c_v = tl.where(gt4, v4, c_v)
+                    c_i = tl.where(gt4, i4, c_i)
+                    v4 = nv4
+                    i4 = ni4
+
+                    gt5 = c_v > v5
+                    nv5 = tl.where(gt5, c_v, v5)
+                    ni5 = tl.where(gt5, c_i, i5)
+                    c_v = tl.where(gt5, v5, c_v)
+                    c_i = tl.where(gt5, i5, c_i)
+                    v5 = nv5
+                    i5 = ni5
+
+                    gt6 = c_v > v6
+                    nv6 = tl.where(gt6, c_v, v6)
+                    ni6 = tl.where(gt6, c_i, i6)
+                    c_v = tl.where(gt6, v6, c_v)
+                    c_i = tl.where(gt6, i6, c_i)
+                    v6 = nv6
+                    i6 = ni6
+
+                    v7 = c_v
+                    i7 = c_i
+
+                    rem = tl.where(local_offs == first_loc, zero_f, rem)
+                    rem_max = tl.max(rem, axis=0)
+                    it = it + one_i32
+                u_max = tl.maximum(u_max, rem_max)
+            else:
+                u_max = tl.maximum(u_max, blk_max)
 
         log_d = tl.log(d)
         ce = (m - target_logit) + log_d
@@ -386,22 +529,31 @@ def _muse_softcap_ce_split_pass1_kernel(
         target_sp = tl.maximum(1.0 - target_t * target_t, 0.0) if HAS_SOFTCAP else 1.0
         target_prob = tl.exp(target_logit - m) / d
         target_coeff = (target_prob - 1.0) * eff_scale * target_sp
-        has_diff_argmax = (argmax_idx != y) & (argmax_idx >= 0) & (argmax_idx < n_cols_i64)
-        if HAS_SOFTCAP:
-            arg_raw = tl.load(row_ptr + argmax_idx * stride_col_i64, mask=has_diff_argmax, other=0.0).to(tl.float32)
-            arg_xs = (arg_raw * scale_f32).to(dtype).to(tl.float32) if HAS_LOGIT_SCALE else arg_raw
-            arg_u = (arg_xs * inv_cap_f32).to(dtype).to(tl.float32)
-            arg_t = tanh(arg_u).to(dtype).to(tl.float32)
-            arg_sp = tl.maximum(1.0 - arg_t * arg_t, 0.0)
-        else:
-            arg_sp = 1.0
-        argmax_coeff = tl.where(has_diff_argmax, (1.0 / d) * eff_scale * arg_sp, zero_f)
+        inv_d_eff = eff_scale / d
+
         tl.store(row_m_ptr + row, m)
         tl.store(row_log_d_ptr + row, log_d)
         tl.store(row_amax_ptr + row, row_amax)
         tl.store(target_coeff_ptr + row, target_coeff)
-        tl.store(argmax_idx_ptr + row, argmax_idx)
-        tl.store(argmax_coeff_ptr + row, argmax_coeff)
+
+        idx_base = topk_idx_ptr + row * stride_ti_row
+        coeff_base = topk_coeff_ptr + row * stride_tc_row
+        tl.store(idx_base + 0 * stride_ti_k, i0.to(idx_dtype))
+        tl.store(idx_base + 1 * stride_ti_k, i1.to(idx_dtype))
+        tl.store(idx_base + 2 * stride_ti_k, i2.to(idx_dtype))
+        tl.store(idx_base + 3 * stride_ti_k, i3.to(idx_dtype))
+        tl.store(idx_base + 4 * stride_ti_k, i4.to(idx_dtype))
+        tl.store(idx_base + 5 * stride_ti_k, i5.to(idx_dtype))
+        tl.store(idx_base + 6 * stride_ti_k, i6.to(idx_dtype))
+        tl.store(idx_base + 7 * stride_ti_k, i7.to(idx_dtype))
+        tl.store(coeff_base + 0 * stride_tc_k, tl.where(i0 >= 0, v0 * inv_d_eff, zero_f))
+        tl.store(coeff_base + 1 * stride_tc_k, tl.where(i1 >= 0, v1 * inv_d_eff, zero_f))
+        tl.store(coeff_base + 2 * stride_tc_k, tl.where(i2 >= 0, v2 * inv_d_eff, zero_f))
+        tl.store(coeff_base + 3 * stride_tc_k, tl.where(i3 >= 0, v3 * inv_d_eff, zero_f))
+        tl.store(coeff_base + 4 * stride_tc_k, tl.where(i4 >= 0, v4 * inv_d_eff, zero_f))
+        tl.store(coeff_base + 5 * stride_tc_k, tl.where(i5 >= 0, v5 * inv_d_eff, zero_f))
+        tl.store(coeff_base + 6 * stride_tc_k, tl.where(i6 >= 0, v6 * inv_d_eff, zero_f))
+        tl.store(coeff_base + 7 * stride_tc_k, tl.where(i7 >= 0, v7 * inv_d_eff, zero_f))
 
 
 @triton.jit(do_not_specialize=["n_rows"])
@@ -443,6 +595,8 @@ def _muse_ce_finalize_nvfp4_pts_kernel(
         "stride_xm",
         "stride_xk",
         "stride_y",
+        "stride_topk_idx_row",
+        "stride_topk_idx_k",
         "ignore_index",
         "logit_scale",
         "softcap",
@@ -452,7 +606,7 @@ def _muse_ce_finalize_nvfp4_pts_kernel(
 def _muse_softcap_d_smooth_to_nvfp4_sr_kernel(
     x_ptr,
     y_ptr,
-    argmax_idx_ptr,
+    topk_idx_ptr,
     grad_scale_ptr,
     row_m_ptr,
     row_log_d_ptr,
@@ -466,19 +620,24 @@ def _muse_softcap_d_smooth_to_nvfp4_sr_kernel(
     stride_xm,
     stride_xk,
     stride_y,
+    stride_topk_idx_row,
+    stride_topk_idx_k,
     ignore_index,
     logit_scale,
     softcap,
     inv_softcap,
     HAS_LOGIT_SCALE: tl.constexpr,
     HAS_SOFTCAP: tl.constexpr,
+    USE_INV_CAP: tl.constexpr,
     USE_SR: tl.constexpr,
+    TOP_K: tl.constexpr = 8,
     CONTIGUOUS_K: tl.constexpr = True,
+    CONTIGUOUS_TOPK_ROW: tl.constexpr = True,
     ALIGNED_XM: tl.constexpr = False,
     ALIGNED_K64: tl.constexpr = True,
 ):
-    """Fused Pass 2: compute smooth ``dRaw_smooth = p * row_scale * s'`` in registers and emit SM120 blocked-SF
-    NVFP4-SR ``(q_u8, sf_fp8)`` directly without materializing BF16 ``dRaw`` in HBM."""
+    """Fused Pass 2: compute smooth ``dRaw_smooth = p * eff_scale * s'`` in registers excluding target and top-K
+    indices, emitting SM120 blocked-SF NVFP4-SR ``(q_u8, sf_fp8)`` directly without materializing BF16 ``dRaw``."""
     zero_i64 = tl.zeros((), dtype=tl.int64)
     zero_f = tl.zeros((), dtype=tl.float32)
     pid_m = tl.program_id(0).to(tl.int64)
@@ -489,6 +648,8 @@ def _muse_softcap_d_smooth_to_nvfp4_sr_kernel(
     sxm = tl.multiple_of((zero_i64 + stride_xm), 8) if ALIGNED_XM else (zero_i64 + stride_xm)
     sxk = zero_i64 + stride_xk
     sy = zero_i64 + stride_y
+    stride_ti_row = zero_i64 + stride_topk_idx_row
+    stride_ti_k = zero_i64 + stride_topk_idx_k
     ignore_i64 = zero_i64 + ignore_index
     k_half_i64 = rk_i64 * 32
 
@@ -511,10 +672,10 @@ def _muse_softcap_d_smooth_to_nvfp4_sr_kernel(
     rows_i64 = pid_m * 32 + offs_r32
     m_mask = rows_i64 < m_i64
     cols_i64 = rk_idx * 64 + offs_k64.to(tl.int64)
+    cols_i32 = (rk_idx * 64).to(tl.int32) + offs_k64
 
     y_vec = tl.load(y_ptr + rows_i64 * sy, mask=m_mask, other=ignore_i64).to(tl.int64)
     row_valid = m_mask & (y_vec != ignore_i64)
-    arg_vec = tl.load(argmax_idx_ptr + rows_i64, mask=row_valid, other=ignore_i64).to(tl.int64)
     row_m = tl.load(row_m_ptr + rows_i64, mask=row_valid, other=0.0).to(tl.float32)
     row_log_d = tl.load(row_log_d_ptr + rows_i64, mask=row_valid, other=0.0).to(tl.float32)
 
@@ -532,7 +693,7 @@ def _muse_softcap_d_smooth_to_nvfp4_sr_kernel(
 
     x_s = (x_raw * scale_f32).to(dtype).to(tl.float32) if HAS_LOGIT_SCALE else x_raw
     if HAS_SOFTCAP:
-        u_cap = (x_s * inv_cap_f32).to(dtype).to(tl.float32)
+        u_cap = ((x_s * inv_cap_f32) if USE_INV_CAP else tl.math.div_rn(x_s, cap_f32)).to(dtype).to(tl.float32)
         t = _fast_tanh_f32(u_cap).to(dtype).to(tl.float32)
         z = (t * cap_f32).to(dtype).to(tl.float32)
         sp = tl.maximum(1.0 - t * t, 0.0)
@@ -540,7 +701,14 @@ def _muse_softcap_d_smooth_to_nvfp4_sr_kernel(
         z = x_s
         sp = 1.0
     prob = tl.exp((z - row_m[:, None]) - row_log_d[:, None])
-    off_target_mask = load_mask & (cols_i64[None, :] != y_vec[:, None]) & (cols_i64[None, :] != arg_vec[:, None])
+    off_target_mask = load_mask & (cols_i64[None, :] != y_vec[:, None])
+    for k in tl.static_range(TOP_K):
+        if CONTIGUOUS_TOPK_ROW:
+            k_ptrs = topk_idx_ptr + k * stride_ti_k + rows_i64
+        else:
+            k_ptrs = topk_idx_ptr + rows_i64 * stride_ti_row + k * stride_ti_k
+        k_vec = tl.load(k_ptrs, mask=row_valid, other=-1).to(tl.int32)
+        off_target_mask = off_target_mask & (cols_i32[None, :] != k_vec[:, None])
     d_smooth = tl.where(off_target_mask, prob * eff_scale * sp, 0.0)
 
     x_blk = tl.reshape(d_smooth, [32, 4, 16])
@@ -587,6 +755,10 @@ def _muse_softcap_d_smooth_to_nvfp4_sr_kernel(
         "stride_w_row",
         "stride_w_col",
         "stride_y",
+        "stride_topk_idx_row",
+        "stride_topk_idx_k",
+        "stride_topk_coeff_row",
+        "stride_topk_coeff_k",
         "ignore_index",
     ],
 )
@@ -596,8 +768,8 @@ def _muse_lm_head_add_target_rows_kernel(
     w_ptr,
     y_ptr,
     target_coeff_ptr,
-    argmax_idx_ptr,
-    argmax_coeff_ptr,
+    topk_idx_ptr,
+    topk_coeff_ptr,
     vocab_size,
     hidden_dim,
     stride_dh_row,
@@ -607,11 +779,15 @@ def _muse_lm_head_add_target_rows_kernel(
     stride_w_row,
     stride_w_col,
     stride_y,
+    stride_topk_idx_row,
+    stride_topk_idx_k,
+    stride_topk_coeff_row,
+    stride_topk_coeff_k,
     ignore_index,
-    HAS_ARGMAX: tl.constexpr,
+    TOP_K: tl.constexpr,
     BLOCK_H: tl.constexpr,
 ):
-    """Exact target (+ distinct argmax) row gather-add: ``out[i] = dh_in[i] + c_y * W[y_i] + c_a * W[a_i]`` on
+    """Exact target + top-K row gather-add: ``out[i] = dh_in[i] + c_y * W[y_i] + sum_k c_k * W[idx_{i,k}]`` on
     valid rows and exact ``0.0`` on ignored rows, using 64-bit offsets across ``V * H``."""
     zero_i64 = tl.zeros((), dtype=tl.int64)
     row = tl.program_id(0).to(tl.int64)
@@ -619,6 +795,12 @@ def _muse_lm_head_add_target_rows_kernel(
     vocab_i64 = zero_i64 + vocab_size
     h_i64 = zero_i64 + hidden_dim
     ignore_i64 = zero_i64 + ignore_index
+    stride_w_row_i64 = zero_i64 + stride_w_row
+    stride_w_col_i64 = zero_i64 + stride_w_col
+    stride_ti_row = zero_i64 + stride_topk_idx_row
+    stride_ti_k = zero_i64 + stride_topk_idx_k
+    stride_tc_row = zero_i64 + stride_topk_coeff_row
+    stride_tc_k = zero_i64 + stride_topk_coeff_k
     offs = col_blk * BLOCK_H + tl.arange(0, BLOCK_H).to(tl.int64)
     mask = offs < h_i64
 
@@ -636,21 +818,23 @@ def _muse_lm_head_add_target_rows_kernel(
             other=0.0,
         ).to(tl.float32)
         w_row = tl.load(
-            w_ptr + y * (zero_i64 + stride_w_row) + offs * (zero_i64 + stride_w_col),
+            w_ptr + y * stride_w_row_i64 + offs * stride_w_col_i64,
             mask=mask & in_bounds,
             other=0.0,
         ).to(tl.float32)
         acc = dh_cur + coeff * w_row
-        if HAS_ARGMAX:
-            a_idx = tl.load(argmax_idx_ptr + row).to(tl.int64)
-            if (a_idx != y) & (a_idx >= 0) & (a_idx < vocab_i64):
-                a_coeff = tl.load(argmax_coeff_ptr + row).to(tl.float32)
-                w_arg = tl.load(
-                    w_ptr + a_idx * (zero_i64 + stride_w_row) + offs * (zero_i64 + stride_w_col),
+        idx_base = topk_idx_ptr + row * stride_ti_row
+        coeff_base = topk_coeff_ptr + row * stride_tc_row
+        for k in tl.static_range(TOP_K):
+            k_idx = tl.load(idx_base + k * stride_ti_k).to(tl.int64)
+            if (k_idx >= 0) & (k_idx < vocab_i64) & (k_idx != y):
+                k_coeff = tl.load(coeff_base + k * stride_tc_k).to(tl.float32)
+                w_k = tl.load(
+                    w_ptr + k_idx * stride_w_row_i64 + offs * stride_w_col_i64,
                     mask=mask,
                     other=0.0,
                 ).to(tl.float32)
-                acc = acc + a_coeff * w_arg
+                acc = acc + k_coeff * w_k
         tl.store(out_ptrs, acc.to(out_dtype), mask=mask)
 
 
@@ -812,16 +996,18 @@ def muse_softcap_ce_split_reference(
     ignore_index: int = LABEL_IGNORE_INDEX,
     return_entropy: bool = True,
     return_hits: bool = True,
-    return_argmax_split: bool = False,
+    top_k: int = 0,
 ):
-    """Pure-PyTorch exact off-target split reference returning ``(loss, hits, entropy, d_raw_smooth, target_coeff,
-    row_amax)`` (or with trailing ``argmax_idx, argmax_coeff`` when ``return_argmax_split=True``). Supports FP64
-    exact real-arithmetic equivalence as well as BF16/FP16/FP32."""
+    """Pure-PyTorch exact target (+ top-K off-target) split reference returning
+    ``(loss, hits, entropy, d_raw_smooth, target_coeff, row_amax)`` when ``top_k == 0``, or with trailing
+    ``(topk_idx, topk_coeff)`` when ``top_k > 0``. ``row_amax`` strictly excludes target and all top-K indices."""
     if raw.ndim != 2 or targets.ndim != 1 or raw.shape[0] != targets.shape[0]:
         raise ValueError(
             f"muse_softcap_ce_split_reference expects raw [C, V] and targets [C], got {tuple(raw.shape)} and "
             f"{tuple(targets.shape)}."
         )
+    if top_k < 0:
+        raise ValueError(f"muse_softcap_ce_split_reference requires top_k >= 0, got {top_k}.")
     n_rows, n_cols = raw.shape
     if n_cols == 0:
         raise ValueError("muse_softcap_ce_split_reference requires non-empty vocabulary dimension V > 0.")
@@ -836,7 +1022,7 @@ def muse_softcap_ce_split_reference(
         empty_smooth = torch.empty((0, n_cols), device=device, dtype=acc_dtype)
         empty_coeff = torch.empty((0,), device=device, dtype=acc_dtype)
         empty_amax = torch.empty((0,), device=device, dtype=acc_dtype)
-        if return_argmax_split:
+        if top_k > 0:
             return (
                 empty_loss,
                 empty_hits,
@@ -844,8 +1030,8 @@ def muse_softcap_ce_split_reference(
                 empty_smooth,
                 empty_coeff,
                 empty_amax,
-                torch.empty((0,), device=device, dtype=torch.int64),
-                torch.empty((0,), device=device, dtype=acc_dtype),
+                torch.empty((0, top_k), device=device, dtype=torch.int32),
+                torch.empty((0, top_k), device=device, dtype=acc_dtype),
             )
         return empty_loss, empty_hits, empty_ent, empty_smooth, empty_coeff, empty_amax
 
@@ -917,26 +1103,36 @@ def muse_softcap_ce_split_reference(
         target_sp = torch.ones_like(log_d)
 
     col_idx = torch.arange(n_cols, device=device, dtype=torch.int64).unsqueeze(0)
-    argmax_idx = torch.where(valid, z.argmax(dim=-1), torch.full_like(safe_y, int(ignore_index)))
-    safe_arg = torch.where(valid, argmax_idx, 0)
     off_target = valid.unsqueeze(-1) & (col_idx != safe_y.unsqueeze(-1))
-    if return_argmax_split:
-        off_target = off_target & (col_idx != safe_arg.unsqueeze(-1))
-    d_raw_smooth = torch.where(off_target, prob * eff_scale * sp, torch.zeros_like(prob))
+    smooth_mag = torch.where(off_target, prob * sp, torch.zeros_like(prob))
     target_prob = torch.exp(target_z - m) / d
     target_coeff = torch.where(valid, (target_prob - 1.0) * eff_scale * target_sp, torch.zeros_like(log_d))
-    row_amax = (
-        torch.where(
-            valid.unsqueeze(-1) & (col_idx != safe_y.unsqueeze(-1)), prob * eff_scale * sp, torch.zeros_like(prob)
-        )
-        .abs()
-        .amax(dim=-1)
-    )
-    if return_argmax_split:
-        arg_sp = sp.gather(1, safe_arg.unsqueeze(1)).squeeze(1)
-        diff_arg = valid & (argmax_idx != targets_i64)
-        argmax_coeff = torch.where(diff_arg, (1.0 / d) * eff_scale * arg_sp, torch.zeros_like(log_d))
-        return loss, hits, entropy, d_raw_smooth, target_coeff, row_amax, argmax_idx, argmax_coeff
+
+    if top_k > 0:
+        k_take = min(top_k, n_cols)
+        top_vals, top_pos = torch.topk(smooth_mag, k=k_take, dim=-1, largest=True, sorted=True)
+        slot_valid = valid.unsqueeze(-1) & (top_vals > 0.0)
+        idx_take = torch.where(slot_valid, top_pos.to(torch.int32), torch.full_like(top_pos, -1, dtype=torch.int32))
+        coeff_take = torch.where(slot_valid, top_vals * eff_scale, torch.zeros_like(top_vals))
+        if k_take < top_k:
+            pad_n = top_k - k_take
+            topk_idx = torch.cat([idx_take, torch.full((n_rows, pad_n), -1, device=device, dtype=torch.int32)], dim=-1)
+            topk_coeff = torch.cat([coeff_take, torch.zeros((n_rows, pad_n), device=device, dtype=acc_dtype)], dim=-1)
+        else:
+            topk_idx = idx_take
+            topk_coeff = coeff_take
+        excl_mask = off_target.clone()
+        row_arange = torch.arange(n_rows, device=device, dtype=torch.int64)
+        for k in range(k_take):
+            k_col = top_pos[:, k]
+            k_ok = slot_valid[:, k]
+            excl_mask[row_arange[k_ok], k_col[k_ok]] = False
+        d_raw_smooth = torch.where(excl_mask, prob * eff_scale * sp, torch.zeros_like(prob))
+        row_amax = d_raw_smooth.abs().amax(dim=-1)
+        return loss, hits, entropy, d_raw_smooth, target_coeff, row_amax, topk_idx, topk_coeff
+
+    d_raw_smooth = torch.where(off_target, prob * eff_scale * sp, torch.zeros_like(prob))
+    row_amax = d_raw_smooth.abs().amax(dim=-1)
     return loss, hits, entropy, d_raw_smooth, target_coeff, row_amax
 
 
@@ -946,12 +1142,12 @@ def muse_lm_head_add_target_rows_reference(
     targets: torch.Tensor,
     target_coeff: torch.Tensor,
     *,
-    argmax_idx: torch.Tensor | None = None,
-    argmax_coeff: torch.Tensor | None = None,
+    topk_idx: torch.Tensor | None = None,
+    topk_coeff: torch.Tensor | None = None,
     ignore_index: int = LABEL_IGNORE_INDEX,
     out_dtype: torch.dtype | None = None,
 ) -> torch.Tensor:
-    """Pure-PyTorch exact target (+ distinct argmax) row correction on valid rows and exact ``0.0`` on ignored rows."""
+    """Pure-PyTorch exact target + top-K row correction on valid rows and exact ``0.0`` on ignored rows."""
     dst_dtype = dh_smooth.dtype if out_dtype is None else out_dtype
     acc_dtype = torch.float64 if dst_dtype == torch.float64 else torch.float32
     if dh_smooth.shape[0] == 0:
@@ -961,18 +1157,22 @@ def muse_lm_head_add_target_rows_reference(
     safe_y = torch.where(valid, targets_i64, 0)
     w_rows = weight.index_select(0, safe_y).to(acc_dtype)
     out = dh_smooth.to(acc_dtype) + target_coeff.to(acc_dtype).unsqueeze(-1) * w_rows
-    if argmax_idx is not None and argmax_coeff is not None:
-        arg_i64 = argmax_idx.to(torch.int64)
-        has_arg = valid & (arg_i64 != targets_i64) & (arg_i64 >= 0) & (arg_i64 < weight.shape[0])
-        safe_arg = torch.where(has_arg, arg_i64, 0)
-        w_arg = weight.index_select(0, safe_arg).to(acc_dtype)
-        out = (
-            out
-            + torch.where(
-                has_arg, argmax_coeff.to(acc_dtype), torch.zeros_like(target_coeff, dtype=acc_dtype)
-            ).unsqueeze(-1)
-            * w_arg
-        )
+    if (topk_idx is None) != (topk_coeff is None):
+        raise ValueError("muse_lm_head_add_target_rows_reference requires both topk_idx and topk_coeff together.")
+    if topk_idx is not None and topk_coeff is not None:
+        if topk_idx.ndim != 2 or topk_coeff.shape != topk_idx.shape or topk_idx.shape[0] != dh_smooth.shape[0]:
+            raise ValueError(
+                f"Incompatible top-K shapes for muse_lm_head_add_target_rows_reference: "
+                f"topk_idx={tuple(topk_idx.shape)}, topk_coeff={tuple(topk_coeff.shape)}, rows={dh_smooth.shape[0]}."
+            )
+        vocab_size = weight.shape[0]
+        zeros_row = torch.zeros_like(target_coeff, dtype=acc_dtype)
+        for k in range(topk_idx.shape[1]):
+            k_i64 = topk_idx[:, k].to(torch.int64)
+            has_k = valid & (k_i64 != targets_i64) & (k_i64 >= 0) & (k_i64 < vocab_size)
+            safe_k = torch.where(has_k, k_i64, 0)
+            w_k = weight.index_select(0, safe_k).to(acc_dtype)
+            out = out + torch.where(has_k, topk_coeff[:, k].to(acc_dtype), zeros_row).unsqueeze(-1) * w_k
     out = torch.where(valid.unsqueeze(-1), out, torch.zeros_like(out))
     return out.to(dst_dtype)
 
@@ -1116,8 +1316,8 @@ def muse_fused_softcap_ce_split_nvfp4_sr(
     row_log_d_out: torch.Tensor | None = None,
     row_amax_out: torch.Tensor | None = None,
     target_coeff_out: torch.Tensor | None = None,
-    argmax_idx_out: torch.Tensor | None = None,
-    argmax_coeff_out: torch.Tensor | None = None,
+    topk_idx_out: torch.Tensor | None = None,
+    topk_coeff_out: torch.Tensor | None = None,
 ) -> tuple[
     torch.Tensor,
     torch.Tensor | None,
@@ -1129,9 +1329,9 @@ def muse_fused_softcap_ce_split_nvfp4_sr(
     torch.Tensor,
     torch.Tensor,
 ]:
-    """Run exact-target-split CE Pass 1 (exact BF16 forward + online exact ``row_amax`` + ``target_coeff``),
-    zero-atomic ``per_tensor_scale`` finalization, and fused Pass 2 emitting SM120 blocked-SF NVFP4-SR
-    ``(q_u8, sf_fp8, pts)`` directly from registers without writing BF16 ``dRaw`` to HBM."""
+    """Run exact target + top-8 split CE Pass 1 (exact BF16 forward + online top-8 + clean ``row_amax`` excluding
+    target and top-8), zero-atomic ``per_tensor_scale`` finalization, and fused Pass 2 emitting SM120 blocked-SF
+    NVFP4-SR ``(q_u8, sf_fp8, pts)`` directly from registers without writing BF16 ``dRaw`` to HBM."""
     if not raw.is_cuda or not targets.is_cuda or raw.device != targets.device:
         raise RuntimeError(
             "muse_fused_softcap_ce_split_nvfp4_sr requires CUDA tensors on the same device; "
@@ -1152,6 +1352,8 @@ def muse_fused_softcap_ce_split_nvfp4_sr(
     n_rows, n_cols = int(raw.shape[0]), int(raw.shape[1])
     if n_cols == 0:
         raise ValueError("muse_fused_softcap_ce_split_nvfp4_sr requires non-empty vocabulary dimension V > 0.")
+    if n_cols >= (1 << 31):
+        raise ValueError(f"muse_fused_softcap_ce_split_nvfp4_sr requires vocabulary size < 2^31, got {n_cols}.")
 
     device = raw.device
     rm = (n_rows + _SF_ROW_TILE - 1) // _SF_ROW_TILE
@@ -1186,14 +1388,35 @@ def muse_fused_softcap_ce_split_nvfp4_sr(
         if target_coeff_out is not None
         else torch.empty((n_rows,), device=device, dtype=torch.float32)
     )
-    argmax_idx_buf = (
-        argmax_idx_out if argmax_idx_out is not None else torch.empty((n_rows,), device=device, dtype=torch.int64)
+    # Column-major (stride (1, M)) keeps top-K row loads unit-stride coalesced in Pass 2 while exposing [M, K] shape.
+    topk_idx_buf = (
+        topk_idx_out
+        if topk_idx_out is not None
+        else torch.empty((MUSE_CE_SPLIT_TOP_K, n_rows), device=device, dtype=torch.int32).transpose(0, 1)
     )
-    argmax_coeff_buf = (
-        argmax_coeff_out
-        if argmax_coeff_out is not None
-        else torch.empty((n_rows,), device=device, dtype=torch.float32)
+    topk_coeff_buf = (
+        topk_coeff_out
+        if topk_coeff_out is not None
+        else torch.empty((MUSE_CE_SPLIT_TOP_K, n_rows), device=device, dtype=torch.float32).transpose(0, 1)
     )
+    if (
+        topk_idx_buf.device != device
+        or topk_idx_buf.shape != (n_rows, MUSE_CE_SPLIT_TOP_K)
+        or topk_idx_buf.dtype not in _SUPPORTED_TARGET_DTYPES
+    ):
+        raise ValueError(
+            f"topk_idx_out must have shape ({n_rows}, {MUSE_CE_SPLIT_TOP_K}) and int32/int64 dtype on {device}, "
+            f"got {tuple(topk_idx_buf.shape)}/{topk_idx_buf.dtype} on {topk_idx_buf.device}."
+        )
+    if (
+        topk_coeff_buf.device != device
+        or topk_coeff_buf.shape != (n_rows, MUSE_CE_SPLIT_TOP_K)
+        or topk_coeff_buf.dtype != torch.float32
+    ):
+        raise ValueError(
+            f"topk_coeff_out must have shape ({n_rows}, {MUSE_CE_SPLIT_TOP_K}) and float32 dtype on {device}, "
+            f"got {tuple(topk_coeff_buf.shape)}/{topk_coeff_buf.dtype} on {topk_coeff_buf.device}."
+        )
 
     if n_rows == 0:
         pts_buf.fill_(_NVFP4_PTS_MIN)
@@ -1205,13 +1428,14 @@ def muse_fused_softcap_ce_split_nvfp4_sr(
             sf_buf,
             pts_buf,
             target_coeff_buf,
-            argmax_idx_buf,
-            argmax_coeff_buf,
+            topk_idx_buf,
+            topk_coeff_buf,
         )
 
     scale_ptr = grad_scale if grad_scale.dtype == torch.float32 else grad_scale.to(dtype=torch.float32)
     has_scale, scale_f, has_cap, cap_f = _normalize_transform_params(logit_scale, softcap)
-    inv_cap_f = (1.0 / cap_f) if has_cap else 0.0
+    use_inv_cap = has_cap and _can_use_inv_softcap(raw.dtype, cap_f)
+    inv_cap_f = (1.0 / cap_f) if use_inv_cap else 0.0
     sr_enabled = sm120_dense_lowp_bwd_sr() if use_sr is None else bool(use_sr)
     seed_counter = get_sm120_sr_seed_counter(device)
 
@@ -1236,11 +1460,15 @@ def muse_fused_softcap_ce_split_nvfp4_sr(
         row_log_d_buf,
         row_amax_buf,
         target_coeff_buf,
-        argmax_idx_buf,
-        argmax_coeff_buf,
+        topk_idx_buf,
+        topk_coeff_buf,
         raw.stride(0),
         raw.stride(1),
         targets.stride(0),
+        topk_idx_buf.stride(0),
+        topk_idx_buf.stride(1),
+        topk_coeff_buf.stride(0),
+        topk_coeff_buf.stride(1),
         n_cols,
         int(ignore_index),
         scale_f,
@@ -1248,6 +1476,7 @@ def muse_fused_softcap_ce_split_nvfp4_sr(
         inv_cap_f,
         HAS_LOGIT_SCALE=has_scale,
         HAS_SOFTCAP=has_cap,
+        USE_INV_CAP=use_inv_cap,
         RETURN_ENTROPY=bool(return_entropy),
         RETURN_HITS=bool(return_hits),
         BLOCK_SIZE=p1_block,
@@ -1268,6 +1497,7 @@ def muse_fused_softcap_ce_split_nvfp4_sr(
     )
 
     contiguous_k = raw.stride(1) == 1
+    contiguous_topk_row = topk_idx_buf.stride(0) == 1
     aligned_xm = (
         contiguous_k
         and raw.element_size() in (2, 4)
@@ -1279,7 +1509,7 @@ def muse_fused_softcap_ce_split_nvfp4_sr(
     _muse_softcap_d_smooth_to_nvfp4_sr_kernel[(rm * 4, rk)](
         raw,
         targets,
-        argmax_idx_buf,
+        topk_idx_buf,
         scale_ptr,
         row_m_buf,
         row_log_d_buf,
@@ -1293,14 +1523,19 @@ def muse_fused_softcap_ce_split_nvfp4_sr(
         raw.stride(0),
         raw.stride(1),
         targets.stride(0),
+        topk_idx_buf.stride(0),
+        topk_idx_buf.stride(1),
         int(ignore_index),
         scale_f,
         cap_f,
         inv_cap_f,
         HAS_LOGIT_SCALE=has_scale,
         HAS_SOFTCAP=has_cap,
+        USE_INV_CAP=use_inv_cap,
         USE_SR=sr_enabled,
+        TOP_K=MUSE_CE_SPLIT_TOP_K,
         CONTIGUOUS_K=contiguous_k,
+        CONTIGUOUS_TOPK_ROW=contiguous_topk_row,
         ALIGNED_XM=aligned_xm,
         ALIGNED_K64=aligned_k64,
         num_warps=8,
@@ -1314,8 +1549,8 @@ def muse_fused_softcap_ce_split_nvfp4_sr(
         sf_buf,
         pts_buf,
         target_coeff_buf,
-        argmax_idx_buf,
-        argmax_coeff_buf,
+        topk_idx_buf,
+        topk_coeff_buf,
     )
 
 
@@ -1325,12 +1560,12 @@ def muse_lm_head_add_target_rows(
     targets: torch.Tensor,
     target_coeff: torch.Tensor,
     *,
-    argmax_idx: torch.Tensor | None = None,
-    argmax_coeff: torch.Tensor | None = None,
+    topk_idx: torch.Tensor | None = None,
+    topk_coeff: torch.Tensor | None = None,
     out: torch.Tensor | None = None,
     ignore_index: int = LABEL_IGNORE_INDEX,
 ) -> torch.Tensor:
-    """Apply exact BF16 target (+ distinct argmax) row correction on valid rows and exact ``0.0`` on ignored rows."""
+    """Apply exact BF16 target + top-K row correction on valid rows and exact ``0.0`` on ignored rows."""
     if not dh_smooth.is_cuda or not weight.is_cuda or not targets.is_cuda or not target_coeff.is_cuda:
         raise RuntimeError("muse_lm_head_add_target_rows requires CUDA tensors.")
     if dh_smooth.ndim != 2 or weight.ndim != 2 or targets.ndim != 1 or target_coeff.ndim != 1:
@@ -1344,7 +1579,28 @@ def muse_lm_head_add_target_rows(
             f"Incompatible shapes for muse_lm_head_add_target_rows: dh_smooth={tuple(dh_smooth.shape)}, "
             f"weight={tuple(weight.shape)}, targets={tuple(targets.shape)}, target_coeff={tuple(target_coeff.shape)}."
         )
-    has_argmax = argmax_idx is not None and argmax_coeff is not None
+    if (topk_idx is None) != (topk_coeff is None):
+        raise ValueError("muse_lm_head_add_target_rows requires both topk_idx and topk_coeff together.")
+    if topk_idx is not None and topk_coeff is not None:
+        if (
+            not topk_idx.is_cuda
+            or not topk_coeff.is_cuda
+            or topk_idx.device != dh_smooth.device
+            or topk_coeff.device != dh_smooth.device
+        ):
+            raise RuntimeError("muse_lm_head_add_target_rows requires topk_idx and topk_coeff on dh_smooth.device.")
+        if topk_idx.ndim != 2 or topk_coeff.shape != topk_idx.shape or int(topk_idx.shape[0]) != n_rows:
+            raise ValueError(
+                f"Incompatible top-K shapes for muse_lm_head_add_target_rows: "
+                f"topk_idx={tuple(topk_idx.shape)}, topk_coeff={tuple(topk_coeff.shape)}, rows={n_rows}."
+            )
+        top_k = int(topk_idx.shape[1])
+        ti_ptr, ti_sr, ti_sk = topk_idx, topk_idx.stride(0), topk_idx.stride(1)
+        tc_ptr, tc_sr, tc_sk = topk_coeff, topk_coeff.stride(0), topk_coeff.stride(1)
+    else:
+        top_k = 0
+        ti_ptr, ti_sr, ti_sk = targets, 0, 0
+        tc_ptr, tc_sr, tc_sk = target_coeff, 0, 0
     dst = out if out is not None else torch.empty_like(dh_smooth)
     if n_rows == 0 or hidden_dim == 0:
         return dst
@@ -1355,8 +1611,8 @@ def muse_lm_head_add_target_rows(
         weight,
         targets,
         target_coeff,
-        argmax_idx if has_argmax else targets,
-        argmax_coeff if has_argmax else target_coeff,
+        ti_ptr,
+        tc_ptr,
         vocab_size,
         hidden_dim,
         dh_smooth.stride(0),
@@ -1366,8 +1622,12 @@ def muse_lm_head_add_target_rows(
         weight.stride(0),
         weight.stride(1),
         targets.stride(0),
+        ti_sr,
+        ti_sk,
+        tc_sr,
+        tc_sk,
         int(ignore_index),
-        HAS_ARGMAX=has_argmax,
+        TOP_K=top_k,
         BLOCK_H=_TARGET_ROW_ADD_BLOCK_H,
         num_warps=4,
     )
@@ -1382,7 +1642,7 @@ def warm_muse_split_nvfp4_ce_kernels(
     logit_scale: float | None = None,
     softcap: float | None = None,
 ) -> bool:
-    """Precompile exact-target-split NVFP4-SR CE kernels and the SM120 QuACK NVFP4 GEMM before CUDA Graph capture."""
+    """Precompile exact target + top-8 split NVFP4-SR CE kernels and the SM120 QuACK NVFP4 GEMM before capture."""
     if (
         device.type != "cuda"
         or not torch.cuda.is_available()
@@ -1394,10 +1654,11 @@ def warm_muse_split_nvfp4_ce_kernels(
     ):
         return False
     has_scale, scale_f, has_cap, cap_f = _normalize_transform_params(logit_scale, softcap)
+    use_inv_cap = has_cap and _can_use_inv_softcap(dtype, cap_f)
     p1_block, _ = _resolve_split_pass1_block_size(vocab_size)
     sr_enabled = sm120_dense_lowp_bwd_sr()
     dev_idx = device.index if device.index is not None else torch.cuda.current_device()
-    sig = (dev_idx, dtype, p1_block, has_scale, has_cap, sr_enabled)
+    sig = (dev_idx, dtype, p1_block, has_scale, has_cap, use_inv_cap, sr_enabled)
     if sig in _warmed_split_nvfp4_variants:
         return True
     cols = max(_NVFP4_K_ALIGN, min(int(vocab_size), p1_block))
@@ -1409,7 +1670,7 @@ def warm_muse_split_nvfp4_ce_kernels(
         dh_smooth = torch.zeros((4, 128), device=device, dtype=dtype)
         w_dummy = torch.zeros((cols, 128), device=device, dtype=dtype)
         for return_entropy, return_hits in ((True, True), (False, False)):
-            _, _, _, _, _, _, coeff, arg_idx, arg_coeff = muse_fused_softcap_ce_split_nvfp4_sr(
+            _, _, _, _, _, _, coeff, topk_idx, topk_coeff = muse_fused_softcap_ce_split_nvfp4_sr(
                 raw,
                 targets,
                 grad_scale=grad_scale,
@@ -1420,7 +1681,7 @@ def warm_muse_split_nvfp4_ce_kernels(
                 return_hits=return_hits,
             )
             muse_lm_head_add_target_rows(
-                dh_smooth, w_dummy, targets, coeff, argmax_idx=arg_idx, argmax_coeff=arg_coeff, out=dh_smooth
+                dh_smooth, w_dummy, targets, coeff, topk_idx=topk_idx, topk_coeff=topk_coeff, out=dh_smooth
             )
         warm_sm120_nvfp4_bwd_gemm(device, out_dtype=dtype)
     _warmed_split_nvfp4_variants.add(sig)

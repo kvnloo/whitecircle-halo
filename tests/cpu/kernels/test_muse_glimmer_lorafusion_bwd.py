@@ -28,7 +28,12 @@ from transformers.models.muse_glimmer.modeling_muse_glimmer import (
 import halo.kernels.fused_lora as fused_lora_mod
 import halo.kernels.lora_bwd_fusion as bwd_fusion_mod
 import halo.kernels.muse_glimmer as muse_kernels_mod
-from halo.env import env_pinned, muse_grouped_philox_fanin_enabled, muse_lorafusion_bwd_enabled
+from halo.env import (
+    env_pinned,
+    muse_grouped_philox_fanin_enabled,
+    muse_lorafusion_bwd_enabled,
+    muse_lorafusion_bwd_min_dy_bytes,
+)
 from halo.kernels.fused_lora import (
     GroupedProjectionSpec,
     _FusedGroupedLoraLinearFunction,
@@ -164,6 +169,15 @@ def test_lorafusion_bwd_env_toggles_default_on_and_kill_switches():
         with env_pinned("HALO_MUSE_GROUPED_PHILOX_FANIN", truthy):
             assert muse_grouped_philox_fanin_enabled() is True
 
+    with env_pinned("HALO_MUSE_LORAFUSION_BWD_MIN_DY_BYTES", ""):
+        assert muse_lorafusion_bwd_min_dy_bytes() == 64_000_000
+    with env_pinned("HALO_MUSE_LORAFUSION_BWD_MIN_DY_BYTES", "0"):
+        assert muse_lorafusion_bwd_min_dy_bytes() == 0
+    with env_pinned("HALO_MUSE_LORAFUSION_BWD_MIN_DY_BYTES", "32000000"):
+        assert muse_lorafusion_bwd_min_dy_bytes() == 32_000_000
+    with env_pinned("HALO_MUSE_LORAFUSION_BWD_MIN_DY_BYTES", "-1"):
+        assert muse_lorafusion_bwd_min_dy_bytes() == 64_000_000
+
 
 def test_b2_tile_geometry_and_supports_guard_matrix(monkeypatch):
     # Spill-free wide-rank tile policy: R_PAD=64 pins G_N=1, BLOCK_M=32; R_PAD<=32 uses G_N=2, BLOCK_M=64.
@@ -188,62 +202,157 @@ def test_b2_tile_geometry_and_supports_guard_matrix(monkeypatch):
         dy_cpu, h_cpu, wb_cpu, lora_dtype=torch.bfloat16, lora_b_dtype=torch.bfloat16
     )
 
-    # Synthetic CUDA metadata tests the full eligibility matrix (kill switch, rank bounds, L2 budget, direct_dh).
+    # Synthetic CUDA metadata tests the full eligibility matrix (L2 gate, occupancy floor, kill switch, rank, cap).
     monkeypatch.setattr(bwd_fusion_mod, "_HAS_TRITON", True)
 
     def _fake(shape):
         return SimpleNamespace(is_cuda=True, ndim=len(shape), shape=shape)
 
-    assert supports_muse_lorafusion_bwd_dy_dh_db(
-        _fake((512, 512)), _fake((512, 64)), _fake((512, 64)), lora_dtype=torch.bfloat16, lora_b_dtype=torch.bfloat16
-    )
-    with env_pinned("HALO_MUSE_LORAFUSION_BWD", "0"):
+    # Default L2 residency gate (64 MB): reject small L2-resident dY shapes and narrow low-occupancy projections.
+    with env_pinned("HALO_MUSE_LORAFUSION_BWD_MIN_DY_BYTES", ""):
+        for n_rows, n_out in (
+            (512, 512),
+            (1024, 4096),
+            (1024, 6656),
+            (1024, 19968),
+            (4096, 4096),
+            (4096, 6656),
+            (200_000, 256),  # >= 64 MB dY, but narrow split_n=2 caps CTAs below occupancy target
+        ):
+            assert not supports_muse_lorafusion_bwd_dy_dh_db(
+                _fake((n_rows, n_out)),
+                _fake((n_rows, 64)),
+                _fake((n_out, 64)),
+                lora_dtype=torch.bfloat16,
+                lora_b_dtype=torch.bfloat16,
+            ), f"expected L2/occupancy gate rejection for {(n_rows, n_out)}"
+
+        # Accept HBM-bound wide shapes above 64 MB dY and within the 96 MB partial-buffer cap.
+        for n_rows, n_out, dtype in (
+            (2048, 19968, torch.bfloat16),
+            (8192, 4096, torch.bfloat16),
+            (4096, 4096, torch.float32),
+        ):
+            assert supports_muse_lorafusion_bwd_dy_dh_db(
+                _fake((n_rows, n_out)),
+                _fake((n_rows, 64)),
+                _fake((n_out, 64)),
+                lora_dtype=dtype,
+                lora_b_dtype=dtype,
+            ), f"expected HBM-bound acceptance for {(n_rows, n_out, dtype)}"
+
+        # Reject shapes whose FP32 dH partial buffer exceeds _LORAFUSION_MAX_DH_PART_BYTES.
         assert not supports_muse_lorafusion_bwd_dy_dh_db(
+            _fake((4096, 19968)),
+            _fake((4096, 64)),
+            _fake((19968, 64)),
+            lora_dtype=torch.bfloat16,
+            lora_b_dtype=torch.bfloat16,
+        )
+
+        # Warmup bypasses the L2 gate via enforce_l2_gate=False without mutating process env.
+        assert supports_muse_lorafusion_bwd_dy_dh_db(
+            _fake((64, 256)),
+            _fake((64, 64)),
+            _fake((256, 64)),
+            lora_dtype=torch.bfloat16,
+            lora_b_dtype=torch.bfloat16,
+            enforce_l2_gate=False,
+        )
+        warm_eligible: list[bool] = []
+        with monkeypatch.context() as mp:
+            mp.setattr(bwd_fusion_mod, "_warmed_b2_sigs", set())
+            mp.setattr(torch.cuda, "is_available", lambda: True)
+            mp.setattr(torch.cuda, "is_current_stream_capturing", lambda: False)
+            mp.setattr(torch, "zeros", lambda shape, device=None, dtype=None: _fake(shape))
+            mp.setattr(
+                bwd_fusion_mod,
+                "fused_lora_bwd_dy_dh_db",
+                lambda dy, h, wb, _s, **kw: (
+                    warm_eligible.append(
+                        supports_muse_lorafusion_bwd_dy_dh_db(
+                            dy,
+                            h,
+                            wb,
+                            lora_dtype=kw["lora_dtype"],
+                            lora_b_dtype=kw["lora_b_dtype"],
+                            enforce_l2_gate=kw.get("enforce_l2_gate", True),
+                        )
+                    ),
+                    None,
+                ),
+            )
+            warm_muse_lora_bwd_kernels(
+                torch.device("cuda", 0),
+                lora_dtype=torch.bfloat16,
+                weight_dtype=torch.bfloat16,
+                ranks=[64],
+                out_widths=[256],
+                in_features_set=[],
+                grouped_layouts=[],
+            )
+        assert warm_eligible and all(warm_eligible)
+
+    # Disabling the L2 residency gate via env_pinned("HALO_MUSE_LORAFUSION_BWD_MIN_DY_BYTES", "0") admits small shapes.
+    with env_pinned("HALO_MUSE_LORAFUSION_BWD_MIN_DY_BYTES", "0"):
+        assert supports_muse_lorafusion_bwd_dy_dh_db(
             _fake((512, 512)),
             _fake((512, 64)),
             _fake((512, 64)),
             lora_dtype=torch.bfloat16,
             lora_b_dtype=torch.bfloat16,
         )
-    # Single-side requests fall back to single-read cuBLAS.
-    assert not supports_muse_lorafusion_bwd_dy_dh_db(
-        _fake((512, 512)),
-        _fake((512, 64)),
-        _fake((512, 64)),
-        lora_dtype=torch.bfloat16,
-        lora_b_dtype=torch.bfloat16,
-        compute_dh=True,
-        compute_db=False,
-    )
-    assert not supports_muse_lorafusion_bwd_dy_dh_db(
-        _fake((512, 512)),
-        _fake((512, 64)),
-        _fake((512, 64)),
-        lora_dtype=torch.bfloat16,
-        lora_b_dtype=torch.bfloat16,
-        compute_dh=False,
-        compute_db=True,
-    )
-    # Rank > 64 falls back to cuBLAS.
-    assert not supports_muse_lorafusion_bwd_dy_dh_db(
-        _fake((128, 512)), _fake((128, 96)), _fake((512, 96)), lora_dtype=torch.bfloat16, lora_b_dtype=torch.bfloat16
-    )
-    # Wide split-N whose dh_part exceeds L2 budget falls back to cuBLAS, while split_n == 1 stays direct-dH.
-    over_budget_rows = (_LORAFUSION_MAX_DH_PART_BYTES // (64 * 4 * 80)) + 256
-    assert not supports_muse_lorafusion_bwd_dy_dh_db(
-        _fake((over_budget_rows, 80 * 256)),
-        _fake((over_budget_rows, 64)),
-        _fake((80 * 256, 64)),
-        lora_dtype=torch.bfloat16,
-        lora_b_dtype=torch.bfloat16,
-    )
-    assert supports_muse_lorafusion_bwd_dy_dh_db(
-        _fake((over_budget_rows * 4, 128)),
-        _fake((over_budget_rows * 4, 64)),
-        _fake((128, 64)),
-        lora_dtype=torch.bfloat16,
-        lora_b_dtype=torch.bfloat16,
-    )
+        with env_pinned("HALO_MUSE_LORAFUSION_BWD", "0"):
+            assert not supports_muse_lorafusion_bwd_dy_dh_db(
+                _fake((512, 512)),
+                _fake((512, 64)),
+                _fake((512, 64)),
+                lora_dtype=torch.bfloat16,
+                lora_b_dtype=torch.bfloat16,
+            )
+        # Single-side requests fall back to single-read cuBLAS.
+        assert not supports_muse_lorafusion_bwd_dy_dh_db(
+            _fake((512, 512)),
+            _fake((512, 64)),
+            _fake((512, 64)),
+            lora_dtype=torch.bfloat16,
+            lora_b_dtype=torch.bfloat16,
+            compute_dh=True,
+            compute_db=False,
+        )
+        assert not supports_muse_lorafusion_bwd_dy_dh_db(
+            _fake((512, 512)),
+            _fake((512, 64)),
+            _fake((512, 64)),
+            lora_dtype=torch.bfloat16,
+            lora_b_dtype=torch.bfloat16,
+            compute_dh=False,
+            compute_db=True,
+        )
+        # Rank > 64 falls back to cuBLAS.
+        assert not supports_muse_lorafusion_bwd_dy_dh_db(
+            _fake((128, 512)),
+            _fake((128, 96)),
+            _fake((512, 96)),
+            lora_dtype=torch.bfloat16,
+            lora_b_dtype=torch.bfloat16,
+        )
+        # Wide split-N whose dh_part exceeds L2 budget falls back to cuBLAS, while split_n == 1 stays direct-dH.
+        over_budget_rows = (_LORAFUSION_MAX_DH_PART_BYTES // (64 * 4 * 80)) + 256
+        assert not supports_muse_lorafusion_bwd_dy_dh_db(
+            _fake((over_budget_rows, 80 * 256)),
+            _fake((over_budget_rows, 64)),
+            _fake((80 * 256, 64)),
+            lora_dtype=torch.bfloat16,
+            lora_b_dtype=torch.bfloat16,
+        )
+        assert supports_muse_lorafusion_bwd_dy_dh_db(
+            _fake((over_budget_rows * 4, 128)),
+            _fake((over_budget_rows * 4, 64)),
+            _fake((128, 64)),
+            lora_dtype=torch.bfloat16,
+            lora_b_dtype=torch.bfloat16,
+        )
 
 
 # --- 2. Part 1 B2 Math Parity & Call-Site Integration --------------------------------------------------------------
@@ -991,7 +1100,7 @@ def test_cuda_b2_single_read_dh_db_parity(n_out, lora_b_dtype):
     h = torch.randn((m_rows, rank), device=device, dtype=torch.bfloat16) * 0.1
     w_b = torch.randn((n_out, rank), device=device, dtype=lora_b_dtype) * 0.1
 
-    with env_pinned("HALO_MUSE_LORAFUSION_BWD", "1"):
+    with env_pinned("HALO_MUSE_LORAFUSION_BWD", "1"), env_pinned("HALO_MUSE_LORAFUSION_BWD_MIN_DY_BYTES", "0"):
         dh_opt, db_opt = fused_lora_bwd_dy_dh_db(
             dy, h, w_b, scaling, lora_dtype=torch.bfloat16, lora_b_dtype=lora_b_dtype
         )
@@ -1006,7 +1115,7 @@ def test_cuda_b2_single_read_dh_db_parity(n_out, lora_b_dtype):
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required")
 @pytest.mark.parametrize("dropout_p", [0.05, 0.0])
-def test_cuda_lorafusion_bwd_two_replay_cuda_graph_parity(dropout_p):
+def test_cuda_lorafusion_bwd_two_replay_cuda_graph_parity(dropout_p, monkeypatch):
     """Capture a 2-layer Muse Glimmer LoRA text stack (hidden=256, r=64 so both R_PAD=64 B2 single-read dH+dB and
     2D Tensor Core grouped Philox dX fan-in run; eager attention avoids CUDA SDPA dQ atomicAdd non-determinism)
     into a CUDA Graph, replay 2 distinct inputs, and verify strict bitwise parity against eager execution."""
@@ -1045,15 +1154,34 @@ def test_cuda_lorafusion_bwd_two_replay_cuda_graph_parity(dropout_p):
     _init_nonzero_lora_b(graph_model, seed=107)
     eager_model = copy.deepcopy(graph_model).train()
 
-    warm_muse_lora_bwd_kernels(
-        device,
-        lora_dtype=torch.bfloat16,
-        weight_dtype=torch.bfloat16,
-        ranks=[64],
-        out_widths=[cfg.hidden_size, cfg.num_key_value_heads * cfg.head_dim, cfg.intermediate_size],
-        in_features_set=[cfg.hidden_size],
-        grouped_layouts=[(4, 3, dropout_p > 0.0), (2, 2, dropout_p > 0.0)],
-    )
+    b2_launches = 0
+    orig_b2_kernel = bwd_fusion_mod._muse_lora_bwd_dy_dh_db_kernel
+
+    class _CountingKernel:
+        def __getitem__(self, grid):
+            launcher = orig_b2_kernel[grid]
+
+            def _launch(*args, **kwargs):
+                nonlocal b2_launches
+                b2_launches += 1
+                return launcher(*args, **kwargs)
+
+            return _launch
+
+    monkeypatch.setattr(bwd_fusion_mod, "_warmed_b2_sigs", set())
+    monkeypatch.setattr(bwd_fusion_mod, "_muse_lora_bwd_dy_dh_db_kernel", _CountingKernel())
+
+    with env_pinned("HALO_MUSE_LORAFUSION_BWD_MIN_DY_BYTES", ""):
+        warm_muse_lora_bwd_kernels(
+            device,
+            lora_dtype=torch.bfloat16,
+            weight_dtype=torch.bfloat16,
+            ranks=[64],
+            out_widths=[cfg.hidden_size, cfg.num_key_value_heads * cfg.head_dim, cfg.intermediate_size],
+            in_features_set=[cfg.hidden_size],
+            grouped_layouts=[(4, 3, dropout_p > 0.0), (2, 2, dropout_p > 0.0)],
+        )
+    assert b2_launches > 0, "warm_muse_lora_bwd_kernels must launch Triton B2 under default 64 MB L2 gate"
 
     static_embeds = torch.randn(
         (2, 16, cfg.hidden_size),
@@ -1069,6 +1197,7 @@ def test_cuda_lorafusion_bwd_two_replay_cuda_graph_parity(dropout_p):
         generator=torch.Generator(device=device).manual_seed(2),
     )
 
+    monkeypatch.setenv("HALO_MUSE_LORAFUSION_BWD_MIN_DY_BYTES", "0")
     stream = torch.cuda.Stream(device=device)
     pool = torch.cuda.graph_pool_handle()
     stream.wait_stream(torch.cuda.current_stream(device))
@@ -1083,6 +1212,7 @@ def test_cuda_lorafusion_bwd_two_replay_cuda_graph_parity(dropout_p):
         del out_w
         stream.synchronize()
 
+        b2_launches = 0
         reset_lora_dropout_seed_counter(device, 500)
         graph = torch.cuda.CUDAGraph()
         with torch.cuda.graph(graph, pool=pool, stream=stream, capture_error_mode="thread_local"):
@@ -1092,6 +1222,7 @@ def test_cuda_lorafusion_bwd_two_replay_cuda_graph_parity(dropout_p):
             static_out = graph_model(inputs_embeds=static_embeds, use_cache=False).last_hidden_state
             static_out.backward(static_grad)
     torch.cuda.current_stream(device).wait_stream(stream)
+    assert b2_launches > 0, "CUDA Graph capture must include fused Triton B2 launches"
 
     for step in range(2):
         step_embeds = torch.randn(

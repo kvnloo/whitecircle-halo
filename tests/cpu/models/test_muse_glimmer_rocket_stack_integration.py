@@ -51,6 +51,7 @@ from halo.kernels.lora_dropout import (
     preserve_lora_dropout_seed_counter,
     reset_lora_dropout_seed_counter,
 )
+from halo.kernels.muse_glimmer_ce import MUSE_CE_SPLIT_TOP_K
 from halo.kernels.sm120_dense_lowp import (
     _get_sr_seed_counter,
     _SM120FrozenLinearFunction,
@@ -71,6 +72,7 @@ from halo.models.gradient_checkpointing_plan import (
     resolve_layer_passes,
     resolve_step3_refinement,
 )
+from halo.models.head_transform import HeadTransform
 from halo.models.introspection.module_tree import media_module_names
 from halo.models.peft_adapters import patch_peft_lora_linear
 from halo.models.upstream.muse_glimmer import (
@@ -1625,7 +1627,7 @@ def test_stack_muse_v6_full_composition_cross_feature_interactions(monkeypatch):
         monkeypatch.delenv(var, raising=False)
 
     assert env_mod.sm120_prefer_fa2_enabled() is True
-    assert env_mod.muse_lm_head_nvfp4_bwd_enabled() is False
+    assert env_mod.muse_lm_head_nvfp4_bwd_enabled() is True
     assert env_mod.coat_lazy_norm_enabled() is True
     assert env_mod.lora_multibranch_dropout_enabled() is False
     assert env_mod.muse_mlp_midpass_fusion_enabled() is True
@@ -1785,6 +1787,424 @@ def test_stack_muse_v6_full_composition_cross_feature_interactions(monkeypatch):
         lazy_norm_coat_active=False,
     )
     assert res_nolazy.scale == pytest.approx(0.55)
+
+
+def test_stack_muse_v7_defaults_and_w6a8_vs_lmhead_scope(monkeypatch):
+    """Verify all five v7 feature defaults are active together and W6A8 forward packing stays strictly scoped to
+    Muse Glimmer's frozen decoder dense projections without touching lm_head."""
+    for var in (
+        "HALO_MUSE_LORAFUSION_BWD_MIN_DY_BYTES",
+        "HALO_MUSE_LM_HEAD_NVFP4_BWD",
+        "HALO_SM120_DENSE_W6A8_FWD",
+        "HALO_MUSE_LM_HEAD_FWD_LOWP",
+        "HALO_MUSE_FUSED_QK_ROPE",
+        "HALO_SM120_DENSE_LOWP",
+        "HALO_SM120_DENSE_LOWP_MXFP8_BWD_PROJS",
+    ):
+        monkeypatch.delenv(var, raising=False)
+
+    assert env_mod.muse_lorafusion_bwd_min_dy_bytes() == 64_000_000
+    assert env_mod.muse_lm_head_nvfp4_bwd_enabled() is True
+    assert env_mod.sm120_dense_w6a8_fwd_enabled() is True
+    assert env_mod.muse_lm_head_fwd_lowp_mode() == "mxfp8"
+    assert env_mod.muse_fused_qk_rope_enabled() is True
+
+    base = _tiny_muse_model(num_layers=2).to(torch.bfloat16)
+    base.lm_head.weight.requires_grad_(False)
+    model = get_peft_model(
+        base,
+        LoraConfig(r=4, lora_alpha=8, lora_dropout=0.05, target_modules=_LORA_TEXT_REGEX),
+    ).train()
+    discovered = discover_sm120_dense_lora_modules(model, respect_min_params=False)
+    plain = discover_sm120_dense_plain_linear_modules(
+        model,
+        respect_min_params=False,
+        exclude_weight_ids={id(lin.weight) for _, _, lin in discovered},
+    )
+    assert len(discovered) == 2 * 7
+    assert len(plain) == 2
+
+    monkeypatch.setattr(lowp_mod, "_has_quack_mxfp6_e2m3_packed", lambda: True)
+    for _, leaf, lin in [*discovered, *plain]:
+        assert lowp_mod.is_sm120_w6a8_fwd_weight(lin.weight) is True
+        assert resolve_sm120_dense_formats(proj_names=(leaf,), weight=lin.weight) == ("mxfp6_e2m3_packed", "nvfp4")
+
+    # lm_head must never be opted into W6A8; it uses the dedicated unpadded MXFP8 forward + NVFP4-SR backward path.
+    assert lowp_mod.is_sm120_w6a8_fwd_weight(base.lm_head.weight) is False
+    assert resolve_sm120_dense_formats(proj_names=("lm_head",), weight=base.lm_head.weight) == ("mxfp8", "nvfp4")
+
+
+def test_stack_muse_v7_combined_mxfp8_fwd_and_nvfp4_topk8_bwd(monkeypatch):
+    """Verify unpadded MXFP8 LM-head forward and exact target + top-8 NVFP4-SR backward execute together cleanly
+    in both single-pass and two-pass chunked CE, preserve ctx forward-plan pinning across env opt-out, pass
+    scratch headroom bytes into NVFP4 admission, and evict fresh NVFP4 packs if scratch allocation fails."""
+    monkeypatch.delenv("HALO_MUSE_LM_HEAD_FWD_LOWP", raising=False)
+    monkeypatch.delenv("HALO_MUSE_LM_HEAD_NVFP4_BWD", raising=False)
+    monkeypatch.delenv("HALO_MUSE_FUSED_TRITON_CE", raising=False)
+    monkeypatch.delenv("HALO_MUSE_SINGLE_PASS_LM_HEAD", raising=False)
+    muse_upstream_mod._clear_mxfp8_fwd_chunk_scratch()
+    muse_upstream_mod._clear_nvfp4_chunk_scratch()
+
+    torch.manual_seed(707)
+    rows, hidden_dim, vocab_size = 16, 128, 128
+    hidden_sp = torch.randn((rows, hidden_dim), dtype=torch.bfloat16, requires_grad=True)
+    hidden_tp = hidden_sp.detach().clone().requires_grad_(True)
+    weight = torch.randn((vocab_size, hidden_dim), dtype=torch.bfloat16) * 0.1
+    targets = torch.randint(0, vocab_size, (rows,), dtype=torch.int64)
+    targets[0] = -100
+    targets[7] = -100
+    transform = HeadTransform(logit_scale=0.5, softcap=20.0)
+    denominator = float((targets != -100).sum().item())
+
+    w_q_ref, w_sf_ref = lowp_mod.quantize_mxfp8_blocked_ref(weight)
+    fake_w_fwd = lowp_mod._QuantizedMatrix(qdata=w_q_ref, scale=w_sf_ref, quant_format="mxfp8")
+    fake_w_bwd = object()
+    w_deq_fwd = lowp_mod.dequantize_mxfp8_blocked_ref(w_q_ref, w_sf_ref)
+
+    calls: list[str] = []
+    nvfp4_extra_bytes_seen: list[int] = []
+    evicted_nvfp4: list[int] = []
+
+    def _fake_quantize_mxfp8(x_2d, *, q_out=None, sf_out=None):
+        calls.append("mxfp8_quant")
+        q_x, sf_x = lowp_mod.quantize_mxfp8_blocked_ref(x_2d)
+        if q_out is not None:
+            q_out.copy_(q_x)
+            q_x = q_out
+        if sf_out is not None:
+            sf_out.copy_(sf_x)
+            sf_x = sf_out
+        return q_x, sf_x
+
+    def _fake_quack_mxfp8_mm(a_qdata, a_scale, b_q, *, out_dtype=torch.bfloat16, out=None):
+        calls.append("mxfp8_mm")
+        a_deq = lowp_mod.dequantize_mxfp8_blocked_ref(a_qdata, a_scale)
+        res = torch.mm(a_deq, w_deq_fwd.t()).to(out_dtype)
+        if out is not None:
+            out.copy_(res)
+            return out
+        return res
+
+    def _fake_split_nvfp4_ce(
+        raw,
+        chunk_targets,
+        *,
+        grad_scale,
+        logit_scale,
+        softcap,
+        ignore_index,
+        return_entropy,
+        return_hits,
+        loss_out,
+        entropy_out,
+        hits_out,
+        q_out,
+        sf_out,
+        pts_out,
+        row_m_out,
+        row_log_d_out,
+        row_amax_out,
+        target_coeff_out,
+        topk_idx_out,
+        topk_coeff_out,
+    ):
+        calls.append("split_nvfp4_ce")
+        assert topk_idx_out.shape == (raw.shape[0], MUSE_CE_SPLIT_TOP_K)
+        assert topk_coeff_out.shape == (raw.shape[0], MUSE_CE_SPLIT_TOP_K)
+        with torch.enable_grad():
+            raw_leaf = raw.detach().requires_grad_()
+            logits = transform.scale_logits(raw_leaf)
+            losses = torch.nn.functional.cross_entropy(
+                logits.float(), chunk_targets, ignore_index=ignore_index, reduction="none"
+            )
+            (grad_raw,) = torch.autograd.grad(losses.sum(), raw_leaf, grad_scale)
+        loss_out.copy_(losses.detach())
+        valid = chunk_targets != ignore_index
+        if hits_out is not None:
+            hits_out.copy_(((logits.detach().argmax(dim=-1) == chunk_targets) & valid).to(hits_out.dtype))
+        if entropy_out is not None:
+            probs = torch.softmax(logits.detach().float(), dim=-1)
+            ent = -(probs * torch.log(probs.clamp_min(1e-30))).sum(dim=-1)
+            entropy_out.copy_(torch.where(valid, ent, torch.zeros_like(ent)))
+        # Carry exact grad_raw through topk_idx/target_coeff zero-split surrogate so quack_nvfp4_mm + add_target_rows
+        # verify full wiring end-to-end on CPU.
+        q_out.zero_()
+        sf_out.zero_()
+        pts_out.fill_(1.0)
+        row_m_out.zero_()
+        row_log_d_out.zero_()
+        row_amax_out.zero_()
+        target_coeff_out.zero_()
+        topk_idx_out.fill_(-1)
+        topk_coeff_out.zero_()
+        _fake_split_nvfp4_ce._last_grad_raw = grad_raw.detach()  # type: ignore[attr-defined]
+
+    def _fake_quack_nvfp4_mm(q_buf, sf_buf, pts_buf, w_bwd, *, out_dtype=torch.bfloat16, out=None):
+        calls.append("nvfp4_bwd_mm")
+        assert w_bwd is fake_w_bwd
+        res = torch.mm(_fake_split_nvfp4_ce._last_grad_raw.to(out_dtype), weight.to(out_dtype))  # type: ignore[attr-defined]
+        if out is not None:
+            out.copy_(res)
+            return out
+        return res
+
+    def _fake_add_target_rows(dh_smooth, w, chunk_targets, target_coeff, *, topk_idx, topk_coeff, out, ignore_index):
+        calls.append("add_target_rows")
+        assert topk_idx.shape[1] == MUSE_CE_SPLIT_TOP_K
+        assert topk_coeff.shape[1] == MUSE_CE_SPLIT_TOP_K
+        out.copy_(dh_smooth)
+        return out
+
+    def _fake_inplace_ce(
+        raw,
+        chunk_targets,
+        *,
+        grad_scale,
+        logit_scale,
+        softcap,
+        ignore_index,
+        compute_grad,
+        return_entropy,
+        return_hits,
+        loss_out,
+        entropy_out,
+        hits_out,
+    ):
+        calls.append("inplace_ce_fwd" if not compute_grad else "inplace_ce_bwd")
+        with torch.enable_grad():
+            raw_leaf = raw.detach().requires_grad_()
+            logits = transform.scale_logits(raw_leaf)
+            losses = torch.nn.functional.cross_entropy(
+                logits.float(), chunk_targets, ignore_index=ignore_index, reduction="none"
+            )
+            grad_raw = torch.autograd.grad(losses.sum(), raw_leaf, grad_scale)[0] if compute_grad else None
+        loss_out.copy_(losses.detach())
+        valid = chunk_targets != ignore_index
+        if hits_out is not None:
+            hits_out.copy_(((logits.detach().argmax(dim=-1) == chunk_targets) & valid).to(hits_out.dtype))
+        if entropy_out is not None:
+            probs = torch.softmax(logits.detach().float(), dim=-1)
+            ent = -(probs * torch.log(probs.clamp_min(1e-30))).sum(dim=-1)
+            entropy_out.copy_(torch.where(valid, ent, torch.zeros_like(ent)))
+        if grad_raw is not None:
+            raw.copy_(grad_raw.to(raw.dtype))
+
+    def _fake_get_nvfp4_bwd(w, *, extra_bytes=0):
+        nvfp4_extra_bytes_seen.append(int(extra_bytes))
+        return fake_w_bwd
+
+    monkeypatch.setattr(muse_upstream_mod, "supports_muse_fused_triton_ce", lambda *_a, **_kw: True)
+    monkeypatch.setattr(muse_upstream_mod, "supports_sm120_mxfp8_fwd_only_weight", lambda _w: True)
+    monkeypatch.setattr(muse_upstream_mod, "supports_sm120_nvfp4_bwd_only_weight", lambda _w: True)
+    monkeypatch.setattr(muse_upstream_mod, "has_sm120_mxfp8_fwd_weight", lambda _w: False)
+    monkeypatch.setattr(muse_upstream_mod, "get_or_build_sm120_mxfp8_fwd_weight", lambda *_a, **_kw: fake_w_fwd)
+    monkeypatch.setattr(muse_upstream_mod, "has_sm120_nvfp4_bwd_weight", lambda _w: False)
+    monkeypatch.setattr(muse_upstream_mod, "get_or_build_sm120_nvfp4_bwd_weight", _fake_get_nvfp4_bwd)
+    monkeypatch.setattr(
+        muse_upstream_mod,
+        "evict_sm120_nvfp4_bwd_weight",
+        lambda w: (evicted_nvfp4.append(id(w)) or True),
+    )
+    monkeypatch.setattr(muse_upstream_mod, "quantize_2d_mxfp8_cuda", _fake_quantize_mxfp8)
+    monkeypatch.setattr(muse_upstream_mod, "quack_mxfp8_mm", _fake_quack_mxfp8_mm)
+    monkeypatch.setattr(muse_upstream_mod, "muse_fused_softcap_ce_split_nvfp4_sr", _fake_split_nvfp4_ce)
+    monkeypatch.setattr(muse_upstream_mod, "quack_nvfp4_mm", _fake_quack_nvfp4_mm)
+    monkeypatch.setattr(muse_upstream_mod, "muse_lm_head_add_target_rows", _fake_add_target_rows)
+    monkeypatch.setattr(muse_upstream_mod, "muse_fused_softcap_ce_inplace", _fake_inplace_ce)
+
+    try:
+        # 1. Single-pass combined MXFP8 fwd + top-8 NVFP4-SR bwd (2 chunks of 8 rows).
+        with muse_single_pass_lm_head_scale(1.0, guaranteed=True):
+            loss_sp, hits_sp, ent_sp = muse_upstream_mod._apply_chunked_muse_loss(
+                hidden_sp, weight, targets, denominator, transform, chunk_rows=8
+            )
+            loss_sp.backward()
+
+        assert calls == [
+            "mxfp8_quant",
+            "mxfp8_mm",
+            "split_nvfp4_ce",
+            "nvfp4_bwd_mm",
+            "add_target_rows",
+            "mxfp8_quant",
+            "mxfp8_mm",
+            "split_nvfp4_ce",
+            "nvfp4_bwd_mm",
+            "add_target_rows",
+        ]
+        # First call must pass positive scratch headroom bytes into NVFP4 admission.
+        assert len(nvfp4_extra_bytes_seen) == 1 and nvfp4_extra_bytes_seen[0] > 0
+
+        # 2. Two-pass combined MXFP8 fwd + top-8 NVFP4-SR bwd, opting out of MXFP8 between fwd and bwd:
+        # ctx.mxfp8_fwd_plan must still recompute backward logits with the exact MXFP8 forward plan!
+        calls.clear()
+        loss_tp, hits_tp, ent_tp = muse_upstream_mod._ChunkedMuseLoss.apply(
+            hidden_tp, weight, targets, denominator, transform, 8
+        )
+        assert calls == [
+            "mxfp8_quant",
+            "mxfp8_mm",
+            "inplace_ce_fwd",
+            "mxfp8_quant",
+            "mxfp8_mm",
+            "inplace_ce_fwd",
+        ]
+        calls.clear()
+        with monkeypatch.context() as mp:
+            mp.setenv("HALO_MUSE_LM_HEAD_FWD_LOWP", "off")
+            loss_tp.backward()
+        assert calls == [
+            "mxfp8_quant",
+            "mxfp8_mm",
+            "split_nvfp4_ce",
+            "nvfp4_bwd_mm",
+            "add_target_rows",
+            "mxfp8_quant",
+            "mxfp8_mm",
+            "split_nvfp4_ce",
+            "nvfp4_bwd_mm",
+            "add_target_rows",
+        ]
+        # Second call reused cached NVFP4 scratch -> extra_bytes == 0.
+        assert nvfp4_extra_bytes_seen[-1] == 0
+
+        torch.testing.assert_close(loss_sp, loss_tp, atol=0.0, rtol=0.0)
+        assert int(hits_sp.item()) == int(hits_tp.item())
+        torch.testing.assert_close(ent_sp, ent_tp, atol=0.0, rtol=0.0)
+        assert hidden_sp.grad is not None and hidden_tp.grad is not None
+        torch.testing.assert_close(hidden_sp.grad, hidden_tp.grad, atol=0.0, rtol=0.0)
+
+        # 3. Scratch OOM rollback: if NVFP4 chunk scratch allocation fails after fresh pack build, evict the fresh
+        # NVFP4 pack cleanly and fall back to BF16 backward while keeping MXFP8 forward active.
+        muse_upstream_mod._clear_nvfp4_chunk_scratch()
+        calls.clear()
+        evicted_nvfp4.clear()
+        hidden_oom = hidden_sp.detach().clone().requires_grad_(True)
+        with monkeypatch.context() as mp:
+            mp.setattr(muse_upstream_mod, "_get_or_alloc_nvfp4_chunk_scratch", lambda *_a, **_kw: None)
+            with muse_single_pass_lm_head_scale(1.0, guaranteed=True):
+                loss_oom, _, _ = muse_upstream_mod._apply_chunked_muse_loss(
+                    hidden_oom, weight, targets, denominator, transform, chunk_rows=8
+                )
+                loss_oom.backward()
+        assert evicted_nvfp4 == [id(weight)], "fresh NVFP4 pack must be evicted if scratch allocation fails"
+        assert calls == [
+            "mxfp8_quant",
+            "mxfp8_mm",
+            "inplace_ce_bwd",
+            "mxfp8_quant",
+            "mxfp8_mm",
+            "inplace_ce_bwd",
+        ]
+        assert hidden_oom.grad is not None
+        torch.testing.assert_close(hidden_oom.grad, hidden_sp.grad, atol=0.0, rtol=0.0)
+    finally:
+        muse_upstream_mod._clear_mxfp8_fwd_chunk_scratch()
+        muse_upstream_mod._clear_nvfp4_chunk_scratch()
+
+
+def test_stack_muse_v7_packed_kv_nocopy_and_fused_qk_rope_bhsd_composition(monkeypatch):
+    """Verify zero-copy packed KV slices feed directly into fused BHSD qk_norm_rope with head-dim-aligned strides
+    and compose cleanly with all v7 defaults active in a full Muse Glimmer LoRA forward+backward step."""
+    for var in (
+        "HALO_MUSE_LORAFUSION_BWD_MIN_DY_BYTES",
+        "HALO_MUSE_LM_HEAD_NVFP4_BWD",
+        "HALO_SM120_DENSE_W6A8_FWD",
+        "HALO_MUSE_LM_HEAD_FWD_LOWP",
+        "HALO_MUSE_FUSED_QK_ROPE",
+        "HALO_MUSE_PACK_KV_BASE",
+        "HALO_MUSE_GROUPED_PHILOX_FANIN",
+    ):
+        monkeypatch.delenv(var, raising=False)
+
+    # 1. Verify packed KV zero-copy slice stride alignment for fused BHSD qk_norm_rope.
+    batch, seq_len, num_q_heads, num_kv_heads, head_dim = 2, 8, 4, 2, 16
+    dk = num_kv_heads * head_dim
+    dv = num_kv_heads * head_dim
+    kv_base = torch.randn((batch * seq_len, dk + dv), dtype=torch.bfloat16)
+    k_slice = kv_base[:, :dk].view(batch, seq_len, num_kv_heads, head_dim).transpose(1, 2)
+    row_aligned, sb, sh, ss, sd = muse_kernels_mod._pack_qk_bhsd_strides(k_slice, head_dim)
+    assert row_aligned is True and sd == 1
+    assert (sb, sh, ss) == (seq_len * (dk + dv) // head_dim, 1, (dk + dv) // head_dim)
+
+    q_bhsd = (
+        torch.randn((batch, seq_len, num_q_heads, head_dim), dtype=torch.bfloat16).transpose(1, 2).requires_grad_(True)
+    )
+    k_bhsd = k_slice.detach().requires_grad_(True)
+    cos = torch.randn((batch, seq_len, head_dim), dtype=torch.bfloat16)
+    sin = torch.randn((batch, seq_len, head_dim), dtype=torch.bfloat16)
+    q_out, k_out = muse_kernels_mod.qk_norm_rope(q_bhsd, k_bhsd, cos, sin, scale=head_dim**-0.5, eps=1e-6)
+    (q_out.float().sum() + k_out.float().sum()).backward()
+    assert q_bhsd.grad is not None and k_bhsd.grad is not None
+    assert torch.isfinite(q_bhsd.grad).all() and torch.isfinite(k_bhsd.grad).all()
+
+    # 2. Full Muse Glimmer LoRA forward+backward parity with all v7 features enabled vs kill-switched reference.
+    torch.manual_seed(709)
+    base = _tiny_muse_model(num_layers=2).to(torch.bfloat16)
+    lora_cfg = LoraConfig(
+        r=4,
+        lora_alpha=8,
+        lora_dropout=0.05,
+        target_modules=["q_proj", "k_proj", "v_proj", "o_proj", "gate_proj", "up_proj", "down_proj"],
+    )
+    model_v7 = get_peft_model(base, lora_cfg)
+    with torch.no_grad():
+        for name, param in model_v7.named_parameters():
+            if "lora_B" in name:
+                param.normal_(0.0, 0.02)
+    model_ref = copy.deepcopy(model_v7)
+    patch_peft_lora_linear()
+    apply_muse_glimmer_pointwise(model_v7)
+    apply_muse_glimmer_pointwise(model_ref)
+    assert fused_lora_mod.pack_model_frozen_kv_base_weights(model_v7) == 2
+
+    vocab_size = int(base.config.text_config.vocab_size)
+    ids = torch.randint(0, vocab_size, (2, 8), generator=torch.Generator().manual_seed(711))
+    labels = ids.clone()
+    num_items = torch.tensor(int((labels[:, 1:] != -100).sum().item()))
+
+    torch.manual_seed(909)
+    reset_lora_dropout_seed_counter(torch.device("cpu"), 909)
+    with (
+        static_muse_chunked_loss(True),
+        muse_single_pass_lm_head_scale(1.0, guaranteed=True),
+    ):
+        out_v7 = model_v7(input_ids=ids, labels=labels, num_items_in_batch=num_items, use_cache=False)
+        out_v7.loss.backward()
+
+    torch.manual_seed(909)
+    reset_lora_dropout_seed_counter(torch.device("cpu"), 909)
+    with monkeypatch.context() as mp:
+        mp.setenv("HALO_MUSE_FUSED_QK_ROPE", "0")
+        mp.setenv("HALO_MUSE_PACK_KV_BASE", "0")
+        mp.setenv("HALO_MUSE_LORAFUSION_BWD", "0")
+        mp.setenv("HALO_MUSE_LORAFUSION_BWD_MIN_DY_BYTES", "0")
+        mp.setenv("HALO_MUSE_LM_HEAD_NVFP4_BWD", "0")
+        mp.setenv("HALO_MUSE_LM_HEAD_FWD_LOWP", "off")
+        mp.setenv("HALO_SM120_DENSE_W6A8_FWD", "0")
+        with (
+            static_muse_chunked_loss(True),
+            muse_single_pass_lm_head_scale(1.0, guaranteed=True),
+        ):
+            out_ref = model_ref(input_ids=ids, labels=labels, num_items_in_batch=num_items, use_cache=False)
+            out_ref.loss.backward()
+
+    torch.testing.assert_close(out_v7.loss, out_ref.loss, atol=1e-2, rtol=1e-2)
+    checked = 0
+    for name, p_v7 in model_v7.named_parameters():
+        if not p_v7.requires_grad:
+            continue
+        p_ref = model_ref.get_parameter(name)
+        if p_ref.grad is None:
+            assert p_v7.grad is None, f"unexpected grad on unused param: {name}"
+            continue
+        assert p_v7.grad is not None and torch.isfinite(p_v7.grad).all(), f"non-finite grad: {name}"
+        cos_sim = torch.nn.functional.cosine_similarity(
+            p_v7.grad.float().flatten(), p_ref.grad.float().flatten(), dim=0
+        )
+        assert float(cos_sim.item()) > 0.999, f"grad mismatch for {name}: cos={cos_sim.item()}"
+        checked += 1
+    assert checked > 0
 
 
 if __name__ == "__main__":

@@ -617,6 +617,107 @@ def test_packed_kv_no_dropout_matches_stock_peft_forward_rounding(lora_dtype: to
     torch.testing.assert_close(v_p.float(), v_ref.float(), rtol=2e-2, atol=2e-2)
 
 
+@pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float32])
+@pytest.mark.parametrize("bias", [False, True])
+@pytest.mark.parametrize("with_lora", [True, False])
+def test_packed_kv_zero_copy_slices_and_strided_downstream_parity(dtype: torch.dtype, bias: bool, with_lora: bool):
+    """Packed KV forward returns disjoint zero-copy strided views of ``kv_base`` (no ``.contiguous()`` copies) across
+    both standalone and grouped paths, and downstream ``qk_norm_rope`` + backward match contiguous outputs."""
+    torch.manual_seed(97)
+    batch, seq, hidden, dk, dv, head_dim = 2, 7, 256, 64, 64, 32
+    dropout_p = 0.05 if with_lora else 0.0
+    mod = _TinyKVContainer(
+        hidden=hidden,
+        dk=dk,
+        dv=dv,
+        dtype=dtype,
+        bias=bias,
+        lora_k=with_lora,
+        lora_v=with_lora,
+        dropout_p=dropout_p,
+        rank=8,
+    )
+    if with_lora and dtype == torch.bfloat16:
+        mod.to(torch.bfloat16)
+    ref = copy.deepcopy(mod)
+    x_init = torch.randn(batch, seq, hidden, dtype=dtype)
+    q_init = torch.randn(batch, 2, seq, head_dim, dtype=dtype)
+    cos = torch.randn(batch, seq, head_dim, dtype=dtype)
+    sin = torch.randn(batch, seq, head_dim, dtype=dtype)
+
+    # 1. Standalone packed_kv_linear returns zero-copy views sharing one kv_base storage.
+    torch.manual_seed(401)
+    reset_lora_dropout_seed_counter(torch.device("cpu"), 401)
+    x_p = x_init.clone().requires_grad_(True)
+    res = fused_lora.packed_kv_linear(mod, mod.k_proj, mod.v_proj, x_p)
+    assert res is not None
+    k_p, v_p = res
+    assert k_p.untyped_storage().data_ptr() == v_p.untyped_storage().data_ptr()
+    assert k_p.storage_offset() == 0 and v_p.storage_offset() == dk
+    assert k_p.stride() == (seq * (dk + dv), dk + dv, 1)
+    assert v_p.stride() == (seq * (dk + dv), dk + dv, 1)
+    assert not k_p.is_contiguous() and not v_p.is_contiguous()
+
+    k4_p = k_p.view(batch, seq, -1, head_dim).transpose(1, 2)
+    v4_p = v_p.view(batch, seq, -1, head_dim).transpose(1, 2)
+    assert k4_p.untyped_storage().data_ptr() == k_p.untyped_storage().data_ptr()
+    assert v4_p.untyped_storage().data_ptr() == v_p.untyped_storage().data_ptr()
+    q_in_p = q_init.clone().requires_grad_(True)
+    q_p, k_norm_p = muse_mod.qk_norm_rope(q_in_p, k4_p, cos, sin, 1.0, 1e-6)
+    loss_p = (q_p.float() * k_norm_p.float()).sum() + v4_p.float().sum()
+    loss_p.backward()
+
+    # Reference separate projections (contiguous k/v).
+    torch.manual_seed(401)
+    reset_lora_dropout_seed_counter(torch.device("cpu"), 401)
+    x_r = x_init.clone().requires_grad_(True)
+    k_r, v_r = ref.k_proj(x_r), ref.v_proj(x_r)
+    k4_r = k_r.view(batch, seq, -1, head_dim).transpose(1, 2)
+    v4_r = v_r.view(batch, seq, -1, head_dim).transpose(1, 2)
+    q_in_r = q_init.clone().requires_grad_(True)
+    q_r, k_norm_r = muse_mod.qk_norm_rope(q_in_r, k4_r, cos, sin, 1.0, 1e-6)
+    loss_r = (q_r.float() * k_norm_r.float()).sum() + v4_r.float().sum()
+    loss_r.backward()
+
+    tol = {"rtol": 1e-5, "atol": 1e-5} if dtype == torch.float32 else {"rtol": 2e-2, "atol": 5e-2}
+    torch.testing.assert_close(k_p.float(), k_r.float(), **tol)
+    torch.testing.assert_close(v_p.float(), v_r.float(), **tol)
+    torch.testing.assert_close(k_norm_p.float(), k_norm_r.float(), **tol)
+    torch.testing.assert_close(x_p.grad.float(), x_r.grad.float(), **tol)
+    torch.testing.assert_close(q_in_p.grad.float(), q_in_r.grad.float(), **tol)
+
+    # 2. Grouped fused_grouped_lora_linear with packed_kv_pair returns zero-copy views too.
+    mod.zero_grad(set_to_none=True)
+    w_kv = fused_lora.resolve_packed_kv_for_grouped(mod, mod.k_proj, mod.v_proj, x_init)
+    assert w_kv is not None
+    if with_lora:
+        specs = fused_lora.extract_grouped_projection_specs((mod.k_proj, mod.v_proj), x_init)
+        assert specs is not None
+    else:
+        specs = (
+            fused_lora.GroupedProjectionSpec(mod.k_proj.weight, mod.k_proj.bias, None, None, None, 1.0, 0.0, False),
+            fused_lora.GroupedProjectionSpec(mod.v_proj.weight, mod.v_proj.bias, None, None, None, 1.0, 0.0, False),
+        )
+    torch.manual_seed(401)
+    reset_lora_dropout_seed_counter(torch.device("cpu"), 401)
+    x_g = x_init.clone().requires_grad_(True)
+    k_g, v_g = fused_lora.fused_grouped_lora_linear(x_g, specs, packed_kv_pair=(0, 1, w_kv))
+    assert k_g.untyped_storage().data_ptr() == v_g.untyped_storage().data_ptr()
+    assert k_g.storage_offset() == 0 and v_g.storage_offset() == dk
+    assert k_g.stride() == (seq * (dk + dv), dk + dv, 1)
+    assert v_g.stride() == (seq * (dk + dv), dk + dv, 1)
+    assert not k_g.is_contiguous() and not v_g.is_contiguous()
+    k4_g = k_g.view(batch, seq, -1, head_dim).transpose(1, 2)
+    v4_g = v_g.view(batch, seq, -1, head_dim).transpose(1, 2)
+    q_in_g = q_init.clone().requires_grad_(True)
+    q_g, k_norm_g = muse_mod.qk_norm_rope(q_in_g, k4_g, cos, sin, 1.0, 1e-6)
+    ((q_g.float() * k_norm_g.float()).sum() + v4_g.float().sum()).backward()
+    torch.testing.assert_close(k_g.float(), k_r.float(), **tol)
+    torch.testing.assert_close(v_g.float(), v_r.float(), **tol)
+    torch.testing.assert_close(x_g.grad.float(), x_r.grad.float(), **tol)
+    torch.testing.assert_close(q_in_g.grad.float(), q_in_r.grad.float(), **tol)
+
+
 def _find_cuobjdump() -> str | None:
     return shutil.which("cuobjdump")
 

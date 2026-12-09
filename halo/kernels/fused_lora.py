@@ -63,7 +63,9 @@ from halo.kernels.sm120_dense_lowp import (
     is_offloaded_sm120_weight,
     is_sm120_dense_lowp_active,
     is_sm120_eligible_weight_shape,
+    is_sm120_w6a8_fwd_weight,
     register_sm120_mutable_storage_alias,
+    register_sm120_w6a8_fwd_weight,
     register_sm120_weight_proj_names,
     restore_offloaded_sm120_weight,
     sm120_dense_linear_bwd_dx,
@@ -148,6 +150,8 @@ def _cast_base_weight(base_weight: torch.Tensor, base_dtype: torch.dtype) -> tor
     proj_names = get_sm120_weight_proj_names(base_weight)
     if proj_names:
         register_sm120_weight_proj_names(casted, proj_names)
+    if is_sm120_w6a8_fwd_weight(base_weight):
+        register_sm120_w6a8_fwd_weight(casted)
     return casted
 
 
@@ -1137,8 +1141,9 @@ class _PackedKVLinearFunction(torch.autograd.Function):
         x_base = x_2d if x_2d.dtype == base_dtype else x_2d.to(base_dtype)
         w_kv_base = w_kv if w_kv.dtype == base_dtype else w_kv.to(base_dtype)
         kv_base = torch.mm(x_base, w_kv_base.t())
-        k_out = kv_base[:, :dk].contiguous()
-        v_out = kv_base[:, dk:].contiguous()
+        # Keep disjoint row-major column slices (stride (dk + dv, 1)) without copying; addmm_ and view handle ldc >= dk.
+        k_out = kv_base[:, :dk]
+        v_out = kv_base[:, dk:]
         del kv_base
         if b_k is not None:
             k_out.add_(b_k if b_k.dtype == base_dtype else b_k.to(base_dtype))
@@ -1487,8 +1492,9 @@ class _FusedGroupedLoraLinearFunction(torch.autograd.Function):
                 _, _, w_kv, dk = active_packed_kv
                 w_kv_base = w_kv if w_kv.dtype == base_dtype else w_kv.to(base_dtype)
                 kv_base = torch.mm(x_base, w_kv_base.t())
-                out = kv_base[:, :dk].contiguous()
-                packed_v_out = kv_base[:, dk:].contiguous()
+                # Keep disjoint row-major column slices (stride (dk + dv, 1)) without copying; addmm_ and view handle ldc >= dk.
+                out = kv_base[:, :dk]
+                packed_v_out = kv_base[:, dk:]
                 del kv_base
                 if b_base is not None:
                     out.add_(b_base)
@@ -2157,6 +2163,29 @@ def _frozen_base_layer(layer: nn.Module) -> nn.Linear | None:
     return base
 
 
+def _is_muse_glimmer_model(model: nn.Module) -> bool:
+    """Whether ``model`` (or its PEFT/wrapper base) is a Muse Glimmer model from config ``model_type``."""
+    candidate: object | None = model
+    seen: set[int] = set()
+    while candidate is not None and id(candidate) not in seen:
+        seen.add(id(candidate))
+        cfg = getattr(candidate, "config", None)
+        if cfg is not None:
+            text_cfg = cfg.get_text_config() if callable(getattr(cfg, "get_text_config", None)) else None
+            for level in (cfg, text_cfg):
+                mt = getattr(level, "model_type", None)
+                if isinstance(mt, str) and mt.startswith("muse_glimmer"):
+                    return True
+        next_candidate = None
+        for attr in ("module", "base_model", "model"):
+            child = getattr(candidate, attr, None)
+            if isinstance(child, nn.Module) and id(child) not in seen:
+                next_candidate = child
+                break
+        candidate = next_candidate
+    return False
+
+
 def discover_sm120_dense_lora_modules(
     model: nn.Module,
     *,
@@ -2172,6 +2201,7 @@ def discover_sm120_dense_lora_modules(
     discovered: list[tuple[str, str, nn.Linear]] = []
     seen_weight_ids: set[int] = set()
     min_params = sm120_dense_lowp_min_params() if respect_min_params else 0
+    is_muse = _is_muse_glimmer_model(model)
     for mod_name, module in model.named_modules():
         base = _frozen_base_layer(module)
         if base is None or id(base.weight) in seen_weight_ids:
@@ -2184,6 +2214,8 @@ def discover_sm120_dense_lora_modules(
         leaf_name = mod_name.rsplit(".", 1)[-1]
         if leaf_name:
             register_sm120_weight_proj_names(base.weight, leaf_name)
+        if is_muse:
+            register_sm120_w6a8_fwd_weight(base.weight)
         discovered.append((mod_name, leaf_name, base))
     return discovered
 
@@ -2319,6 +2351,7 @@ def discover_sm120_dense_plain_linear_modules(
     visited_modules: set[int] = set()
     excluded_module_ids = _embedding_module_ids(model)
     min_params = sm120_dense_lowp_min_params() if respect_min_params else 0
+    is_muse = _is_muse_glimmer_model(model)
 
     def _walk(parent: nn.Module, prefix: str) -> None:
         for child_name, child in parent.named_children():
@@ -2349,6 +2382,8 @@ def discover_sm120_dense_plain_linear_modules(
                 seen_weight_ids.add(id(child.weight))
                 if child_name:
                     register_sm120_weight_proj_names(child.weight, child_name)
+                if is_muse:
+                    register_sm120_w6a8_fwd_weight(child.weight)
                 discovered.append((mod_name, child_name, child))
                 continue
             _walk(child, mod_name)

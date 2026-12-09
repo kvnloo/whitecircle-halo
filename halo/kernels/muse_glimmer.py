@@ -19,6 +19,7 @@ from halo.env import (
     coat_lazy_norm_enabled,
     muse_1pass_norm_enabled,
     muse_direct_coat_enabled,
+    muse_fused_qk_rope_enabled,
     muse_mlp_midpass_fusion_enabled,
     muse_persistent_bwd_amax_enabled,
     muse_sigmoid_gate_fuse_oproj_enabled,
@@ -59,8 +60,10 @@ from halo.kernels.sm120_dense_lowp import (
     get_sm120_weight_proj_names,
     is_sm120_dense_lowp_active,
     is_sm120_mxfp8_fwd_ready,
+    is_sm120_w6a8_fwd_weight,
     publish_prequantized_mxfp8,
     quantize_mxfp8_blocked_ref,
+    register_sm120_w6a8_fwd_weight,
     register_sm120_weight_proj_names,
     sm120_dense_linear_bwd_dx,
     sm120_dense_linear_fwd,
@@ -1692,6 +1695,8 @@ def _qk_norm_rope_bwd_kernel(
 def _validate_qk(query: torch.Tensor, key: torch.Tensor, cos: torch.Tensor | None, sin: torch.Tensor | None) -> None:
     if query.ndim != 4 or key.ndim != 4 or query.shape[-1] != key.shape[-1]:
         raise ValueError("Muse Glimmer Q/K normalization takes [batch, heads, sequence, width] tensors")
+    if query.shape[0] != key.shape[0] or query.shape[2] != key.shape[2]:
+        raise ValueError("Muse Glimmer Q/K normalization requires matching batch and sequence dimensions")
     if query.shape[-1] % 2 or query.dtype != key.dtype or query.dtype not in _SUPPORTED_DTYPES:
         raise ValueError("Muse Glimmer Q/K normalization takes an even head width in one floating dtype")
     if (cos is None) != (sin is None):
@@ -1700,6 +1705,60 @@ def _validate_qk(query: torch.Tensor, key: torch.Tensor, cos: torch.Tensor | Non
         expected = (query.shape[0], query.shape[2], query.shape[3])
         if cos.shape[0] not in (1, query.shape[0]) or cos.shape[1:] != expected[1:] or sin.shape != cos.shape:
             raise ValueError("RoPE cos and sin must broadcast over [batch, sequence, head width]")
+
+
+def _qk_norm_rope_fused_tile(head_dim: int) -> tuple[int, int]:
+    """Return ``(block_m, num_warps)`` keeping register usage <= 64 with zero local spills."""
+    if head_dim <= 128:
+        return 8, 8
+    if head_dim <= 256:
+        return 4, 4
+    return 1, 4
+
+
+def _can_use_fused_qk_norm_rope(head_dim: int, gs_q: int | None, gs_k: int | None) -> bool:
+    """Whether the single-read multi-row fused Q+K BHSD kernel handles this head width and COAT group-size pair."""
+    if not muse_fused_qk_rope_enabled():
+        return False
+    if head_dim <= 0 or head_dim % 2 != 0:
+        return False
+    half = head_dim // 2
+    block_half = triton.next_power_of_2(half)
+    if gs_q is not None and (half % gs_q != 0 or block_half % gs_q != 0):
+        return False
+    if gs_k is not None and (half % gs_k != 0 or block_half % gs_k != 0):
+        return False
+    return not (gs_q is not None and gs_k is not None and gs_q != gs_k)
+
+
+def _is_bshd_transposed(tensor: torch.Tensor) -> bool:
+    """Return True when a non-contiguous 4-D BHSD tensor is contiguous in BSHD order."""
+    return tensor.ndim == 4 and not tensor.is_contiguous() and tensor.transpose(1, 2).is_contiguous()
+
+
+def _pack_qk_bhsd_strides(tensor: torch.Tensor, head_dim: int) -> tuple[bool, int, int, int, int]:
+    """Return ``(row_aligned, sb, sh, ss, sd)`` for a 4-D BHSD tensor.
+
+    Dividing outer strides by ``head_dim`` when ``sd == 1`` lets the Triton kernel multiply by constexpr ``HEAD_DIM``,
+    proving cache-line alignment and unit-stride vectorization across both contiguous BHSD and BSHD-transposed BHSD
+    views in a single compiled specialization.
+    """
+    sb, sh, ss, sd = tensor.stride()
+    if sd == 1 and sb % head_dim == 0 and sh % head_dim == 0 and ss % head_dim == 0:
+        return True, sb // head_dim, sh // head_dim, ss // head_dim, 1
+    return False, sb, sh, ss, sd
+
+
+def _pack_rope_strides(
+    cos: torch.Tensor | None, sin: torch.Tensor | None, head_dim: int
+) -> tuple[bool, int, int, int]:
+    """Return ``(row_aligned, sb, ss, sd)`` for broadcast RoPE ``cos``/``sin`` tables."""
+    if cos is None or sin is None:
+        return True, 0, 0, 1
+    cb, cs, cd = cos.stride()
+    if cd == 1 and cb % head_dim == 0 and cs % head_dim == 0:
+        return True, cb // head_dim, cs // head_dim, 1
+    return False, cb, cs, cd
 
 
 def _broadcast_rope_batch(
@@ -1877,7 +1936,644 @@ def _qk_norm_rope_bwd_coat_fp8_kernel(
     tl.store(dx_ptr + row * HEAD_DIM + cols, dx, mask=in_col)
 
 
-def _launch_qk_norm_rope_direct_coat(
+@triton.jit
+def _qk_norm_rope_fused_fwd_rows(
+    local_pid,
+    x_ptr,
+    out_ptr,
+    rstd_ptr,
+    coat_q_ptr,
+    coat_s_ptr,
+    cos_ptr,
+    sin_ptr,
+    n_rows,
+    heads,
+    seq_len,
+    stride_b,
+    stride_h,
+    stride_s,
+    stride_d,
+    cos_stride_b,
+    cos_stride_s,
+    cos_stride_d,
+    scale,
+    eps,
+    HEAD_DIM: tl.constexpr,
+    HALF: tl.constexpr,
+    BLOCK_HALF: tl.constexpr,
+    BLOCK_M: tl.constexpr,
+    ROW_ALIGNED: tl.constexpr,
+    COS_ROW_ALIGNED: tl.constexpr,
+    HAS_ROPE: tl.constexpr,
+    SCALE_QUERY: tl.constexpr,
+    PACK_COAT: tl.constexpr,
+    GROUP_SIZE: tl.constexpr,
+    HALF_GROUPS: tl.constexpr,
+    BLOCK_HALF_GROUPS: tl.constexpr,
+):
+    rows = local_pid * BLOCK_M + tl.arange(0, BLOCK_M).to(tl.int64)
+    row_mask = rows < n_rows
+    cols = tl.arange(0, BLOCK_HALF).to(tl.int64)
+    in_half = cols < HALF
+    mask_2d = row_mask[:, None] & in_half[None, :]
+
+    batch_head = rows // seq_len
+    seq = rows % seq_len
+    batch = batch_head // heads
+    head = batch_head % heads
+
+    # Single HBM read split into [0:HALF) and [HALF:HEAD_DIM) in registers.
+    if ROW_ALIGNED:
+        input_base = (batch * stride_b + head * stride_h + seq * stride_s) * HEAD_DIM
+        x_lo = tl.load(x_ptr + input_base[:, None] + cols[None, :], mask=mask_2d, other=0.0).to(tl.float32)
+        x_hi = tl.load(x_ptr + input_base[:, None] + (cols + HALF)[None, :], mask=mask_2d, other=0.0).to(tl.float32)
+    else:
+        input_base = batch * stride_b + head * stride_h + seq * stride_s
+        x_lo = tl.load(x_ptr + input_base[:, None] + cols[None, :] * stride_d, mask=mask_2d, other=0.0).to(tl.float32)
+        x_hi = tl.load(x_ptr + input_base[:, None] + (cols + HALF)[None, :] * stride_d, mask=mask_2d, other=0.0).to(
+            tl.float32
+        )
+
+    out_row_offsets = rows[:, None] * HEAD_DIM
+    if PACK_COAT:
+        g_lo = tl.arange(0, BLOCK_HALF_GROUPS).to(tl.int64)
+        g_mask = row_mask[:, None] & (g_lo < HALF_GROUPS)[None, :]
+        groups_per_row = HALF_GROUPS * 2
+
+        x_lo_g = tl.reshape(x_lo, (BLOCK_M, BLOCK_HALF_GROUPS, GROUP_SIZE))
+        amax_lo = tl.max(tl.abs(x_lo_g), axis=2)
+        scale_lo = tl.maximum(amax_lo * (1.0 / 448.0), 1e-12)
+        q_lo = x_lo_g * (1.0 / scale_lo)[:, :, None]
+        q_lo = tl.where(q_lo > 448.0, 448.0, tl.where(q_lo < -448.0, -448.0, q_lo))
+        tl.store(
+            coat_q_ptr + out_row_offsets + cols[None, :],
+            tl.reshape(q_lo.to(tl.float8e4nv), (BLOCK_M, BLOCK_HALF)),
+            mask=mask_2d,
+        )
+        tl.store(coat_s_ptr + rows[:, None] * groups_per_row + g_lo[None, :], scale_lo, mask=g_mask)
+
+        x_hi_g = tl.reshape(x_hi, (BLOCK_M, BLOCK_HALF_GROUPS, GROUP_SIZE))
+        amax_hi = tl.max(tl.abs(x_hi_g), axis=2)
+        scale_hi = tl.maximum(amax_hi * (1.0 / 448.0), 1e-12)
+        q_hi = x_hi_g * (1.0 / scale_hi)[:, :, None]
+        q_hi = tl.where(q_hi > 448.0, 448.0, tl.where(q_hi < -448.0, -448.0, q_hi))
+        tl.store(
+            coat_q_ptr + out_row_offsets + (cols + HALF)[None, :],
+            tl.reshape(q_hi.to(tl.float8e4nv), (BLOCK_M, BLOCK_HALF)),
+            mask=mask_2d,
+        )
+        tl.store(coat_s_ptr + rows[:, None] * groups_per_row + (g_lo + HALF_GROUPS)[None, :], scale_hi, mask=g_mask)
+
+    sum_sq = tl.sum(x_lo * x_lo + x_hi * x_hi, axis=1)
+    rstd = tl.rsqrt(sum_sq / HEAD_DIM + eps)
+    tl.store(rstd_ptr + rows, rstd, mask=row_mask)
+
+    input_dtype = x_ptr.dtype.element_ty
+    output_dtype = out_ptr.dtype.element_ty
+    n_lo = (x_lo * rstd[:, None]).to(input_dtype)
+    n_hi = (x_hi * rstd[:, None]).to(input_dtype)
+    if SCALE_QUERY:
+        n_lo = (n_lo.to(tl.float32) * scale).to(input_dtype)
+        n_hi = (n_hi.to(tl.float32) * scale).to(input_dtype)
+
+    if HAS_ROPE:
+        n_lo_f = n_lo.to(tl.float32)
+        n_hi_f = n_hi.to(tl.float32)
+        if COS_ROW_ALIGNED:
+            cos_base = (batch * cos_stride_b + seq * cos_stride_s) * HEAD_DIM
+            cos_lo = tl.load(cos_ptr + cos_base[:, None] + cols[None, :], mask=mask_2d, other=0.0).to(tl.float32)
+            sin_lo = tl.load(sin_ptr + cos_base[:, None] + cols[None, :], mask=mask_2d, other=0.0).to(tl.float32)
+            out_lo = (
+                (n_lo_f * cos_lo).to(output_dtype).to(tl.float32) + (-n_hi_f * sin_lo).to(output_dtype).to(tl.float32)
+            ).to(output_dtype)
+            tl.store(out_ptr + out_row_offsets + cols[None, :], out_lo, mask=mask_2d)
+
+            cos_hi = tl.load(cos_ptr + cos_base[:, None] + (cols + HALF)[None, :], mask=mask_2d, other=0.0).to(
+                tl.float32
+            )
+            sin_hi = tl.load(sin_ptr + cos_base[:, None] + (cols + HALF)[None, :], mask=mask_2d, other=0.0).to(
+                tl.float32
+            )
+            out_hi = (
+                (n_hi_f * cos_hi).to(output_dtype).to(tl.float32) + (n_lo_f * sin_hi).to(output_dtype).to(tl.float32)
+            ).to(output_dtype)
+            tl.store(out_ptr + out_row_offsets + (cols + HALF)[None, :], out_hi, mask=mask_2d)
+        else:
+            cos_base = batch * cos_stride_b + seq * cos_stride_s
+            cos_lo = tl.load(cos_ptr + cos_base[:, None] + cols[None, :] * cos_stride_d, mask=mask_2d, other=0.0).to(
+                tl.float32
+            )
+            sin_lo = tl.load(sin_ptr + cos_base[:, None] + cols[None, :] * cos_stride_d, mask=mask_2d, other=0.0).to(
+                tl.float32
+            )
+            out_lo = (
+                (n_lo_f * cos_lo).to(output_dtype).to(tl.float32) + (-n_hi_f * sin_lo).to(output_dtype).to(tl.float32)
+            ).to(output_dtype)
+            tl.store(out_ptr + out_row_offsets + cols[None, :], out_lo, mask=mask_2d)
+
+            cos_hi = tl.load(
+                cos_ptr + cos_base[:, None] + (cols + HALF)[None, :] * cos_stride_d, mask=mask_2d, other=0.0
+            ).to(tl.float32)
+            sin_hi = tl.load(
+                sin_ptr + cos_base[:, None] + (cols + HALF)[None, :] * cos_stride_d, mask=mask_2d, other=0.0
+            ).to(tl.float32)
+            out_hi = (
+                (n_hi_f * cos_hi).to(output_dtype).to(tl.float32) + (n_lo_f * sin_hi).to(output_dtype).to(tl.float32)
+            ).to(output_dtype)
+            tl.store(out_ptr + out_row_offsets + (cols + HALF)[None, :], out_hi, mask=mask_2d)
+    else:
+        tl.store(out_ptr + out_row_offsets + cols[None, :], n_lo.to(output_dtype), mask=mask_2d)
+        tl.store(out_ptr + out_row_offsets + (cols + HALF)[None, :], n_hi.to(output_dtype), mask=mask_2d)
+
+
+@triton.jit(
+    do_not_specialize=[
+        "grid_q",
+        "n_q_rows",
+        "n_k_rows",
+        "q_heads",
+        "k_heads",
+        "seq_len",
+        "q_stride_b",
+        "q_stride_h",
+        "q_stride_s",
+        "q_stride_d",
+        "k_stride_b",
+        "k_stride_h",
+        "k_stride_s",
+        "k_stride_d",
+        "cos_stride_b",
+        "cos_stride_s",
+        "cos_stride_d",
+        "scale",
+        "eps",
+    ]
+)
+def _qk_norm_rope_fused_fwd_kernel(
+    q_ptr,
+    q_out_ptr,
+    q_rstd_ptr,
+    q_coat_q_ptr,
+    q_coat_s_ptr,
+    k_ptr,
+    k_out_ptr,
+    k_rstd_ptr,
+    k_coat_q_ptr,
+    k_coat_s_ptr,
+    cos_ptr,
+    sin_ptr,
+    grid_q,
+    n_q_rows,
+    n_k_rows,
+    q_heads,
+    k_heads,
+    seq_len,
+    q_stride_b,
+    q_stride_h,
+    q_stride_s,
+    q_stride_d,
+    k_stride_b,
+    k_stride_h,
+    k_stride_s,
+    k_stride_d,
+    cos_stride_b,
+    cos_stride_s,
+    cos_stride_d,
+    scale,
+    eps,
+    HEAD_DIM: tl.constexpr,
+    HALF: tl.constexpr,
+    BLOCK_HALF: tl.constexpr,
+    BLOCK_M: tl.constexpr,
+    Q_ROW_ALIGNED: tl.constexpr,
+    K_ROW_ALIGNED: tl.constexpr,
+    COS_ROW_ALIGNED: tl.constexpr,
+    HAS_ROPE: tl.constexpr,
+    PACK_Q_COAT: tl.constexpr,
+    PACK_K_COAT: tl.constexpr,
+    GROUP_SIZE: tl.constexpr,
+    HALF_GROUPS: tl.constexpr,
+    BLOCK_HALF_GROUPS: tl.constexpr,
+):
+    pid = tl.program_id(0).to(tl.int64)
+    if pid < grid_q:
+        _qk_norm_rope_fused_fwd_rows(
+            pid,
+            q_ptr,
+            q_out_ptr,
+            q_rstd_ptr,
+            q_coat_q_ptr,
+            q_coat_s_ptr,
+            cos_ptr,
+            sin_ptr,
+            n_q_rows,
+            q_heads,
+            seq_len,
+            q_stride_b,
+            q_stride_h,
+            q_stride_s,
+            q_stride_d,
+            cos_stride_b,
+            cos_stride_s,
+            cos_stride_d,
+            scale,
+            eps,
+            HEAD_DIM=HEAD_DIM,
+            HALF=HALF,
+            BLOCK_HALF=BLOCK_HALF,
+            BLOCK_M=BLOCK_M,
+            ROW_ALIGNED=Q_ROW_ALIGNED,
+            COS_ROW_ALIGNED=COS_ROW_ALIGNED,
+            HAS_ROPE=HAS_ROPE,
+            SCALE_QUERY=True,
+            PACK_COAT=PACK_Q_COAT,
+            GROUP_SIZE=GROUP_SIZE,
+            HALF_GROUPS=HALF_GROUPS,
+            BLOCK_HALF_GROUPS=BLOCK_HALF_GROUPS,
+        )
+    else:
+        _qk_norm_rope_fused_fwd_rows(
+            pid - grid_q,
+            k_ptr,
+            k_out_ptr,
+            k_rstd_ptr,
+            k_coat_q_ptr,
+            k_coat_s_ptr,
+            cos_ptr,
+            sin_ptr,
+            n_k_rows,
+            k_heads,
+            seq_len,
+            k_stride_b,
+            k_stride_h,
+            k_stride_s,
+            k_stride_d,
+            cos_stride_b,
+            cos_stride_s,
+            cos_stride_d,
+            scale,
+            eps,
+            HEAD_DIM=HEAD_DIM,
+            HALF=HALF,
+            BLOCK_HALF=BLOCK_HALF,
+            BLOCK_M=BLOCK_M,
+            ROW_ALIGNED=K_ROW_ALIGNED,
+            COS_ROW_ALIGNED=COS_ROW_ALIGNED,
+            HAS_ROPE=HAS_ROPE,
+            SCALE_QUERY=False,
+            PACK_COAT=PACK_K_COAT,
+            GROUP_SIZE=GROUP_SIZE,
+            HALF_GROUPS=HALF_GROUPS,
+            BLOCK_HALF_GROUPS=BLOCK_HALF_GROUPS,
+        )
+
+
+@triton.jit
+def _qk_norm_rope_fused_bwd_rows(
+    local_pid,
+    grad_ptr,
+    x_ptr,
+    coat_s_ptr,
+    rstd_ptr,
+    cos_ptr,
+    sin_ptr,
+    dx_ptr,
+    n_rows,
+    heads,
+    seq_len,
+    grad_stride_b,
+    grad_stride_h,
+    grad_stride_s,
+    grad_stride_d,
+    x_stride_b,
+    x_stride_h,
+    x_stride_s,
+    x_stride_d,
+    dx_stride_b,
+    dx_stride_h,
+    dx_stride_s,
+    cos_stride_b,
+    cos_stride_s,
+    cos_stride_d,
+    scale,
+    HEAD_DIM: tl.constexpr,
+    HALF: tl.constexpr,
+    BLOCK_HALF: tl.constexpr,
+    BLOCK_M: tl.constexpr,
+    GRAD_ROW_ALIGNED: tl.constexpr,
+    X_ROW_ALIGNED: tl.constexpr,
+    COS_ROW_ALIGNED: tl.constexpr,
+    HAS_ROPE: tl.constexpr,
+    SCALE_QUERY: tl.constexpr,
+    UNPACK_COAT: tl.constexpr,
+    GROUP_SIZE: tl.constexpr,
+    HALF_GROUPS: tl.constexpr,
+    BLOCK_HALF_GROUPS: tl.constexpr,
+):
+    rows = local_pid * BLOCK_M + tl.arange(0, BLOCK_M).to(tl.int64)
+    row_mask = rows < n_rows
+    cols = tl.arange(0, BLOCK_HALF).to(tl.int64)
+    in_half = cols < HALF
+    mask_2d = row_mask[:, None] & in_half[None, :]
+
+    batch_head = rows // seq_len
+    seq = rows % seq_len
+    batch = batch_head // heads
+    head = batch_head % heads
+
+    if GRAD_ROW_ALIGNED:
+        grad_base = (batch * grad_stride_b + head * grad_stride_h + seq * grad_stride_s) * HEAD_DIM
+        g_lo = tl.load(grad_ptr + grad_base[:, None] + cols[None, :], mask=mask_2d, other=0.0)
+        g_hi = tl.load(grad_ptr + grad_base[:, None] + (cols + HALF)[None, :], mask=mask_2d, other=0.0)
+    else:
+        grad_base = batch * grad_stride_b + head * grad_stride_h + seq * grad_stride_s
+        g_lo = tl.load(grad_ptr + grad_base[:, None] + cols[None, :] * grad_stride_d, mask=mask_2d, other=0.0)
+        g_hi = tl.load(grad_ptr + grad_base[:, None] + (cols + HALF)[None, :] * grad_stride_d, mask=mask_2d, other=0.0)
+    dtype = grad_ptr.dtype.element_ty
+
+    if HAS_ROPE:
+        g_lo_f = g_lo.to(tl.float32)
+        g_hi_f = g_hi.to(tl.float32)
+        if COS_ROW_ALIGNED:
+            cos_base = (batch * cos_stride_b + seq * cos_stride_s) * HEAD_DIM
+            cos_lo = tl.load(cos_ptr + cos_base[:, None] + cols[None, :], mask=mask_2d, other=0.0).to(tl.float32)
+            sin_hi = tl.load(sin_ptr + cos_base[:, None] + (cols + HALF)[None, :], mask=mask_2d, other=0.0).to(
+                tl.float32
+            )
+            g_lo_rot = ((g_lo_f * cos_lo).to(dtype).to(tl.float32) + (g_hi_f * sin_hi).to(dtype).to(tl.float32)).to(
+                dtype
+            )
+
+            cos_hi = tl.load(cos_ptr + cos_base[:, None] + (cols + HALF)[None, :], mask=mask_2d, other=0.0).to(
+                tl.float32
+            )
+            sin_lo = tl.load(sin_ptr + cos_base[:, None] + cols[None, :], mask=mask_2d, other=0.0).to(tl.float32)
+            g_hi_rot = ((g_hi_f * cos_hi).to(dtype).to(tl.float32) + (-g_lo_f * sin_lo).to(dtype).to(tl.float32)).to(
+                dtype
+            )
+        else:
+            cos_base = batch * cos_stride_b + seq * cos_stride_s
+            cos_lo = tl.load(cos_ptr + cos_base[:, None] + cols[None, :] * cos_stride_d, mask=mask_2d, other=0.0).to(
+                tl.float32
+            )
+            sin_hi = tl.load(
+                sin_ptr + cos_base[:, None] + (cols + HALF)[None, :] * cos_stride_d, mask=mask_2d, other=0.0
+            ).to(tl.float32)
+            g_lo_rot = ((g_lo_f * cos_lo).to(dtype).to(tl.float32) + (g_hi_f * sin_hi).to(dtype).to(tl.float32)).to(
+                dtype
+            )
+
+            cos_hi = tl.load(
+                cos_ptr + cos_base[:, None] + (cols + HALF)[None, :] * cos_stride_d, mask=mask_2d, other=0.0
+            ).to(tl.float32)
+            sin_lo = tl.load(sin_ptr + cos_base[:, None] + cols[None, :] * cos_stride_d, mask=mask_2d, other=0.0).to(
+                tl.float32
+            )
+            g_hi_rot = ((g_hi_f * cos_hi).to(dtype).to(tl.float32) + (-g_lo_f * sin_lo).to(dtype).to(tl.float32)).to(
+                dtype
+            )
+        g_lo = g_lo_rot
+        g_hi = g_hi_rot
+
+    if SCALE_QUERY:
+        g_lo = (g_lo.to(tl.float32) * scale).to(dtype)
+        g_hi = (g_hi.to(tl.float32) * scale).to(dtype)
+
+    if UNPACK_COAT:
+        row_offsets = rows[:, None] * HEAD_DIM
+        g_idx = tl.arange(0, BLOCK_HALF_GROUPS).to(tl.int64)
+        g_mask = row_mask[:, None] & (g_idx < HALF_GROUPS)[None, :]
+        groups_per_row = HALF_GROUPS * 2
+
+        q_lo = tl.load(x_ptr + row_offsets + cols[None, :], mask=mask_2d, other=0.0).to(tl.float32)
+        s_lo = tl.load(coat_s_ptr + rows[:, None] * groups_per_row + g_idx[None, :], mask=g_mask, other=0.0)
+        x_lo = tl.reshape(
+            (tl.reshape(q_lo, (BLOCK_M, BLOCK_HALF_GROUPS, GROUP_SIZE)) * s_lo[:, :, None])
+            .to(tl.bfloat16)
+            .to(tl.float32),
+            (BLOCK_M, BLOCK_HALF),
+        )
+
+        q_hi = tl.load(x_ptr + row_offsets + (cols + HALF)[None, :], mask=mask_2d, other=0.0).to(tl.float32)
+        s_hi = tl.load(
+            coat_s_ptr + rows[:, None] * groups_per_row + (g_idx + HALF_GROUPS)[None, :], mask=g_mask, other=0.0
+        )
+        x_hi = tl.reshape(
+            (tl.reshape(q_hi, (BLOCK_M, BLOCK_HALF_GROUPS, GROUP_SIZE)) * s_hi[:, :, None])
+            .to(tl.bfloat16)
+            .to(tl.float32),
+            (BLOCK_M, BLOCK_HALF),
+        )
+    elif X_ROW_ALIGNED:
+        input_base = (batch * x_stride_b + head * x_stride_h + seq * x_stride_s) * HEAD_DIM
+        x_lo = tl.load(x_ptr + input_base[:, None] + cols[None, :], mask=mask_2d, other=0.0).to(tl.float32)
+        x_hi = tl.load(x_ptr + input_base[:, None] + (cols + HALF)[None, :], mask=mask_2d, other=0.0).to(tl.float32)
+    else:
+        input_base = batch * x_stride_b + head * x_stride_h + seq * x_stride_s
+        x_lo = tl.load(x_ptr + input_base[:, None] + cols[None, :] * x_stride_d, mask=mask_2d, other=0.0).to(
+            tl.float32
+        )
+        x_hi = tl.load(x_ptr + input_base[:, None] + (cols + HALF)[None, :] * x_stride_d, mask=mask_2d, other=0.0).to(
+            tl.float32
+        )
+
+    g_lo_f2 = g_lo.to(tl.float32)
+    g_hi_f2 = g_hi.to(tl.float32)
+    rstd = tl.load(rstd_ptr + rows, mask=row_mask, other=0.0)
+    total = tl.sum(g_lo_f2 * x_lo + g_hi_f2 * x_hi, axis=1) / HEAD_DIM
+    coeff = rstd * rstd * rstd * total
+    dx_lo = g_lo_f2 * rstd[:, None] - x_lo * coeff[:, None]
+    dx_hi = g_hi_f2 * rstd[:, None] - x_hi * coeff[:, None]
+    dx_base = (batch * dx_stride_b + head * dx_stride_h + seq * dx_stride_s) * HEAD_DIM
+    tl.store(dx_ptr + dx_base[:, None] + cols[None, :], dx_lo, mask=mask_2d)
+    tl.store(dx_ptr + dx_base[:, None] + (cols + HALF)[None, :], dx_hi, mask=mask_2d)
+
+
+@triton.jit(
+    do_not_specialize=[
+        "grid_q",
+        "n_q_rows",
+        "n_k_rows",
+        "q_heads",
+        "k_heads",
+        "seq_len",
+        "gq_stride_b",
+        "gq_stride_h",
+        "gq_stride_s",
+        "gq_stride_d",
+        "gk_stride_b",
+        "gk_stride_h",
+        "gk_stride_s",
+        "gk_stride_d",
+        "qx_stride_b",
+        "qx_stride_h",
+        "qx_stride_s",
+        "qx_stride_d",
+        "kx_stride_b",
+        "kx_stride_h",
+        "kx_stride_s",
+        "kx_stride_d",
+        "dq_stride_b",
+        "dq_stride_h",
+        "dq_stride_s",
+        "dk_stride_b",
+        "dk_stride_h",
+        "dk_stride_s",
+        "cos_stride_b",
+        "cos_stride_s",
+        "cos_stride_d",
+        "scale",
+    ]
+)
+def _qk_norm_rope_fused_bwd_kernel(
+    grad_q_ptr,
+    q_x_ptr,
+    q_coat_s_ptr,
+    q_rstd_ptr,
+    dq_ptr,
+    grad_k_ptr,
+    k_x_ptr,
+    k_coat_s_ptr,
+    k_rstd_ptr,
+    dk_ptr,
+    cos_ptr,
+    sin_ptr,
+    grid_q,
+    n_q_rows,
+    n_k_rows,
+    q_heads,
+    k_heads,
+    seq_len,
+    gq_stride_b,
+    gq_stride_h,
+    gq_stride_s,
+    gq_stride_d,
+    gk_stride_b,
+    gk_stride_h,
+    gk_stride_s,
+    gk_stride_d,
+    qx_stride_b,
+    qx_stride_h,
+    qx_stride_s,
+    qx_stride_d,
+    kx_stride_b,
+    kx_stride_h,
+    kx_stride_s,
+    kx_stride_d,
+    dq_stride_b,
+    dq_stride_h,
+    dq_stride_s,
+    dk_stride_b,
+    dk_stride_h,
+    dk_stride_s,
+    cos_stride_b,
+    cos_stride_s,
+    cos_stride_d,
+    scale,
+    HEAD_DIM: tl.constexpr,
+    HALF: tl.constexpr,
+    BLOCK_HALF: tl.constexpr,
+    BLOCK_M: tl.constexpr,
+    GQ_ROW_ALIGNED: tl.constexpr,
+    GK_ROW_ALIGNED: tl.constexpr,
+    QX_ROW_ALIGNED: tl.constexpr,
+    KX_ROW_ALIGNED: tl.constexpr,
+    COS_ROW_ALIGNED: tl.constexpr,
+    HAS_ROPE: tl.constexpr,
+    UNPACK_Q_COAT: tl.constexpr,
+    UNPACK_K_COAT: tl.constexpr,
+    GROUP_SIZE: tl.constexpr,
+    HALF_GROUPS: tl.constexpr,
+    BLOCK_HALF_GROUPS: tl.constexpr,
+):
+    pid = tl.program_id(0).to(tl.int64)
+    if pid < grid_q:
+        _qk_norm_rope_fused_bwd_rows(
+            pid,
+            grad_q_ptr,
+            q_x_ptr,
+            q_coat_s_ptr,
+            q_rstd_ptr,
+            cos_ptr,
+            sin_ptr,
+            dq_ptr,
+            n_q_rows,
+            q_heads,
+            seq_len,
+            gq_stride_b,
+            gq_stride_h,
+            gq_stride_s,
+            gq_stride_d,
+            qx_stride_b,
+            qx_stride_h,
+            qx_stride_s,
+            qx_stride_d,
+            dq_stride_b,
+            dq_stride_h,
+            dq_stride_s,
+            cos_stride_b,
+            cos_stride_s,
+            cos_stride_d,
+            scale,
+            HEAD_DIM=HEAD_DIM,
+            HALF=HALF,
+            BLOCK_HALF=BLOCK_HALF,
+            BLOCK_M=BLOCK_M,
+            GRAD_ROW_ALIGNED=GQ_ROW_ALIGNED,
+            X_ROW_ALIGNED=QX_ROW_ALIGNED,
+            COS_ROW_ALIGNED=COS_ROW_ALIGNED,
+            HAS_ROPE=HAS_ROPE,
+            SCALE_QUERY=True,
+            UNPACK_COAT=UNPACK_Q_COAT,
+            GROUP_SIZE=GROUP_SIZE,
+            HALF_GROUPS=HALF_GROUPS,
+            BLOCK_HALF_GROUPS=BLOCK_HALF_GROUPS,
+        )
+    else:
+        _qk_norm_rope_fused_bwd_rows(
+            pid - grid_q,
+            grad_k_ptr,
+            k_x_ptr,
+            k_coat_s_ptr,
+            k_rstd_ptr,
+            cos_ptr,
+            sin_ptr,
+            dk_ptr,
+            n_k_rows,
+            k_heads,
+            seq_len,
+            gk_stride_b,
+            gk_stride_h,
+            gk_stride_s,
+            gk_stride_d,
+            kx_stride_b,
+            kx_stride_h,
+            kx_stride_s,
+            kx_stride_d,
+            dk_stride_b,
+            dk_stride_h,
+            dk_stride_s,
+            cos_stride_b,
+            cos_stride_s,
+            cos_stride_d,
+            scale,
+            HEAD_DIM=HEAD_DIM,
+            HALF=HALF,
+            BLOCK_HALF=BLOCK_HALF,
+            BLOCK_M=BLOCK_M,
+            GRAD_ROW_ALIGNED=GK_ROW_ALIGNED,
+            X_ROW_ALIGNED=KX_ROW_ALIGNED,
+            COS_ROW_ALIGNED=COS_ROW_ALIGNED,
+            HAS_ROPE=HAS_ROPE,
+            SCALE_QUERY=False,
+            UNPACK_COAT=UNPACK_K_COAT,
+            GROUP_SIZE=GROUP_SIZE,
+            HALF_GROUPS=HALF_GROUPS,
+            BLOCK_HALF_GROUPS=BLOCK_HALF_GROUPS,
+        )
+
+
+def _launch_qk_norm_rope_fused_fwd(
     query: torch.Tensor,
     key: torch.Tensor,
     cos: torch.Tensor | None,
@@ -1895,8 +2591,256 @@ def _launch_qk_norm_rope_direct_coat(
     PackedCoatActivation | None,
     PackedCoatActivation | None,
 ]:
+    if cos is not None and sin is not None and cos.stride() != sin.stride():
+        cos = cos.contiguous()
+        sin = sin.contiguous()
+    head_dim = query.shape[-1]
+    half = head_dim // 2
+    block_half = triton.next_power_of_2(half)
+    block_m, num_warps = _qk_norm_rope_fused_tile(head_dim)
+    q_heads, seq_len = query.shape[1], query.shape[2]
+    k_heads = key.shape[1]
+    n_q_rows = query.numel() // head_dim
+    n_k_rows = key.numel() // head_dim
+    out_dtype = torch.promote_types(query.dtype, cos.dtype) if cos is not None else query.dtype
+    q_out = torch.empty(query.shape, device=query.device, dtype=out_dtype)
+    k_out = torch.empty(key.shape, device=key.device, dtype=out_dtype)
+    q_rstd = torch.empty(n_q_rows, device=query.device, dtype=torch.float32)
+    k_rstd = torch.empty(n_k_rows, device=key.device, dtype=torch.float32)
+
+    shared_gs = gs_q if gs_q is not None else (gs_k if gs_k is not None else 1)
+    half_groups = half // shared_gs if (gs_q is not None or gs_k is not None) else 1
+    block_half_groups = block_half // shared_gs if (gs_q is not None or gs_k is not None) else 1
+    groups_per_row = half_groups * 2
+
+    packed_q: PackedCoatActivation | None = None
+    q_coat_q = q_coat_s = None
+    if gs_q is not None:
+        if query.dtype != torch.bfloat16:
+            raise ValueError(f"Direct COAT qk_norm_rope expects torch.bfloat16, got {query.dtype}.")
+        n_q_groups = n_q_rows * groups_per_row
+        q_coat_q = torch.empty((n_q_groups, gs_q), device=query.device, dtype=COAT_FP8_DTYPE)
+        q_coat_s = torch.empty((n_q_groups,), device=query.device, dtype=torch.float32)
+        packed_q = PackedCoatActivation(
+            q_data=q_coat_q, scales=q_coat_s, orig_shape=tuple(query.shape), group_size=gs_q
+        )
+
+    packed_k: PackedCoatActivation | None = None
+    k_coat_q = k_coat_s = None
+    if gs_k is not None:
+        if key.dtype != torch.bfloat16:
+            raise ValueError(f"Direct COAT qk_norm_rope expects torch.bfloat16, got {key.dtype}.")
+        n_k_groups = n_k_rows * groups_per_row
+        k_coat_q = torch.empty((n_k_groups, gs_k), device=key.device, dtype=COAT_FP8_DTYPE)
+        k_coat_s = torch.empty((n_k_groups,), device=key.device, dtype=torch.float32)
+        packed_k = PackedCoatActivation(q_data=k_coat_q, scales=k_coat_s, orig_shape=tuple(key.shape), group_size=gs_k)
+
+    q_aligned, *q_strides = _pack_qk_bhsd_strides(query, head_dim)
+    k_aligned, *k_strides = _pack_qk_bhsd_strides(key, head_dim)
+    cos_aligned, *cos_strides = _pack_rope_strides(cos, sin, head_dim)
+
+    grid_q = triton.cdiv(n_q_rows, block_m) if n_q_rows > 0 else 0
+    grid_k = triton.cdiv(n_k_rows, block_m) if n_k_rows > 0 else 0
+    if grid_q + grid_k > 0:
+        _qk_norm_rope_fused_fwd_kernel[(grid_q + grid_k,)](
+            query,
+            q_out,
+            q_rstd,
+            q_coat_q,
+            q_coat_s,
+            key,
+            k_out,
+            k_rstd,
+            k_coat_q,
+            k_coat_s,
+            cos,
+            sin,
+            grid_q,
+            n_q_rows,
+            n_k_rows,
+            q_heads,
+            k_heads,
+            seq_len,
+            *q_strides,
+            *k_strides,
+            *cos_strides,
+            scale,
+            eps,
+            HEAD_DIM=head_dim,
+            HALF=half,
+            BLOCK_HALF=block_half,
+            BLOCK_M=block_m,
+            Q_ROW_ALIGNED=q_aligned,
+            K_ROW_ALIGNED=k_aligned,
+            COS_ROW_ALIGNED=cos_aligned,
+            HAS_ROPE=cos is not None,
+            PACK_Q_COAT=gs_q is not None,
+            PACK_K_COAT=gs_k is not None,
+            GROUP_SIZE=shared_gs,
+            HALF_GROUPS=half_groups,
+            BLOCK_HALF_GROUPS=block_half_groups,
+            num_warps=num_warps,
+        )
+    return q_out, k_out, q_rstd, k_rstd, packed_q, packed_k
+
+
+def _launch_qk_norm_rope_fused_bwd(
+    grad_query: torch.Tensor,
+    grad_key: torch.Tensor,
+    q_main: torch.Tensor,
+    q_scales: torch.Tensor | None,
+    gs_q: int | None,
+    query_shape: tuple[int, ...],
+    k_main: torch.Tensor,
+    k_scales: torch.Tensor | None,
+    gs_k: int | None,
+    key_shape: tuple[int, ...],
+    rstd_query: torch.Tensor,
+    rstd_key: torch.Tensor,
+    cos: torch.Tensor | None,
+    sin: torch.Tensor | None,
+    scale: float,
+    *,
+    q_bshd_out: bool = False,
+    k_bshd_out: bool = False,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    if cos is not None and sin is not None and cos.stride() != sin.stride():
+        cos = cos.contiguous()
+        sin = sin.contiguous()
+    head_dim = query_shape[-1]
+    half = head_dim // 2
+    block_half = triton.next_power_of_2(half)
+    block_m, num_warps = _qk_norm_rope_fused_tile(head_dim)
+    batch, q_heads, seq_len, _ = query_shape
+    k_heads = key_shape[1]
+    n_q_rows = math.prod(query_shape[:-1])
+    n_k_rows = math.prod(key_shape[:-1])
+
+    shared_gs = gs_q if gs_q is not None else (gs_k if gs_k is not None else 1)
+    half_groups = half // shared_gs if (gs_q is not None or gs_k is not None) else 1
+    block_half_groups = block_half // shared_gs if (gs_q is not None or gs_k is not None) else 1
+
+    if gs_q is not None:
+        assert q_scales is not None
+        _validate_coat_fp8_storage(q_main, q_scales, query_shape, gs_q, "qk_norm_rope")
+        q_x = q_main.contiguous()
+        q_s = q_scales.contiguous()
+        qx_aligned = True
+        qx_strides = (0, 0, 0, 1)
+        q_dtype = torch.bfloat16
+    else:
+        q_x = q_main
+        q_s = None
+        qx_aligned, *qx_strides = _pack_qk_bhsd_strides(q_main, head_dim)
+        q_dtype = q_main.dtype
+
+    if gs_k is not None:
+        assert k_scales is not None
+        _validate_coat_fp8_storage(k_main, k_scales, key_shape, gs_k, "qk_norm_rope")
+        k_x = k_main.contiguous()
+        k_s = k_scales.contiguous()
+        kx_aligned = True
+        kx_strides = (0, 0, 0, 1)
+        k_dtype = torch.bfloat16
+    else:
+        k_x = k_main
+        k_s = None
+        kx_aligned, *kx_strides = _pack_qk_bhsd_strides(k_main, head_dim)
+        k_dtype = k_main.dtype
+
+    if q_bshd_out:
+        dq = torch.empty((batch, seq_len, q_heads, head_dim), device=q_x.device, dtype=q_dtype).transpose(1, 2)
+    else:
+        dq = torch.empty(query_shape, device=q_x.device, dtype=q_dtype)
+    if k_bshd_out:
+        dk = torch.empty((batch, seq_len, k_heads, head_dim), device=k_x.device, dtype=k_dtype).transpose(1, 2)
+    else:
+        dk = torch.empty(key_shape, device=k_x.device, dtype=k_dtype)
+
+    gq_aligned, *gq_strides = _pack_qk_bhsd_strides(grad_query, head_dim)
+    gk_aligned, *gk_strides = _pack_qk_bhsd_strides(grad_key, head_dim)
+    _, dq_sb, dq_sh, dq_ss, _ = _pack_qk_bhsd_strides(dq, head_dim)
+    _, dk_sb, dk_sh, dk_ss, _ = _pack_qk_bhsd_strides(dk, head_dim)
+    cos_aligned, *cos_strides = _pack_rope_strides(cos, sin, head_dim)
+
+    grid_q = triton.cdiv(n_q_rows, block_m) if n_q_rows > 0 else 0
+    grid_k = triton.cdiv(n_k_rows, block_m) if n_k_rows > 0 else 0
+    if grid_q + grid_k > 0:
+        _qk_norm_rope_fused_bwd_kernel[(grid_q + grid_k,)](
+            grad_query,
+            q_x,
+            q_s,
+            rstd_query,
+            dq,
+            grad_key,
+            k_x,
+            k_s,
+            rstd_key,
+            dk,
+            cos,
+            sin,
+            grid_q,
+            n_q_rows,
+            n_k_rows,
+            q_heads,
+            k_heads,
+            seq_len,
+            *gq_strides,
+            *gk_strides,
+            *qx_strides,
+            *kx_strides,
+            dq_sb,
+            dq_sh,
+            dq_ss,
+            dk_sb,
+            dk_sh,
+            dk_ss,
+            *cos_strides,
+            scale,
+            HEAD_DIM=head_dim,
+            HALF=half,
+            BLOCK_HALF=block_half,
+            BLOCK_M=block_m,
+            GQ_ROW_ALIGNED=gq_aligned,
+            GK_ROW_ALIGNED=gk_aligned,
+            QX_ROW_ALIGNED=qx_aligned,
+            KX_ROW_ALIGNED=kx_aligned,
+            COS_ROW_ALIGNED=cos_aligned,
+            HAS_ROPE=cos is not None,
+            UNPACK_Q_COAT=gs_q is not None,
+            UNPACK_K_COAT=gs_k is not None,
+            GROUP_SIZE=shared_gs,
+            HALF_GROUPS=half_groups,
+            BLOCK_HALF_GROUPS=block_half_groups,
+            num_warps=num_warps,
+        )
+    return dq, dk
+
+
+def _launch_qk_norm_rope_direct_coat(
+    query: torch.Tensor,
+    key: torch.Tensor,
+    cos: torch.Tensor | None,
+    sin: torch.Tensor | None,
+    scale: float,
+    eps: float,
+    *,
+    gs_q: int | None,
+    gs_k: int | None,
+    use_fused: bool | None = None,
+) -> tuple[
+    torch.Tensor,
+    torch.Tensor,
+    torch.Tensor,
+    torch.Tensor,
+    PackedCoatActivation | None,
+    PackedCoatActivation | None,
+]:
     _validate_qk(query, key, cos, sin)
     cos, sin = _broadcast_rope(query, cos, sin)
+    fused = _can_use_fused_qk_norm_rope(query.shape[-1], gs_q, gs_k) if use_fused is None else use_fused
+    if fused:
+        return _launch_qk_norm_rope_fused_fwd(query, key, cos, sin, scale, eps, gs_q=gs_q, gs_k=gs_k)
     outputs = []
     packed_out: list[PackedCoatActivation | None] = []
     for tensor, coat_gs, scale_query in ((query, gs_q, True), (key, gs_k, False)):
@@ -1983,8 +2927,33 @@ def _launch_qk_norm_rope_backward_direct_coat(
     cos: torch.Tensor | None,
     sin: torch.Tensor | None,
     scale: float,
+    *,
+    use_fused: bool | None = None,
+    q_bshd_out: bool = False,
+    k_bshd_out: bool = False,
 ) -> tuple[torch.Tensor, torch.Tensor]:
     cos, sin = _broadcast_rope_batch(query_shape[0], cos, sin)
+    fused = _can_use_fused_qk_norm_rope(query_shape[-1], gs_q, gs_k) if use_fused is None else use_fused
+    if fused:
+        return _launch_qk_norm_rope_fused_bwd(
+            grad_query,
+            grad_key,
+            q_main,
+            q_scales,
+            gs_q,
+            query_shape,
+            k_main,
+            k_scales,
+            gs_k,
+            key_shape,
+            rstd_query,
+            rstd_key,
+            cos,
+            sin,
+            scale,
+            q_bshd_out=q_bshd_out,
+            k_bshd_out=k_bshd_out,
+        )
     grads = []
     for grad, main, scales, coat_gs, orig_shape, rstd, scale_query in (
         (grad_query, q_main, q_scales, gs_q, query_shape, rstd_query, True),
@@ -2055,9 +3024,17 @@ def _launch_qk_norm_rope(
     sin: torch.Tensor | None,
     scale: float,
     eps: float,
+    *,
+    use_fused: bool | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
     _validate_qk(query, key, cos, sin)
     cos, sin = _broadcast_rope(query, cos, sin)
+    fused = _can_use_fused_qk_norm_rope(query.shape[-1], None, None) if use_fused is None else use_fused
+    if fused:
+        q_out, k_out, q_rstd, k_rstd, _, _ = _launch_qk_norm_rope_fused_fwd(
+            query, key, cos, sin, scale, eps, gs_q=None, gs_k=None
+        )
+        return q_out, k_out, q_rstd, k_rstd
     outputs = []
     for tensor, scale_query in ((query, True), (key, False)):
         head_dim = tensor.shape[-1]
@@ -2097,8 +3074,33 @@ def _launch_qk_norm_rope_backward(
     cos: torch.Tensor | None,
     sin: torch.Tensor | None,
     scale: float,
+    *,
+    use_fused: bool | None = None,
+    q_bshd_out: bool = False,
+    k_bshd_out: bool = False,
 ) -> tuple[torch.Tensor, torch.Tensor]:
     cos, sin = _broadcast_rope(query, cos, sin)
+    fused = _can_use_fused_qk_norm_rope(query.shape[-1], None, None) if use_fused is None else use_fused
+    if fused:
+        return _launch_qk_norm_rope_fused_bwd(
+            grad_query,
+            grad_key,
+            query,
+            None,
+            None,
+            tuple(query.shape),
+            key,
+            None,
+            None,
+            tuple(key.shape),
+            rstd_query,
+            rstd_key,
+            cos,
+            sin,
+            scale,
+            q_bshd_out=q_bshd_out,
+            k_bshd_out=k_bshd_out,
+        )
     grads = []
     for grad, tensor, rstd, scale_query in (
         (grad_query, query, rstd_query, True),
@@ -4082,9 +5084,12 @@ class _QKNormRoPE(torch.autograd.Function):
             head_dim = query.shape[-1]
             gs_q = resolve_active_coat_group_size(query, align_dim=head_dim)
             gs_k = resolve_active_coat_group_size(key, align_dim=head_dim)
+        use_fused = _can_use_fused_qk_norm_rope(query.shape[-1], gs_q, gs_k)
+        q_bshd_out = _is_bshd_transposed(query)
+        k_bshd_out = _is_bshd_transposed(key)
         if query.is_cuda:
             query_out, key_out, rstd_query, rstd_key, packed_q, packed_k = _launch_qk_norm_rope_direct_coat(
-                query, key, cos, sin, scale, eps, gs_q=gs_q, gs_k=gs_k
+                query, key, cos, sin, scale, eps, gs_q=gs_q, gs_k=gs_k, use_fused=use_fused
             )
         else:
             query_out, key_out = _qk_norm_rope_eager(query, key, cos, sin, scale, eps)
@@ -4101,6 +5106,9 @@ class _QKNormRoPE(torch.autograd.Function):
         ctx.key_shape = tuple(key.shape)
         ctx.scale = scale
         ctx.eps = eps
+        ctx.use_fused = use_fused
+        ctx.q_bshd_out = q_bshd_out
+        ctx.k_bshd_out = k_bshd_out
         if packed_q is not None or packed_k is not None:
             q_main = packed_q.q_data if packed_q is not None else query
             q_scales = packed_q.scales if packed_q is not None else None
@@ -4133,6 +5141,9 @@ class _QKNormRoPE(torch.autograd.Function):
                     cos,
                     sin,
                     ctx.scale,
+                    use_fused=ctx.use_fused,
+                    q_bshd_out=ctx.q_bshd_out,
+                    k_bshd_out=ctx.k_bshd_out,
                 )
             else:
                 query = (
@@ -4155,7 +5166,18 @@ class _QKNormRoPE(torch.autograd.Function):
         query, key, rstd_query, rstd_key, cos, sin = ctx.saved_tensors
         if grad_query.is_cuda:
             dq, dk = _launch_qk_norm_rope_backward(
-                grad_query, grad_key, query, key, rstd_query, rstd_key, cos, sin, ctx.scale
+                grad_query,
+                grad_key,
+                query,
+                key,
+                rstd_query,
+                rstd_key,
+                cos,
+                sin,
+                ctx.scale,
+                use_fused=ctx.use_fused,
+                q_bshd_out=ctx.q_bshd_out,
+                k_bshd_out=ctx.k_bshd_out,
             )
         else:
             dq, dk = _cpu_backward(
@@ -4679,6 +5701,8 @@ def _cast_down_weight(down_weight: torch.Tensor, base_dtype: torch.dtype) -> tor
     proj_names = get_sm120_weight_proj_names(down_weight)
     if proj_names:
         register_sm120_weight_proj_names(casted, proj_names)
+    if is_sm120_w6a8_fwd_weight(down_weight):
+        register_sm120_w6a8_fwd_weight(casted)
     return casted
 
 

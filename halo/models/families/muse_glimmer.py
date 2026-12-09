@@ -74,6 +74,7 @@ from halo.kernels.sm120_dense_lowp import (
     get_sm120_weight_proj_names,
     is_sm120_dense_lowp_active,
     is_sm120_eligible_weight_shape,
+    resolve_sm120_activation_format,
     resolve_sm120_dense_formats,
     share_mxfp8_input,
 )
@@ -142,10 +143,13 @@ def _should_emit_mxfp8_norm(
         weight, is_wrapped = resolved
         if not is_wrapped and not plain_ok:
             continue
-        formats = resolve_sm120_dense_formats(proj_names=get_sm120_weight_proj_names(weight) or (attr,))
+        formats = resolve_sm120_dense_formats(
+            proj_names=get_sm120_weight_proj_names(weight) or (attr,),
+            weight=weight,
+        )
         if (
             formats is not None
-            and formats[0] == "mxfp8"
+            and resolve_sm120_activation_format(formats[0]) == "mxfp8"
             and is_sm120_eligible_weight_shape(
                 weight.shape[0], weight.shape[1], fwd_fmt=formats[0], bwd_fmt=formats[1]
             )
@@ -179,7 +183,10 @@ def _should_emit_bwd_nvfp4_amax(
         weight, is_wrapped = resolved
         if not is_wrapped and not plain_ok:
             continue
-        formats = resolve_sm120_dense_formats(proj_names=get_sm120_weight_proj_names(weight) or (attr,))
+        formats = resolve_sm120_dense_formats(
+            proj_names=get_sm120_weight_proj_names(weight) or (attr,),
+            weight=weight,
+        )
         if (
             formats is not None
             and formats[1] == "nvfp4"
@@ -741,14 +748,16 @@ def _warm_attention(model: nn.Module) -> None:
         for has_rope in (False, True)
     }
     for device, head_dim, scale, eps, has_rope in sorted(layouts, key=str):
-        query = torch.randn(1, 2, 3, head_dim, device=device, dtype=compute_dtype, requires_grad=True)
-        key = torch.randn(1, 1, 3, head_dim, device=device, dtype=compute_dtype, requires_grad=True)
+        query = torch.randn(1, 3, 4, head_dim, device=device, dtype=compute_dtype).transpose(1, 2).requires_grad_(True)
+        key = torch.randn(1, 3, 2, head_dim, device=device, dtype=compute_dtype).transpose(1, 2).requires_grad_(True)
         cos = sin = None
         if has_rope:
             cos = torch.randn(1, 3, head_dim, device=device, dtype=compute_dtype)
             sin = torch.randn(1, 3, head_dim, device=device, dtype=compute_dtype)
         query_out, key_out = qk_norm_rope(query, key, cos, sin, scale, eps)
-        (query_out.sum() + key_out.sum()).backward()
+        grad_q = torch.ones_like(query_out)
+        grad_k = torch.ones_like(key_out)
+        torch.autograd.backward((query_out, key_out), (grad_q, grad_k))
 
         attention = torch.randn(2, head_dim, device=device, dtype=compute_dtype, requires_grad=True)
         gate = torch.randn(2, head_dim, device=device, dtype=compute_dtype, requires_grad=True)
@@ -768,13 +777,19 @@ def _warm_attention(model: nn.Module) -> None:
                     continue
                 with coat_actcomp_context(None, enabled=True, group_size=gs, min_numel=1, min_last_dim=16):
                     query_out, key_out = qk_norm_rope(query, key, cos, sin, scale, eps)
-                    (query_out.sum() + key_out.sum()).backward()
+                    torch.autograd.backward((query_out, key_out), (grad_q, grad_k))
                     sigmoid_gate(attention, gate).sum().backward()
                     if bwd_amax_active:
                         sigmoid_gate(attention, gate, emit_gate_bwd_amax=True).sum().backward()
                     if coat_lazy_norm_enabled() and attention.is_cuda:
                         with torch.no_grad():
                             _launch_sigmoid_gate_pack_gate_only_coat_fp8(attention.detach(), gate.detach(), gs)
+                if query.numel() > key.numel():
+                    with coat_actcomp_context(
+                        None, enabled=True, group_size=gs, min_numel=key.numel() + 1, min_last_dim=16
+                    ):
+                        query_out, key_out = qk_norm_rope(query, key, cos, sin, scale, eps)
+                        torch.autograd.backward((query_out, key_out), (grad_q, grad_k))
                 warm_coat_actcomp_kernels(device, group_size=gs)
         if compute_dtype == torch.bfloat16:
             warm_muse_sigmoid_gate_oproj_kernels(device, direct_coat=direct_coat, bwd_amax_active=bwd_amax_active)

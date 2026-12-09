@@ -26,6 +26,7 @@ from halo.env import (
     sm120_dense_lowp_mode,
     sm120_dense_lowp_mxfp8_bwd_projs,
     sm120_dense_lowp_offload_bf16_enabled,
+    sm120_dense_w6a8_fwd_enabled,
     sm120_norm_quant_fusion_enabled,
 )
 from halo.kernels.sm120_wt_stream import (
@@ -61,6 +62,12 @@ _MXFP8_K_ALIGN = 128
 _NVFP4_K_ALIGN = 64
 _OUT_ALIGN = 128
 _FP8_E4M3_MAX = 448.0
+_MXFP6_E2M3_PACKED_FORMAT = "mxfp6_e2m3_packed"
+_MXFP6_E2M3_MAX = 7.5
+_MXFP6_E2M3_DENORM_MASK_F32 = 1048576.0
+_MXFP6_E2M3_DENORM_MASK_I32 = 0x49800000
+_MXFP6_E2M3_NORMAL_ADD_I32 = -1056440321
+_MXFP8_ACT_WEIGHT_FORMATS = frozenset({"mxfp8", _MXFP6_E2M3_PACKED_FORMAT})
 _NVFP4_FOUR_SIX_E4M3_MAX = 256.0
 _FP4_E2M1_MAX = 6.0
 _FP4_E2M1_ALT_MAX = 4.0
@@ -86,8 +93,17 @@ _dense_weight_cache: dict[int, tuple[tuple, _CachedDenseWeight | None]] = {}
 # Weakref-finalized backward-only transposed NVFP4 weight cache (e.g. frozen LM heads with BF16 forward).
 _nvfp4_bwd_only_weight_cache: dict[int, tuple[tuple, _QuantizedMatrix | None]] = {}
 _NVFP4_BWD_WEIGHT_STRIP_ROWS = 1024
+# Weakref-finalized forward-only MXFP8 weight cache (e.g. frozen unpadded LM heads with untouched backward).
+_mxfp8_fwd_only_weight_cache: dict[int, tuple[tuple, _QuantizedMatrix | None]] = {}
+# Strong pins for forward-only MXFP8 packs referenced by captured CUDA Graphs, keyed by id(weight) and released on
+# weight GC or explicit teardown so eager opt-out never frees a live graph pack and teardown never leaks 1.39 GB.
+_mxfp8_fwd_only_captured_pins: dict[int, list[_QuantizedMatrix]] = {}
+_mxfp8_fwd_only_captured_pin_ids: set[int] = set()
+_MXFP8_FWD_WEIGHT_STRIP_ROWS = 8192
 # Weakref-finalized canonical projection names per frozen base weight: id(weight) -> tuple[str, ...].
 _weight_proj_names: dict[int, tuple[str, ...]] = {}
+# Weakref-finalized frozen weights opted into packed MXFP6-E2M3 forward caching (W6A8 with MXFP8 activations).
+_w6a8_fwd_weights: set[int] = set()
 # Weakref-finalized frozen weights whose storage aliases a trainable parameter: id(weight) -> (device, data_ptr).
 _mutable_storage_aliases: dict[int, tuple[torch.device, int]] = {}
 # Offloaded exclusive frozen BF16 weights: id(owner_weight) -> (weakref(owner_weight), exec_cuda_device).
@@ -101,6 +117,7 @@ _nvfp4_amax_scratch: dict[tuple[int, int], tuple[torch.Tensor, torch.Tensor]] = 
 _bwd_alloc_streams: dict[int, torch.cuda.Stream] = {}
 _warmed_gemm_variants: set[tuple[int, str, str, bool, bool, bool, bool]] = set()
 _warmed_nvfp4_bwd_only_variants: set[tuple[int, torch.dtype]] = set()
+_warmed_mxfp8_fwd_only_variants: set[tuple[int, torch.dtype]] = set()
 # Single-slot per-thread handoff for fused norm->MXFP8 and sibling-input MXFP8 deduplication (zero dynamic dicts).
 _prequant_mxfp8_local = threading.local()
 
@@ -397,6 +414,28 @@ def _has_quack_blockscaled() -> bool:
     return True
 
 
+@functools.lru_cache(maxsize=1)
+def _has_quack_mxfp6_e2m3_packed() -> bool:
+    """Whether ``quack`` exposes packed SM120 ``MXFP6_E2M3_PACKED`` and ``MmaMXF8F6F4OpFull``."""
+    try:
+        import quack.gemm_interface  # noqa: F401, PLC0415
+        import quack.gemm_sm120 as gemm_sm120  # noqa: PLC0415
+        from quack.blockscaled.operand import (  # noqa: PLC0415
+            MXFP6_E2M3_PACKED,
+            MXFP8_E4M3,
+            BlockScaledOperand,  # noqa: F401
+            mma_kind_for_pair,
+        )
+    except Exception:
+        return False
+    return (
+        getattr(MXFP6_E2M3_PACKED, "name", None) == _MXFP6_E2M3_PACKED_FORMAT
+        and getattr(MXFP6_E2M3_PACKED, "storage_layout", None) == "packed_lsb_v1"
+        and mma_kind_for_pair(MXFP8_E4M3, MXFP6_E2M3_PACKED) == "mxf8f6f4"
+        and hasattr(gemm_sm120, "MmaMXF8F6F4OpFull")
+    )
+
+
 def is_sm120_cuda_device(device: torch.device | int | None = None) -> bool:
     """Whether ``device`` (or current CUDA device) is workstation Blackwell ``sm_120`` (major == 12)."""
     if not torch.cuda.is_available():
@@ -419,22 +458,39 @@ def is_sm120_dense_lowp_active(device: torch.device | int | None = None, *, mode
     return resolved in _MODE_FORMATS and is_sm120_cuda_device(device)
 
 
+def resolve_sm120_activation_format(weight_format: str) -> str:
+    """Activation quantization format paired with a cached weight format (W6A8 pairs MXFP8 A with MXFP6-E2M3 B)."""
+    return "mxfp8" if weight_format == _MXFP6_E2M3_PACKED_FORMAT else weight_format
+
+
 def resolve_sm120_dense_formats(
     *,
     proj_names: Sequence[str] | None = None,
     mode: str | None = None,
+    weight: torch.Tensor | None = None,
+    w6a8_fwd: bool | None = None,
 ) -> tuple[str, str] | None:
     """Uniform ``(fwd_fmt, bwd_fmt)`` policy for a frozen dense projection across all sequence lengths and batch sizes.
 
-    In ``hybrid`` mode, forward always uses ``mxfp8`` and backward ``dX`` uses ``nvfp4`` with stochastic rounding on
-    every wrapped projection by default; ``HALO_SM120_DENSE_LOWP_MXFP8_BWD_PROJS`` may list canonical projection names
-    (or ``all``) to keep in ``mxfp8`` backward.
+    In ``hybrid`` mode, forward uses ``mxfp8`` (or ``mxfp6_e2m3_packed`` W6A8 for registered Muse Glimmer frozen
+    weights when ``HALO_SM120_DENSE_W6A8_FWD=1`` and QuACK exposes ``MXFP6_E2M3_PACKED``) and backward ``dX`` uses
+    ``nvfp4`` with stochastic rounding on every wrapped projection by default; ``HALO_SM120_DENSE_LOWP_MXFP8_BWD_PROJS``
+    may list canonical projection names (or ``all``) to keep in ``mxfp8`` backward.
     """
     resolved = sm120_dense_lowp_mode() if mode is None else mode
     base = _MODE_FORMATS.get(resolved)
     if base is None:
         return None
     fwd_fmt, bwd_fmt = base
+    use_w6a8 = (weight is not None and is_sm120_w6a8_fwd_weight(weight)) if w6a8_fwd is None else bool(w6a8_fwd)
+    if (
+        resolved == "hybrid"
+        and fwd_fmt == "mxfp8"
+        and use_w6a8
+        and sm120_dense_w6a8_fwd_enabled()
+        and _has_quack_mxfp6_e2m3_packed()
+    ):
+        fwd_fmt = _MXFP6_E2M3_PACKED_FORMAT
     if resolved == "hybrid" and bwd_fmt == "nvfp4":
         mxfp8_bwd = sm120_dense_lowp_mxfp8_bwd_projs()
         if "all" in mxfp8_bwd or (proj_names and any(name in mxfp8_bwd for name in proj_names)):
@@ -443,7 +499,7 @@ def resolve_sm120_dense_formats(
 
 
 def _min_k_align(quant_format: str) -> int:
-    return _MXFP8_K_ALIGN if quant_format == "mxfp8" else _NVFP4_K_ALIGN
+    return _MXFP8_K_ALIGN if quant_format in _MXFP8_ACT_WEIGHT_FORMATS else _NVFP4_K_ALIGN
 
 
 def _weight_fingerprint(
@@ -494,6 +550,25 @@ def get_sm120_weight_proj_names(weight: torch.Tensor) -> tuple[str, ...]:
     return _weight_proj_names.get(id(weight), ())
 
 
+def register_sm120_w6a8_fwd_weight(weight: torch.Tensor) -> None:
+    """Opt frozen ``weight`` into packed SM120 MXFP6-E2M3 forward caching (W6A8) with weakref cleanup."""
+    wid = id(weight)
+    if wid in _w6a8_fwd_weights:
+        return
+    _w6a8_fwd_weights.add(wid)
+    weakref.finalize(weight, _w6a8_fwd_weights.discard, wid)
+
+
+def unregister_sm120_w6a8_fwd_weight(weight: torch.Tensor) -> None:
+    """Remove ``weight`` from the packed SM120 MXFP6-E2M3 forward opt-in set."""
+    _w6a8_fwd_weights.discard(id(weight))
+
+
+def is_sm120_w6a8_fwd_weight(weight: torch.Tensor) -> bool:
+    """Whether frozen ``weight`` is opted into packed SM120 MXFP6-E2M3 forward caching."""
+    return id(weight) in _w6a8_fwd_weights
+
+
 def compute_trainable_storage_keys(model: nn.Module) -> set[tuple[torch.device, int]]:
     """Return ``(device, storage_data_ptr)`` keys for all non-empty, non-meta trainable parameters on ``model``."""
     keys: set[tuple[torch.device, int]] = set()
@@ -537,6 +612,7 @@ def register_sm120_mutable_storage_alias(weight: torch.Tensor) -> None:
     wid = id(weight)
     _dense_weight_cache.pop(wid, None)
     _nvfp4_bwd_only_weight_cache.pop(wid, None)
+    _mxfp8_fwd_only_weight_cache.pop(wid, None)
     invalidate_streamed_sm120_weight(wid)
     if weight.device.type == "meta":
         return
@@ -612,7 +688,7 @@ def _resolve_weight_exec_device(weight: torch.Tensor) -> torch.device | None:
 
 def supports_sm120_dense_lowp_weight(weight: torch.Tensor, *, mode: str | None = None) -> bool:
     """Whether frozen dense ``weight [N, K]`` qualifies for native ``sm_120`` block-scaled caching."""
-    formats = resolve_sm120_dense_formats(proj_names=get_sm120_weight_proj_names(weight), mode=mode)
+    formats = resolve_sm120_dense_formats(proj_names=get_sm120_weight_proj_names(weight), mode=mode, weight=weight)
     if formats is None or not _HAS_TRITON or not _has_quack_blockscaled():
         return False
     exec_device = _resolve_weight_exec_device(weight)
@@ -696,15 +772,112 @@ def unpack_blocked_scales_2d(blocked: torch.Tensor, rows: int, sf_k: int) -> tor
     return u8[:rows, :sf_k].contiguous().view(orig_dtype)
 
 
-def _compute_e8m0_rceil_ref(amax_f32: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+def _compute_e8m0_rceil_ref(
+    amax_f32: torch.Tensor, *, max_val: float = _FP8_E4M3_MAX
+) -> tuple[torch.Tensor, torch.Tensor]:
     """OCP MX RCEIL E8M0 biased exponent in ``[1, 253]`` and exact ``inv_scale`` fp32."""
-    ratio = (amax_f32 * (1.0 / _FP8_E4M3_MAX)).contiguous()
+    ratio = (amax_f32 * (1.0 / _FP8_E4M3_MAX) if max_val == _FP8_E4M3_MAX else amax_f32 / max_val).contiguous()
     ratio_i32 = ratio.view(torch.int32)
     exp_biased = (ratio_i32 >> 23) & 0xFF
     has_frac = (ratio_i32 & 0x7FFFFF) != 0
     code = (exp_biased + has_frac.to(torch.int32)).clamp(min=1, max=253)
     inv_scale = ((254 - code) << 23).view(torch.float32)
     return code.to(torch.uint8), inv_scale
+
+
+def pack_uint6_ref(codes: torch.Tensor) -> torch.Tensor:
+    """Pack 6-bit codes (low 6 bits of ``uint8``) into QuACK/CUTLASS ``packed_lsb_v1`` little-endian bitstream:
+    ``(..., K) uint8 -> (..., 3 * K // 4) uint8`` (4 codes per 3 bytes)."""
+    if codes.dtype != torch.uint8:
+        raise TypeError(f"pack_uint6_ref expects torch.uint8, got {codes.dtype}")
+    cols = int(codes.shape[-1])
+    if cols % 4 != 0:
+        raise ValueError(f"pack_uint6_ref requires last dim divisible by 4, got {cols}")
+    c = (codes & 0x3F).reshape(*codes.shape[:-1], cols // 4, 4)
+    c0, c1, c2, c3 = c[..., 0], c[..., 1], c[..., 2], c[..., 3]
+    packed = torch.stack((c0 | (c1 << 6), (c1 >> 2) | (c2 << 4), (c2 >> 4) | (c3 << 2)), dim=-1)
+    return packed.reshape(*codes.shape[:-1], 3 * (cols // 4)).contiguous()
+
+
+def unpack_uint6_ref(packed: torch.Tensor) -> torch.Tensor:
+    """Inverse of :func:`pack_uint6_ref`: ``(..., 3 * K // 4) uint8 -> (..., K) uint8`` codes in ``[0, 63]``."""
+    if packed.dtype != torch.uint8:
+        raise TypeError(f"unpack_uint6_ref expects torch.uint8, got {packed.dtype}")
+    packed_cols = int(packed.shape[-1])
+    if packed_cols % 3 != 0:
+        raise ValueError(f"unpack_uint6_ref requires last dim divisible by 3, got {packed_cols}")
+    b = packed.reshape(*packed.shape[:-1], packed_cols // 3, 3)
+    b0, b1, b2 = b[..., 0], b[..., 1], b[..., 2]
+    codes = torch.stack(
+        (b0 & 0x3F, (b0 >> 6) | ((b1 & 0x0F) << 2), (b1 >> 4) | ((b2 & 0x03) << 4), b2 >> 2),
+        dim=-1,
+    )
+    return codes.reshape(*packed.shape[:-1], (packed_cols // 3) * 4).contiguous()
+
+
+def encode_fp6_e2m3_codes_ref(values_f32: torch.Tensor) -> torch.Tensor:
+    """Round-to-nearest-even encode fp32 values onto IEEE/OCP FP6 E2M3FN 6-bit codes in ``[0, 63]`` (bit 5 = sign,
+    bits 4:3 = exponent with bias 1, bits 2:0 = mantissa; max magnitude ``7.5``; NaN saturates finite)."""
+    x_i32 = values_f32.contiguous().view(torch.int32)
+    ax_i32 = x_i32 & 0x7FFFFFFF
+    is_nan = ax_i32 > 0x7F800000
+    sign_code = torch.where((x_i32 < 0) & (~is_nan), 32, 0)
+    ax = ax_i32.view(torch.float32)
+    sat = ~(ax < _MXFP6_E2M3_MAX)
+    den = (~sat) & (ax < 1.0)
+    denorm_code = (ax + _MXFP6_E2M3_DENORM_MASK_F32).view(torch.int32) - _MXFP6_E2M3_DENORM_MASK_I32
+    mant_odd = (ax_i32 >> 20) & 1
+    normal_code = (ax_i32 + _MXFP6_E2M3_NORMAL_ADD_I32 + mant_odd) >> 20
+    mag_code = torch.where(sat, 31, torch.where(den, denorm_code, normal_code))
+    return (mag_code | sign_code).to(torch.uint8)
+
+
+def decode_fp6_e2m3_codes_ref(codes_u8: torch.Tensor) -> torch.Tensor:
+    """Decode unpacked 6-bit FP6 E2M3FN codes (low 6 bits of ``uint8``) to exact fp32 values."""
+    sign = 1.0 - 2.0 * ((codes_u8 >> 5) & 1).float()
+    exp = ((codes_u8 >> 3) & 0x03).float()
+    man = (codes_u8 & 0x07).float()
+    normal = torch.exp2(exp - 1.0) * (1.0 + man / 8.0)
+    subnormal = man / 8.0
+    return sign * torch.where(exp > 0, normal, subnormal)
+
+
+def quantize_mxfp6_e2m3_blocked_ref(x: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+    """Bit-accurate reference MXFP6-E2M3 (OCP MX RCEIL E8M0, block 32, ``packed_lsb_v1``) quantizer returning
+    ``(q_packed_u8 [rows, 3*cols//4], sf_blocked_u8 (rm, rk, 32, 4, 4))``."""
+    if x.ndim != 2 or x.shape[1] % _MXFP8_K_ALIGN != 0:
+        raise ValueError(
+            f"quantize_mxfp6_e2m3_blocked_ref requires 2-D tensor with cols % {_MXFP8_K_ALIGN} == 0, "
+            f"got {tuple(x.shape)}"
+        )
+    rows, cols = x.shape
+    x_f32 = x.float().reshape(rows, cols // _MXFP8_BLOCK_SIZE, _MXFP8_BLOCK_SIZE)
+    ax_blk = x_f32.abs()
+    is_finite = torch.isfinite(x_f32)
+    has_nonfinite = (~is_finite).any(dim=-1)
+    finite_amax = torch.where(is_finite, ax_blk, torch.zeros_like(ax_blk)).amax(dim=-1)
+    amax = torch.where(has_nonfinite, torch.full_like(finite_amax, float("inf")), finite_amax)
+    code_u8, inv_scale = _compute_e8m0_rceil_ref(amax, max_val=_MXFP6_E2M3_MAX)
+    codes = encode_fp6_e2m3_codes_ref((x_f32 * inv_scale.unsqueeze(-1)).reshape(rows, cols))
+    return pack_uint6_ref(codes), pack_blocked_scales_2d(code_u8)
+
+
+def dequantize_mxfp6_e2m3_blocked_ref(q_packed: torch.Tensor, sf_blocked: torch.Tensor) -> torch.Tensor:
+    """Dequantize packed MXFP6-E2M3 ``(uint8 [rows, 3*cols//4], (rm, rk, 32, 4, 4) E8M0)`` to fp32 ``[rows, cols]``."""
+    if q_packed.ndim != 2 or q_packed.dtype != torch.uint8 or q_packed.shape[1] % 3 != 0:
+        raise ValueError(
+            f"dequantize_mxfp6_e2m3_blocked_ref expects 2-D uint8 tensor with cols % 3 == 0, "
+            f"got dtype={q_packed.dtype} shape={tuple(q_packed.shape)}"
+        )
+    rows = int(q_packed.shape[0])
+    codes = unpack_uint6_ref(q_packed)
+    cols = int(codes.shape[1])
+    vals = decode_fp6_e2m3_codes_ref(codes)
+    code_u8 = unpack_blocked_scales_2d(sf_blocked.view(torch.uint8), rows, cols // _MXFP8_BLOCK_SIZE)
+    scale_f32 = (code_u8.to(torch.int32) << 23).view(torch.float32)
+    return (vals.reshape(rows, cols // _MXFP8_BLOCK_SIZE, _MXFP8_BLOCK_SIZE) * scale_f32.unsqueeze(-1)).reshape(
+        rows, cols
+    )
 
 
 def quantize_mxfp8_blocked_ref(x: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
@@ -923,11 +1096,15 @@ def sm120_dense_linear_fwd_ref(
     quant_format: str = "mxfp8",
     use_four_six: bool | None = None,
 ) -> torch.Tensor:
-    """Exact CPU/CUDA numerical reference matching SM120 ``MmaMXF8Op`` or ``MmaMXF4NVF4Op`` forward GEMM."""
+    """Exact CPU/CUDA numerical reference matching SM120 MXFP8, W6A8 (MXFP8 x MXFP6-E2M3), or NVFP4 forward GEMM."""
     if quant_format == "mxfp8":
         qa, sfa = quantize_mxfp8_blocked_ref(x_2d)
         qw, sfw = quantize_mxfp8_blocked_ref(weight)
         out = torch.mm(dequantize_mxfp8_blocked_ref(qa, sfa), dequantize_mxfp8_blocked_ref(qw, sfw).t())
+    elif quant_format == _MXFP6_E2M3_PACKED_FORMAT:
+        qa, sfa = quantize_mxfp8_blocked_ref(x_2d)
+        qw, sfw = quantize_mxfp6_e2m3_blocked_ref(weight)
+        out = torch.mm(dequantize_mxfp8_blocked_ref(qa, sfa), dequantize_mxfp6_e2m3_blocked_ref(qw, sfw).t())
     elif quant_format == "nvfp4":
         qa, sfa, pts_a = quantize_nvfp4_blocked_ref(x_2d, use_sr=False, use_four_six=use_four_six)
         qw, sfw, pts_w = quantize_nvfp4_blocked_ref(weight, use_sr=False, use_four_six=use_four_six)
@@ -1031,6 +1208,91 @@ if _HAS_TRITON:
         code = tl.minimum(tl.maximum(exp_biased + has_frac.to(tl.int32), 1), 253)
         inv_scale = ((254 - code) << 23).to(tl.float32, bitcast=True)
         return code.to(tl.uint8), inv_scale
+
+    @triton.jit
+    def _e8m0_rceil_scale_and_inv_div(amax_f32, MAX_VAL: tl.constexpr):
+        """Exact-division OCP MX RCEIL E8M0 scale: ``code = ceil(log2(amax / MAX_VAL)) + 127`` in ``[1, 253]``."""
+        ratio_i32 = tl.math.div_rn(amax_f32, MAX_VAL).to(tl.int32, bitcast=True)
+        exp_biased = (ratio_i32 >> 23) & 0xFF
+        has_frac = (ratio_i32 & 0x7FFFFF) != 0
+        code = tl.minimum(tl.maximum(exp_biased + has_frac.to(tl.int32), 1), 253)
+        inv_scale = ((254 - code) << 23).to(tl.float32, bitcast=True)
+        return code.to(tl.uint8), inv_scale
+
+    @triton.jit
+    def _encode_fp6_e2m3_codes(x):
+        """Exact IEEE/OCP FP6 E2M3FN RTNE encoding to ``tl.int32`` 6-bit codes in ``[0, 63]``."""
+        x_i32 = x.to(tl.int32, bitcast=True)
+        ax_i32 = x_i32 & 0x7FFFFFFF
+        is_nan = ax_i32 > 0x7F800000
+        sign_code = tl.where((x_i32 < 0) & (~is_nan), 32, 0)
+        ax = ax_i32.to(tl.float32, bitcast=True)
+        sat = ~(ax < 7.5)
+        den = (~sat) & (ax < 1.0)
+        denorm_code = (ax + 1048576.0).to(tl.int32, bitcast=True) - 0x49800000
+        mant_odd = (ax_i32 >> 20) & 1
+        normal_code = (ax_i32 + (-1056440321) + mant_odd) >> 20
+        mag_code = tl.where(sat, 31, tl.where(den, denorm_code, normal_code))
+        return mag_code | sign_code
+
+    @triton.jit(do_not_specialize=["M", "K", "RK"])
+    def _quantize_2d_mxfp6_e2m3_blocked_kernel(
+        x_ptr,
+        q_ptr,
+        sf_ptr,
+        M,
+        K,
+        RK,
+    ):
+        """Quantize ``[M, K]`` bf16 into ``packed_lsb_v1`` MXFP6-E2M3 ``[M, 3*K//4]`` uint8 + ``(rm, rk, 32, 4, 4)``
+        E8M0 SF. Writes every byte of the blocked SF buffer including M-padding rows for ``torch.empty`` output."""
+        pid_m = tl.program_id(0).to(tl.int64)
+        rk_idx = tl.program_id(1).to(tl.int64)
+        m_i64 = M.to(tl.int64)
+        k_i64 = K.to(tl.int64)
+        rk_i64 = RK.to(tl.int64)
+
+        offs_r32 = tl.arange(0, 32).to(tl.int64)
+        offs_k128 = tl.arange(0, 128).to(tl.int64)
+        offs_g32 = tl.arange(0, 32).to(tl.int64)
+        offs_k4 = tl.arange(0, 4).to(tl.int64)
+
+        rows_i64 = pid_m * 32 + offs_r32
+        m_mask = rows_i64 < m_i64
+        cols_i64 = rk_idx * 128 + offs_k128
+
+        x_ptrs = x_ptr + rows_i64[:, None] * k_i64 + cols_i64[None, :]
+        x = tl.load(x_ptrs, mask=m_mask[:, None], other=0.0).to(tl.float32)
+
+        x_blk = tl.reshape(x, [32, 4, 32])
+        ax_blk = tl.abs(x_blk)
+        is_finite = ax_blk < float("inf")
+        has_nonfinite = tl.max((~is_finite).to(tl.int32), axis=2) != 0
+        finite_amax = tl.max(tl.where(is_finite, ax_blk, 0.0), axis=2)
+        amax = tl.where(has_nonfinite, float("inf"), finite_amax)
+        code_u8, inv_scale = _e8m0_rceil_scale_and_inv_div(amax, 7.5)
+        x_scaled = tl.reshape(x_blk * inv_scale[:, :, None], [32, 128])
+        codes = _encode_fp6_e2m3_codes(x_scaled)
+
+        c_even, c_odd = tl.split(tl.reshape(codes, [32, 64, 2]))
+        c0, c2 = tl.split(tl.reshape(c_even, [32, 32, 2]))
+        c1, c3 = tl.split(tl.reshape(c_odd, [32, 32, 2]))
+        b0 = (c0 | ((c1 << 6) & 0xFF)).to(tl.uint8)
+        b1 = ((c1 >> 2) | ((c2 << 4) & 0xFF)).to(tl.uint8)
+        b2 = ((c2 >> 4) | ((c3 << 2) & 0xFF)).to(tl.uint8)
+
+        k_packed_i64 = rk_i64 * 96
+        q_base = q_ptr + rows_i64[:, None] * k_packed_i64 + rk_idx * 96 + offs_g32[None, :] * 3
+        tl.store(q_base, b0, mask=m_mask[:, None])
+        tl.store(q_base + 1, b1, mask=m_mask[:, None])
+        tl.store(q_base + 2, b2, mask=m_mask[:, None])
+
+        rm_idx = pid_m // 4
+        r4 = pid_m % 4
+        sf_base = (rm_idx * rk_i64 + rk_idx) * 512 + r4 * 4
+        sf_ptrs = sf_ptr + sf_base + offs_r32[:, None] * 16 + offs_k4[None, :]
+        sc_out = tl.where(m_mask[:, None], code_u8, tl.zeros((32, 4), dtype=tl.uint8))
+        tl.store(sf_ptrs, sc_out)
 
     @triton.jit(do_not_specialize=["M", "K", "RK"])
     def _quantize_2d_mxfp8_blocked_kernel(
@@ -1416,6 +1678,72 @@ def compute_nvfp4_per_tensor_scale(
     return pts
 
 
+def quantize_2d_mxfp8_cuda(
+    x_2d: torch.Tensor,
+    *,
+    q_out: torch.Tensor | None = None,
+    sf_out: torch.Tensor | None = None,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Quantize contiguous ``[M, K]`` bf16 CUDA tensor into SM120 MXFP8 ``(q_e4m3, sf_e8m0)``, writing into
+    pre-allocated ``q_out`` and ``sf_out`` buffers when supplied (zero allocations across chunks or CUDA Graphs)."""
+    if x_2d.ndim != 2 or int(x_2d.shape[1]) % _MXFP8_K_ALIGN != 0:
+        raise ValueError(
+            f"quantize_2d_mxfp8_cuda requires 2-D tensor with cols % {_MXFP8_K_ALIGN} == 0, got {tuple(x_2d.shape)}"
+        )
+    if not x_2d.is_contiguous():
+        if q_out is not None or sf_out is not None or (x_2d.is_cuda and torch.cuda.is_current_stream_capturing()):
+            raise ValueError(
+                "quantize_2d_mxfp8_cuda requires a contiguous 2-D tensor when writing to pre-allocated buffers or "
+                "during CUDA Graph capture"
+            )
+        x_c = x_2d.contiguous()
+    else:
+        x_c = x_2d
+    rows, cols = int(x_c.shape[0]), int(x_c.shape[1])
+    rm = (rows + _SF_ROW_TILE - 1) // _SF_ROW_TILE
+    rk = cols // _MXFP8_K_ALIGN
+    if q_out is None:
+        q_f8 = torch.empty((rows, cols), dtype=torch.float8_e4m3fn, device=x_c.device)
+    else:
+        if (
+            q_out.shape != (rows, cols)
+            or q_out.dtype != torch.float8_e4m3fn
+            or q_out.device != x_c.device
+            or not q_out.is_contiguous()
+        ):
+            raise ValueError(
+                f"q_out must be contiguous float8_e4m3fn {(rows, cols)} on {x_c.device}, "
+                f"got {tuple(q_out.shape)} {q_out.dtype} on {q_out.device}"
+            )
+        q_f8 = q_out
+    if sf_out is None:
+        sf_u8 = torch.empty((rm, rk, 32, 4, 4), dtype=torch.uint8, device=x_c.device)
+    else:
+        if (
+            sf_out.shape != (rm, rk, 32, 4, 4)
+            or sf_out.dtype not in (torch.uint8, torch.float8_e8m0fnu)
+            or sf_out.device != x_c.device
+            or not sf_out.is_contiguous()
+        ):
+            raise ValueError(
+                f"sf_out must be contiguous uint8/float8_e8m0fnu {(rm, rk, 32, 4, 4)} on {x_c.device}, "
+                f"got {tuple(sf_out.shape)} {sf_out.dtype} on {sf_out.device}"
+            )
+        sf_u8 = sf_out.view(torch.uint8) if sf_out.dtype != torch.uint8 else sf_out
+    if rows > 0 and cols > 0:
+        _quantize_2d_mxfp8_blocked_kernel[(rm * 4, rk)](
+            x_c,
+            q_f8,
+            sf_u8,
+            rows,
+            cols,
+            rk,
+            num_warps=4,
+            num_stages=2,
+        )
+    return q_f8, sf_u8.view(torch.float8_e8m0fnu)
+
+
 def _quantize_2d_cuda(
     x_2d: torch.Tensor,
     quant_format: str,
@@ -1429,12 +1757,16 @@ def _quantize_2d_cuda(
     rows, cols = x_c.shape
     rm = (rows + _SF_ROW_TILE - 1) // _SF_ROW_TILE
     if quant_format == "mxfp8":
+        q_f8, sf_e8m0 = quantize_2d_mxfp8_cuda(x_c)
+        return _QuantizedMatrix(qdata=q_f8, scale=sf_e8m0, quant_format="mxfp8")
+
+    if quant_format == _MXFP6_E2M3_PACKED_FORMAT:
         rk = cols // _MXFP8_K_ALIGN
-        q_f8 = torch.empty((rows, cols), dtype=torch.float8_e4m3fn, device=x_c.device)
+        q_u8 = torch.empty((rows, rk * 96), dtype=torch.uint8, device=x_c.device)
         sf_u8 = torch.empty((rm, rk, 32, 4, 4), dtype=torch.uint8, device=x_c.device)
-        _quantize_2d_mxfp8_blocked_kernel[(rm * 4, rk)](
+        _quantize_2d_mxfp6_e2m3_blocked_kernel[(rm * 4, rk)](
             x_c,
-            q_f8,
+            q_u8,
             sf_u8,
             rows,
             cols,
@@ -1442,7 +1774,9 @@ def _quantize_2d_cuda(
             num_warps=4,
             num_stages=2,
         )
-        return _QuantizedMatrix(qdata=q_f8, scale=sf_u8.view(torch.float8_e8m0fnu), quant_format="mxfp8")
+        return _QuantizedMatrix(
+            qdata=q_u8, scale=sf_u8.view(torch.float8_e8m0fnu), quant_format=_MXFP6_E2M3_PACKED_FORMAT
+        )
 
     four_six = (sm120_dense_lowp_four_six() if use_four_six is None else bool(use_four_six)) and not use_sr
     e4m3_cap = _NVFP4_FOUR_SIX_E4M3_MAX if four_six else _FP8_E4M3_MAX
@@ -1769,6 +2103,13 @@ def temporary_offloaded_linear(
     return F.linear(x, weight, bias)
 
 
+def estimate_sm120_mxfp8_matrix_bytes(rows: int, cols: int) -> int:
+    """Exact byte footprint of one cached ``[rows, cols]`` SM120 MXFP8 blocked-SF matrix."""
+    rm = (rows + _SF_ROW_TILE - 1) // _SF_ROW_TILE
+    rk = (cols + _MXFP8_K_ALIGN - 1) // _MXFP8_K_ALIGN
+    return rows * cols + rm * rk * 512
+
+
 def estimate_sm120_nvfp4_matrix_bytes(rows: int, cols: int) -> int:
     """Exact byte footprint of one cached ``[rows, cols]`` SM120 NVFP4 blocked-SF matrix."""
     rk = (cols + _NVFP4_K_ALIGN - 1) // _NVFP4_K_ALIGN
@@ -1776,12 +2117,21 @@ def estimate_sm120_nvfp4_matrix_bytes(rows: int, cols: int) -> int:
     return rows * (rk * 32) + rm * rk * 512 + 4
 
 
+def estimate_sm120_mxfp6_matrix_bytes(rows: int, cols: int) -> int:
+    """Exact byte footprint of one cached ``[rows, cols]`` SM120 packed MXFP6-E2M3 blocked-SF matrix."""
+    rk = cols // _MXFP8_K_ALIGN
+    rm = (rows + _SF_ROW_TILE - 1) // _SF_ROW_TILE
+    return rows * (rk * 96) + rm * rk * 512
+
+
 def estimate_sm120_cache_bytes(out_features: int, in_features: int, fwd_fmt: str, bwd_fmt: str) -> int:
     """Exact byte footprint of one cached ``(fwd, bwd_t)`` SM120 quantized weight pair."""
 
     def _matrix_bytes(rows: int, cols: int, fmt: str) -> int:
         if fmt == "mxfp8":
-            return rows * cols + ((rows + _SF_ROW_TILE - 1) // _SF_ROW_TILE) * (cols // _MXFP8_K_ALIGN) * 512
+            return estimate_sm120_mxfp8_matrix_bytes(rows, cols)
+        if fmt == _MXFP6_E2M3_PACKED_FORMAT:
+            return estimate_sm120_mxfp6_matrix_bytes(rows, cols)
         return estimate_sm120_nvfp4_matrix_bytes(rows, cols)
 
     return _matrix_bytes(out_features, in_features, fwd_fmt) + _matrix_bytes(in_features, out_features, bwd_fmt)
@@ -1879,12 +2229,28 @@ def _quantize_transposed_nvfp4_stripped_cuda(
     return _QuantizedMatrix(qdata=q_u8, scale=sf_fp8, quant_format="nvfp4", per_tensor_scale=pts)
 
 
-def get_or_build_sm120_nvfp4_bwd_weight(weight: torch.Tensor) -> _QuantizedMatrix | None:
+def has_sm120_nvfp4_bwd_weight(weight: torch.Tensor) -> bool:
+    """Whether ``weight`` currently has a live matching NVFP4 backward-only pack in cache."""
+    four_six = sm120_dense_lowp_four_six()
+    record = _nvfp4_bwd_only_weight_cache.get(id(weight))
+    return (
+        record is not None
+        and record[1] is not None
+        and record[0] == _nvfp4_bwd_only_weight_fingerprint(weight, four_six)
+    )
+
+
+def get_or_build_sm120_nvfp4_bwd_weight(
+    weight: torch.Tensor,
+    *,
+    extra_bytes: int = 0,
+) -> _QuantizedMatrix | None:
     """Return a lazily cached transposed NVFP4 pack of frozen BF16 ``weight [V, H]`` (``W^T [H, V]``).
 
-    Leaves the resident BF16 ``weight`` untouched for exact forward logits and exact target-row gathers. Never
+    Leaves the resident BF16 ``weight`` untouched for exact target + top-K row gathers and BF16 fallback. Never
     allocates or queries CUDA memory info during stream capture (returns ``None`` on a capture-time miss) and
-    skips caching if building would breach the configured minimum free VRAM floor.
+    skips caching if building (plus any caller-supplied ``extra_bytes`` such as chunk scratch) would breach the
+    configured minimum free VRAM floor.
     """
     if weight.requires_grad or is_sm120_weight_mutable_alias(weight):
         return None
@@ -1904,7 +2270,7 @@ def get_or_build_sm120_nvfp4_bwd_weight(weight: torch.Tensor) -> _QuantizedMatri
     transient = min(hidden_dim, _NVFP4_BWD_WEIGHT_STRIP_ROWS) * vocab_size * weight.element_size()
     min_free = int(sm120_dense_lowp_min_free_gb() * _DECIMAL_GB)
     driver_free, _ = torch.cuda.mem_get_info(device)
-    if driver_free - (needed + transient) < min_free:
+    if driver_free - (needed + transient + max(0, int(extra_bytes))) < min_free:
         _nvfp4_bwd_only_weight_cache[key] = (fp, None)
         weakref.finalize(weight, _nvfp4_bwd_only_weight_cache.pop, key, None)
         return None
@@ -1927,6 +2293,177 @@ def evict_sm120_nvfp4_bwd_weight(weight: torch.Tensor) -> bool:
     return _nvfp4_bwd_only_weight_cache.pop(id(weight), None) is not None
 
 
+def supports_sm120_mxfp8_fwd_only_weight(weight: torch.Tensor) -> bool:
+    """Whether frozen BF16 ``weight [N, K]`` qualifies for unpadded forward-only MXFP8 caching on ``sm_120``.
+
+    Requires ``N % 32 == 0`` (unpadded vocabulary width, e.g. Muse ``N=202,048``) and ``K % 128 == 0``
+    (MXFP8 blocked-SF atom alignment along ``K``, e.g. Muse ``K=6,656``) on an ``sm_120`` CUDA device with Triton
+    and QuACK available. Never fires when ``weight.requires_grad`` is True or storage aliases a trainable parameter.
+    """
+    if not _HAS_TRITON or not _has_quack_blockscaled():
+        return False
+    if (
+        weight.ndim != 2
+        or weight.requires_grad
+        or is_sm120_weight_mutable_alias(weight)
+        or not weight.is_cuda
+        or weight.dtype != torch.bfloat16
+        or type(weight.data) is not torch.Tensor
+        or weight.layout != torch.strided
+        or getattr(weight, "is_quantized", False)
+    ):
+        return False
+    if not is_sm120_cuda_device(weight.device):
+        return False
+    out_features, in_features = int(weight.shape[0]), int(weight.shape[1])
+    return (
+        out_features > 0
+        and in_features > 0
+        and out_features % _MXFP8_BLOCK_SIZE == 0
+        and in_features % _MXFP8_K_ALIGN == 0
+    )
+
+
+def _mxfp8_fwd_only_weight_fingerprint(weight: torch.Tensor) -> tuple:
+    return (
+        weight.data_ptr(),
+        weight._version,
+        tuple(weight.shape),
+        weight.device,
+        weight.dtype,
+    )
+
+
+def _release_mxfp8_fwd_captured_pins_by_id(weight_id: int) -> None:
+    entries = _mxfp8_fwd_only_captured_pins.pop(weight_id, None)
+    if entries:
+        for entry in entries:
+            _mxfp8_fwd_only_captured_pin_ids.discard(id(entry))
+
+
+def pin_sm120_mxfp8_fwd_weight(weight: torch.Tensor, entry: _QuantizedMatrix) -> None:
+    """Pin a cached MXFP8 forward-only weight pack referenced by a captured CUDA Graph to ``weight``'s lifetime so
+    eager opt-out cannot free its GPU memory while the graph is live, and model/weight GC frees it cleanly."""
+    eid = id(entry)
+    if eid in _mxfp8_fwd_only_captured_pin_ids:
+        return
+    wid = id(weight)
+    is_new = wid not in _mxfp8_fwd_only_captured_pins
+    _mxfp8_fwd_only_captured_pins.setdefault(wid, []).append(entry)
+    _mxfp8_fwd_only_captured_pin_ids.add(eid)
+    if is_new:
+        weakref.finalize(weight, _release_mxfp8_fwd_captured_pins_by_id, wid)
+
+
+def release_sm120_mxfp8_fwd_captured_pins(weight: torch.Tensor | None = None) -> None:
+    """Release captured-graph MXFP8 forward weight pins for ``weight`` (or all weights) during graph teardown."""
+    if torch.cuda.is_available() and torch.cuda.is_current_stream_capturing():
+        return
+    if weight is None:
+        _mxfp8_fwd_only_captured_pins.clear()
+        _mxfp8_fwd_only_captured_pin_ids.clear()
+    else:
+        _release_mxfp8_fwd_captured_pins_by_id(id(weight))
+
+
+def has_sm120_mxfp8_fwd_weight(weight: torch.Tensor) -> bool:
+    """Whether ``weight`` currently has a live matching MXFP8 forward-only pack in cache."""
+    record = _mxfp8_fwd_only_weight_cache.get(id(weight))
+    return record is not None and record[1] is not None and record[0] == _mxfp8_fwd_only_weight_fingerprint(weight)
+
+
+def _quantize_mxfp8_fwd_weight_cuda(weight: torch.Tensor) -> _QuantizedMatrix:
+    """Quantize frozen BF16 ``weight [N, K]`` directly into unpadded SM120 MXFP8 with zero temporary BF16 copy when
+    contiguous, or bounded ``_MXFP8_FWD_WEIGHT_STRIP_ROWS`` slices when non-contiguous."""
+    if weight.is_contiguous():
+        q_f8, sf_e8m0 = quantize_2d_mxfp8_cuda(weight)
+        return _QuantizedMatrix(qdata=q_f8, scale=sf_e8m0, quant_format="mxfp8")
+    out_features, in_features = int(weight.shape[0]), int(weight.shape[1])
+    rm = (out_features + _SF_ROW_TILE - 1) // _SF_ROW_TILE
+    rk = in_features // _MXFP8_K_ALIGN
+    q_f8 = torch.empty((out_features, in_features), dtype=torch.float8_e4m3fn, device=weight.device)
+    sf_u8 = torch.empty((rm, rk, 32, 4, 4), dtype=torch.uint8, device=weight.device)
+    strip = max(_SF_ROW_TILE, (_MXFP8_FWD_WEIGHT_STRIP_ROWS // _SF_ROW_TILE) * _SF_ROW_TILE)
+    for r0 in range(0, out_features, strip):
+        r1 = min(r0 + strip, out_features)
+        rm0 = r0 // _SF_ROW_TILE
+        rm1 = (r1 + _SF_ROW_TILE - 1) // _SF_ROW_TILE
+        w_strip = weight[r0:r1].contiguous()
+        quantize_2d_mxfp8_cuda(w_strip, q_out=q_f8[r0:r1], sf_out=sf_u8[rm0:rm1])
+        del w_strip
+    return _QuantizedMatrix(qdata=q_f8, scale=sf_u8.view(torch.float8_e8m0fnu), quant_format="mxfp8")
+
+
+def get_or_build_sm120_mxfp8_fwd_weight(
+    weight: torch.Tensor,
+    *,
+    extra_bytes: int = 0,
+) -> _QuantizedMatrix | None:
+    """Return a lazily cached unpadded MXFP8 pack of frozen BF16 ``weight [N, K]`` for forward-only GEMMs.
+
+    Leaves the resident BF16 ``weight`` untouched for backward ``dH`` and exact target-row gathers. Never allocates
+    or queries CUDA memory info during stream capture (returns ``None`` on a capture-time miss; pins hits to
+    ``weight``'s lifetime so eager opt-out cannot free a captured pack) and skips caching if building (plus any
+    caller-supplied ``extra_bytes`` such as chunk scratch) would breach the configured minimum free VRAM floor.
+    """
+    if weight.requires_grad or is_sm120_weight_mutable_alias(weight):
+        return None
+    key = id(weight)
+    fp = _mxfp8_fwd_only_weight_fingerprint(weight)
+    record = _mxfp8_fwd_only_weight_cache.get(key)
+    if record is not None and record[0] == fp:
+        entry = record[1]
+        if entry is not None and weight.is_cuda and torch.cuda.is_current_stream_capturing():
+            pin_sm120_mxfp8_fwd_weight(weight, entry)
+        return entry
+    if not supports_sm120_mxfp8_fwd_only_weight(weight):
+        return None
+    if torch.cuda.is_current_stream_capturing():
+        return None
+    device = weight.device
+    out_features, in_features = int(weight.shape[0]), int(weight.shape[1])
+    needed = estimate_sm120_mxfp8_matrix_bytes(out_features, in_features)
+    transient = (
+        0
+        if weight.is_contiguous()
+        else min(out_features, _MXFP8_FWD_WEIGHT_STRIP_ROWS) * in_features * weight.element_size()
+    )
+    min_free = int(sm120_dense_lowp_min_free_gb() * _DECIMAL_GB)
+    driver_free, _ = torch.cuda.mem_get_info(device)
+    if driver_free - (needed + transient + max(0, int(extra_bytes))) < min_free:
+        _mxfp8_fwd_only_weight_cache[key] = (fp, None)
+        weakref.finalize(weight, _mxfp8_fwd_only_weight_cache.pop, key, None)
+        return None
+    try:
+        with torch.no_grad():
+            entry = _quantize_mxfp8_fwd_weight_cuda(weight.detach())
+    except torch.OutOfMemoryError:
+        _mxfp8_fwd_only_weight_cache[key] = (fp, None)
+        weakref.finalize(weight, _mxfp8_fwd_only_weight_cache.pop, key, None)
+        return None
+    _mxfp8_fwd_only_weight_cache[key] = (fp, entry)
+    weakref.finalize(weight, _mxfp8_fwd_only_weight_cache.pop, key, None)
+    return entry
+
+
+def evict_sm120_mxfp8_fwd_weight(weight: torch.Tensor) -> bool:
+    """Evict an unpinned forward-only MXFP8 weight pack when opted out.
+
+    No-op during CUDA Graph capture and never evicts a pack pinned by a prior CUDA Graph capture so eager opt-out
+    cannot free memory held by a captured graph or trigger duplicate reallocation on re-enable.
+    """
+    if weight.is_cuda and torch.cuda.is_current_stream_capturing():
+        return False
+    key = id(weight)
+    record = _mxfp8_fwd_only_weight_cache.get(key)
+    if record is None:
+        return False
+    entry = record[1]
+    if entry is not None and id(entry) in _mxfp8_fwd_only_captured_pin_ids:
+        return False
+    return _mxfp8_fwd_only_weight_cache.pop(key, None) is not None
+
+
 def get_or_build_sm120_dense_weight_cache(
     weight: torch.Tensor,
     *,
@@ -1938,7 +2475,7 @@ def get_or_build_sm120_dense_weight_cache(
     capturing so callers stay graph-safe). Automatically invalidates on pointer/version changes and frees
     on garbage collection via weakref finalizer.
     """
-    formats = resolve_sm120_dense_formats(proj_names=get_sm120_weight_proj_names(weight), mode=mode)
+    formats = resolve_sm120_dense_formats(proj_names=get_sm120_weight_proj_names(weight), mode=mode, weight=weight)
     if formats is None or weight.requires_grad or is_sm120_weight_mutable_alias(weight):
         return None
     fwd_fmt, bwd_fmt = formats
@@ -1990,13 +2527,20 @@ def get_or_build_sm120_dense_weight_cache(
 
 def clear_sm120_dense_weight_cache(weight: torch.Tensor | None = None) -> None:
     """Drop cached ``sm_120`` quantized frozen base weights (one tensor, or all when ``weight`` is ``None``)."""
+    capturing = torch.cuda.is_available() and torch.cuda.is_current_stream_capturing()
     if weight is None:
         _dense_weight_cache.clear()
         _nvfp4_bwd_only_weight_cache.clear()
+        if not capturing:
+            _mxfp8_fwd_only_weight_cache.clear()
+            _mxfp8_fwd_only_captured_pins.clear()
+            _mxfp8_fwd_only_captured_pin_ids.clear()
         clear_sm120_wt_streamers()
     else:
         _dense_weight_cache.pop(id(weight), None)
         _nvfp4_bwd_only_weight_cache.pop(id(weight), None)
+        if not capturing:
+            _mxfp8_fwd_only_weight_cache.pop(id(weight), None)
         invalidate_streamed_sm120_weight(id(weight))
 
 
@@ -2143,6 +2687,24 @@ def sm120_dense_weight_cache_stats() -> tuple[int, int]:
     return len(live), sum(entry.nbytes for entry in live)
 
 
+def _resolve_quack_format(quant_format: str):
+    from quack.blockscaled import operand as q_op  # noqa: PLC0415
+
+    if quant_format == "mxfp8":
+        return q_op.MXFP8_E4M3
+    if quant_format == "nvfp4":
+        return q_op.NVFP4
+    if quant_format == _MXFP6_E2M3_PACKED_FORMAT:
+        fmt = getattr(q_op, "MXFP6_E2M3_PACKED", None)
+        if fmt is None:
+            raise RuntimeError(
+                "quack.blockscaled.operand does not expose MXFP6_E2M3_PACKED; "
+                "set HALO_SM120_DENSE_W6A8_FWD=0 to use MXFP8 forward weights."
+            )
+        return fmt
+    raise ValueError(f"Unsupported SM120 block-scaled quant_format={quant_format!r}")
+
+
 def _quack_blockscaled_mm(
     a_q: _QuantizedMatrix,
     b_q: _QuantizedMatrix,
@@ -2151,15 +2713,16 @@ def _quack_blockscaled_mm(
     bias: torch.Tensor | None = None,
 ) -> torch.Tensor:
     import quack.gemm_interface as gi  # noqa: PLC0415
-    from quack.blockscaled.operand import MXFP8_E4M3, NVFP4, BlockScaledOperand  # noqa: PLC0415
+    from quack.blockscaled.operand import BlockScaledOperand  # noqa: PLC0415
 
-    fmt = MXFP8_E4M3 if a_q.quant_format == "mxfp8" else NVFP4
-    a_data = a_q.qdata if a_q.quant_format == "mxfp8" else a_q.qdata.view(fmt.qdata_dtype)
-    b_data = b_q.qdata if b_q.quant_format == "mxfp8" else b_q.qdata.view(fmt.qdata_dtype)
+    fmt_a = _resolve_quack_format(a_q.quant_format)
+    fmt_b = _resolve_quack_format(b_q.quant_format)
+    a_data = a_q.qdata if a_q.qdata.dtype == fmt_a.qdata_dtype else a_q.qdata.view(fmt_a.qdata_dtype)
+    b_data = b_q.qdata if b_q.qdata.dtype == fmt_b.qdata_dtype else b_q.qdata.view(fmt_b.qdata_dtype)
     op_a = BlockScaledOperand(
         qdata=a_data,
         scale=a_q.scale,
-        format=fmt,
+        format=fmt_a,
         per_tensor_scale=a_q.per_tensor_scale,
         orig_dtype=out_dtype,
         quant_dim=-1,
@@ -2167,7 +2730,7 @@ def _quack_blockscaled_mm(
     op_b = BlockScaledOperand(
         qdata=b_data,
         scale=b_q.scale,
-        format=fmt,
+        format=fmt_b,
         per_tensor_scale=b_q.per_tensor_scale,
         orig_dtype=out_dtype,
         quant_dim=-1,
@@ -2227,6 +2790,84 @@ def quack_nvfp4_mm(
         per_tensor_scale=a_per_tensor_scale,
     )
     return _quack_blockscaled_mm(a_q, b_q, out_dtype=out_dtype, bias=None)
+
+
+def quack_mxfp8_mm(
+    a_qdata: torch.Tensor,
+    a_scale: torch.Tensor,
+    b_q: _QuantizedMatrix,
+    *,
+    out_dtype: torch.dtype = torch.bfloat16,
+    out: torch.Tensor | None = None,
+) -> torch.Tensor:
+    """Run ``sm_120`` QuACK MXFP8 GEMM ``A @ B^T`` from pre-packed MXFP8 operands."""
+    a_sf = a_scale.view(torch.float8_e8m0fnu) if a_scale.dtype != torch.float8_e8m0fnu else a_scale
+    b_sf = b_q.scale.view(torch.float8_e8m0fnu) if b_q.scale.dtype != torch.float8_e8m0fnu else b_q.scale
+    if out is not None and _quack_gemm_accepts_out():
+        import quack.gemm_interface as gi  # noqa: PLC0415
+        from quack.blockscaled.operand import MXFP8_E4M3, BlockScaledOperand  # noqa: PLC0415
+
+        op_a = BlockScaledOperand(
+            qdata=a_qdata,
+            scale=a_sf,
+            format=MXFP8_E4M3,
+            per_tensor_scale=None,
+            orig_dtype=out_dtype,
+            quant_dim=-1,
+        )
+        op_b = BlockScaledOperand(
+            qdata=b_q.qdata,
+            scale=b_sf,
+            format=MXFP8_E4M3,
+            per_tensor_scale=None,
+            orig_dtype=out_dtype,
+            quant_dim=-1,
+        ).mT
+        res = gi.gemm(op_a, op_b, out=out, bias=None, out_dtype=out_dtype, tuned=False)
+        if res is not out:
+            out.copy_(res)
+            return out
+        return res
+    a_q = _QuantizedMatrix(qdata=a_qdata, scale=a_sf, quant_format="mxfp8")
+    res = _quack_blockscaled_mm(a_q, b_q, out_dtype=out_dtype, bias=None)
+    if out is not None:
+        out.copy_(res)
+        return out
+    return res
+
+
+def warm_sm120_mxfp8_fwd_gemm(device: torch.device, *, out_dtype: torch.dtype = torch.bfloat16) -> bool:
+    """Precompile the shape-polymorphic SM120 MXFP8 quantizer and QuACK MXFP8 GEMM (with ``out=``) on tiny
+    aligned and unpadded-N / odd-M tiles before CUDA Graph capture."""
+    if (
+        device.type != "cuda"
+        or not torch.cuda.is_available()
+        or torch.cuda.is_current_stream_capturing()
+        or not _HAS_TRITON
+        or not _has_quack_blockscaled()
+        or not is_sm120_cuda_device(device)
+    ):
+        return False
+    dev_idx = device.index if device.index is not None else torch.cuda.current_device()
+    sig = (dev_idx, out_dtype)
+    if sig in _warmed_mxfp8_fwd_only_variants:
+        return True
+    with torch.no_grad():
+        for m_rows, n_cols in ((_SF_ROW_TILE, _OUT_ALIGN), (_SF_ROW_TILE - 1, _OUT_ALIGN + 64)):
+            x = torch.ones((m_rows, _MXFP8_K_ALIGN), dtype=out_dtype, device=device)
+            w = torch.ones((n_cols, _MXFP8_K_ALIGN), dtype=out_dtype, device=device)
+            out = torch.empty((m_rows, n_cols), dtype=out_dtype, device=device)
+            a_q, a_sf = quantize_2d_mxfp8_cuda(x)
+            w_q, w_sf = quantize_2d_mxfp8_cuda(w)
+            quack_mxfp8_mm(
+                a_q,
+                a_sf,
+                _QuantizedMatrix(qdata=w_q, scale=w_sf, quant_format="mxfp8"),
+                out_dtype=out_dtype,
+                out=out,
+            )
+    _warmed_mxfp8_fwd_only_variants.add(sig)
+    return True
 
 
 def warm_sm120_nvfp4_bwd_gemm(device: torch.device, *, out_dtype: torch.dtype = torch.bfloat16) -> bool:
@@ -2290,7 +2931,7 @@ def is_sm120_mxfp8_fwd_ready(
     ):
         return False
     cached = get_or_build_sm120_dense_weight_cache(weight)
-    return cached is not None and cached.fwd.quant_format == "mxfp8"
+    return cached is not None and cached.fwd.quant_format in _MXFP8_ACT_WEIGHT_FORMATS
 
 
 def sm120_dense_linear_fwd_prequantized(
@@ -2304,9 +2945,9 @@ def sm120_dense_linear_fwd_prequantized(
     """Compute ``x @ weight.T [+ bias]`` directly from a producer-emitted SM120 blocked MXFP8 activation pair
     ``(q_f8, sf_u8)`` without re-quantizing or reading a BF16 activation tensor."""
     cached = get_or_build_sm120_dense_weight_cache(weight)
-    if cached is None or cached.fwd.quant_format != "mxfp8":
+    if cached is None or cached.fwd.quant_format not in _MXFP8_ACT_WEIGHT_FORMATS:
         raise RuntimeError(
-            "sm120_dense_linear_fwd_prequantized called without an active MXFP8 cached weight; "
+            "sm120_dense_linear_fwd_prequantized called without an active MXFP8 or W6A8 cached weight; "
             "guard with is_sm120_mxfp8_fwd_ready before skipping BF16 activation materialization."
         )
     scale = sf_u8.view(torch.float8_e8m0fnu) if sf_u8.dtype != torch.float8_e8m0fnu else sf_u8
@@ -2319,21 +2960,18 @@ def sm120_dense_linear_fwd(
     weight: torch.Tensor,
     bias: torch.Tensor | None = None,
 ) -> torch.Tensor:
-    """Compute ``x_2d @ weight.T [+ bias]`` on ``sm_120`` MXFP8/NVFP4 Tensor Cores when eligible, else BF16."""
+    """Compute ``x_2d @ weight.T [+ bias]`` on ``sm_120`` MXFP8/W6A8/NVFP4 Tensor Cores when eligible, else BF16."""
     if supports_sm120_dense_lowp(x_2d, weight, bias):
         cached = get_or_build_sm120_dense_weight_cache(weight)
         if cached is not None:
-            if cached.fwd.quant_format == "mxfp8":
+            act_fmt = resolve_sm120_activation_format(cached.fwd.quant_format)
+            if act_fmt == "mxfp8":
                 a_q = find_prequantized_mxfp8(x_2d)
                 if a_q is None:
-                    a_q = _quantize_2d_cuda(
-                        x_2d, cached.fwd.quant_format, use_sr=False, use_four_six=sm120_dense_lowp_four_six()
-                    )
+                    a_q = _quantize_2d_cuda(x_2d, "mxfp8", use_sr=False, use_four_six=sm120_dense_lowp_four_six())
                     _store_shared_mxfp8(x_2d, a_q)
             else:
-                a_q = _quantize_2d_cuda(
-                    x_2d, cached.fwd.quant_format, use_sr=False, use_four_six=sm120_dense_lowp_four_six()
-                )
+                a_q = _quantize_2d_cuda(x_2d, act_fmt, use_sr=False, use_four_six=sm120_dense_lowp_four_six())
             return _quack_blockscaled_mm(a_q, cached.fwd, out_dtype=x_2d.dtype, bias=bias)
     if weight.device != x_2d.device:
         w_tmp = weight.detach().to(device=x_2d.device, dtype=x_2d.dtype, non_blocking=False)
@@ -2456,7 +3094,8 @@ def _warm_sm120_dense_kernels(device: torch.device, fwd_fmt: str, bwd_fmt: str, 
         x = torch.ones((_SF_ROW_TILE, _OUT_ALIGN), dtype=torch.bfloat16, device=device)
         w = torch.ones((_OUT_ALIGN, _OUT_ALIGN), dtype=torch.bfloat16, device=device)
         b = torch.zeros((_OUT_ALIGN,), dtype=torch.bfloat16, device=device) if has_bias else None
-        a_q = _quantize_2d_cuda(x, fwd_fmt, use_sr=False, use_four_six=four_six)
+        act_fmt = resolve_sm120_activation_format(fwd_fmt)
+        a_q = _quantize_2d_cuda(x, act_fmt, use_sr=False, use_four_six=four_six)
         w_q = _quantize_2d_cuda(w, fwd_fmt, use_sr=False, use_four_six=four_six)
         _quack_blockscaled_mm(a_q, w_q, out_dtype=torch.bfloat16, bias=b)
         dy_q = _quantize_2d_cuda(x, bwd_fmt, use_sr=use_sr, use_four_six=(not use_sr and four_six))

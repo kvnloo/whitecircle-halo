@@ -53,6 +53,21 @@ _TRI_STATE_MODE_ALIASES = {
     "off": "off",
     "none": "off",
 }
+_MUSE_LM_HEAD_FWD_LOWP_ALIASES = {
+    "0": "off",
+    "false": "off",
+    "no": "off",
+    "none": "off",
+    "off": "off",
+    "bf16": "off",
+    "1": "mxfp8",
+    "true": "mxfp8",
+    "yes": "mxfp8",
+    "on": "mxfp8",
+    "auto": "mxfp8",
+    "mxfp8": "mxfp8",
+    "fp8": "mxfp8",
+}
 
 # Per name, as some flags are read on every call.
 _warned_flags: set[str] = set()
@@ -186,6 +201,12 @@ def sm120_dense_lowp_mxfp8_bwd_projs() -> frozenset[str]:
     return frozenset(tokens)
 
 
+def sm120_dense_w6a8_fwd_enabled() -> bool:
+    """Use packed SM120 MXFP6-E2M3 forward weights paired with MXFP8 activations (W6A8) for eligible Muse Glimmer
+    frozen dense projections when QuACK exposes ``MXFP6_E2M3_PACKED``; ``0`` falls back to MXFP8 forward weights."""
+    return env_flag("HALO_SM120_DENSE_W6A8_FWD", default=True)
+
+
 def sm120_dense_lowp_bwd_sr() -> bool:
     """Unbiased 7-round Philox stochastic rounding for SM120 dense low-precision backward ``dY`` quantization."""
     return env_flag("HALO_SM120_DENSE_LOWP_BWD_SR", default=True)
@@ -262,9 +283,25 @@ def muse_fused_triton_ce_enabled() -> bool:
 
 
 def muse_lm_head_nvfp4_bwd_enabled() -> bool:
-    """Opt-in exact-target-split NVFP4 stochastic-rounding backward ``dH`` for frozen Muse Glimmer LM heads on
-    SM120, keeping forward logits and target-row correction in exact BF16 (default ``False`` keeps BF16 backward)."""
-    return env_flag("HALO_MUSE_LM_HEAD_NVFP4_BWD", default=False)
+    """Use exact target + top-8 split NVFP4 stochastic-rounding backward ``dH`` for frozen Muse Glimmer LM heads on
+    SM120, keeping exact target + top-8 row corrections in BF16 (default ``True``; set ``0`` to restore BF16
+    LM-head backward)."""
+    return env_flag("HALO_MUSE_LM_HEAD_NVFP4_BWD", default=True)
+
+
+def muse_lm_head_fwd_lowp_mode() -> str:
+    """Low-precision forward GEMM mode for frozen BF16 Muse Glimmer LM heads on ``sm_120``: ``mxfp8`` (default,
+    unpadded QuACK MXFP8 ``E4M3FN`` + blocked ``UE8M0`` forward logits leaving backward ``dH`` untouched) or ``off``."""
+    raw = env_str("HALO_MUSE_LM_HEAD_FWD_LOWP")
+    if not _is_set(raw):
+        return "mxfp8"
+    resolved = _MUSE_LM_HEAD_FWD_LOWP_ALIASES.get(raw.strip().lower())
+    if resolved is not None:
+        return resolved
+    if "HALO_MUSE_LM_HEAD_FWD_LOWP" not in _warned_flags:
+        _warned_flags.add("HALO_MUSE_LM_HEAD_FWD_LOWP")
+        logger.warning(f"Ignoring HALO_MUSE_LM_HEAD_FWD_LOWP={raw!r} (expected mxfp8 or off); using 'mxfp8'.")
+    return "mxfp8"
 
 
 def muse_loss_chunk_rows() -> int | None:
@@ -281,6 +318,12 @@ def muse_vision_cpu_offload_enabled() -> bool:
 def muse_glimmer_pointwise_enabled() -> bool:
     """Whether Muse Glimmer's stock training forward uses the fused pointwise kernels."""
     return env_flag("HALO_MUSE_GLIMMER_POINTWISE", True)
+
+
+def muse_fused_qk_rope_enabled() -> bool:
+    """Run Muse Glimmer Q/K normalization and RoPE on the single-read multi-row fused Q+K Triton kernels
+    directly on the BHSD layout (RoPE and NoPE layers, with and without direct COAT FP8 packing)."""
+    return env_flag("HALO_MUSE_FUSED_QK_ROPE", default=True)
 
 
 def muse_direct_coat_enabled() -> bool:
@@ -335,6 +378,13 @@ def muse_lorafusion_bwd_enabled() -> bool:
     """Fuse LoRA backward ``dH = scaling * (dY @ W_B)`` and ``dW_B = scaling * (dY^T @ h)`` into a single-read
     wide-``dY`` Triton kernel with register-fused scaling."""
     return env_flag("HALO_MUSE_LORAFUSION_BWD", default=True)
+
+
+def muse_lorafusion_bwd_min_dy_bytes() -> int:
+    """Minimum ``dY`` byte footprint (``n_rows * n_out * itemsize``) required before LoRA backward ``dH + dB``
+    uses the single-read wide-``dY`` Triton kernel instead of L2-resident cuBLAS (default ``64_000_000``,
+    64 MB); ``0`` disables the L2 residency gate."""
+    return env_non_negative_int("HALO_MUSE_LORAFUSION_BWD_MIN_DY_BYTES", 64_000_000)
 
 
 def muse_grouped_philox_fanin_enabled() -> bool:

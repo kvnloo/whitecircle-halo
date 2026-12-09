@@ -13,6 +13,8 @@ from halo.env import env_pinned, muse_lm_head_nvfp4_bwd_enabled
 from halo.kernels import sm120_dense_lowp
 from halo.kernels.logprobs import LABEL_IGNORE_INDEX
 from halo.kernels.muse_glimmer_ce import (
+    MUSE_CE_SPLIT_TOP_K,
+    _can_use_inv_softcap,
     _muse_ce_check_target_bounds_kernel,
     _muse_ce_finalize_nvfp4_pts_kernel,
     _muse_lm_head_add_target_rows_kernel,
@@ -99,11 +101,11 @@ def _make_split_nvfp4_cpu_stubs(
         row_log_d_out=None,
         row_amax_out=None,
         target_coeff_out=None,
-        argmax_idx_out=None,
-        argmax_coeff_out=None,
+        topk_idx_out=None,
+        topk_coeff_out=None,
     ):
         calls.append({"shape": tuple(raw.shape), "raw_ptr": raw.data_ptr()})
-        loss, hits, ent, d_smooth, coeff, _row_amax, arg_idx, arg_coeff = muse_softcap_ce_split_reference(
+        loss, hits, ent, d_smooth, coeff, _row_amax, topk_idx, topk_coeff = muse_softcap_ce_split_reference(
             raw,
             targets,
             grad_scale=grad_scale,
@@ -112,7 +114,7 @@ def _make_split_nvfp4_cpu_stubs(
             ignore_index=ignore_index,
             return_entropy=return_entropy,
             return_hits=return_hits,
-            return_argmax_split=True,
+            top_k=MUSE_CE_SPLIT_TOP_K,
         )
         seed_state[0] += 1
         q_u8, sf_fp8, pts = quantize_nvfp4_blocked_ref(
@@ -142,12 +144,12 @@ def _make_split_nvfp4_cpu_stubs(
         if target_coeff_out is not None:
             target_coeff_out.copy_(coeff)
             coeff = target_coeff_out
-        if argmax_idx_out is not None:
-            argmax_idx_out.copy_(arg_idx)
-            arg_idx = argmax_idx_out
-        if argmax_coeff_out is not None:
-            argmax_coeff_out.copy_(arg_coeff)
-            arg_coeff = argmax_coeff_out
+        if topk_idx_out is not None:
+            topk_idx_out.copy_(topk_idx)
+            topk_idx = topk_idx_out
+        if topk_coeff_out is not None:
+            topk_coeff_out.copy_(topk_coeff)
+            topk_coeff = topk_coeff_out
         return (
             loss,
             hits if return_hits else None,
@@ -156,8 +158,8 @@ def _make_split_nvfp4_cpu_stubs(
             sf_fp8,
             pts,
             coeff,
-            arg_idx,
-            arg_coeff,
+            topk_idx,
+            topk_coeff,
         )
 
     def _mm_stub(qdata, scale, per_tensor_scale, b_q, *, out_dtype=torch.bfloat16, out=None):
@@ -175,8 +177,8 @@ def _make_split_nvfp4_cpu_stubs(
         targets,
         target_coeff,
         *,
-        argmax_idx=None,
-        argmax_coeff=None,
+        topk_idx=None,
+        topk_coeff=None,
         out=None,
         ignore_index=LABEL_IGNORE_INDEX,
     ):
@@ -185,8 +187,8 @@ def _make_split_nvfp4_cpu_stubs(
             weight,
             targets,
             target_coeff,
-            argmax_idx=argmax_idx,
-            argmax_coeff=argmax_coeff,
+            topk_idx=topk_idx,
+            topk_coeff=topk_coeff,
             ignore_index=ignore_index,
             out_dtype=out.dtype if out is not None else dh_smooth.dtype,
         )
@@ -200,7 +202,7 @@ def _make_split_nvfp4_cpu_stubs(
 
 def test_env_flag_and_muse_vocab_alignment_and_cache_footprint():
     with env_pinned("HALO_MUSE_LM_HEAD_NVFP4_BWD", ""):
-        assert muse_lm_head_nvfp4_bwd_enabled() is False
+        assert muse_lm_head_nvfp4_bwd_enabled() is True
     with env_pinned("HALO_MUSE_LM_HEAD_NVFP4_BWD", "0"):
         assert muse_lm_head_nvfp4_bwd_enabled() is False
     with env_pinned("HALO_MUSE_LM_HEAD_NVFP4_BWD", "1"):
@@ -222,7 +224,7 @@ def test_env_flag_and_muse_vocab_alignment_and_cache_footprint():
     assert warm_muse_split_nvfp4_ce_kernels(torch.device("cpu")) is False
 
 
-@pytest.mark.parametrize("vocab", [64, 192, 257, 512], ids=["v64", "v192", "v257", "v512"])
+@pytest.mark.parametrize("vocab", [4, 64, 192, 257, 512], ids=["v4", "v64", "v192", "v257", "v512"])
 @pytest.mark.parametrize(
     ("logit_scale", "softcap"),
     [
@@ -239,8 +241,8 @@ def test_env_flag_and_muse_vocab_alignment_and_cache_footprint():
     ["mixed", "all_ignored", "repeated", "vocab_edges"],
 )
 def test_exact_fp64_target_split_algebraic_equivalence(vocab, logit_scale, softcap, upstream, target_case):
-    """Exact FP64 algebraic equivalence (< 1e-15) across signed/non-unit scales, all-ignored chunks,
-    repeated target IDs, and vocabulary edge indices 0 and V - 1."""
+    """Exact FP64 algebraic equivalence (< 1e-14) across top-8 off-target split, tiny/aligned/unaligned vocab,
+    signed/non-unit scales, all-ignored chunks, repeated target IDs, and vocabulary edge indices 0 and V - 1."""
     gen = torch.Generator().manual_seed(2026)
     n_rows, hidden_dim = 12, 32
     raw = torch.randn((n_rows, vocab), generator=gen, dtype=torch.float64) * 14.0
@@ -252,8 +254,9 @@ def test_exact_fp64_target_split_algebraic_equivalence(vocab, logit_scale, softc
     elif target_case == "all_ignored":
         targets = torch.full((n_rows,), LABEL_IGNORE_INDEX, dtype=torch.int64)
     elif target_case == "repeated":
+        rep = min(7, vocab - 1)
         targets = torch.tensor(
-            [7, 7, 7, 7, LABEL_IGNORE_INDEX, 7, 0, 0, vocab - 1, vocab - 1, 7, 0], dtype=torch.int64
+            [rep, rep, rep, rep, LABEL_IGNORE_INDEX, rep, 0, 0, vocab - 1, vocab - 1, rep, 0], dtype=torch.int64
         )
     else:
         targets = torch.tensor(
@@ -263,8 +266,8 @@ def test_exact_fp64_target_split_algebraic_equivalence(vocab, logit_scale, softc
                 0,
                 vocab - 1,
                 LABEL_IGNORE_INDEX,
-                1,
-                vocab - 2,
+                min(1, vocab - 1),
+                max(0, vocab - 2),
                 0,
                 vocab - 1,
                 LABEL_IGNORE_INDEX,
@@ -276,22 +279,22 @@ def test_exact_fp64_target_split_algebraic_equivalence(vocab, logit_scale, softc
 
     denom = 19.0
     grad_scale = upstream / denom
-    loss, hits, ent, d_smooth, coeff, row_amax, arg_idx, arg_coeff = muse_softcap_ce_split_reference(
+    loss, hits, ent, d_smooth, coeff, row_amax, topk_idx, topk_coeff = muse_softcap_ce_split_reference(
         raw,
         targets,
         grad_scale=grad_scale,
         logit_scale=logit_scale,
         softcap=softcap,
         ignore_index=LABEL_IGNORE_INDEX,
-        return_argmax_split=True,
+        top_k=MUSE_CE_SPLIT_TOP_K,
     )
     dh_split = muse_lm_head_add_target_rows_reference(
         d_smooth @ weight,
         weight,
         targets,
         coeff,
-        argmax_idx=arg_idx,
-        argmax_coeff=arg_coeff,
+        topk_idx=topk_idx,
+        topk_coeff=topk_coeff,
         ignore_index=LABEL_IGNORE_INDEX,
         out_dtype=torch.float64,
     )
@@ -307,7 +310,21 @@ def test_exact_fp64_target_split_algebraic_equivalence(vocab, logit_scale, softc
 
     assert torch.isfinite(loss).all() and torch.isfinite(dh_split).all()
     assert hits is not None and ent is not None
-    assert (row_amax >= d_smooth.abs().amax(dim=-1) - 1e-15).all()
+    assert topk_idx.shape == (n_rows, MUSE_CE_SPLIT_TOP_K)
+    assert topk_coeff.shape == (n_rows, MUSE_CE_SPLIT_TOP_K)
+    torch.testing.assert_close(row_amax, d_smooth.abs().amax(dim=-1), atol=1e-15, rtol=1e-14)
+    for r in range(n_rows):
+        y_r = int(targets[r].item())
+        valid_slots = [int(v) for v in topk_idx[r].tolist() if int(v) >= 0]
+        if y_r == LABEL_IGNORE_INDEX:
+            assert valid_slots == []
+        else:
+            assert y_r not in valid_slots
+            assert len(valid_slots) == len(set(valid_slots))
+            assert d_smooth[r, y_r].item() == 0.0
+            for idx_k in valid_slots:
+                assert 0 <= idx_k < vocab
+                assert d_smooth[r, idx_k].item() == 0.0
     max_err = (dh_split - dh_oracle).abs().max().item()
     assert max_err < 1e-14, f"FP64 split mismatch {max_err:.3e} for case={target_case}, upstream={upstream}"
     if target_case == "all_ignored" or upstream == 0.0:
@@ -320,28 +337,34 @@ def test_exact_fp64_target_split_algebraic_equivalence(vocab, logit_scale, softc
         assert row_amax.abs().max().item() == 0.0
 
 
-def test_online_pass1_row_amax_recurrence_matches_exact_across_tiles_and_neginf_prefix():
-    """Verify the online Pass-1 ``u_max = max(u_max * alpha, block_max)`` recurrence reproduces
-    ``abs(dRaw_smooth).amax(dim=-1)`` accurately across arbitrary block splits and all-``-inf`` leading tiles."""
+def test_online_pass1_topk8_and_clean_u_max_recurrence_matches_exact():
+    """Verify the tiled Pass-1 top-8 register merge and evicted ``u_max`` recurrence reproduces exact
+    ``row_amax(abs(dRaw_smooth))`` (strictly excluding target and all top-8 indices), ``topk_idx``, and
+    ``topk_coeff`` across arbitrary tile splits, leading ``-inf`` tiles, ties, and negative upstream scales."""
     gen = torch.Generator().manual_seed(99)
     n_rows, vocab = 8, 512
     raw = (torch.randn((n_rows, vocab), generator=gen, dtype=torch.float32) * 18.0).to(torch.bfloat16)
     raw[0, :128] = float("-inf")
-    targets = torch.tensor([150, 0, vocab - 1, LABEL_IGNORE_INDEX, 300, 300, 12, 499], dtype=torch.int64)
+    # Force an exact 10-way tie across tile boundaries on row 6 to verify deterministic extraction & u_max capture.
+    raw[6, [5, 17, 130, 140, 260, 270, 390, 400, 410, 420]] = torch.tensor(60.0, dtype=torch.bfloat16)
+    targets = torch.tensor([150, 0, vocab - 1, LABEL_IGNORE_INDEX, 300, 300, 130, 499], dtype=torch.int64)
     grad_scale = torch.tensor(-0.37, dtype=torch.float32)
 
-    _, _, _, d_smooth, _, exact_row_amax = muse_softcap_ce_split_reference(
+    _, _, _, d_smooth, _, exact_row_amax, exact_topk_idx, exact_topk_coeff = muse_softcap_ce_split_reference(
         raw,
         targets,
         grad_scale=grad_scale,
         logit_scale=_MUSE_OUTPUT_MULT,
         softcap=_MUSE_SOFTCAP,
+        top_k=MUSE_CE_SPLIT_TOP_K,
     )
 
-    # Emulate tiled Pass-1 recurrence with BLOCK_SIZE=128.
+    # Emulate exact tiled Pass-1 top-8 online merge with BLOCK_SIZE=128.
     block_size = 128
     online_amax = torch.zeros((n_rows,), dtype=torch.float32)
-    eff_scale = abs(float(grad_scale.item()) * _MUSE_OUTPUT_MULT)
+    online_idx = torch.full((n_rows, MUSE_CE_SPLIT_TOP_K), -1, dtype=torch.int32)
+    online_coeff = torch.zeros((n_rows, MUSE_CE_SPLIT_TOP_K), dtype=torch.float32)
+    eff_scale = float(grad_scale.item()) * _MUSE_OUTPUT_MULT
     for r in range(n_rows):
         y_r = int(targets[r].item())
         if y_r == LABEL_IGNORE_INDEX:
@@ -349,6 +372,8 @@ def test_online_pass1_row_amax_recurrence_matches_exact_across_tiles_and_neginf_
         m = float("-inf")
         d = 0.0
         u_max = 0.0
+        vs = [0.0] * MUSE_CE_SPLIT_TOP_K
+        idxs = [-1] * MUSE_CE_SPLIT_TOP_K
         for c0 in range(0, vocab, block_size):
             offs = torch.arange(c0, min(c0 + block_size, vocab), dtype=torch.int64)
             x_raw = raw[r, c0 : c0 + block_size].float()
@@ -362,36 +387,184 @@ def test_online_pass1_row_amax_recurrence_matches_exact_across_tiles_and_neginf_
             delta = (m_new - m) if d > 0.0 else 0.0
             alpha = float(torch.exp(torch.tensor(-delta)).item())
             probs_unnorm = torch.exp(z - m_new) if has_finite else torch.zeros_like(z)
-            smooth_unnorm = torch.where(offs != y_r, probs_unnorm * (1.0 - t * t).clamp(min=0.0), 0.0)
-            u_max = max(u_max * alpha, float(smooth_unnorm.max().item()))
             d = d * alpha + float(probs_unnorm.sum().item())
             m = m_new
-        online_amax[r] = (u_max / d) * eff_scale
+            smooth_unnorm = torch.where(offs != y_r, probs_unnorm * (1.0 - t * t).clamp(min=0.0), 0.0)
+            vs = [v * alpha for v in vs]
+            u_max *= alpha
+            blk_max = float(smooth_unnorm.max().item())
+            if blk_max > vs[-1]:
+                rem = smooth_unnorm.clone()
+                rem_max = blk_max
+                it = 0
+                while rem_max > vs[-1] and it < MUSE_CE_SPLIT_TOP_K:
+                    first_loc = int(torch.nonzero(rem == rem_max, as_tuple=False)[0].item())
+                    cand_idx = c0 + first_loc
+                    u_max = max(u_max, vs[-1])
+                    c_v, c_i = rem_max, cand_idx
+                    for j in range(MUSE_CE_SPLIT_TOP_K - 1):
+                        if c_v > vs[j]:
+                            vs[j], c_v = c_v, vs[j]
+                            idxs[j], c_i = c_i, idxs[j]
+                    vs[-1], idxs[-1] = c_v, c_i
+                    rem[first_loc] = 0.0
+                    rem_max = float(rem.max().item())
+                    it += 1
+                u_max = max(u_max, rem_max)
+            else:
+                u_max = max(u_max, blk_max)
+        online_amax[r] = (u_max / d) * abs(eff_scale)
+        inv_d_eff = eff_scale / d
+        for j in range(MUSE_CE_SPLIT_TOP_K):
+            online_idx[r, j] = idxs[j]
+            online_coeff[r, j] = (vs[j] * inv_d_eff) if idxs[j] >= 0 else 0.0
 
     torch.testing.assert_close(online_amax, exact_row_amax, atol=1e-6, rtol=1e-5)
+    # BF16 softcap can produce exact ties across tiles; verify sorted magnitudes, exact per-index values,
+    # pairwise distinctness, target exclusion, and exact residual reconstruction.
+    torch.testing.assert_close(
+        online_coeff.abs().sort(dim=-1, descending=True).values,
+        exact_topk_coeff.abs().sort(dim=-1, descending=True).values,
+        atol=1e-6,
+        rtol=1e-5,
+    )
     assert online_amax[3].item() == 0.0
     assert d_smooth[3].abs().max().item() == 0.0
+    _, _, _, d_raw_full = muse_softcap_ce_reference(
+        raw, targets, grad_scale=grad_scale, logit_scale=_MUSE_OUTPUT_MULT, softcap=_MUSE_SOFTCAP
+    )
+    assert d_raw_full is not None
     for r in range(n_rows):
         y_r = int(targets[r].item())
-        if y_r != LABEL_IGNORE_INDEX:
-            assert d_smooth[r, y_r].item() == 0.0
-
-
-def test_off_target_split_eliminates_confident_token_cancellation_and_step2_drift():
-    """On sharp low-loss logits (``p_y > 0.9``), including the target column in the NVFP4 contraction suffers
-    catastrophic ``+p_y * W_nvfp4[y] - 1.0 * W_bf16[y]`` cancellation; excluding ``v == y`` and folding exact
-    ``(p_y - 1.0)`` into the BF16 target-row term keeps confident-row ``relL2(dH) <= 2.5%``."""
-    gen = torch.Generator().manual_seed(42)
-    n_rows, vocab, hidden_dim = 64, 2048, 256
-    weight = (torch.randn((vocab, hidden_dim), generator=gen, dtype=torch.float32) * 0.03).to(torch.bfloat16)
-    raw = (torch.randn((n_rows, vocab), generator=gen, dtype=torch.float32) * 8.0).to(torch.bfloat16)
-    targets = torch.randint(0, vocab, (n_rows,), generator=gen, dtype=torch.int64)
-    for r in range(n_rows):
-        if r % 5 != 0:
-            raw[r, targets[r]] = torch.tensor(75.0 + (r % 5) * 5.0, dtype=torch.bfloat16)
+        if y_r == LABEL_IGNORE_INDEX:
+            assert all(int(v) == -1 for v in online_idx[r].tolist())
+            assert online_coeff[r].abs().max().item() == 0.0
         else:
-            raw[r, targets[r]] = torch.tensor(35.0, dtype=torch.bfloat16)
-            raw[r, (targets[r] + 1) % vocab] = torch.tensor(48.0, dtype=torch.bfloat16)
+            slots = [int(v) for v in online_idx[r].tolist() if int(v) >= 0]
+            assert len(slots) == MUSE_CE_SPLIT_TOP_K
+            assert y_r not in slots
+            assert len(set(slots)) == MUSE_CE_SPLIT_TOP_K
+            for j, idx_j in enumerate(slots):
+                assert 0 <= idx_j < vocab
+                torch.testing.assert_close(
+                    online_coeff[r, j],
+                    d_raw_full[r, idx_j].float(),
+                    atol=1e-4,
+                    rtol=2e-2,
+                )
+            # Recompute exact max of all non-{y U online_idx} entries and confirm online_amax matches.
+            rem_mask = torch.ones((vocab,), dtype=torch.bool)
+            rem_mask[y_r] = False
+            rem_mask[slots] = False
+            x_s = (raw[r].float() * _MUSE_OUTPUT_MULT).to(torch.bfloat16).float()
+            t_r = torch.tanh((x_s / _MUSE_SOFTCAP).to(torch.bfloat16).float()).to(torch.bfloat16).float()
+            z_r = (t_r * _MUSE_SOFTCAP).to(torch.bfloat16).float()
+            prob_r = torch.softmax(z_r, dim=-1)
+            smooth_r = (prob_r * (1.0 - t_r * t_r).clamp(min=0.0) * abs(eff_scale))[rem_mask]
+            torch.testing.assert_close(online_amax[r], smooth_r.max(), atol=1e-6, rtol=1e-5)
+
+
+def test_topk8_split_deduplicates_target_inside_vs_outside_topk_and_cleans_u_max():
+    """Verify target ``y`` is never double-counted whether ``y`` sits inside or outside the raw top-8 logits,
+    that ``row_amax`` strictly excludes target + all 8 top-K entries (eliminating scale pollution), and that
+    the gather-add reference defensively ignores any injected duplicate target index."""
+    gen = torch.Generator().manual_seed(2027)
+    n_rows, vocab, hidden_dim = 16, 2048, 64
+    raw = torch.randn((n_rows, vocab), generator=gen, dtype=torch.float64) * 4.0 - 25.0
+    weight = torch.randn((vocab, hidden_dim), generator=gen, dtype=torch.float64) * 0.1
+    targets = torch.empty((n_rows,), dtype=torch.int64)
+
+    # Construct sharp multi-peak rows with target y at rank 0 (argmax), rank 3 (inside top-8), rank 7 (edge),
+    # rank 12 (outside top-8), and ignored.
+    peak_vals = [72.0, 64.0, 61.0, 58.0, 55.0, 52.0, 49.0, 46.0, 43.0, 32.0, 28.0, 24.0, 20.0]
+    target_ranks = [0, 0, 1, 2, 3, 4, 7, 8, 9, 10, 11, 12, 0, 3, 12, -1]
+    for r, tr in enumerate(target_ranks):
+        cols = torch.randperm(vocab, generator=gen)[: len(peak_vals)]
+        for j, val in enumerate(peak_vals):
+            raw[r, cols[j]] = val
+        targets[r] = LABEL_IGNORE_INDEX if tr < 0 else int(cols[tr].item())
+
+    grad_scale = 1.0 / n_rows
+    _, _, _, d_smooth_k1, _, amax_k1 = muse_softcap_ce_split_reference(
+        raw, targets, grad_scale=grad_scale, logit_scale=_MUSE_OUTPUT_MULT, softcap=_MUSE_SOFTCAP, top_k=0
+    )
+    _, _, _, d_smooth_k8, coeff_k8, amax_k8, topk_idx, topk_coeff = muse_softcap_ce_split_reference(
+        raw,
+        targets,
+        grad_scale=grad_scale,
+        logit_scale=_MUSE_OUTPUT_MULT,
+        softcap=_MUSE_SOFTCAP,
+        top_k=MUSE_CE_SPLIT_TOP_K,
+    )
+
+    # Clean u_max strictly equals max(|d_smooth_k8|) and removes massive scale pollution from excluded top peaks.
+    torch.testing.assert_close(amax_k8, d_smooth_k8.abs().amax(dim=-1), atol=1e-15, rtol=1e-14)
+    assert amax_k1.max().item() > 5.0 * amax_k8.max().item()
+
+    # Exact FP64 equivalence and strict target deduplication for both inside-top8 and outside-top8 targets.
+    dh_oracle = _fp64_full_dh(raw, weight, targets, grad_scale, logit_scale=_MUSE_OUTPUT_MULT, softcap=_MUSE_SOFTCAP)
+    dh_k8 = muse_lm_head_add_target_rows_reference(
+        d_smooth_k8 @ weight,
+        weight,
+        targets,
+        coeff_k8,
+        topk_idx=topk_idx,
+        topk_coeff=topk_coeff,
+        out_dtype=torch.float64,
+    )
+    assert (dh_k8 - dh_oracle).abs().max().item() < 1e-14
+    for r in range(n_rows):
+        y_r = int(targets[r].item())
+        slots = [int(v) for v in topk_idx[r].tolist() if int(v) >= 0]
+        if y_r == LABEL_IGNORE_INDEX:
+            assert slots == []
+        else:
+            assert len(slots) == MUSE_CE_SPLIT_TOP_K
+            assert y_r not in slots
+            assert len(set(slots)) == MUSE_CE_SPLIT_TOP_K
+
+    # Defensive deduplication in gather-add: injecting y into topk_idx must never double-count W[y].
+    injected_idx = topk_idx.clone()
+    injected_coeff = topk_coeff.clone()
+    injected_idx[0, 0] = int(targets[0].item())
+    injected_coeff[0, 0] = 999.0
+    dh_defensive = muse_lm_head_add_target_rows_reference(
+        d_smooth_k8 @ weight,
+        weight,
+        targets,
+        coeff_k8,
+        topk_idx=injected_idx,
+        topk_coeff=injected_coeff,
+        out_dtype=torch.float64,
+    )
+    # Row 0 loses slot 0 (replaced by ignored y), so its diff equals exactly -topk_coeff[0,0] * W[topk_idx[0,0]].
+    expected_row0 = dh_k8[0] - topk_coeff[0, 0] * weight[int(topk_idx[0, 0].item())]
+    torch.testing.assert_close(dh_defensive[0], expected_row0, atol=1e-14, rtol=1e-13)
+
+
+def test_off_target_topk8_split_slashes_sharp_softmax_nvfp4_sr_error_below_0p4_pct():
+    """On realistic sharp multi-candidate SFT logits (target inside and outside top-8), exact target + top-8
+    split with clean ``u_max`` slashes simulated NVFP4-SR ``relL2(dH)`` by > 5x vs top-2 (clearing <= 0.4%)."""
+    gen = torch.Generator().manual_seed(42)
+    n_rows, vocab, hidden_dim = 64, 4096, 256
+    weight = (torch.randn((vocab, hidden_dim), generator=gen, dtype=torch.float32) * 0.03).to(torch.bfloat16)
+    raw_f32 = torch.randn((n_rows, vocab), generator=gen, dtype=torch.float32) * 7.5 - 32.0
+    targets = torch.empty((n_rows,), dtype=torch.int64)
+    for r in range(n_rows):
+        cands = torch.randperm(vocab, generator=gen)[:24]
+        base_top = 56.0 + float((r % 5) * 4.0)
+        gaps = torch.tensor(
+            [0.0, 2.5, 4.8, 7.0, 9.2, 11.4, 13.6, 15.8, 18.0, 24.0, 28.0, 32.0] + [36.0 + 2.0 * j for j in range(12)],
+            dtype=torch.float32,
+        )
+        raw_f32[r, cands] = base_top - gaps
+        if r % 4 != 0:
+            targets[r] = cands[0]
+        elif r % 8 == 0:
+            targets[r] = cands[2]
+        else:
+            targets[r] = cands[9]
+    raw = raw_f32.to(torch.bfloat16)
     grad_scale = torch.tensor(1.0 / n_rows, dtype=torch.float32)
 
     _, _, _, draw_bf16 = muse_softcap_ce_reference(
@@ -400,38 +573,59 @@ def test_off_target_split_eliminates_confident_token_cancellation_and_step2_drif
     assert draw_bf16 is not None
     dh_exact = torch.mm(draw_bf16.float(), weight.float())
 
-    _, _, _, d_offtarget, coeff, _, arg_idx, arg_coeff = muse_softcap_ce_split_reference(
+    qw, sfw, ptsw = quantize_nvfp4_blocked_ref(weight.t().contiguous(), use_sr=False, use_four_six=True)
+    wt_deq = dequantize_nvfp4_blocked_ref(qw, sfw, ptsw)
+
+    # Top-2 baseline (target + 1 off-target peak).
+    _, _, _, d_k2, coeff_k2, _, idx_k2, c_k2 = muse_softcap_ce_split_reference(
+        raw, targets, grad_scale=grad_scale, logit_scale=_MUSE_OUTPUT_MULT, softcap=_MUSE_SOFTCAP, top_k=1
+    )
+    q2, sf2, pts2 = quantize_nvfp4_blocked_ref(d_k2, use_sr=True, use_four_six=False, sr_seed=7)
+    dh_k2 = muse_lm_head_add_target_rows_reference(
+        torch.mm(dequantize_nvfp4_blocked_ref(q2, sf2, pts2), wt_deq.t()),
+        weight,
+        targets,
+        coeff_k2,
+        topk_idx=idx_k2,
+        topk_coeff=c_k2,
+        out_dtype=torch.float32,
+    )
+
+    # Top-8 exact split (target + 8 distinct off-target peaks + clean u_max).
+    _, _, _, d_k8, coeff_k8, amax_k8, idx_k8, c_k8 = muse_softcap_ce_split_reference(
         raw,
         targets,
         grad_scale=grad_scale,
         logit_scale=_MUSE_OUTPUT_MULT,
         softcap=_MUSE_SOFTCAP,
-        return_argmax_split=True,
+        top_k=MUSE_CE_SPLIT_TOP_K,
     )
-    # Every valid row has exact 0.0 at both its target and argmax columns in the NVFP4 operand.
-    assert d_offtarget[torch.arange(n_rows), targets].abs().max().item() == 0.0
-    assert d_offtarget[torch.arange(n_rows), arg_idx].abs().max().item() == 0.0
+    assert d_k8[torch.arange(n_rows), targets].abs().max().item() == 0.0
+    for k in range(MUSE_CE_SPLIT_TOP_K):
+        assert d_k8[torch.arange(n_rows), idx_k8[:, k].to(torch.int64)].abs().max().item() == 0.0
+    torch.testing.assert_close(amax_k8, d_k8.abs().amax(dim=-1), atol=1e-7, rtol=1e-6)
 
-    qw, sfw, ptsw = quantize_nvfp4_blocked_ref(weight.t().contiguous(), use_sr=False, use_four_six=True)
-    wt_deq = dequantize_nvfp4_blocked_ref(qw, sfw, ptsw)
-    qs, sfs, ptss = quantize_nvfp4_blocked_ref(d_offtarget, use_sr=True, use_four_six=False, sr_seed=7)
-    dh_off = muse_lm_head_add_target_rows_reference(
-        torch.mm(dequantize_nvfp4_blocked_ref(qs, sfs, ptss), wt_deq.t()),
+    q8, sf8, pts8 = quantize_nvfp4_blocked_ref(d_k8, use_sr=True, use_four_six=False, sr_seed=7)
+    dh_k8 = muse_lm_head_add_target_rows_reference(
+        torch.mm(dequantize_nvfp4_blocked_ref(q8, sf8, pts8), wt_deq.t()),
         weight,
         targets,
-        coeff,
-        argmax_idx=arg_idx,
-        argmax_coeff=arg_coeff,
+        coeff_k8,
+        topk_idx=idx_k8,
+        topk_coeff=c_k8,
         out_dtype=torch.float32,
     )
 
-    conf = torch.tensor([r % 5 != 0 for r in range(n_rows)], dtype=torch.bool)
-    rel_all = ((dh_off - dh_exact).norm() / dh_exact.norm()).item()
-    rel_conf = ((dh_off[conf] - dh_exact[conf]).norm() / dh_exact[conf].norm()).item()
-    cos_all = F.cosine_similarity(dh_off.flatten(), dh_exact.flatten(), dim=0).item()
-    assert rel_all <= 0.015, f"Expected sharp-softmax overall relL2 <= 1.5%, got {rel_all:.5f}"
-    assert rel_conf <= 0.025, f"Expected confident-row relL2 <= 2.5%, got {rel_conf:.5f}"
-    assert cos_all > 0.9999, f"Expected sharp-softmax cos > 0.9999, got {cos_all:.6f}"
+    rel_k2 = ((dh_k2 - dh_exact).norm() / dh_exact.norm()).item()
+    rel_k8 = ((dh_k8 - dh_exact).norm() / dh_exact.norm()).item()
+    cos_k8 = F.cosine_similarity(dh_k8.flatten(), dh_exact.flatten(), dim=0).item()
+    assert rel_k8 <= 0.004, (
+        f"Expected Top-8 NVFP4-SR relL2 <= 0.4%, got {rel_k8 * 100:.4f}% (Top-2={rel_k2 * 100:.4f}%)"
+    )
+    assert rel_k2 / max(rel_k8, 1e-12) >= 5.0, (
+        f"Expected Top-8 to beat Top-2 by >= 5x, got Top-2={rel_k2 * 100:.4f}% vs Top-8={rel_k8 * 100:.4f}%"
+    )
+    assert cos_k8 > 0.99999, f"Expected Top-8 sharp-softmax cos > 0.99999, got {cos_k8:.7f}"
 
 
 def test_simulated_nvfp4_sr_target_split_beats_naive_and_hits_accuracy_bar():
@@ -679,6 +873,17 @@ def test_triton_kernel_sources_use_int64_offsets_and_avoid_debug_trap():
         getattr(_muse_ce_check_target_bounds_kernel, "fn", _muse_ce_check_target_bounds_kernel)
     )
     assert "tl.device_assert(" in bounds_src
+    # Arbitrary non-power-of-two softcaps fall back to exact tl.math.div_rn; fast inv_cap is strictly gated.
+    for kernel in (_muse_softcap_ce_split_pass1_kernel, _muse_softcap_d_smooth_to_nvfp4_sr_kernel):
+        src = getattr(kernel, "src", None) or inspect.getsource(getattr(kernel, "fn", kernel))
+        assert "tl.math.div_rn" in src
+    assert _can_use_inv_softcap(torch.bfloat16, 20.0) is True
+    assert _can_use_inv_softcap(torch.bfloat16, 16.0) is True
+    assert _can_use_inv_softcap(torch.float16, 32.0) is True
+    assert _can_use_inv_softcap(torch.float32, 16.0) is True
+    assert _can_use_inv_softcap(torch.bfloat16, 30.0) is False
+    assert _can_use_inv_softcap(torch.float16, 20.0) is False
+    assert _can_use_inv_softcap(torch.float32, 20.0) is False
 
 
 def test_bwd_only_weight_cache_headroom_guard_and_capture_miss_behavior(monkeypatch):
@@ -734,14 +939,21 @@ def test_bwd_only_weight_cache_headroom_guard_and_capture_miss_behavior(monkeypa
     assert (8, 192, 128, torch.bfloat16) in muse_glimmer._nvfp4_chunk_scratch_cache[torch.device("cpu")]
     assert (16, 192, 128, torch.bfloat16) in muse_glimmer._nvfp4_chunk_scratch_cache[torch.device("cpu")]
     qw, sfw, ptsw = quantize_nvfp4_blocked_ref(w.t().contiguous(), use_sr=False, use_four_six=True)
+    w_pack = QuantizedMatrix(qdata=qw, scale=sfw, quant_format="nvfp4", per_tensor_scale=ptsw)
     sm120_dense_lowp._nvfp4_bwd_only_weight_cache[id(w)] = (
         sm120_dense_lowp._nvfp4_bwd_only_weight_fingerprint(w, True),
-        QuantizedMatrix(qdata=qw, scale=sfw, quant_format="nvfp4", per_tensor_scale=ptsw),
+        w_pack,
     )
+    # Pinning captured graph buffers keeps strong refs alive across per-device opt-out eviction.
+    muse_glimmer._pin_nvfp4_captured_buffers(torch.device("cpu"), w_pack, s1)
     assert sm120_dense_lowp.evict_sm120_nvfp4_bwd_weight(w) is True
     assert id(w) not in sm120_dense_lowp._nvfp4_bwd_only_weight_cache
     muse_glimmer._clear_nvfp4_chunk_scratch(torch.device("cpu"))
     assert torch.device("cpu") not in muse_glimmer._nvfp4_chunk_scratch_cache
+    pinned = muse_glimmer._nvfp4_captured_graph_pins.get(torch.device("cpu"), [])
+    assert w_pack in pinned and s1 in pinned
+    muse_glimmer._clear_nvfp4_chunk_scratch()
+    assert not muse_glimmer._nvfp4_captured_graph_pins
 
 
 @pytest.mark.skipif(not torch.cuda.is_available() or not is_sm120_cuda_device(), reason="SM120 CUDA GPU required")
@@ -770,7 +982,7 @@ def test_cuda_split_nvfp4_ce_kernels_match_reference(vocab, upstream):
     denom = (targets != LABEL_IGNORE_INDEX).sum().to(torch.float32)
     grad_scale = resolve_muse_ce_grad_scale(torch.tensor(upstream, device=device, dtype=torch.float32), denom, device)
 
-    loss_k, hits_k, ent_k, q_k, sf_k, pts_k, coeff_k, arg_idx_k, arg_coeff_k = muse_fused_softcap_ce_split_nvfp4_sr(
+    loss_k, hits_k, ent_k, q_k, sf_k, pts_k, coeff_k, topk_idx_k, topk_coeff_k = muse_fused_softcap_ce_split_nvfp4_sr(
         raw,
         targets,
         grad_scale=grad_scale,
@@ -778,39 +990,76 @@ def test_cuda_split_nvfp4_ce_kernels_match_reference(vocab, upstream):
         softcap=_MUSE_SOFTCAP,
         use_sr=False,
     )
-    loss_r, hits_r, ent_r, d_smooth_r, coeff_r, _, arg_idx_r, arg_coeff_r = muse_softcap_ce_split_reference(
+    loss_r, hits_r, ent_r, d_smooth_r, coeff_r, row_amax_r, topk_idx_r, topk_coeff_r = muse_softcap_ce_split_reference(
         raw,
         targets,
         grad_scale=grad_scale,
         logit_scale=_MUSE_OUTPUT_MULT,
         softcap=_MUSE_SOFTCAP,
-        return_argmax_split=True,
+        top_k=MUSE_CE_SPLIT_TOP_K,
     )
     torch.testing.assert_close(loss_k, loss_r, atol=1e-4, rtol=1e-4)
     assert hits_k is not None and hits_r is not None and torch.equal(hits_k, hits_r)
     assert ent_k is not None and ent_r is not None
     torch.testing.assert_close(ent_k, ent_r, atol=1e-4, rtol=1e-4)
     torch.testing.assert_close(coeff_k, coeff_r, atol=1e-5, rtol=1e-4)
-    assert torch.equal(arg_idx_k, arg_idx_r)
-    torch.testing.assert_close(arg_coeff_k, arg_coeff_r, atol=1e-5, rtol=1e-4)
+    # BF16 softcap can tie across vocab entries; verify sorted top-K magnitudes, distinctness, target exclusion,
+    # clean per-tensor scale, and zeroing of every kernel-selected top-K index in the NVFP4 residual.
+    torch.testing.assert_close(
+        topk_coeff_k.abs().sort(dim=-1, descending=True).values,
+        topk_coeff_r.abs().sort(dim=-1, descending=True).values,
+        atol=1e-5,
+        rtol=1e-4,
+    )
+    expected_pts = max(float(row_amax_r.max().item()) / (448.0 * 6.0), 1e-12)
+    torch.testing.assert_close(
+        pts_k, torch.tensor([expected_pts], device=device, dtype=torch.float32), atol=1e-7, rtol=1e-4
+    )
 
     deq_k = dequantize_nvfp4_blocked_ref(q_k, sf_k, pts_k, cols=vocab)
+    for r in range(n_rows):
+        y_r = int(targets[r].item())
+        slots = [int(v) for v in topk_idx_k[r].tolist() if int(v) >= 0]
+        if y_r == LABEL_IGNORE_INDEX:
+            assert slots == []
+            assert topk_coeff_k[r].abs().max().item() == 0.0
+        else:
+            assert y_r not in slots
+            assert len(slots) == len(set(slots))
+            assert deq_k[r, y_r].item() == 0.0
+            for idx_k in slots:
+                assert 0 <= idx_k < vocab
+                assert deq_k[r, idx_k].item() == 0.0
     if upstream == 0.0:
         assert deq_k.abs().max().item() == 0.0
     else:
         assert deq_k[4].abs().max().item() == 0.0
-        rel_err = ((deq_k - d_smooth_r).norm() / d_smooth_r.norm().clamp(min=1e-12)).item()
+        # Compare dequantized smooth residual against exact reference zeroed at kernel's selected top-K indices.
+        _, _, _, d_smooth_target_only, _, _ = muse_softcap_ce_split_reference(
+            raw,
+            targets,
+            grad_scale=grad_scale,
+            logit_scale=_MUSE_OUTPUT_MULT,
+            softcap=_MUSE_SOFTCAP,
+            top_k=0,
+        )
+        d_smooth_expected = d_smooth_target_only.clone()
+        for r in range(n_rows):
+            for idx_k in topk_idx_k[r].tolist():
+                if int(idx_k) >= 0:
+                    d_smooth_expected[r, int(idx_k)] = 0.0
+        rel_err = ((deq_k - d_smooth_expected).norm() / d_smooth_expected.norm().clamp(min=1e-12)).item()
         assert rel_err < 0.15
 
-    # Target (+ argmax) row gather-add kernel matches reference bit-for-bit.
+    # Target + top-8 row gather-add kernel matches reference bit-for-bit.
     dh_in = torch.randn((n_rows, hidden_dim), device=device, dtype=torch.bfloat16)
     dh_out = muse_lm_head_add_target_rows(
         dh_in,
         weight,
         targets,
         coeff_k,
-        argmax_idx=arg_idx_k,
-        argmax_coeff=arg_coeff_k,
+        topk_idx=topk_idx_k,
+        topk_coeff=topk_coeff_k,
         ignore_index=LABEL_IGNORE_INDEX,
     )
     dh_ref = muse_lm_head_add_target_rows_reference(
@@ -818,8 +1067,8 @@ def test_cuda_split_nvfp4_ce_kernels_match_reference(vocab, upstream):
         weight,
         targets,
         coeff_k,
-        argmax_idx=arg_idx_k,
-        argmax_coeff=arg_coeff_k,
+        topk_idx=topk_idx_k,
+        topk_coeff=topk_coeff_k,
         ignore_index=LABEL_IGNORE_INDEX,
         out_dtype=torch.bfloat16,
     )
