@@ -295,6 +295,8 @@ def test_aborted_fork_worker_raises_and_cleans_shards(tmp_path, monkeypatch):
     monkeypatch.setenv("HF_DATASETS_CACHE", str(cache_dir))
     monkeypatch.setenv("HALO_FAST_TEXT_TOKENIZATION", "1")
     monkeypatch.setenv("HALO_NATIVE_TEXT_ENGINE", "0")
+    monkeypatch.setenv("HALO_NATIVE_BPE_ENGINE", "0")
+    monkeypatch.setenv("HALO_GIGATOKEN_BULK", "0")
     monkeypatch.setattr(text_tokenization, "_encode_chunk_to_shard", _abort_worker)
     tokenizer = load_cached_tokenizer(MODEL)
     ds = Dataset.from_dict({"text": [f"row {i}" for i in range(300)]})

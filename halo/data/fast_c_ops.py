@@ -24,6 +24,7 @@ from typing import Any
 import numpy as np
 import pyarrow as pa
 
+from halo.data.native_data_lib import load_native_data_lib
 from halo.env import env_flag
 
 logger = logging.getLogger(__name__)
@@ -237,6 +238,15 @@ def load_fast_c_ops() -> ctypes.CDLL | None:
             return _lib
         if _compiled_attempted:
             return None
+        if _detect_cc() is None:
+            _compiled_attempted = True
+            _build_error = "no C compiler"
+            return None
+        unified = load_native_data_lib(init_unicode=False)
+        if unified is not None:
+            _compiled_attempted = True
+            _lib = unified
+            return _lib
         _compiled_attempted = True
         proc: subprocess.Popen[str] | None = None
         tmp_so: Path | None = None

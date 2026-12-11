@@ -22,6 +22,7 @@ from typing import Any
 import pyarrow as pa
 import pyarrow.parquet as pq
 
+from halo.data.native_data_lib import load_native_data_lib, native_data_lib_info
 from halo.hardware import available_cpu_count
 
 logger = logging.getLogger(__name__)
@@ -172,6 +173,14 @@ def _compile_native() -> ctypes.CDLL | None:
     with _compile_lock:
         if _compile_attempted:
             return _native_lib
+        unified = load_native_data_lib(init_unicode=True)
+        if unified is not None:
+            _compile_attempted = True
+            _native_lib = unified
+            info = native_data_lib_info()
+            _compile_seconds = float(info["compile_seconds"])
+            _compile_path = info["cache_path"]
+            return unified
         _compile_attempted = True
         proc: subprocess.Popen[str] | None = None
         tmp_so: Path | None = None

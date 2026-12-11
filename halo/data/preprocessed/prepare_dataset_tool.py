@@ -19,6 +19,7 @@ from transformers import AutoConfig, AutoProcessor, AutoTokenizer, PreTrainedTok
 from halo.checkpoint.atomic import DISPLACED_SUFFIX, clear_staging_path
 from halo.data.collators.collator_rules import reject_unpackable_family
 from halo.data.conversation import TEMPLATE_COLUMN_KNOBS
+from halo.data.native_bpe import try_run_native_text_parquet_bake
 from halo.data.pipeline.coordinated_map import dataset_num_proc_override, ensure_cache_dir, scratch_dataset_maps
 from halo.data.pipeline.gigatoken_text import try_run_fast_text_parquet_bake
 from halo.data.pipeline.text_tokenization import fast_text_tokenization_enabled
@@ -350,13 +351,21 @@ def run_dataset_preparation(args: PrepareDatasetArguments, config: Preprocessing
         fast_meta = None
         if fast_text_tokenization_enabled():
             try:
-                fast_meta = try_run_fast_text_parquet_bake(
+                fast_meta = try_run_native_text_parquet_bake(
                     args.input,
                     config,
                     staged,
                     test_size=args.test_size,
                     write_artifact=_write_artifact,
                 )
+                if fast_meta is None:
+                    fast_meta = try_run_fast_text_parquet_bake(
+                        args.input,
+                        config,
+                        staged,
+                        test_size=args.test_size,
+                        write_artifact=_write_artifact,
+                    )
             except BaseException:
                 shutil.rmtree(staged, ignore_errors=True)
                 raise

@@ -24,6 +24,7 @@ from datasets import Dataset, Features, Sequence, Value
 from datasets.table import MemoryMappedTable, concat_tables
 from transformers import PreTrainedTokenizer
 
+from halo.data.native_bpe import tokenize_arrow_native_bpe
 from halo.data.pipeline.coordinated_map import ensure_cache_dir, run_load_rank_first
 from halo.data.pipeline.gigatoken_text import tokenize_arrow_gigatoken
 from halo.data.pipeline.map_cache_key import map_cache_file_name, stamp_cache_key
@@ -777,9 +778,10 @@ def _run_text_tokenization(
     column = dataset.with_format(None).data.table.column(text_field)
     indices = dataset._indices.column(0) if dataset._indices is not None else None
 
-    # Fast path: zero-compile pre-built Rust gigatoken bulk encoder on zero-copy Arrow buffers.
+    # Fast path 1: pure-C11 parallel SIMD BPE directly to zero-copy chunked Arrow buffers.
+    # Fast path 2: pre-built Rust gigatoken bulk encoder for tokenizers outside native BPE's supported subset.
     if pa.types.is_string(column.type) or pa.types.is_large_string(column.type):
-        native_table = tokenize_arrow_gigatoken(
+        native_table = tokenize_arrow_native_bpe(
             column,
             tokenizer,
             max_length=max_length,
@@ -789,6 +791,17 @@ def _run_text_tokenization(
             indices=indices,
             num_proc=num_proc,
         )
+        if native_table is None:
+            native_table = tokenize_arrow_gigatoken(
+                column,
+                tokenizer,
+                max_length=max_length,
+                append_eos=append_eos,
+                truncate=truncate,
+                emit_mask=emit_mask,
+                indices=indices,
+                num_proc=num_proc,
+            )
 
         if native_table is not None:
             if native_table.num_rows == 0:

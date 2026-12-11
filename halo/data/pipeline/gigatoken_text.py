@@ -183,9 +183,11 @@ def _has_unsupported_added_token_flags(added_decoder: dict[Any, Any]) -> bool:
     """Return True if any added token uses word-boundary/stripping/normalized rules where gigatoken may drift."""
     for entry in added_decoder.values():
         if isinstance(entry, dict):
-            if any(bool(entry.get(flag)) for flag in ("single_word", "lstrip", "rstrip", "normalized")):
+            if any(entry.get(flag) is True for flag in ("single_word", "lstrip", "rstrip", "normalized")):
                 return True
-        elif any(bool(getattr(entry, flag, False)) for flag in ("single_word", "lstrip", "rstrip", "normalized")):
+        elif not isinstance(entry, (str, bytes, list, tuple)) and any(
+            getattr(entry, flag, False) is True for flag in ("single_word", "lstrip", "rstrip", "normalized")
+        ):
             return True
     return False
 
