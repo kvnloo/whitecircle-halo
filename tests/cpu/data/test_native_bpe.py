@@ -294,5 +294,50 @@ def test_native_bpe_rejects_complex_added_tokens_and_config_overrides(tmp_path: 
     )
 
 
+def test_native_bpe_supplementary_nfc_and_malformed_json_guards(tmp_path: Path) -> None:
+    # 1. Supplementary-plane NFC code point U+2F800 -> U+4E3D must trigger NFC fallback instead of
+    # silently encoding un-normalized bytes, while already-NFC text encodes bit-for-bit.
+    _, tok_dir = _make_bytelevel_bpe_tokenizer(tmp_path / "nfc")
+    raw_json = json.loads((tok_dir / "tokenizer.json").read_text())
+    raw_json["normalizer"] = {"type": "NFC"}
+    nfc_json = tok_dir / "tokenizer.json"
+    nfc_json.write_text(json.dumps(raw_json))
+    nfc_tok = PreTrainedTokenizerFast(tokenizer_file=str(nfc_json), eos_token="<|eos|>", pad_token="<|eos|>")
+    nfc_tok.name_or_path = str(tok_dir)
+
+    needs_nfc_col = pa.chunked_array([pa.array(["hello \U0002f800 world"], type=pa.string())])
+    assert (
+        tokenize_arrow_native_bpe(
+            needs_nfc_col,
+            nfc_tok,
+            max_length=64,
+            append_eos=True,
+            truncate=False,
+            emit_mask=False,
+            indices=None,
+            num_proc=2,
+        )
+        is None
+    )
+    clean_texts = ["the \u4e3d same", "hello world"]
+    clean_col = pa.chunked_array([pa.array(clean_texts, type=pa.string())])
+    clean_tbl = tokenize_arrow_native_bpe(
+        clean_col, nfc_tok, max_length=64, append_eos=True, truncate=False, emit_mask=False, indices=None, num_proc=2
+    )
+    assert clean_tbl is not None
+    expected = [nfc_tok.encode(t, add_special_tokens=False) + [nfc_tok.eos_token_id] for t in clean_texts]
+    assert clean_tbl.column("input_ids").to_pylist() == expected
+
+    # 2. Malformed JSON (missing comma, trailing comma, trailing garbage) must be rejected cleanly.
+    valid_bytes = nfc_json.read_bytes()
+    assert load_native_bpe_from_bytes(valid_bytes, num_threads=1) is not None
+    assert load_native_bpe_from_bytes(valid_bytes + b" trailing", num_threads=1) is None
+    missing_comma = valid_bytes.replace(b'"version":', b'"_extra": 1 "version":', 1)
+    assert missing_comma != valid_bytes
+    assert load_native_bpe_from_bytes(missing_comma, num_threads=1) is None
+    trailing_comma = valid_bytes[:-1] + b",}"
+    assert load_native_bpe_from_bytes(trailing_comma, num_threads=1) is None
+
+
 if __name__ == "__main__":
     raise SystemExit(pytest.main([__file__, "-v"]))

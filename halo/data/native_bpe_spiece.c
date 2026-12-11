@@ -217,7 +217,7 @@ static HALO_ALWAYS_INLINE int32_t* emit_sp_hot(
 }
 
 /* Split an unguarded SentencePiece segment into independent cacheable pieces without
- * crossing any vocab merge boundary. Matches Wave 201 _split_space_nl_pieces bit-for-bit. */
+ * crossing any vocab merge boundary, preserving exact token boundaries. */
 static void tokenize_spiece_segment(
     const HaloBpeModel* model,
     const uint8_t* s,

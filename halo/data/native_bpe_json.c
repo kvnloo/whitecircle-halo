@@ -140,6 +140,24 @@ static inline bool jr_expect(JsonReader* r, char c) {
     return true;
 }
 
+/* After one JSON object member or array element, require either ',' followed by another element
+ * (not close_ch) or close_ch. Returns 1 to continue, 0 on close_ch, -1 on syntax error. */
+static inline int jr_after_item(JsonReader* r, char close_ch) {
+    jr_skip_ws(r);
+    char c = jr_peek(r);
+    if (c == close_ch) {
+        ++r->cur;
+        return 0;
+    }
+    if (c == ',') {
+        ++r->cur;
+        jr_skip_ws(r);
+        if (r->cur >= r->end || jr_peek(r) == close_ch) return -1;
+        return 1;
+    }
+    return -1;
+}
+
 static bool append_utf8_cp(StrBuf* b, uint32_t cp) {
     char tmp[4];
     size_t n = 0;
@@ -459,8 +477,9 @@ static bool parse_pattern_obj(JsonReader* r, StrBuf* out_str, bool* out_is_strin
         } else {
             if (!jr_skip_value(r)) { ok = false; break; }
         }
-        jr_skip_ws(r);
-        if (jr_peek(r) == ',') ++r->cur;
+        int nxt = jr_after_item(r, '}');
+        if (nxt < 0) { ok = false; break; }
+        if (nxt == 0) break;
     }
     strbuf_free(&k);
     return ok;
@@ -493,8 +512,9 @@ static bool parse_normalizer(JsonReader* r, int* out_norm) {
         } else {
             if (!jr_skip_value(r)) { ok = false; break; }
         }
-        jr_skip_ws(r);
-        if (jr_peek(r) == ',') ++r->cur;
+        int nxt = jr_after_item(r, '}');
+        if (nxt < 0) { ok = false; break; }
+        if (nxt == 0) break;
     }
     if (ok) {
         if (strbuf_eq(&ntype, "NFC")) {
@@ -542,8 +562,9 @@ static bool parse_split_obj(
         } else {
             if (!jr_skip_value(r)) { ok = false; break; }
         }
-        jr_skip_ws(r);
-        if (jr_peek(r) == ',') ++r->cur;
+        int nxt = jr_after_item(r, '}');
+        if (nxt < 0) { ok = false; break; }
+        if (nxt == 0) break;
     }
     strbuf_free(&k);
     return ok;
@@ -626,8 +647,9 @@ static bool parse_pre_tokenizer(JsonReader* r, PreTokInfo* info) {
                     } else {
                         if (!jr_skip_value(r)) { ok = false; break; }
                     }
-                    jr_skip_ws(r);
-                    if (jr_peek(r) == ',') ++r->cur;
+                    int snxt = jr_after_item(r, '}');
+                    if (snxt < 0) { ok = false; break; }
+                    if (snxt == 0) break;
                 }
                 if (!ok) break;
                 if (seq_count == 0 && strbuf_eq(&stype, "Split") && strbuf_eq(&sbehav, "Isolated") &&
@@ -639,8 +661,9 @@ static bool parse_pre_tokenizer(JsonReader* r, PreTokInfo* info) {
                     seq_bl_ok = true;
                 }
                 ++seq_count;
-                jr_skip_ws(r);
-                if (jr_peek(r) == ',') ++r->cur;
+                int anxt = jr_after_item(r, ']');
+                if (anxt < 0) { ok = false; break; }
+                if (anxt == 0) break;
             }
             strbuf_free(&sk);
             strbuf_free(&stype);
@@ -650,8 +673,9 @@ static bool parse_pre_tokenizer(JsonReader* r, PreTokInfo* info) {
         } else {
             if (!jr_skip_value(r)) { ok = false; break; }
         }
-        jr_skip_ws(r);
-        if (jr_peek(r) == ',') ++r->cur;
+        int pnxt = jr_after_item(r, '}');
+        if (pnxt < 0) { ok = false; break; }
+        if (pnxt == 0) break;
     }
 
     if (ok) {
@@ -755,8 +779,9 @@ static bool parse_added_tokens(JsonReader* r, AddedVec* out) {
             } else {
                 if (!jr_skip_value(r)) { ok = false; break; }
             }
-            jr_skip_ws(r);
-            if (jr_peek(r) == ',') ++r->cur;
+            int fnxt = jr_after_item(r, '}');
+            if (fnxt < 0) { ok = false; break; }
+            if (fnxt == 0) break;
         }
         if (!ok) break;
         if (tid >= 0 && content.len > 0) {
@@ -771,8 +796,9 @@ static bool parse_added_tokens(JsonReader* r, AddedVec* out) {
                 break;
             }
         }
-        jr_skip_ws(r);
-        if (jr_peek(r) == ',') ++r->cur;
+        int anxt = jr_after_item(r, ']');
+        if (anxt < 0) { ok = false; break; }
+        if (anxt == 0) break;
     }
     strbuf_free(&k);
     strbuf_free(&content);
@@ -849,8 +875,9 @@ static bool parse_model_header(JsonReader* r, ModelHeader* mh) {
         } else {
             if (!jr_skip_value(r)) { ok = false; break; }
         }
-        jr_skip_ws(r);
-        if (jr_peek(r) == ',') ++r->cur;
+        int mnxt = jr_after_item(r, '}');
+        if (mnxt < 0) { ok = false; break; }
+        if (mnxt == 0) break;
     }
     strbuf_free(&k);
     strbuf_free(&tmp);
@@ -1113,7 +1140,17 @@ static void* parse_vocab_worker(void* arg) {
             }
         }
         jr_skip_ws(&lr);
-        if (lr.cur < lr.end && *lr.cur == ',') ++lr.cur;
+        if (lr.cur >= lr.end || *lr.cur == '}') break;
+        if (*lr.cur != ',') {
+            vc->ok = false;
+            break;
+        }
+        ++lr.cur;
+        jr_skip_ws(&lr);
+        if (lr.cur < lr.end && *lr.cur == '}') {
+            vc->ok = false;
+            break;
+        }
     }
     strbuf_free(&scratch);
     strbuf_free(&guard_buf);
@@ -1214,7 +1251,17 @@ static void* parse_merges_worker(void* arg) {
             }
         }
         jr_skip_ws(&lr);
-        if (lr.cur < lr.end && *lr.cur == ',') ++lr.cur;
+        if (lr.cur >= lr.end || *lr.cur == ']') break;
+        if (*lr.cur != ',') {
+            mc->ok = false;
+            break;
+        }
+        ++lr.cur;
+        jr_skip_ws(&lr);
+        if (lr.cur < lr.end && *lr.cur == ']') {
+            mc->ok = false;
+            break;
+        }
     }
     strbuf_free(&s1);
     strbuf_free(&s2);
@@ -1270,8 +1317,13 @@ void* halo_bpe_load_json(const char* json_bytes, size_t json_len, int compile_th
             parse_ok = jr_skip_value(&r);
         }
         if (!parse_ok) break;
+        int rnxt = jr_after_item(&r, '}');
+        if (rnxt < 0) { parse_ok = false; break; }
+        if (rnxt == 0) break;
+    }
+    if (parse_ok) {
         jr_skip_ws(&r);
-        if (jr_peek(&r) == ',') ++r.cur;
+        if (r.cur != r.end) parse_ok = false;
     }
     strbuf_free(&k);
 

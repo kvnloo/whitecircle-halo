@@ -282,3 +282,62 @@ def test_native_parquet_rejects_negative_and_oob_page_lengths(tmp_path):
     assert out2 is None
     assert reason2 is not None
     assert struct.unpack("<I", raw[-8:-4])[0] > 0
+
+
+def test_native_parquet_rejects_rle_bitpacked_overflow_and_excess_groups(tmp_path):
+    """Corrupted RLE bit-packed headers (zero, excess, or overflowing group counts) fail cleanly."""
+    pq_path = tmp_path / "rle_valid.parquet"
+    tbl = pa.table({"text": pa.array(["a", None, "b", "c"], type=pa.string())})
+    pq.write_table(tbl, pq_path, compression="none", use_dictionary=False, data_page_version="1.0")
+    raw = bytearray(pq_path.read_bytes())
+
+    # Locate the PLAIN string data payload ("a", "b", "c" length-prefixed) to find the preceding RLE def-level block.
+    plain_marker = struct.pack("<I", 1) + b"a" + struct.pack("<I", 1) + b"b" + struct.pack("<I", 1) + b"c"
+    plain_pos = raw.find(plain_marker)
+    assert plain_pos > 16
+    # In Parquet v1 DataPage, definition levels are stored as [u32 byte_len][rle_bytes...] right before PLAIN values.
+    rle_len_pos = next(
+        pos
+        for pos in range(plain_pos - 12, plain_pos - 4)
+        if struct.unpack_from("<I", raw, pos)[0] == (plain_pos - pos - 4)
+    )
+    rle_start = rle_len_pos + 4
+    rle_len = plain_pos - rle_start
+    assert rle_len >= 2
+
+    # 1. Excess bit-packed groups (2 groups = 16 values for 4 rows -> max_groups=1) and zero groups (header=0x01).
+    for name, bad_hdr in (("zero_groups", b"\x01\x00"), ("excess_groups", b"\x05\xff")):
+        corrupt = bytearray(raw)
+        corrupt[rle_start : rle_start + len(bad_hdr)] = bad_hdr
+        bad_file = tmp_path / f"{name}.parquet"
+        bad_file.write_bytes(bytes(corrupt))
+        out, reason = read_table_native(bad_file, columns=["text"])
+        assert out is None, f"{name} should fail cleanly"
+        assert reason is not None
+
+    # 2. 64-bit overflow varint bit-packed group count (groups = 1 << 61 -> groups * 8 wraps to 0 on 64-bit).
+    overflow_varint = bytes([0x81, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x04])
+    if len(overflow_varint) <= rle_len:
+        ovf_bytes = bytearray(raw)
+        ovf_bytes[rle_start : rle_start + len(overflow_varint)] = overflow_varint
+    else:
+        # Build a slightly larger nullable table so the RLE block has room for a 10-byte varint header.
+        big_path = tmp_path / "rle_big.parquet"
+        big_tbl = pa.table({"text": pa.array(["x" if i % 2 == 0 else None for i in range(96)], type=pa.string())})
+        pq.write_table(big_tbl, big_path, compression="none", use_dictionary=False, data_page_version="1.0")
+        ovf_bytes = bytearray(big_path.read_bytes())
+        marker = (struct.pack("<I", 1) + b"x") * 48
+        mpos = ovf_bytes.find(marker)
+        assert mpos > 20
+        lpos = next(
+            pos
+            for pos in range(mpos - 40, mpos - 4)
+            if struct.unpack_from("<I", ovf_bytes, pos)[0] == (mpos - pos - 4)
+        )
+        assert mpos - (lpos + 4) >= len(overflow_varint)
+        ovf_bytes[lpos + 4 : lpos + 4 + len(overflow_varint)] = overflow_varint
+    ovf_file = tmp_path / "overflow_groups.parquet"
+    ovf_file.write_bytes(bytes(ovf_bytes))
+    out_ovf, reason_ovf = read_table_native(ovf_file, columns=["text"])
+    assert out_ovf is None
+    assert reason_ovf is not None

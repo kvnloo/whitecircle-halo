@@ -175,21 +175,30 @@ static bool decode_rle_values(const uint8_t** pp, const uint8_t* end, uint32_t b
         uint64_t header = 0;
         if (!read_varint64(&p, end, &header)) return false;
         if ((header & 1U) == 0) {
-            size_t run_len = (size_t)(header >> 1);
-            if (run_len == 0 || run_len > count - produced || (size_t)(end - p) < byte_width) return false;
+            uint64_t run_len64 = header >> 1;
+            if (run_len64 == 0 || run_len64 > (uint64_t)(count - produced) || (size_t)(end - p) < byte_width) {
+                return false;
+            }
+            size_t run_len = (size_t)run_len64;
             uint64_t value = 0;
             for (uint32_t j = 0; j < byte_width; ++j) value |= (uint64_t)(*p++) << (8U * j);
             uint32_t v32 = (uint32_t)(value & mask);
             for (size_t k = 0; k < run_len; ++k) out[produced + k] = v32;
             produced += run_len;
         } else {
-            size_t groups = (size_t)(header >> 1);
+            uint64_t groups64 = header >> 1;
+            size_t limit = count - produced;
+            size_t max_groups = ((limit - 1U) >> 3) + 1U;
+            size_t rem_bytes = (size_t)(end - p);
+            if (groups64 == 0 || groups64 > (uint64_t)max_groups || groups64 > (uint64_t)(SIZE_MAX / 8U)) {
+                return false;
+            }
+            size_t groups = (size_t)groups64;
+            if (bit_width > 32U || (bit_width > 0U && groups > rem_bytes / (size_t)bit_width)) return false;
             size_t nvalues = groups * 8U;
             size_t nbytes = groups * (size_t)bit_width;
-            if ((size_t)(end - p) < nbytes) return false;
             const uint8_t* bitp = p;
             size_t bitpos = 0;
-            size_t limit = count - produced;
             for (size_t i = 0; i < nvalues; ++i) {
                 size_t byte_index = bitpos >> 3;
                 uint32_t shift = (uint32_t)(bitpos & 7U);

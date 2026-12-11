@@ -15,6 +15,7 @@ import logging
 import os
 import platform
 import shutil
+import signal
 import subprocess
 import tempfile
 import threading
@@ -91,6 +92,22 @@ def native_data_lib_enabled() -> bool:
     return env_flag(_NATIVE_DATA_ENV, default=True)
 
 
+def _terminate_proc_group(proc: subprocess.Popen[str]) -> None:
+    """Kill a subprocess's entire process group before reaping it."""
+    if proc.poll() is None:
+        if hasattr(os, "killpg"):
+            with contextlib.suppress(ProcessLookupError, PermissionError, OSError):
+                os.killpg(proc.pid, signal.SIGKILL)
+        with contextlib.suppress(ProcessLookupError, OSError):
+            proc.kill()
+    with contextlib.suppress(Exception):
+        proc.wait(timeout=5)
+    for pipe in (proc.stdout, proc.stderr):
+        if pipe is not None:
+            with contextlib.suppress(OSError):
+                pipe.close()
+
+
 def _reap_active() -> None:
     """Terminate and reap any active compiler subprocesses and clean their temp directory."""
     global _active_tmp_dir
@@ -100,15 +117,7 @@ def _reap_active() -> None:
         tmp_dir = _active_tmp_dir
         _active_tmp_dir = None
     for proc in procs:
-        if proc.poll() is None:
-            with contextlib.suppress(OSError):
-                proc.kill()
-        with contextlib.suppress(Exception):
-            proc.wait(timeout=5)
-        for pipe in (proc.stdout, proc.stderr):
-            if pipe is not None:
-                with contextlib.suppress(OSError):
-                    pipe.close()
+        _terminate_proc_group(proc)
     if tmp_dir is not None:
         shutil.rmtree(tmp_dir, ignore_errors=True)
 
@@ -166,8 +175,8 @@ def _build_unicode_tables() -> tuple[bytes, np.ndarray, np.ndarray, np.ndarray]:
     """Build the 64 KB BMP table and compact supplementary-plane range table for Python's UCD version."""
     cache = _cache_dir()
     ucd_ver = unicodedata.unidata_version
-    bmp_path = cache / f"halo_ucd_bmp_{ucd_ver}.bin"
-    supp_path = cache / f"halo_ucd_supp_{ucd_ver}.npz"
+    bmp_path = cache / f"halo_ucd_bmp_v2_{ucd_ver}.bin"
+    supp_path = cache / f"halo_ucd_supp_v2_{ucd_ver}.npz"
     if bmp_path.is_file() and supp_path.is_file():
         try:
             bmp_raw = bmp_path.read_bytes()
@@ -240,9 +249,9 @@ def _build_unicode_tables() -> tuple[bytes, np.ndarray, np.ndarray, np.ndarray]:
 
     def _scan_span(lo: int, hi: int) -> None:
         run_start = lo
-        prev_val = _classify(lo, False)
+        prev_val = _classify(lo, True)
         for cp in range(lo + 1, hi):
-            v = _classify(cp, False)
+            v = _classify(cp, True)
             if v != prev_val:
                 _emit_range(run_start, cp, prev_val)
                 run_start = cp
@@ -504,32 +513,34 @@ def _compile_unified_so(cc: str, cache: Path, digest: str, so_path: Path) -> str
             flags.append("-mavx2")
         specs.append((src, obj, flags))
 
-    def _compile_tu(spec: tuple[Path, Path, list[str]]) -> str | None:
-        src, obj, flags = spec
-        cmd = [cc, *flags, "-c", str(src), "-o", str(obj)]
+    def _run_tool(cmd: list[str], label: str) -> tuple[int, str]:
         proc: subprocess.Popen[str] | None = None
         try:
-            proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+            proc = subprocess.Popen(
+                cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, start_new_session=True
+            )
             with _proc_lock:
                 _active_procs.append(proc)
             _, stderr = proc.communicate(timeout=30)
-            if proc.returncode != 0:
-                return f"{src.name}: {(stderr or f'rc={proc.returncode}').strip()}"
-            return None
+            return int(proc.returncode or 0), (stderr or "").strip()
         except subprocess.TimeoutExpired:
             if proc is not None:
-                with contextlib.suppress(OSError):
-                    proc.kill()
-                with contextlib.suppress(Exception):
-                    proc.wait(timeout=5)
-            return f"{src.name}: compiler timed out"
+                _terminate_proc_group(proc)
+            return -1, f"{label}: subprocess timed out"
         except OSError as exc:
-            return f"{src.name}: {exc}"
+            return -1, f"{label}: {exc}"
         finally:
             if proc is not None:
                 with _proc_lock:
                     if proc in _active_procs:
                         _active_procs.remove(proc)
+
+    def _compile_tu(spec: tuple[Path, Path, list[str]]) -> str | None:
+        src, obj, flags = spec
+        rc, stderr = _run_tool([cc, *flags, "-c", str(src), "-o", str(obj)], src.name)
+        if rc != 0:
+            return f"{src.name}: {stderr or f'rc={rc}'}"
+        return None
 
     try:
         workers = max(1, min(len(specs), available_cpu_count()))
@@ -546,21 +557,15 @@ def _compile_unified_so(cc: str, cache: Path, digest: str, so_path: Path) -> str
         ld_bin = shutil.which("ld") if is_linux else None
         linked = False
         if ld_bin:
-            res = subprocess.run(
-                [ld_bin, "-shared", "-o", str(tmp_so), *(str(o) for o in objs)],
-                capture_output=True,
-                text=True,
-                timeout=30,
-                check=False,
-            )
-            linked = res.returncode == 0 and tmp_so.is_file()
+            rc, _ = _run_tool([ld_bin, "-shared", "-o", str(tmp_so), *(str(o) for o in objs)], "ld")
+            linked = rc == 0 and tmp_so.is_file()
         if not linked:
             link_cmd = [cc, "-shared", "-o", str(tmp_so), *(str(o) for o in objs)]
             if is_linux:
                 link_cmd.append("-pthread")
-            res = subprocess.run(link_cmd, capture_output=True, text=True, timeout=30, check=False)
-            if res.returncode != 0 or not tmp_so.is_file():
-                return (res.stderr or f"link rc={res.returncode}").strip()
+            rc, stderr = _run_tool(link_cmd, "link")
+            if rc != 0 or not tmp_so.is_file():
+                return stderr or f"link rc={rc}"
 
         os.replace(tmp_so, so_path)
         return None
