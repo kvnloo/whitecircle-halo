@@ -21,6 +21,7 @@ import pyarrow as pa
 import pyarrow.parquet as pq
 
 from halo.env import HALO_DATA_ROOT
+from halo.hardware import available_cpu_count
 
 logger = logging.getLogger(__name__)
 
@@ -72,6 +73,60 @@ def _detect_compiler() -> str | None:
     return None
 
 
+_READER_TU_SPECS: tuple[tuple[int, str], ...] = (
+    (1, "-O1"),
+    (2, "-O2"),
+)
+
+
+def _compile_parquet_parallel(
+    compiler: str,
+    arch_flags: list[str],
+    cache: Path,
+    digest: str,
+    so_path: Path,
+) -> str | None:
+    """Compile the 2 balanced Parquet reader translation units concurrently and link once."""
+    build_tag = f"{digest}.{os.getpid()}.{uuid.uuid4().hex[:8]}"
+    obj_paths: list[Path] = []
+    procs: list[tuple[Path, subprocess.Popen[str]]] = []
+    tmp_so = cache / f".native_parquet_reader_{build_tag}.so"
+    try:
+        base = ["-pipe", "-std=c++20", "-c", "-fPIC", "-pthread", "-fno-exceptions", "-fno-rtti", *arch_flags]
+        for tu_id, opt_flag in _READER_TU_SPECS:
+            obj = cache / f".native_parquet_tu{tu_id}_{build_tag}.o"
+            obj_paths.append(obj)
+            cmd = [compiler, opt_flag, *base, f"-DHALO_NP_TU={tu_id}", str(_CPP_SOURCE_PATH), "-o", str(obj)]
+            procs.append((obj, subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)))
+
+        first_err: str | None = None
+        for obj, proc in procs:
+            _, stderr = proc.communicate(timeout=45)
+            if (proc.returncode != 0 or not obj.is_file()) and first_err is None:
+                first_err = (stderr or "compiler failed")[-2000:]
+        if first_err is not None:
+            return first_err
+
+        link_cmd = [compiler, "-shared", "-pthread", *(str(p) for p in obj_paths), "-o", str(tmp_so)]
+        link_proc = subprocess.run(link_cmd, capture_output=True, text=True, timeout=30, check=False)
+        if link_proc.returncode != 0 or not tmp_so.is_file():
+            return (link_proc.stderr or link_proc.stdout or "linker failed")[-2000:]
+        os.replace(tmp_so, so_path)
+        return None
+    except Exception as exc:
+        for _, proc in procs:
+            if proc.poll() is None:
+                with contextlib.suppress(OSError):
+                    proc.kill()
+                with contextlib.suppress(Exception):
+                    proc.wait(timeout=5)
+        return str(exc)
+    finally:
+        for obj in obj_paths:
+            obj.unlink(missing_ok=True)
+        tmp_so.unlink(missing_ok=True)
+
+
 def _compile_native() -> ctypes.CDLL | None:
     global _compile_attempted, _native_lib, _compile_error, _compile_seconds, _compile_path
     with _compile_lock:
@@ -84,33 +139,21 @@ def _compile_native() -> ctypes.CDLL | None:
             return None
         try:
             source = _CPP_SOURCE_PATH.read_bytes()
-            digest = hashlib.sha256(source + compiler.encode() + platform.machine().encode()).hexdigest()[:20]
+            arch = platform.machine().lower()
+            sys_name = platform.system().lower()
+            arch_flag = "-mcpu=native" if (sys_name == "darwin" and "arm" in arch) else "-march=native"
+            digest = hashlib.sha256(source + f"|v2|{compiler}|{sys_name}|{arch}|{arch_flag}".encode()).hexdigest()[:20]
             cache = _cache_dir()
             so_path = cache / f"native_parquet_reader_{digest}.so"
             if not so_path.exists():
                 started = time.perf_counter()
-                tmp = cache / f".native_parquet_reader_{os.getpid()}_{uuid.uuid4().hex}.so"
-                cmd = [
-                    compiler,
-                    "-O3",
-                    "-std=c++20",
-                    "-pthread",
-                    "-shared",
-                    "-fPIC",
-                    "-Wall",
-                    "-Wextra",
-                    "-Werror",
-                    str(_CPP_SOURCE_PATH),
-                    "-o",
-                    str(tmp),
-                ]
-                proc = subprocess.run(cmd, capture_output=True, text=True, timeout=60, check=False)
-                if proc.returncode != 0:
-                    _compile_error = (proc.stderr or proc.stdout or "compiler failed")[-2000:]
-                    tmp.unlink(missing_ok=True)
-                    return None
-                os.replace(tmp, so_path)
+                err = _compile_parquet_parallel(compiler, [arch_flag], cache, digest, so_path)
+                if err is not None:
+                    err = _compile_parquet_parallel(compiler, [], cache, digest, so_path)
                 _compile_seconds = time.perf_counter() - started
+                if err is not None or not so_path.exists():
+                    _compile_error = err or "compiler failed"
+                    return None
             lib = ctypes.CDLL(str(so_path))
             _configure_signatures(lib)
             _native_lib = lib
@@ -194,7 +237,7 @@ def read_table_native(
     if lib is None:
         return None, _compile_error or "native reader unavailable"
     csv = "" if columns is None else ",".join(columns)
-    threads = num_threads or min(16, os.cpu_count() or 1)
+    threads = num_threads or min(16, available_cpu_count())
     ptr = lib.halo_np_read_file(os.fspath(path).encode(), csv.encode(), int(threads))
     if not ptr:
         return None, "native reader allocation failed"

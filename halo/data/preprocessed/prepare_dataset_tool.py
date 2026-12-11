@@ -7,6 +7,7 @@ import logging
 import os
 import shutil
 import sys
+import time
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
 from typing import Any
@@ -374,14 +375,15 @@ def run_dataset_preparation(args: PrepareDatasetArguments, config: Preprocessing
         def _load_tok() -> Any:
             return load_vlm_processor(config) if config.is_vlm else load_tokenizer(config)
 
-        with ThreadPoolExecutor(max_workers=3) as pool:
+        with ThreadPoolExecutor(max_workers=2) as pool:
             native_future = pool.submit(_warm_native)
-            tok_future = pool.submit(_load_tok)
             ds_future = pool.submit(load_input_dataset, args)
+            # Yield briefly so both background workers spawn their native compiler/C++ work before AutoTokenizer holds the GIL.
+            time.sleep(0.015)
+            tokenizer_or_processor = _load_tok()
             precompiled = None
             with contextlib.suppress(Exception):
                 precompiled = native_future.result()
-            tokenizer_or_processor = tok_future.result()
             dataset = ds_future.result()
         if use_native_text:
             with contextlib.suppress(Exception):

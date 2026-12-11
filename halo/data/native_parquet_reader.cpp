@@ -8,17 +8,26 @@
 #include <cstdlib>
 #include <cstring>
 #include <memory>
+#include <new>
 #include <string>
+#if !defined(HALO_NP_TU) || HALO_NP_TU == 1
 #include <thread>
+#endif
 #include <utility>
 #include <vector>
 #include <fcntl.h>
 #include <sys/mman.h>
 #include <unistd.h>
 
+#if defined(__GNUC__) || defined(__clang__)
+#define HALO_NP_INTERNAL __attribute__((visibility("hidden")))
+#else
+#define HALO_NP_INTERNAL
+#endif
+
 namespace halo_np {
 
-static inline uint32_t load_u32le(const uint8_t* p) noexcept {
+inline uint32_t load_u32le(const uint8_t* p) noexcept {
     uint32_t v;
     std::memcpy(&v, p, 4);
 #if __BYTE_ORDER__ == __ORDER_BIG_ENDIAN__
@@ -27,7 +36,7 @@ static inline uint32_t load_u32le(const uint8_t* p) noexcept {
     return v;
 }
 
-static bool read_varint64(const uint8_t*& p, const uint8_t* end, uint64_t& out) noexcept {
+inline bool read_varint64(const uint8_t*& p, const uint8_t* end, uint64_t& out) noexcept {
     uint64_t value = 0;
     unsigned shift = 0;
     while (p < end && shift <= 63) {
@@ -42,6 +51,7 @@ static bool read_varint64(const uint8_t*& p, const uint8_t* end, uint64_t& out) 
     return false;
 }
 
+#if !defined(HALO_NP_TU) || HALO_NP_TU == 2
 // Snappy block decompressor, implemented directly from the public wire format.
 static inline void copy16(uint8_t* dstp, const uint8_t* srcp) noexcept {
     std::memcpy(dstp, srcp, 16);
@@ -128,7 +138,9 @@ static bool snappy_decompress(const uint8_t* src, size_t src_len, uint8_t* dst, 
     }
     return op == oend;
 }
+#endif
 
+#if !defined(HALO_NP_TU) || HALO_NP_TU == 1
 // Minimal generic Thrift Compact Protocol reader sufficient for Parquet metadata.
 struct TValue {
     enum Kind : uint8_t { NIL, BOOL, I64, BYTES, LIST, STRUCT } kind = NIL;
@@ -265,7 +277,9 @@ struct CompactReader {
         return out;
     }
 };
+#endif
 
+#if !defined(HALO_NP_TU) || HALO_NP_TU == 2
 // RLE/bit-packed hybrid decoder. Values are packed little-endian, LSB first.
 static bool decode_rle_values(const uint8_t*& p, const uint8_t* end, uint32_t bit_width, size_t count, uint32_t* out) noexcept {
     const uint32_t byte_width = (bit_width + 7U) / 8U;
@@ -304,6 +318,7 @@ static bool decode_rle_values(const uint8_t*& p, const uint8_t* end, uint32_t bi
     }
     return true;
 }
+#endif
 
 struct PageInput {
     int type = 0;
@@ -370,16 +385,6 @@ struct ReadResult {
     std::vector<std::unique_ptr<ColumnPlan>> columns;
 };
 
-static const TValue* list_at(const TValue* v, size_t i) noexcept {
-    return (v && v->kind == TValue::LIST && i < v->list.size()) ? &v->list[i] : nullptr;
-}
-
-static bool is_utf8_schema(const TValue& schema) noexcept {
-    if (schema.get_i64(6, -1) == 0) return true;  // ConvertedType.UTF8
-    const TValue* logical = schema.field(10);
-    return logical && logical->kind == TValue::STRUCT && logical->field(1) != nullptr;
-}
-
 struct FileImage {
     int fd = -1;
     void* mapping = nullptr;
@@ -407,6 +412,61 @@ struct FileImage {
         return mapping != MAP_FAILED;
     }
 };
+
+struct InflateTask {
+    const FileImage* file;
+    const PageInput* input;
+    int codec;
+    PageDecoded* out;
+    std::atomic<bool>* ok;
+};
+
+struct DataTask {
+    const FileImage* file;
+    ColumnPlan* col;
+    ChunkPlan* chunk;
+    PagePlan* page;
+    std::atomic<bool>* ok;
+};
+
+struct DictTask {
+    ChunkPlan* chunk;
+    std::atomic<bool>* ok;
+};
+
+struct FillTask {
+    ColumnPlan* col;
+    ChunkPlan* chunk;
+    PagePlan* page;
+};
+
+inline void write_offset(uint8_t* base, int64_t row, int64_t value, bool wide) noexcept {
+    if (wide) {
+        int64_t v = value;
+        std::memcpy(base + static_cast<size_t>(row) * 8, &v, 8);
+    } else {
+        int32_t v = static_cast<int32_t>(value);
+        std::memcpy(base + static_cast<size_t>(row) * 4, &v, 4);
+    }
+}
+
+HALO_NP_INTERNAL void inflate_task_fn(InflateTask& task);
+HALO_NP_INTERNAL void data_task_fn(DataTask& task);
+HALO_NP_INTERNAL void dict_task_fn(DictTask& task);
+HALO_NP_INTERNAL void fill_task_fn(FillTask& task);
+HALO_NP_INTERNAL void build_validity_bitmap(ColumnPlan& col);
+HALO_NP_INTERNAL ReadResult read_parquet_impl(const char* path, const char* columns_csv, int32_t threads) noexcept;
+
+#if !defined(HALO_NP_TU) || HALO_NP_TU == 1
+static const TValue* list_at(const TValue* v, size_t i) noexcept {
+    return (v && v->kind == TValue::LIST && i < v->list.size()) ? &v->list[i] : nullptr;
+}
+
+static bool is_utf8_schema(const TValue& schema) noexcept {
+    if (schema.get_i64(6, -1) == 0) return true;  // ConvertedType.UTF8
+    const TValue* logical = schema.field(10);
+    return logical && logical->kind == TValue::STRUCT && logical->field(1) != nullptr;
+}
 
 static bool enum_pages(
     const FileImage& file,
@@ -489,7 +549,9 @@ static bool enum_pages(
     if (values_seen != num_values) { error = "page row accounting mismatch"; return false; }
     return true;
 }
+#endif
 
+#if !defined(HALO_NP_TU) || HALO_NP_TU == 2
 static bool inflate_page(const FileImage& file, const PageInput& input, int codec, PageDecoded& out) noexcept {
     const size_t begin = static_cast<size_t>(input.file_offset) + input.header_size;
     if (begin + input.compressed_size > file.size()) return false;
@@ -509,7 +571,8 @@ static bool inflate_page(const FileImage& file, const PageInput& input, int code
         return encoded_size >= level_prefix;
     }
     if (codec != 1 || encoded_size < level_prefix) return false;
-    out.owned.reset(new uint8_t[payload_uncompressed + level_prefix]);
+    out.owned.reset(new (std::nothrow) uint8_t[payload_uncompressed + level_prefix]);
+    if (!out.owned) return false;
     if (level_prefix != 0) std::memcpy(out.owned.get(), encoded, level_prefix);
     if (!snappy_decompress(encoded + level_prefix, encoded_size - level_prefix, out.owned.get() + level_prefix, payload_uncompressed)) {
         out.owned.reset();
@@ -536,33 +599,7 @@ static bool scan_plain_refs(const uint8_t* data, size_t size, size_t start, size
     return true;
 }
 
-struct InflateTask {
-    const FileImage* file;
-    const PageInput* input;
-    int codec;
-    PageDecoded* out;
-    std::atomic<bool>* ok;
-};
-
-template <typename Task>
-static void parallel_for_each(std::vector<Task>& tasks, int threads, void (*fn)(Task&)) {
-    if (tasks.empty()) return;
-    threads = std::max(1, std::min<int>(threads, static_cast<int>(tasks.size())));
-    std::atomic<size_t> next{0};
-    auto worker = [&]() {
-        for (;;) {
-            const size_t i = next.fetch_add(1, std::memory_order_relaxed);
-            if (i >= tasks.size()) break;
-            fn(tasks[i]);
-        }
-    };
-    std::vector<std::thread> pool;
-    pool.reserve(static_cast<size_t>(threads));
-    for (int i = 0; i < threads; ++i) pool.emplace_back(worker);
-    for (auto& t : pool) t.join();
-}
-
-static void inflate_task_fn(InflateTask& task) {
+HALO_NP_INTERNAL void inflate_task_fn(InflateTask& task) {
     if (!inflate_page(*task.file, *task.input, task.codec, *task.out)) task.ok->store(false, std::memory_order_relaxed);
 }
 
@@ -647,27 +684,14 @@ static bool scan_data_page(ColumnPlan& col, ChunkPlan& chunk, PagePlan& page) no
 }
 
 
-struct DataTask {
-    const FileImage* file;
-    ColumnPlan* col;
-    ChunkPlan* chunk;
-    PagePlan* page;
-    std::atomic<bool>* ok;
-};
-
-static void data_task_fn(DataTask& task) {
+HALO_NP_INTERNAL void data_task_fn(DataTask& task) {
     if (!inflate_page(*task.file, task.page->input, task.col->codec, task.page->decoded) ||
         !scan_data_page(*task.col, *task.chunk, *task.page)) {
         task.ok->store(false, std::memory_order_relaxed);
     }
 }
 
-struct DictTask {
-    ChunkPlan* chunk;
-    std::atomic<bool>* ok;
-};
-
-static void dict_task_fn(DictTask& task) {
+HALO_NP_INTERNAL void dict_task_fn(DictTask& task) {
     if (!task.chunk->has_dictionary) return;
     uint64_t ignored = 0;
     if (!scan_plain_refs(task.chunk->dictionary.data, task.chunk->dictionary.size, 0,
@@ -676,23 +700,7 @@ static void dict_task_fn(DictTask& task) {
     }
 }
 
-struct FillTask {
-    ColumnPlan* col;
-    ChunkPlan* chunk;
-    PagePlan* page;
-};
-
-static inline void write_offset(uint8_t* base, int64_t row, int64_t value, bool wide) noexcept {
-    if (wide) {
-        int64_t v = value;
-        std::memcpy(base + static_cast<size_t>(row) * 8, &v, 8);
-    } else {
-        int32_t v = static_cast<int32_t>(value);
-        std::memcpy(base + static_cast<size_t>(row) * 4, &v, 4);
-    }
-}
-
-static void fill_task_fn(FillTask& task) {
+HALO_NP_INTERNAL void fill_task_fn(FillTask& task) {
     ColumnPlan& col = *task.col;
     PagePlan& page = *task.page;
     uint8_t* values = col.values.get();
@@ -718,7 +726,7 @@ static void fill_task_fn(FillTask& task) {
     }
 }
 
-static void build_validity_bitmap(ColumnPlan& col) {
+HALO_NP_INTERNAL void build_validity_bitmap(ColumnPlan& col) {
     if (!col.optional || col.rows <= 0) return;
     col.validity.assign(static_cast<size_t>((col.rows + 7) / 8), 0);
     uint8_t* dst = col.validity.data();
@@ -733,6 +741,26 @@ static void build_validity_bitmap(ColumnPlan& col) {
         }
     }
 }
+#endif
+
+#if !defined(HALO_NP_TU) || HALO_NP_TU == 1
+template <typename Task>
+static void parallel_for_each(std::vector<Task>& tasks, int threads, void (*fn)(Task&)) {
+    if (tasks.empty()) return;
+    threads = std::max(1, std::min<int>(threads, static_cast<int>(tasks.size())));
+    std::atomic<size_t> next{0};
+    auto worker = [&]() {
+        for (;;) {
+            const size_t i = next.fetch_add(1, std::memory_order_relaxed);
+            if (i >= tasks.size()) break;
+            fn(tasks[i]);
+        }
+    };
+    std::vector<std::thread> pool;
+    pool.reserve(static_cast<size_t>(threads));
+    for (int i = 0; i < threads; ++i) pool.emplace_back(worker);
+    for (auto& t : pool) t.join();
+}
 
 static std::vector<std::string> split_columns(const char* csv) {
     std::vector<std::string> out;
@@ -745,11 +773,10 @@ static std::vector<std::string> split_columns(const char* csv) {
     return out;
 }
 
-static ReadResult read_parquet_impl(const char* path, const char* columns_csv, int32_t threads) noexcept {
+HALO_NP_INTERNAL ReadResult read_parquet_impl(const char* path, const char* columns_csv, int32_t threads) noexcept {
     ReadResult result;
-    try {
-        FileImage file;
-        if (!file.open(path)) { result.error = "cannot read file"; return result; }
+    FileImage file;
+    if (!file.open(path)) { result.error = "cannot read file"; return result; }
         if (file.size() < 12 || std::memcmp(file.data(), "PAR1", 4) != 0 || std::memcmp(file.data() + file.size() - 4, "PAR1", 4) != 0) {
             result.error = "not a Parquet file"; return result;
         }
@@ -909,7 +936,14 @@ static ReadResult read_parquet_impl(const char* path, const char* columns_csv, i
             cuptr->value_bytes = byte_cursor;
             cuptr->null_count = nulls;
             cuptr->use_large_offsets = byte_cursor > INT32_MAX || cuptr->rows > INT32_MAX;
-            cuptr->values.reset(new uint8_t[static_cast<size_t>(byte_cursor)]);
+            if (byte_cursor > 0) {
+                cuptr->values.reset(new (std::nothrow) uint8_t[static_cast<size_t>(byte_cursor)]);
+                if (!cuptr->values) {
+                    result.status = 2;
+                    result.error = "out of memory";
+                    return result;
+                }
+            }
             cuptr->offsets.resize(static_cast<size_t>(cuptr->rows + 1) * (cuptr->use_large_offsets ? 8 : 4));
         }
 
@@ -927,19 +961,12 @@ static ReadResult read_parquet_impl(const char* path, const char* columns_csv, i
         }
         result.status = 0;
         return result;
-    } catch (const std::bad_alloc&) {
-        result.status = 2;
-        result.error = "out of memory";
-        return result;
-    } catch (...) {
-        result.status = 2;
-        result.error = "internal decode error";
-        return result;
-    }
 }
+#endif
 
 }  // namespace halo_np
 
+#if !defined(HALO_NP_TU) || HALO_NP_TU == 2
 extern "C" {
 
 void* halo_np_read_file(const char* path, const char* columns_csv, int32_t threads) {
@@ -1029,3 +1056,4 @@ int64_t halo_np_column_validity_size(void* ptr, int64_t index) {
 }
 
 }  // extern "C"
+#endif

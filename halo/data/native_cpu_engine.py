@@ -27,6 +27,7 @@ import tokenizers
 from huggingface_hub import try_to_load_from_cache
 
 from halo.env import HALO_DATA_ROOT, env_flag
+from halo.hardware import available_cpu_count
 
 logger = logging.getLogger(__name__)
 
@@ -358,6 +359,73 @@ def _configure_ctypes_signatures(lib: ctypes.CDLL) -> None:
     lib.halo_pack_result_free.restype = None
 
 
+_ENGINE_TU_SPECS: tuple[tuple[int, str], ...] = (
+    (1, "-O1"),
+    (2, "-O2"),
+    (3, "-O2"),
+    (4, "-O2"),
+    (5, "-O2"),
+    (6, "-O2"),
+    (7, "-O1"),
+)
+
+
+def _compile_native_parallel(
+    compiler: str,
+    arch_flags: list[str],
+    cache_dir: Path,
+    digest_src: str,
+    ext: str,
+    so_path: Path,
+    bmp_out: list[bytes],
+) -> str | None:
+    """Compile the 7 balanced translation units concurrently with ``Popen`` and link once."""
+    build_tag = f"{digest_src}.{os.getpid()}.{uuid.uuid4().hex[:8]}"
+    obj_paths: list[Path] = []
+    procs: list[tuple[int, Path, subprocess.Popen[str]]] = []
+    tmp_so = cache_dir / f"halo_native_cpu_{build_tag}{ext}"
+    try:
+        base = ["-pipe", "-std=c++20", "-c", "-fPIC", "-pthread", "-fno-exceptions", "-fno-rtti", *arch_flags]
+        for tu_id, opt_flag in _ENGINE_TU_SPECS:
+            obj = cache_dir / f"halo_native_tu{tu_id}_{build_tag}.o"
+            obj_paths.append(obj)
+            cmd = [compiler, opt_flag, *base, f"-DHALO_TU={tu_id}", str(_CPP_SOURCE_PATH), "-o", str(obj)]
+            procs.append(
+                (tu_id, obj, subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True))
+            )
+
+        # Overlap 64 KB BMP Unicode table build with the concurrent C++ compiler subprocesses.
+        if not bmp_out:
+            bmp_out.append(_build_bmp_unicode_table(cache_dir))
+
+        first_err: str | None = None
+        for _, obj, proc in procs:
+            _, stderr = proc.communicate(timeout=45)
+            if (proc.returncode != 0 or not obj.is_file()) and first_err is None:
+                first_err = (stderr or "compiler failed").strip()[:500]
+        if first_err is not None:
+            return first_err
+
+        link_cmd = [compiler, "-shared", "-pthread", *(str(p) for p in obj_paths), "-o", str(tmp_so)]
+        link_proc = subprocess.run(link_cmd, capture_output=True, text=True, timeout=30, check=False)
+        if link_proc.returncode != 0 or not tmp_so.is_file():
+            return (link_proc.stderr or link_proc.stdout or "linker failed").strip()[:500]
+        os.replace(tmp_so, so_path)
+        return None
+    except Exception as exc:
+        for _, _, proc in procs:
+            if proc.poll() is None:
+                with contextlib.suppress(OSError):
+                    proc.kill()
+                with contextlib.suppress(Exception):
+                    proc.wait(timeout=5)
+        return str(exc)
+    finally:
+        for obj in obj_paths:
+            obj.unlink(missing_ok=True)
+        tmp_so.unlink(missing_ok=True)
+
+
 def _load_or_compile_native_lib() -> ctypes.CDLL | None:
     """Compile and cache the C++20 shared library by source hash in a neutral cache dir; returns None on failure."""
     global _compile_attempted, _native_lib
@@ -399,35 +467,28 @@ def _load_or_compile_native_lib() -> ctypes.CDLL | None:
             compiler_sig = compiler
 
         arch_flag = "-mcpu=native" if (sys_name == "darwin" and "arm" in arch) else "-march=native"
-        base_flags = ["-O3", "-std=c++20", "-shared", "-fPIC", "-pthread", "-fno-exceptions", "-fno-rtti"]
-        flag_sets = ([*base_flags, arch_flag], base_flags)
+        arch_flag_sets: tuple[list[str], ...] = (
+            ([arch_flag], ["-mavx2", "-mbmi2"], []) if arch in ("x86_64", "amd64") else ([arch_flag], [])
+        )
 
         digest_src = hashlib.sha256(
-            source_bytes + f"|{compiler_sig}|{sys_name}|{arch}|{arch_flag}".encode()
+            source_bytes + f"|v2|{compiler_sig}|{sys_name}|{arch}|{arch_flag}".encode()
         ).hexdigest()[:20]
         ext = ".dylib" if sys_name == "darwin" else ".so"
         so_path = cache_dir / f"halo_native_cpu_{digest_src}{ext}"
 
         compile_s = 0.0
         last_err = None
+        bmp_out: list[bytes] = []
         if not so_path.is_file():
             t0 = time.perf_counter()
             compiled = False
-            for flags in flag_sets:
-                tmp_path = cache_dir / f"halo_native_cpu_{digest_src}.{os.getpid()}.{uuid.uuid4().hex[:8]}{ext}"
-                cmd = [compiler, *flags, str(_CPP_SOURCE_PATH), "-o", str(tmp_path)]
-                try:
-                    proc = subprocess.run(cmd, capture_output=True, text=True, timeout=30, check=False)
-                    if proc.returncode == 0 and tmp_path.is_file():
-                        os.replace(tmp_path, so_path)
-                        compiled = True
-                        break
-                    last_err = proc.stderr.strip()[:500]
-                except Exception as exc:
-                    last_err = str(exc)
-                finally:
-                    if tmp_path.exists():
-                        tmp_path.unlink(missing_ok=True)
+            for arch_flags in arch_flag_sets:
+                err = _compile_native_parallel(compiler, arch_flags, cache_dir, digest_src, ext, so_path, bmp_out)
+                if err is None and so_path.is_file():
+                    compiled = True
+                    break
+                last_err = err
             compile_s = time.perf_counter() - t0
             if not compiled:
                 logger.warning("Native C++20 engine compilation failed; using Python/Rust fallback (%s)", last_err)
@@ -447,7 +508,7 @@ def _load_or_compile_native_lib() -> ctypes.CDLL | None:
         try:
             lib = ctypes.CDLL(str(so_path))
             _configure_ctypes_signatures(lib)
-            bmp_table = _build_bmp_unicode_table(cache_dir)
+            bmp_table = bmp_out[0] if bmp_out else _build_bmp_unicode_table(cache_dir)
             bmp_buf = ctypes.create_string_buffer(bmp_table, len(bmp_table))
             lib.halo_init_unicode_table(ctypes.cast(bmp_buf, ctypes.c_void_p))
             simd_isa = lib.halo_native_simd_isa().decode("ascii")
@@ -712,10 +773,11 @@ def compile_bpe_handle_from_bytes(raw_json: bytes, *, num_threads: int = 0) -> P
     out_vocab = ctypes.c_size_t(0)
     out_merges = ctypes.c_size_t(0)
     out_added = ctypes.c_size_t(0)
+    effective_threads = num_threads if num_threads > 0 else min(16, available_cpu_count())
     ptr = lib.halo_bpe_load_json_mt(
         raw_json,
         len(raw_json),
-        ctypes.c_int(max(0, num_threads)),
+        ctypes.c_int(effective_threads),
         ctypes.byref(out_mode),
         ctypes.byref(out_vocab),
         ctypes.byref(out_merges),
@@ -790,10 +852,11 @@ class NativeTokenizerEngine:
             out_vocab = ctypes.c_size_t(0)
             out_merges = ctypes.c_size_t(0)
             out_added = ctypes.c_size_t(0)
+            effective_threads = compile_threads if compile_threads > 0 else min(16, available_cpu_count())
             ptr = self._lib.halo_bpe_load_json_mt(
                 raw_json,
                 len(raw_json),
-                ctypes.c_int(max(0, compile_threads)),
+                ctypes.c_int(effective_threads),
                 ctypes.byref(out_mode),
                 ctypes.byref(out_vocab),
                 ctypes.byref(out_merges),

@@ -2,8 +2,11 @@
 // Supports ByteLevel BPE (O200K/Tekken/Qwen2/CL100K/GPT2) and SentencePiece BPE with
 // dynamic tokenizer.json compilation, ephemeral per-call L1 word cache, and zero-copy Arrow I/O.
 
+#if !defined(HALO_TU) || HALO_TU == 1 || HALO_TU == 5 || HALO_TU == 6 || HALO_TU == 7
 #include <algorithm>
 #include <atomic>
+#include <thread>
+#endif
 #include <climits>
 #include <cstdint>
 #include <cstdlib>
@@ -11,19 +14,34 @@
 #include <memory>
 #include <string>
 #include <string_view>
-#include <thread>
 #include <utility>
 #include <vector>
 
 #if defined(__AVX512F__) && defined(__AVX512BW__)
+#if !defined(HALO_TU) || HALO_TU == 3 || HALO_TU == 4 || HALO_TU == 5
 #include <immintrin.h>
+#endif
 #define HALO_SIMD_AVX512 1
 #elif defined(__AVX2__)
+#if !defined(HALO_TU) || HALO_TU == 3 || HALO_TU == 4 || HALO_TU == 5
 #include <immintrin.h>
+#endif
 #define HALO_SIMD_AVX2 1
 #elif defined(__ARM_NEON) || defined(__aarch64__)
+#if !defined(HALO_TU) || HALO_TU == 3 || HALO_TU == 4 || HALO_TU == 5
 #include <arm_neon.h>
+#endif
 #define HALO_SIMD_NEON 1
+#endif
+
+#if defined(__GNUC__) || defined(__clang__)
+#define HALO_INTERNAL __attribute__((visibility("hidden")))
+#define HALO_NOINLINE __attribute__((noinline))
+#define HALO_LIKELY(x) __builtin_expect(!!(x), 1)
+#else
+#define HALO_INTERNAL
+#define HALO_NOINLINE
+#define HALO_LIKELY(x) (x)
 #endif
 
 namespace halo_native {
@@ -32,15 +50,15 @@ namespace halo_native {
 // Constants & fast hashing
 // ---------------------------------------------------------------------------
 
-static constexpr int32_t kFallbackSentinel = INT32_MIN;
-static constexpr uint64_t kEmptyMergeKey = UINT64_MAX;
-static constexpr uint32_t kL1CacheBits = 15;
-static constexpr uint32_t kL1CacheSlots = 1U << kL1CacheBits;  // 32,768 x 16B = 512 KB zero-split inline cache
-static constexpr uint32_t kMedCacheBits = 12;
-static constexpr uint32_t kMedCacheSlots = 1U << kMedCacheBits;  // 4,096 x 24B = 96 KB medium-word cache (9..96B)
-static constexpr uint32_t kMedCacheMask = kMedCacheSlots - 1;
-static constexpr size_t kMaxInlineCacheWordLen = 8;
-static constexpr size_t kMaxCachedWordLen = 96;
+inline constexpr int32_t kFallbackSentinel = INT32_MIN;
+inline constexpr uint64_t kEmptyMergeKey = UINT64_MAX;
+inline constexpr uint32_t kL1CacheBits = 15;
+inline constexpr uint32_t kL1CacheSlots = 1U << kL1CacheBits;  // 32,768 x 16B = 512 KB zero-split inline cache
+inline constexpr uint32_t kMedCacheBits = 12;
+inline constexpr uint32_t kMedCacheSlots = 1U << kMedCacheBits;  // 4,096 x 24B = 96 KB medium-word cache (9..96B)
+inline constexpr uint32_t kMedCacheMask = kMedCacheSlots - 1;
+inline constexpr size_t kMaxInlineCacheWordLen = 8;
+inline constexpr size_t kMaxCachedWordLen = 96;
 
 enum TokenizerMode : int {
     MODE_UNSUPPORTED = 0,
@@ -60,14 +78,14 @@ enum NormalizerKind : int {
     NORM_UNSUPPORTED = 3,
 };
 
-static inline uint64_t splitmix64(uint64_t x) noexcept {
+inline uint64_t splitmix64(uint64_t x) noexcept {
     x += 0x9e3779b97f4a7c15ULL;
     x = (x ^ (x >> 30)) * 0xbf58476d1ce4e5b9ULL;
     x = (x ^ (x >> 27)) * 0x94d049bb133111ebULL;
     return x ^ (x >> 31);
 }
 
-static inline uint64_t hash_bytes64(const uint8_t* p, size_t len) noexcept {
+inline uint64_t hash_bytes64(const uint8_t* p, size_t len) noexcept {
     uint64_t h = 0x517cc1b727220a95ULL ^ (len * 0x9e3779b97f4a7c15ULL);
     size_t i = 0;
     while (i + 8 <= len) {
@@ -88,14 +106,14 @@ static inline uint64_t hash_bytes64(const uint8_t* p, size_t len) noexcept {
     return h ? h : 1ULL;
 }
 
-static inline uint32_t cache_slot_inline(uint64_t raw, size_t len) noexcept {
+inline uint32_t cache_slot_inline(uint64_t raw, size_t len) noexcept {
     // 1-multiply Fibonacci hash into kL1CacheBits high bits (uniform avalanche, 3 cycles).
     return static_cast<uint32_t>(
         ((raw ^ (static_cast<uint64_t>(len) << 56)) * 11400714819323198485ULL) >> (64 - kL1CacheBits)
     );
 }
 
-static inline uint64_t load_padded_u64(const uint8_t* p, size_t len) noexcept {
+inline uint64_t load_padded_u64(const uint8_t* p, size_t len) noexcept {
     // Exact zero-padded little-endian load for 1 <= len <= 8 with zero library calls.
     if (len >= 4) {
         uint32_t lo = 0, hi = 0;
@@ -113,7 +131,7 @@ static inline uint64_t load_padded_u64(const uint8_t* p, size_t len) noexcept {
     return len ? static_cast<uint64_t>(p[0]) : 0ULL;
 }
 
-static inline int ctz64(uint64_t x) noexcept {
+inline int ctz64(uint64_t x) noexcept {
     return __builtin_ctzll(x);
 }
 
@@ -133,7 +151,7 @@ enum CharClass : uint8_t {
     CC_PUNCT = 1 << 5,      // ASCII not ws, not alpha, not digit
 };
 
-static inline const uint8_t* ascii_class_table() noexcept {
+inline const uint8_t* ascii_class_table() noexcept {
     static const struct Table {
         uint8_t cls[256];
         constexpr Table() : cls{} {
@@ -159,6 +177,7 @@ static inline const uint8_t* ascii_class_table() noexcept {
 // SIMD byte-stream scanners (AVX-512 / AVX2 / ARM64 NEON / Portable SWAR)
 // ---------------------------------------------------------------------------
 
+#if !defined(HALO_TU) || HALO_TU == 5
 struct PrescanFlags {
     bool has_non_ascii;
     bool has_starter;
@@ -202,41 +221,73 @@ static inline PrescanFlags simd_prescan_doc(
     }
 #elif defined(HALO_SIMD_AVX2)
     if (num_starters <= 8 && len >= 32) {
-        __m256i acc_or = _mm256_setzero_si256();
-        __m256i acc_st = _mm256_setzero_si256();
-        if (num_starters <= 4) {
-            const __m256i s0 = num_starters > 0 ? _mm256_set1_epi8(static_cast<char>(starter_bytes[0])) : _mm256_setzero_si256();
+        __m256i acc_or0 = _mm256_setzero_si256();
+        __m256i acc_or1 = _mm256_setzero_si256();
+        __m256i acc_st0 = _mm256_setzero_si256();
+        __m256i acc_st1 = _mm256_setzero_si256();
+        if (num_starters == 0) {
+            for (; i + 64 <= len; i += 64) {
+                acc_or0 = _mm256_or_si256(acc_or0, _mm256_loadu_si256(reinterpret_cast<const __m256i*>(data + i)));
+                acc_or1 = _mm256_or_si256(acc_or1, _mm256_loadu_si256(reinterpret_cast<const __m256i*>(data + i + 32)));
+            }
+            for (; i + 32 <= len; i += 32) {
+                acc_or0 = _mm256_or_si256(acc_or0, _mm256_loadu_si256(reinterpret_cast<const __m256i*>(data + i)));
+            }
+            has_non_ascii = (_mm256_movemask_epi8(_mm256_or_si256(acc_or0, acc_or1)) != 0);
+        } else if (num_starters <= 4) {
+            const __m256i s0 = _mm256_set1_epi8(static_cast<char>(starter_bytes[0]));
             const __m256i s1 = num_starters > 1 ? _mm256_set1_epi8(static_cast<char>(starter_bytes[1])) : s0;
             const __m256i s2 = num_starters > 2 ? _mm256_set1_epi8(static_cast<char>(starter_bytes[2])) : s0;
             const __m256i s3 = num_starters > 3 ? _mm256_set1_epi8(static_cast<char>(starter_bytes[3])) : s0;
-            for (; i + 32 <= len; i += 32) {
-                __m256i v = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(data + i));
-                acc_or = _mm256_or_si256(acc_or, v);
-                if (num_starters > 0) {
-                    __m256i m = _mm256_cmpeq_epi8(v, s0);
-                    if (num_starters > 1) m = _mm256_or_si256(m, _mm256_cmpeq_epi8(v, s1));
-                    if (num_starters > 2) m = _mm256_or_si256(m, _mm256_cmpeq_epi8(v, s2));
-                    if (num_starters > 3) m = _mm256_or_si256(m, _mm256_cmpeq_epi8(v, s3));
-                    acc_st = _mm256_or_si256(acc_st, m);
-                }
+            auto chk = [&](__m256i v) -> __m256i {
+                __m256i m = _mm256_cmpeq_epi8(v, s0);
+                if (num_starters > 1) m = _mm256_or_si256(m, _mm256_cmpeq_epi8(v, s1));
+                if (num_starters > 2) m = _mm256_or_si256(m, _mm256_cmpeq_epi8(v, s2));
+                if (num_starters > 3) m = _mm256_or_si256(m, _mm256_cmpeq_epi8(v, s3));
+                return m;
+            };
+            for (; i + 64 <= len; i += 64) {
+                __m256i v0 = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(data + i));
+                __m256i v1 = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(data + i + 32));
+                acc_or0 = _mm256_or_si256(acc_or0, v0);
+                acc_or1 = _mm256_or_si256(acc_or1, v1);
+                acc_st0 = _mm256_or_si256(acc_st0, chk(v0));
+                acc_st1 = _mm256_or_si256(acc_st1, chk(v1));
             }
-            has_non_ascii = (_mm256_movemask_epi8(acc_or) != 0);
-            has_starter = (_mm256_movemask_epi8(acc_st) != 0);
+            for (; i + 32 <= len; i += 32) {
+                __m256i v0 = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(data + i));
+                acc_or0 = _mm256_or_si256(acc_or0, v0);
+                acc_st0 = _mm256_or_si256(acc_st0, chk(v0));
+            }
+            has_non_ascii = (_mm256_movemask_epi8(_mm256_or_si256(acc_or0, acc_or1)) != 0);
+            has_starter = (_mm256_movemask_epi8(_mm256_or_si256(acc_st0, acc_st1)) != 0);
         } else {
             const __m128i lo128 = _mm_loadu_si128(reinterpret_cast<const __m128i*>(starter_lo_mask));
             const __m128i hi128 = _mm_loadu_si128(reinterpret_cast<const __m128i*>(starter_hi_mask));
             const __m256i vlo = _mm256_broadcastsi128_si256(lo128);
             const __m256i vhi = _mm256_broadcastsi128_si256(hi128);
             const __m256i mask0f = _mm256_set1_epi8(0x0F);
-            for (; i + 32 <= len; i += 32) {
-                __m256i v = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(data + i));
-                acc_or = _mm256_or_si256(acc_or, v);
+            auto chk_tbl = [&](__m256i v) -> __m256i {
                 __m256i lo = _mm256_shuffle_epi8(vlo, _mm256_and_si256(v, mask0f));
                 __m256i hi = _mm256_shuffle_epi8(vhi, _mm256_and_si256(_mm256_srli_epi16(v, 4), mask0f));
-                acc_st = _mm256_or_si256(acc_st, _mm256_and_si256(lo, hi));
+                return _mm256_and_si256(lo, hi);
+            };
+            for (; i + 64 <= len; i += 64) {
+                __m256i v0 = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(data + i));
+                __m256i v1 = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(data + i + 32));
+                acc_or0 = _mm256_or_si256(acc_or0, v0);
+                acc_or1 = _mm256_or_si256(acc_or1, v1);
+                acc_st0 = _mm256_or_si256(acc_st0, chk_tbl(v0));
+                acc_st1 = _mm256_or_si256(acc_st1, chk_tbl(v1));
             }
-            has_non_ascii = (_mm256_movemask_epi8(acc_or) != 0);
-            has_starter = (!_mm256_testz_si256(acc_st, acc_st));
+            for (; i + 32 <= len; i += 32) {
+                __m256i v0 = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(data + i));
+                acc_or0 = _mm256_or_si256(acc_or0, v0);
+                acc_st0 = _mm256_or_si256(acc_st0, chk_tbl(v0));
+            }
+            __m256i st = _mm256_or_si256(acc_st0, acc_st1);
+            has_non_ascii = (_mm256_movemask_epi8(_mm256_or_si256(acc_or0, acc_or1)) != 0);
+            has_starter = (!_mm256_testz_si256(st, st));
         }
     }
 #elif defined(HALO_SIMD_NEON)
@@ -322,7 +373,9 @@ static inline PrescanFlags simd_prescan_doc(
     }
     return {has_non_ascii, has_starter};
 }
+#endif
 
+#if !defined(HALO_TU) || HALO_TU == 4 || HALO_TU == 5
 // SIMD accelerated scanner for the next non-ASCII byte (>= 0x80) in s[pos..len)
 static inline size_t find_next_non_ascii(const uint8_t* p, size_t pos, size_t len) noexcept {
 #if defined(HALO_SIMD_AVX512)
@@ -362,9 +415,11 @@ static inline size_t find_next_non_ascii(const uint8_t* p, size_t pos, size_t le
     while (pos < len && p[pos] < 0x80) ++pos;
     return pos;
 }
+#endif
 
+#if !defined(HALO_TU) || HALO_TU == 3 || HALO_TU == 4
 // SIMD accelerated scanner for ASCII lowercase runs [a-z]+ (for long tokens)
-static inline size_t scan_lower_run(const uint8_t* p, size_t pos, size_t len) noexcept {
+inline size_t scan_lower_run(const uint8_t* p, size_t pos, size_t len) noexcept {
 #if defined(HALO_SIMD_AVX2)
     while (pos + 32 <= len) {
         __m256i v = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(p + pos));
@@ -390,7 +445,7 @@ static inline size_t scan_lower_run(const uint8_t* p, size_t pos, size_t len) no
     return pos;
 }
 
-static inline size_t scan_alpha_run(const uint8_t* p, size_t pos, size_t len) noexcept {
+inline size_t scan_alpha_run(const uint8_t* p, size_t pos, size_t len) noexcept {
 #if defined(HALO_SIMD_AVX2)
     while (pos + 32 <= len) {
         __m256i v = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(p + pos));
@@ -416,6 +471,7 @@ static inline size_t scan_alpha_run(const uint8_t* p, size_t pos, size_t len) no
     }
     return pos;
 }
+#endif
 
 // ---------------------------------------------------------------------------
 // GPT-2 ByteLevel inverse mapping (Unicode codepoint -> raw byte)
@@ -440,12 +496,12 @@ struct ByteLevelTables {
     }
 };
 
-static inline const ByteLevelTables& byte_level_tables() noexcept {
+inline const ByteLevelTables& byte_level_tables() noexcept {
     static const ByteLevelTables tbl;
     return tbl;
 }
 
-static inline bool decode_utf8_cp(const uint8_t* s, size_t len, size_t& pos, uint32_t& cp) noexcept {
+inline bool decode_utf8_cp(const uint8_t* s, size_t len, size_t& pos, uint32_t& cp) noexcept {
     if (pos >= len) return false;
     uint8_t b0 = s[pos];
     if (b0 < 0x80) {
@@ -473,7 +529,7 @@ static inline bool decode_utf8_cp(const uint8_t* s, size_t len, size_t& pos, uin
     return false;
 }
 
-static inline void append_utf8_cp(std::string& out, uint32_t cp) {
+inline void append_utf8_cp(std::string& out, uint32_t cp) {
     if (cp < 0x80) {
         out.push_back(static_cast<char>(cp));
     } else if (cp < 0x800) {
@@ -492,7 +548,7 @@ static inline void append_utf8_cp(std::string& out, uint32_t cp) {
 }
 
 // Convert a ByteLevel-encoded UTF-8 vocab string back to raw bytes.
-static inline bool bytelevel_str_to_raw(const uint8_t* s, size_t len, std::string& out) {
+inline bool bytelevel_str_to_raw(const uint8_t* s, size_t len, std::string& out) {
     out.clear();
     out.reserve(len);
     const auto& tbl = byte_level_tables();
@@ -701,9 +757,9 @@ struct TrieNode {
     uint8_t flags = 0;         // bit 0: special, bit 1: complex (lstrip/rstrip/single_word/normalized), bit 2: guard
 };
 
-static constexpr uint8_t kTrieFlagSpecial = 1 << 0;
-static constexpr uint8_t kTrieFlagComplex = 1 << 1;
-static constexpr uint8_t kTrieFlagGuard = 1 << 2;
+inline constexpr uint8_t kTrieFlagSpecial = 1 << 0;
+inline constexpr uint8_t kTrieFlagComplex = 1 << 1;
+inline constexpr uint8_t kTrieFlagGuard = 1 << 2;
 
 class CompactPrefixTrie {
 public:
@@ -713,78 +769,7 @@ public:
         uint8_t flags;
     };
 
-    void build(const std::vector<RawEntry>& entries) {
-        nodes_.clear();
-        edges_.clear();
-        std::memset(starter_bitmap_, 0, sizeof(starter_bitmap_));
-        num_starters_ = 0;
-        if (entries.empty()) return;
-
-        struct BuildNode {
-            std::vector<std::pair<uint8_t, int32_t>> children;
-            int32_t token_id = -1;
-            uint8_t flags = 0;
-        };
-        std::vector<BuildNode> bnodes(1);
-
-        for (const auto& e : entries) {
-            if (e.bytes.empty()) continue;
-            uint8_t first = static_cast<uint8_t>(e.bytes[0]);
-            starter_bitmap_[first >> 6] |= (1ULL << (first & 63));
-            int32_t cur = 0;
-            for (unsigned char ch : e.bytes) {
-                int32_t nxt = -1;
-                for (const auto& kv : bnodes[cur].children) {
-                    if (kv.first == ch) {
-                        nxt = kv.second;
-                        break;
-                    }
-                }
-                if (nxt < 0) {
-                    nxt = static_cast<int32_t>(bnodes.size());
-                    bnodes[cur].children.push_back({ch, nxt});
-                    bnodes.emplace_back();
-                }
-                cur = nxt;
-            }
-            // If both a real added_token and a guard share exact bytes, preserve flags & token_id
-            if (bnodes[cur].token_id < 0 && e.token_id >= 0) {
-                bnodes[cur].token_id = e.token_id;
-            }
-            bnodes[cur].flags |= e.flags;
-        }
-
-        // Flatten into contiguous CSR arrays for cache locality
-        nodes_.resize(bnodes.size());
-        for (size_t i = 0; i < bnodes.size(); ++i) {
-            auto& ch = bnodes[i].children;
-            std::sort(ch.begin(), ch.end());
-            nodes_[i].first_edge = static_cast<int32_t>(edges_.size());
-            nodes_[i].num_edges = static_cast<int32_t>(ch.size());
-            nodes_[i].token_id = bnodes[i].token_id;
-            nodes_[i].flags = bnodes[i].flags;
-            for (const auto& kv : ch) {
-                edges_.push_back({kv.first, kv.second});
-            }
-        }
-
-        // Collect starter bytes (exact SIMD path up to 8 unique starters via nibble lookup)
-        std::memset(starter_lo_mask_, 0, sizeof(starter_lo_mask_));
-        std::memset(starter_hi_mask_, 0, sizeof(starter_hi_mask_));
-        int count = 0;
-        for (int b = 0; b < 256; ++b) {
-            if ((starter_bitmap_[b >> 6] >> (b & 63)) & 1ULL) {
-                if (count < 8) {
-                    starter_bytes_[count] = static_cast<uint8_t>(b);
-                    uint8_t bit = static_cast<uint8_t>(1U << count);
-                    starter_lo_mask_[b & 0x0F] |= bit;
-                    starter_hi_mask_[(b >> 4) & 0x0F] |= bit;
-                }
-                ++count;
-            }
-        }
-        num_starters_ = count;
-    }
+    HALO_INTERNAL void build(const std::vector<RawEntry>& entries);
 
     inline bool is_starter(uint8_t b) const noexcept {
         return ((starter_bitmap_[b >> 6] >> (b & 63)) & 1ULL) != 0;
@@ -859,6 +844,162 @@ private:
     int num_starters_ = 0;
 };
 
+class FastJsonReader;
+
+// Standard HuggingFace BPE split regex strings
+inline constexpr std::string_view kPatternO200K =
+    R"([^\r\n\p{L}\p{N}]?[\p{Lu}\p{Lt}\p{Lm}\p{Lo}\p{M}]*[\p{Ll}\p{Lm}\p{Lo}\p{M}]+(?i:'s|'t|'re|'ve|'m|'ll|'d)?|[^\r\n\p{L}\p{N}]?[\p{Lu}\p{Lt}\p{Lm}\p{Lo}\p{M}]+[\p{Ll}\p{Lm}\p{Lo}\p{M}]*(?i:'s|'t|'re|'ve|'m|'ll|'d)?|\p{N}{1,3}| ?[^\s\p{L}\p{N}]+[\r\n/]*|\s*[\r\n]+|\s+(?!\S)|\s+)";
+inline constexpr std::string_view kPatternTekken =
+    R"([^\r\n\p{L}\p{N}]?[\p{Lu}\p{Lt}\p{Lm}\p{Lo}\p{M}]*[\p{Ll}\p{Lm}\p{Lo}\p{M}]+|[^\r\n\p{L}\p{N}]?[\p{Lu}\p{Lt}\p{Lm}\p{Lo}\p{M}]+[\p{Ll}\p{Lm}\p{Lo}\p{M}]*|\p{N}| ?[^\s\p{L}\p{N}]+[\r\n/]*|\s*[\r\n]+|\s+(?!\S)|\s+)";
+inline constexpr std::string_view kPatternQwen2 =
+    R"((?i:'s|'t|'re|'ve|'m|'ll|'d)|[^\r\n\p{L}\p{N}]?\p{L}+|\p{N}| ?[^\s\p{L}\p{N}]+[\r\n]*|\s*[\r\n]+|\s+(?!\S)|\s+)";
+inline constexpr std::string_view kPatternCl100K =
+    R"((?i:'s|'t|'re|'ve|'m|'ll|'d)|[^\r\n\p{L}\p{N}]?\p{L}+|\p{N}{1,3}| ?[^\s\p{L}\p{N}]+[\r\n]*|\s*[\r\n]+|\s+(?!\S)|\s+)";
+inline constexpr std::string_view kPatternGpt2 =
+    R"('s|'t|'re|'ve|'m|'ll|'d| ?\p{L}+| ?\p{N}+| ?[^\s\p{L}\p{N}]+|\s+(?!\S)|\s+)";
+inline constexpr std::string_view kSpieceSpace = "\xe2\x96\x81";
+
+// ---------------------------------------------------------------------------
+// Compiled Universal BPE Model
+// ---------------------------------------------------------------------------
+
+struct NativeBpeModel {
+    TokenizerMode mode = MODE_UNSUPPORTED;
+    NormalizerKind normalizer = NORM_NONE;
+    bool ignore_merges = false;
+    bool byte_fallback = false;
+    bool fuse_unk = false;
+    bool fallback_non_ascii_all = false;
+    bool has_complex_added = false;
+    bool has_strip_added = false;
+    bool any_guard_has_nl = false;
+    int32_t unk_id = -1;
+
+    int32_t byte_to_id[256]{};
+    int32_t byte_fallback_id[256]{};
+    int32_t ascii_to_id[128]{};
+
+    MergeHashTable merges;
+    BytesToIdTable raw_vocab;       // Raw bytes -> id (used when ignore_merges == true)
+    CodepointToIdTable spiece_cp;   // Non-ASCII UTF-8 codepoint -> id (for SentencePiece BPE)
+    CompactPrefixTrie trie;         // Added tokens + SentencePiece crossing guards
+
+    size_t vocab_size = 0;
+    size_t merge_count = 0;
+    size_t added_count = 0;
+    size_t json_added_count = 0;
+
+    HALO_INTERNAL bool compile_from_json(const char* json_bytes, size_t json_len, int compile_threads = 0);
+
+private:
+    bool parse_normalizer(FastJsonReader& r);
+    static bool parse_pattern_string(FastJsonReader& r, std::string& out_str, bool& is_string_pat);
+    static bool parse_split_obj(
+        FastJsonReader& r, std::string& out_regex, std::string& out_str, bool& is_regex, bool& is_str,
+        std::string& behavior, bool& invert);
+    static bool parse_pre_tokenizer(
+        FastJsonReader& r,
+        std::string& out_regex,
+        bool& is_bytelevel_split,
+        bool& is_bytelevel_gpt2,
+        bool& is_null,
+        bool& is_space_split,
+        bool& is_metaspace_never,
+        bool& pretok_ok);
+    bool parse_added_tokens(
+        FastJsonReader& r,
+        std::vector<CompactPrefixTrie::RawEntry>& out_entries,
+        std::vector<std::string>& norm_spiece_guards);
+    static const char* find_pretty_vocab_end(const char* obj_start, const char* json_end) noexcept;
+    static const char* find_tail_merges_end(const char* arr_start, const char* json_end) noexcept;
+    bool parse_model_header(
+        FastJsonReader& r,
+        std::string& model_type,
+        bool& has_dropout,
+        bool& has_prefix_suffix,
+        std::string& unk_token,
+        const char*& vocab_start,
+        const char*& vocab_end,
+        const char*& merges_start,
+        const char*& merges_end);
+};
+
+#if !defined(HALO_TU) || HALO_TU == 7
+void CompactPrefixTrie::build(const std::vector<RawEntry>& entries) {
+    nodes_.clear();
+    edges_.clear();
+    std::memset(starter_bitmap_, 0, sizeof(starter_bitmap_));
+    num_starters_ = 0;
+    if (entries.empty()) return;
+
+    struct BuildNode {
+        std::vector<std::pair<uint8_t, int32_t>> children;
+        int32_t token_id = -1;
+        uint8_t flags = 0;
+    };
+    std::vector<BuildNode> bnodes(1);
+
+    for (const auto& e : entries) {
+        if (e.bytes.empty()) continue;
+        uint8_t first = static_cast<uint8_t>(e.bytes[0]);
+        starter_bitmap_[first >> 6] |= (1ULL << (first & 63));
+        int32_t cur = 0;
+        for (unsigned char ch : e.bytes) {
+            int32_t nxt = -1;
+            for (const auto& kv : bnodes[cur].children) {
+                if (kv.first == ch) {
+                    nxt = kv.second;
+                    break;
+                }
+            }
+            if (nxt < 0) {
+                nxt = static_cast<int32_t>(bnodes.size());
+                bnodes[cur].children.push_back({ch, nxt});
+                bnodes.emplace_back();
+            }
+            cur = nxt;
+        }
+        // If both a real added_token and a guard share exact bytes, preserve flags & token_id
+        if (bnodes[cur].token_id < 0 && e.token_id >= 0) {
+            bnodes[cur].token_id = e.token_id;
+        }
+        bnodes[cur].flags |= e.flags;
+    }
+
+    // Flatten into contiguous CSR arrays for cache locality
+    nodes_.resize(bnodes.size());
+    for (size_t i = 0; i < bnodes.size(); ++i) {
+        auto& ch = bnodes[i].children;
+        std::sort(ch.begin(), ch.end());
+        nodes_[i].first_edge = static_cast<int32_t>(edges_.size());
+        nodes_[i].num_edges = static_cast<int32_t>(ch.size());
+        nodes_[i].token_id = bnodes[i].token_id;
+        nodes_[i].flags = bnodes[i].flags;
+        for (const auto& kv : ch) {
+            edges_.push_back({kv.first, kv.second});
+        }
+    }
+
+    // Collect starter bytes (exact SIMD path up to 8 unique starters via nibble lookup)
+    std::memset(starter_lo_mask_, 0, sizeof(starter_lo_mask_));
+    std::memset(starter_hi_mask_, 0, sizeof(starter_hi_mask_));
+    int count = 0;
+    for (int b = 0; b < 256; ++b) {
+        if ((starter_bitmap_[b >> 6] >> (b & 63)) & 1ULL) {
+            if (count < 8) {
+                starter_bytes_[count] = static_cast<uint8_t>(b);
+                uint8_t bit = static_cast<uint8_t>(1U << count);
+                starter_lo_mask_[b & 0x0F] |= bit;
+                starter_hi_mask_[(b >> 4) & 0x0F] |= bit;
+            }
+            ++count;
+        }
+    }
+    num_starters_ = count;
+}
+#endif
+
+#if !defined(HALO_TU) || HALO_TU == 1 || HALO_TU == 7
 // ---------------------------------------------------------------------------
 // Fast zero-allocation streaming JSON parser for tokenizer.json
 // ---------------------------------------------------------------------------
@@ -1075,51 +1216,10 @@ private:
     const char* p_;
     const char* end_;
 };
+#endif
 
-// Standard HuggingFace BPE split regex strings
-static constexpr std::string_view kPatternO200K =
-    R"([^\r\n\p{L}\p{N}]?[\p{Lu}\p{Lt}\p{Lm}\p{Lo}\p{M}]*[\p{Ll}\p{Lm}\p{Lo}\p{M}]+(?i:'s|'t|'re|'ve|'m|'ll|'d)?|[^\r\n\p{L}\p{N}]?[\p{Lu}\p{Lt}\p{Lm}\p{Lo}\p{M}]+[\p{Ll}\p{Lm}\p{Lo}\p{M}]*(?i:'s|'t|'re|'ve|'m|'ll|'d)?|\p{N}{1,3}| ?[^\s\p{L}\p{N}]+[\r\n/]*|\s*[\r\n]+|\s+(?!\S)|\s+)";
-static constexpr std::string_view kPatternTekken =
-    R"([^\r\n\p{L}\p{N}]?[\p{Lu}\p{Lt}\p{Lm}\p{Lo}\p{M}]*[\p{Ll}\p{Lm}\p{Lo}\p{M}]+|[^\r\n\p{L}\p{N}]?[\p{Lu}\p{Lt}\p{Lm}\p{Lo}\p{M}]+[\p{Ll}\p{Lm}\p{Lo}\p{M}]*|\p{N}| ?[^\s\p{L}\p{N}]+[\r\n/]*|\s*[\r\n]+|\s+(?!\S)|\s+)";
-static constexpr std::string_view kPatternQwen2 =
-    R"((?i:'s|'t|'re|'ve|'m|'ll|'d)|[^\r\n\p{L}\p{N}]?\p{L}+|\p{N}| ?[^\s\p{L}\p{N}]+[\r\n]*|\s*[\r\n]+|\s+(?!\S)|\s+)";
-static constexpr std::string_view kPatternCl100K =
-    R"((?i:'s|'t|'re|'ve|'m|'ll|'d)|[^\r\n\p{L}\p{N}]?\p{L}+|\p{N}{1,3}| ?[^\s\p{L}\p{N}]+[\r\n]*|\s*[\r\n]+|\s+(?!\S)|\s+)";
-static constexpr std::string_view kPatternGpt2 =
-    R"('s|'t|'re|'ve|'m|'ll|'d| ?\p{L}+| ?\p{N}+| ?[^\s\p{L}\p{N}]+|\s+(?!\S)|\s+)";
-static constexpr std::string_view kSpieceSpace = "\xe2\x96\x81";
-
-// ---------------------------------------------------------------------------
-// Compiled Universal BPE Model
-// ---------------------------------------------------------------------------
-
-struct NativeBpeModel {
-    TokenizerMode mode = MODE_UNSUPPORTED;
-    NormalizerKind normalizer = NORM_NONE;
-    bool ignore_merges = false;
-    bool byte_fallback = false;
-    bool fuse_unk = false;
-    bool fallback_non_ascii_all = false;
-    bool has_complex_added = false;
-    bool has_strip_added = false;
-    bool any_guard_has_nl = false;
-    int32_t unk_id = -1;
-
-    int32_t byte_to_id[256]{};
-    int32_t byte_fallback_id[256]{};
-    int32_t ascii_to_id[128]{};
-
-    MergeHashTable merges;
-    BytesToIdTable raw_vocab;       // Raw bytes -> id (used when ignore_merges == true)
-    CodepointToIdTable spiece_cp;   // Non-ASCII UTF-8 codepoint -> id (for SentencePiece BPE)
-    CompactPrefixTrie trie;         // Added tokens + SentencePiece crossing guards
-
-    size_t vocab_size = 0;
-    size_t merge_count = 0;
-    size_t added_count = 0;
-    size_t json_added_count = 0;
-
-    bool compile_from_json(const char* json_bytes, size_t json_len, int compile_threads = 0) {
+#if !defined(HALO_TU) || HALO_TU == 1
+bool NativeBpeModel::compile_from_json(const char* json_bytes, size_t json_len, int compile_threads) {
         mode = MODE_UNSUPPORTED;
         normalizer = NORM_NONE;
         for (int i = 0; i < 256; ++i) {
@@ -1908,9 +2008,10 @@ struct NativeBpeModel {
         trie.build(added_entries);
         return true;
     }
+#endif
 
-private:
-    bool parse_normalizer(FastJsonReader& r) {
+#if !defined(HALO_TU) || HALO_TU == 7
+bool NativeBpeModel::parse_normalizer(FastJsonReader& r) {
         r.skip_ws();
         if (r.peek() == 'n') {
             if (!r.read_null()) return false;
@@ -1952,7 +2053,7 @@ private:
         return true;
     }
 
-    static bool parse_pattern_string(FastJsonReader& r, std::string& out_str, bool& is_string_pat) {
+bool NativeBpeModel::parse_pattern_string(FastJsonReader& r, std::string& out_str, bool& is_string_pat) {
         is_string_pat = false;
         if (!r.expect('{')) return false;
         std::string k;
@@ -1975,7 +2076,7 @@ private:
         return true;
     }
 
-    static bool parse_split_obj(
+bool NativeBpeModel::parse_split_obj(
         FastJsonReader& r, std::string& out_regex, std::string& out_str, bool& is_regex, bool& is_str,
         std::string& behavior, bool& invert
     ) {
@@ -2026,7 +2127,7 @@ private:
         return true;
     }
 
-    static bool parse_pre_tokenizer(
+bool NativeBpeModel::parse_pre_tokenizer(
         FastJsonReader& r,
         std::string& out_regex,
         bool& is_bytelevel_split,
@@ -2194,7 +2295,7 @@ private:
         return true;
     }
 
-    bool parse_added_tokens(
+bool NativeBpeModel::parse_added_tokens(
         FastJsonReader& r,
         std::vector<CompactPrefixTrie::RawEntry>& out_entries,
         std::vector<std::string>& norm_spiece_guards
@@ -2269,7 +2370,7 @@ private:
         return true;
     }
 
-    static const char* find_pretty_vocab_end(const char* obj_start, const char* json_end) noexcept {
+const char* NativeBpeModel::find_pretty_vocab_end(const char* obj_start, const char* json_end) noexcept {
         if (!obj_start || obj_start >= json_end || *obj_start != '{') return nullptr;
         const size_t probe = std::min<size_t>(64, static_cast<size_t>(json_end - obj_start - 1));
         if (!std::memchr(obj_start + 1, '\n', probe)) return nullptr;
@@ -2294,7 +2395,7 @@ private:
         return nullptr;
     }
 
-    static const char* find_tail_merges_end(const char* arr_start, const char* json_end) noexcept {
+const char* NativeBpeModel::find_tail_merges_end(const char* arr_start, const char* json_end) noexcept {
         if (!arr_start || arr_start >= json_end || *arr_start != '[') return nullptr;
         const char* p = json_end;
         auto skip_ws_back = [&]() {
@@ -2313,7 +2414,7 @@ private:
         return p - 1;
     }
 
-    bool parse_model_header(
+bool NativeBpeModel::parse_model_header(
         FastJsonReader& r,
         std::string& model_type,
         bool& has_dropout,
@@ -2395,7 +2496,7 @@ private:
         }
         return true;
     }
-};
+#endif
 
 // ---------------------------------------------------------------------------
 // Ephemeral Per-Call Thread-Local L1 Word Cache + Zero-Allocation BPE Merger
@@ -2466,6 +2567,191 @@ struct ThreadBpeScratch {
     }
 };
 
+struct FallbackSpan {
+    uint64_t byte_start;  // offset inside chunk's Arrow data buffer
+    uint32_t byte_len;
+    int32_t chunk_idx;
+};
+
+struct ArrowStringChunk {
+    const uint8_t* data_ptr;
+    const void* offsets_ptr;
+    const uint8_t* null_bitmap_ptr;
+    int64_t array_offset;
+    int64_t length;
+    int32_t is_large;
+};
+
+alignas(64) extern HALO_INTERNAL uint8_t g_ucd_bmp[65536];
+extern HALO_INTERNAL bool g_ucd_bmp_ready;
+
+HALO_INTERNAL HALO_NOINLINE void run_bpe_merges(
+    const NativeBpeModel& model,
+    int32_t* syms,
+    int32_t n,
+    ThreadBpeScratch& sc,
+    std::vector<int32_t>& out
+);
+
+HALO_INTERNAL HALO_NOINLINE void encode_bytelevel_piece_miss(
+    const NativeBpeModel& model,
+    const uint8_t* p,
+    size_t len,
+    uint64_t raw,
+    uint32_t slot_idx,
+    ThreadBpeScratch& sc,
+    std::vector<int32_t>& dst
+);
+
+HALO_INTERNAL HALO_NOINLINE void encode_bytelevel_piece_long(
+    const NativeBpeModel& model,
+    const uint8_t* p,
+    size_t len,
+    ThreadBpeScratch& sc,
+    std::vector<int32_t>& dst
+);
+
+HALO_INTERNAL HALO_NOINLINE void encode_spiece_piece_miss(
+    const NativeBpeModel& model,
+    const uint8_t* p,
+    size_t len,
+    bool is_ascii,
+    uint64_t raw,
+    uint32_t slot_idx,
+    ThreadBpeScratch& sc,
+    std::vector<int32_t>& dst
+);
+
+HALO_INTERNAL HALO_NOINLINE void encode_spiece_piece_long(
+    const NativeBpeModel& model,
+    const uint8_t* p,
+    size_t len,
+    bool is_ascii,
+    ThreadBpeScratch& sc,
+    std::vector<int32_t>& dst
+);
+
+HALO_INTERNAL void dispatch_ascii_bytelevel(
+    const NativeBpeModel& model,
+    const uint8_t* s,
+    size_t len,
+    ThreadBpeScratch& sc,
+    std::vector<int32_t>& dst
+);
+
+HALO_INTERNAL void tokenize_spiece_segment(
+    const NativeBpeModel& model,
+    const uint8_t* s,
+    size_t len,
+    bool ascii_subsplit,
+    ThreadBpeScratch& sc,
+    std::vector<int32_t>& dst
+);
+
+HALO_INTERNAL void tokenize_bytelevel_segment_with_non_ascii(
+    const NativeBpeModel& model,
+    const uint8_t* s,
+    size_t len,
+    int32_t chunk_idx,
+    uint64_t base_byte_off,
+    ThreadBpeScratch& sc,
+    std::vector<int32_t>& dst,
+    std::vector<FallbackSpan>& fallbacks,
+    bool& row_has_fb
+);
+
+HALO_INTERNAL void tokenize_spiece_line_carved(
+    const NativeBpeModel& model,
+    const uint8_t* doc,
+    size_t len,
+    int32_t chunk_idx,
+    uint64_t doc_byte_off,
+    bool skip_special,
+    bool check_trie,
+    ThreadBpeScratch& sc,
+    std::vector<int32_t>& dst,
+    std::vector<FallbackSpan>& fallbacks,
+    bool& row_has_fb
+);
+
+// Encode one ByteLevel raw-byte piece: tiny inline L1-cache hit path + out-of-line noinline miss/long path.
+inline void encode_bytelevel_piece(
+    const NativeBpeModel& model,
+    const uint8_t* p,
+    size_t len,
+    ThreadBpeScratch& sc,
+    std::vector<int32_t>& dst
+) {
+    if (len == 0) return;
+    if (len == 1) {
+        dst.push_back(model.byte_to_id[p[0]]);
+        return;
+    }
+    if (HALO_LIKELY(len <= kMaxInlineCacheWordLen)) {
+        const uint64_t raw = load_padded_u64(p, len);
+        const uint32_t slot_idx = cache_slot_inline(raw, len);
+        const InlineWordSlot& slot = sc.inline_cache[slot_idx];
+        const uint32_t meta = slot.meta;
+        if (HALO_LIKELY((meta >> 28) == len && slot.tag == raw)) {
+            const uint32_t mode = (meta >> 24) & 0xFU;
+            if (HALO_LIKELY(mode == 1)) {
+                dst.push_back(static_cast<int32_t>(slot.val_or_off));
+            } else if (mode == 2) {
+                dst.push_back(static_cast<int32_t>(slot.val_or_off));
+                dst.push_back(static_cast<int32_t>(meta & 0x00FFFFFFU));
+            } else {
+                const uint32_t vlen = meta & 0x00FFFFFFU;
+                const int32_t* vp = sc.val_arena.data() + slot.val_or_off;
+                dst.insert(dst.end(), vp, vp + vlen);
+            }
+            return;
+        }
+        encode_bytelevel_piece_miss(model, p, len, raw, slot_idx, sc, dst);
+        return;
+    }
+    encode_bytelevel_piece_long(model, p, len, sc, dst);
+}
+
+// Encode one SentencePiece (Replace " " -> "▁") piece: tiny inline L1-cache hit path + out-of-line miss/long path.
+inline void encode_spiece_piece(
+    const NativeBpeModel& model,
+    const uint8_t* p,
+    size_t len,
+    bool is_ascii,
+    ThreadBpeScratch& sc,
+    std::vector<int32_t>& dst
+) {
+    if (len == 0) return;
+    if (len == 1 && is_ascii) {
+        dst.push_back(model.ascii_to_id[p[0]]);
+        return;
+    }
+    if (HALO_LIKELY(len <= kMaxInlineCacheWordLen)) {
+        const uint64_t raw = load_padded_u64(p, len);
+        const uint32_t slot_idx = cache_slot_inline(raw, len);
+        const InlineWordSlot& slot = sc.inline_cache[slot_idx];
+        const uint32_t meta = slot.meta;
+        if (HALO_LIKELY((meta >> 28) == len && slot.tag == raw)) {
+            const uint32_t mode = (meta >> 24) & 0xFU;
+            if (HALO_LIKELY(mode == 1)) {
+                dst.push_back(static_cast<int32_t>(slot.val_or_off));
+            } else if (mode == 2) {
+                dst.push_back(static_cast<int32_t>(slot.val_or_off));
+                dst.push_back(static_cast<int32_t>(meta & 0x00FFFFFFU));
+            } else {
+                const uint32_t vlen = meta & 0x00FFFFFFU;
+                const int32_t* vp = sc.val_arena.data() + slot.val_or_off;
+                dst.insert(dst.end(), vp, vp + vlen);
+            }
+            return;
+        }
+        encode_spiece_piece_miss(model, p, len, is_ascii, raw, slot_idx, sc, dst);
+        return;
+    }
+    encode_spiece_piece_long(model, p, len, is_ascii, sc, dst);
+}
+
+#if !defined(HALO_TU) || HALO_TU == 2
 static inline void heap_push(std::vector<uint64_t>& h, uint64_t val) {
     h.push_back(val);
     size_t i = h.size() - 1;
@@ -2501,7 +2787,7 @@ static inline uint64_t heap_pop(std::vector<uint64_t>& h) noexcept {
 
 // Zero-allocation stack fast path for pieces <= 24 symbols (98%+ of BPE cache misses),
 // exact min-heap arena path for longer pieces. Exact HF tokenizers (rank, pos) tie-breaking.
-static inline void run_bpe_merges(
+HALO_INTERNAL HALO_NOINLINE void run_bpe_merges(
     const NativeBpeModel& model,
     int32_t* syms,
     int32_t n,
@@ -2646,82 +2932,66 @@ static inline void run_bpe_merges(
     }
 }
 
-// Encode one ByteLevel raw-byte piece using L1 cache -> ignore_merges vocab -> stack BPE
-static inline void encode_bytelevel_piece(
+// Out-of-line ByteLevel short-piece cache miss (1..8 bytes)
+HALO_INTERNAL HALO_NOINLINE void encode_bytelevel_piece_miss(
+    const NativeBpeModel& model,
+    const uint8_t* p,
+    size_t len,
+    uint64_t raw,
+    uint32_t slot_idx,
+    ThreadBpeScratch& sc,
+    std::vector<int32_t>& dst
+) {
+    InlineWordSlot& slot = sc.inline_cache[slot_idx];
+
+    // Cache miss: check direct raw vocab if ignore_merges == true
+    if (model.ignore_merges) {
+        int32_t direct = model.raw_vocab.find(p, len);
+        if (direct >= 0) {
+            slot.tag = raw;
+            slot.val_or_off = static_cast<uint32_t>(direct);
+            slot.meta = (static_cast<uint32_t>(len) << 28) | (1U << 24);
+            dst.push_back(direct);
+            return;
+        }
+    }
+
+    int32_t syms[8];
+    for (size_t i = 0; i < len; ++i) syms[i] = model.byte_to_id[p[i]];
+    run_bpe_merges(model, syms, static_cast<int32_t>(len), sc, sc.piece_out);
+
+    const size_t n_out = sc.piece_out.size();
+    if (n_out == 1) {
+        slot.tag = raw;
+        slot.val_or_off = static_cast<uint32_t>(sc.piece_out[0]);
+        slot.meta = (static_cast<uint32_t>(len) << 28) | (1U << 24);
+        dst.push_back(sc.piece_out[0]);
+    } else if (n_out == 2 && sc.piece_out[1] >= 0 && sc.piece_out[1] < (1 << 24)) {
+        slot.tag = raw;
+        slot.val_or_off = static_cast<uint32_t>(sc.piece_out[0]);
+        slot.meta = (static_cast<uint32_t>(len) << 28) | (2U << 24) | static_cast<uint32_t>(sc.piece_out[1]);
+        dst.push_back(sc.piece_out[0]);
+        dst.push_back(sc.piece_out[1]);
+    } else {
+        if (n_out < (1U << 24) && sc.val_arena.size() + n_out < (1U << 28)) {
+            uint32_t voff = static_cast<uint32_t>(sc.val_arena.size());
+            sc.val_arena.insert(sc.val_arena.end(), sc.piece_out.begin(), sc.piece_out.end());
+            slot.tag = raw;
+            slot.val_or_off = voff;
+            slot.meta = (static_cast<uint32_t>(len) << 28) | (3U << 24) | static_cast<uint32_t>(n_out);
+        }
+        dst.insert(dst.end(), sc.piece_out.begin(), sc.piece_out.end());
+    }
+}
+
+// Out-of-line ByteLevel medium (9..96B) and long (>96B) piece encoder
+HALO_INTERNAL HALO_NOINLINE void encode_bytelevel_piece_long(
     const NativeBpeModel& model,
     const uint8_t* p,
     size_t len,
     ThreadBpeScratch& sc,
     std::vector<int32_t>& dst
 ) {
-    if (len == 0) return;
-    if (len == 1) {
-        dst.push_back(model.byte_to_id[p[0]]);
-        return;
-    }
-
-    // Fast path 1: 16-byte zero-split inline L1 cache lookup (zero memcmp, zero key_arena, 1- & 2-token inline!)
-    if (len <= kMaxInlineCacheWordLen) {
-        const uint64_t raw = load_padded_u64(p, len);
-        const uint32_t slot_idx = cache_slot_inline(raw, len);
-        InlineWordSlot& slot = sc.inline_cache[slot_idx];
-        const uint32_t meta = slot.meta;
-        if ((meta >> 28) == len && slot.tag == raw) {
-            const uint32_t mode = (meta >> 24) & 0xFU;
-            if (mode == 1) {
-                dst.push_back(static_cast<int32_t>(slot.val_or_off));
-            } else if (mode == 2) {
-                dst.push_back(static_cast<int32_t>(slot.val_or_off));
-                dst.push_back(static_cast<int32_t>(meta & 0x00FFFFFFU));
-            } else {
-                const uint32_t vlen = meta & 0x00FFFFFFU;
-                const int32_t* vp = sc.val_arena.data() + slot.val_or_off;
-                dst.insert(dst.end(), vp, vp + vlen);
-            }
-            return;
-        }
-
-        // Cache miss: check direct raw vocab if ignore_merges == true
-        if (model.ignore_merges) {
-            int32_t direct = model.raw_vocab.find(p, len);
-            if (direct >= 0) {
-                slot.tag = raw;
-                slot.val_or_off = static_cast<uint32_t>(direct);
-                slot.meta = (static_cast<uint32_t>(len) << 28) | (1U << 24);
-                dst.push_back(direct);
-                return;
-            }
-        }
-
-        int32_t syms[8];
-        for (size_t i = 0; i < len; ++i) syms[i] = model.byte_to_id[p[i]];
-        run_bpe_merges(model, syms, static_cast<int32_t>(len), sc, sc.piece_out);
-
-        const size_t n_out = sc.piece_out.size();
-        if (n_out == 1) {
-            slot.tag = raw;
-            slot.val_or_off = static_cast<uint32_t>(sc.piece_out[0]);
-            slot.meta = (static_cast<uint32_t>(len) << 28) | (1U << 24);
-            dst.push_back(sc.piece_out[0]);
-        } else if (n_out == 2 && sc.piece_out[1] >= 0 && sc.piece_out[1] < (1 << 24)) {
-            slot.tag = raw;
-            slot.val_or_off = static_cast<uint32_t>(sc.piece_out[0]);
-            slot.meta = (static_cast<uint32_t>(len) << 28) | (2U << 24) | static_cast<uint32_t>(sc.piece_out[1]);
-            dst.push_back(sc.piece_out[0]);
-            dst.push_back(sc.piece_out[1]);
-        } else {
-            if (n_out < (1U << 24) && sc.val_arena.size() + n_out < (1U << 28)) {
-                uint32_t voff = static_cast<uint32_t>(sc.val_arena.size());
-                sc.val_arena.insert(sc.val_arena.end(), sc.piece_out.begin(), sc.piece_out.end());
-                slot.tag = raw;
-                slot.val_or_off = voff;
-                slot.meta = (static_cast<uint32_t>(len) << 28) | (3U << 24) | static_cast<uint32_t>(n_out);
-            }
-            dst.insert(dst.end(), sc.piece_out.begin(), sc.piece_out.end());
-        }
-        return;
-    }
-
     // Fast path 2: medium word (9..96 bytes) dedicated cache (zero conflict with hot short words!)
     if (len <= kMaxCachedWordLen) {
         uint64_t h = hash_bytes64(p, len);
@@ -2799,8 +3069,103 @@ static inline void encode_bytelevel_piece(
     dst.insert(dst.end(), sc.piece_out.begin(), sc.piece_out.end());
 }
 
-// Encode one SentencePiece (Replace " " -> "▁") piece (ASCII or full UTF-8 with byte_fallback!)
-static inline void encode_spiece_piece(
+static inline void populate_spiece_symbols(
+    const NativeBpeModel& model, const uint8_t* p, size_t len, bool is_ascii, ThreadBpeScratch& sc
+) {
+    sc.sym.clear();
+    if (is_ascii) {
+        sc.sym.resize(len);
+        for (size_t i = 0; i < len; ++i) sc.sym[i] = model.ascii_to_id[p[i]];
+        return;
+    }
+    size_t pos = 0;
+    bool last_unk = false;
+    while (pos < len) {
+        uint8_t b0 = p[pos];
+        if (b0 < 128) {
+            int32_t id = model.ascii_to_id[b0];
+            if (!(model.fuse_unk && id == model.unk_id && last_unk)) {
+                sc.sym.push_back(id);
+            }
+            last_unk = (id == model.unk_id && model.unk_id >= 0);
+            ++pos;
+        } else {
+            size_t start_pos = pos;
+            uint32_t cp = 0;
+            decode_utf8_cp(p, len, pos, cp);
+            int32_t id = model.spiece_cp.find(cp);
+            if (id >= 0) {
+                sc.sym.push_back(id);
+                last_unk = false;
+            } else if (model.byte_fallback) {
+                for (size_t k = start_pos; k < pos; ++k) {
+                    int32_t bid = model.byte_fallback_id[p[k]];
+                    if (bid >= 0) {
+                        sc.sym.push_back(bid);
+                        last_unk = false;
+                    } else if (model.unk_id >= 0) {
+                        if (!(model.fuse_unk && last_unk)) sc.sym.push_back(model.unk_id);
+                        last_unk = true;
+                    }
+                }
+            } else if (model.unk_id >= 0) {
+                if (!(model.fuse_unk && last_unk)) sc.sym.push_back(model.unk_id);
+                last_unk = true;
+            }
+        }
+    }
+}
+
+// Out-of-line SentencePiece short-piece cache miss (1..8 bytes)
+HALO_INTERNAL HALO_NOINLINE void encode_spiece_piece_miss(
+    const NativeBpeModel& model,
+    const uint8_t* p,
+    size_t len,
+    bool is_ascii,
+    uint64_t raw,
+    uint32_t slot_idx,
+    ThreadBpeScratch& sc,
+    std::vector<int32_t>& dst
+) {
+    InlineWordSlot& slot = sc.inline_cache[slot_idx];
+    if (model.ignore_merges) {
+        int32_t direct = model.raw_vocab.find(p, len);
+        if (direct >= 0) {
+            slot.tag = raw;
+            slot.val_or_off = static_cast<uint32_t>(direct);
+            slot.meta = (static_cast<uint32_t>(len) << 28) | (1U << 24);
+            dst.push_back(direct);
+            return;
+        }
+    }
+    populate_spiece_symbols(model, p, len, is_ascii, sc);
+    run_bpe_merges(model, sc.sym.data(), static_cast<int32_t>(sc.sym.size()), sc, sc.piece_out);
+    const size_t n_out = sc.piece_out.size();
+    if (n_out == 1) {
+        slot.tag = raw;
+        slot.val_or_off = static_cast<uint32_t>(sc.piece_out[0]);
+        slot.meta = (static_cast<uint32_t>(len) << 28) | (1U << 24);
+        dst.push_back(sc.piece_out[0]);
+    } else if (n_out == 2 && sc.piece_out[1] >= 0 && sc.piece_out[1] < (1 << 24)) {
+        slot.tag = raw;
+        slot.val_or_off = static_cast<uint32_t>(sc.piece_out[0]);
+        slot.meta = (static_cast<uint32_t>(len) << 28) | (2U << 24) | static_cast<uint32_t>(sc.piece_out[1]);
+        dst.push_back(sc.piece_out[0]);
+        dst.push_back(sc.piece_out[1]);
+    } else if (n_out > 0) {
+        if (n_out < (1U << 24) && sc.val_arena.size() + n_out < (1U << 28)) {
+            uint32_t voff = static_cast<uint32_t>(sc.val_arena.size());
+            sc.val_arena.insert(sc.val_arena.end(), sc.piece_out.begin(), sc.piece_out.end());
+            slot.tag = raw;
+            slot.val_or_off = voff;
+            slot.meta = (static_cast<uint32_t>(len) << 28) | (3U << 24) | static_cast<uint32_t>(n_out);
+        }
+        dst.insert(dst.end(), sc.piece_out.begin(), sc.piece_out.end());
+    }
+}
+
+// Out-of-line SentencePiece medium (9..96B) and long (>96B) piece encoder
+HALO_INTERNAL HALO_NOINLINE void encode_spiece_piece_long(
     const NativeBpeModel& model,
     const uint8_t* p,
     size_t len,
@@ -2808,113 +3173,6 @@ static inline void encode_spiece_piece(
     ThreadBpeScratch& sc,
     std::vector<int32_t>& dst
 ) {
-    if (len == 0) return;
-    if (len == 1 && is_ascii) {
-        dst.push_back(model.ascii_to_id[p[0]]);
-        return;
-    }
-
-    auto populate_symbols = [&]() {
-        sc.sym.clear();
-        if (is_ascii) {
-            sc.sym.resize(len);
-            for (size_t i = 0; i < len; ++i) sc.sym[i] = model.ascii_to_id[p[i]];
-        } else {
-            size_t pos = 0;
-            bool last_unk = false;
-            while (pos < len) {
-                uint8_t b0 = p[pos];
-                if (b0 < 128) {
-                    int32_t id = model.ascii_to_id[b0];
-                    if (!(model.fuse_unk && id == model.unk_id && last_unk)) {
-                        sc.sym.push_back(id);
-                    }
-                    last_unk = (id == model.unk_id && model.unk_id >= 0);
-                    ++pos;
-                } else {
-                    size_t start_pos = pos;
-                    uint32_t cp = 0;
-                    decode_utf8_cp(p, len, pos, cp);
-                    int32_t id = model.spiece_cp.find(cp);
-                    if (id >= 0) {
-                        sc.sym.push_back(id);
-                        last_unk = false;
-                    } else if (model.byte_fallback) {
-                        for (size_t k = start_pos; k < pos; ++k) {
-                            int32_t bid = model.byte_fallback_id[p[k]];
-                            if (bid >= 0) {
-                                sc.sym.push_back(bid);
-                                last_unk = false;
-                            } else if (model.unk_id >= 0) {
-                                if (!(model.fuse_unk && last_unk)) sc.sym.push_back(model.unk_id);
-                                last_unk = true;
-                            }
-                        }
-                    } else if (model.unk_id >= 0) {
-                        if (!(model.fuse_unk && last_unk)) sc.sym.push_back(model.unk_id);
-                        last_unk = true;
-                    }
-                }
-            }
-        }
-    };
-
-    if (len <= kMaxInlineCacheWordLen) {
-        const uint64_t raw = load_padded_u64(p, len);
-        const uint32_t slot_idx = cache_slot_inline(raw, len);
-        InlineWordSlot& slot = sc.inline_cache[slot_idx];
-        const uint32_t meta = slot.meta;
-        if ((meta >> 28) == len && slot.tag == raw) {
-            const uint32_t mode = (meta >> 24) & 0xFU;
-            if (mode == 1) {
-                dst.push_back(static_cast<int32_t>(slot.val_or_off));
-            } else if (mode == 2) {
-                dst.push_back(static_cast<int32_t>(slot.val_or_off));
-                dst.push_back(static_cast<int32_t>(meta & 0x00FFFFFFU));
-            } else {
-                const uint32_t vlen = meta & 0x00FFFFFFU;
-                const int32_t* vp = sc.val_arena.data() + slot.val_or_off;
-                dst.insert(dst.end(), vp, vp + vlen);
-            }
-            return;
-        }
-        if (model.ignore_merges) {
-            int32_t direct = model.raw_vocab.find(p, len);
-            if (direct >= 0) {
-                slot.tag = raw;
-                slot.val_or_off = static_cast<uint32_t>(direct);
-                slot.meta = (static_cast<uint32_t>(len) << 28) | (1U << 24);
-                dst.push_back(direct);
-                return;
-            }
-        }
-        populate_symbols();
-        run_bpe_merges(model, sc.sym.data(), static_cast<int32_t>(sc.sym.size()), sc, sc.piece_out);
-        const size_t n_out = sc.piece_out.size();
-        if (n_out == 1) {
-            slot.tag = raw;
-            slot.val_or_off = static_cast<uint32_t>(sc.piece_out[0]);
-            slot.meta = (static_cast<uint32_t>(len) << 28) | (1U << 24);
-            dst.push_back(sc.piece_out[0]);
-        } else if (n_out == 2 && sc.piece_out[1] >= 0 && sc.piece_out[1] < (1 << 24)) {
-            slot.tag = raw;
-            slot.val_or_off = static_cast<uint32_t>(sc.piece_out[0]);
-            slot.meta = (static_cast<uint32_t>(len) << 28) | (2U << 24) | static_cast<uint32_t>(sc.piece_out[1]);
-            dst.push_back(sc.piece_out[0]);
-            dst.push_back(sc.piece_out[1]);
-        } else if (n_out > 0) {
-            if (n_out < (1U << 24) && sc.val_arena.size() + n_out < (1U << 28)) {
-                uint32_t voff = static_cast<uint32_t>(sc.val_arena.size());
-                sc.val_arena.insert(sc.val_arena.end(), sc.piece_out.begin(), sc.piece_out.end());
-                slot.tag = raw;
-                slot.val_or_off = voff;
-                slot.meta = (static_cast<uint32_t>(len) << 28) | (3U << 24) | static_cast<uint32_t>(n_out);
-            }
-            dst.insert(dst.end(), sc.piece_out.begin(), sc.piece_out.end());
-        }
-        return;
-    }
-
     if (len <= kMaxCachedWordLen) {
         uint64_t h = hash_bytes64(p, len);
         uint32_t slot_idx = static_cast<uint32_t>(h) & kMedCacheMask;
@@ -2948,7 +3206,7 @@ static inline void encode_spiece_piece(
                 return;
             }
         }
-        populate_symbols();
+        populate_spiece_symbols(model, p, len, is_ascii, sc);
         run_bpe_merges(model, sc.sym.data(), static_cast<int32_t>(sc.sym.size()), sc, sc.piece_out);
         const size_t n_out = sc.piece_out.size();
         if (n_out > 0) {
@@ -2982,17 +3240,15 @@ static inline void encode_spiece_piece(
             return;
         }
     }
-    populate_symbols();
+    populate_spiece_symbols(model, p, len, is_ascii, sc);
     run_bpe_merges(model, sc.sym.data(), static_cast<int32_t>(sc.sym.size()), sc, sc.piece_out);
     dst.insert(dst.end(), sc.piece_out.begin(), sc.piece_out.end());
 }
+#endif
 
-// ---------------------------------------------------------------------------
-// Exact Compiled Pre-Tokenizer DFAs (Zero Backtracking, SIMD-Accelerated)
-// ---------------------------------------------------------------------------
-
+#if !defined(HALO_TU) || HALO_TU == 3 || HALO_TU == 4
 // Match case-insensitive English contraction at p[pos..len]: (?i:'s|'t|'re|'ve|'m|'ll|'d)
-static inline size_t match_contraction_ci(const uint8_t* p, size_t pos, size_t len) noexcept {
+inline size_t match_contraction_ci(const uint8_t* p, size_t pos, size_t len) noexcept {
     if (pos + 2 > len || p[pos] != '\'') return 0;
     uint8_t c1 = p[pos + 1] | 0x20;
     if (c1 == 's' || c1 == 't' || c1 == 'm' || c1 == 'd') return 2;
@@ -3004,7 +3260,7 @@ static inline size_t match_contraction_ci(const uint8_t* p, size_t pos, size_t l
 }
 
 // Match exact lowercase English contraction for GPT-2: 's|'t|'re|'ve|'m|'ll|'d
-static inline size_t match_contraction_exact(const uint8_t* p, size_t pos, size_t len) noexcept {
+inline size_t match_contraction_exact(const uint8_t* p, size_t pos, size_t len) noexcept {
     if (pos + 2 > len || p[pos] != '\'') return 0;
     uint8_t c1 = p[pos + 1];
     if (c1 == 's' || c1 == 't' || c1 == 'm' || c1 == 'd') return 2;
@@ -3014,6 +3270,12 @@ static inline size_t match_contraction_exact(const uint8_t* p, size_t pos, size_
     }
     return 0;
 }
+#endif
+
+#if !defined(HALO_TU) || HALO_TU == 3
+// ---------------------------------------------------------------------------
+// Exact Compiled Pre-Tokenizer DFAs (Zero Backtracking, SIMD-Accelerated)
+// ---------------------------------------------------------------------------
 
 template <TokenizerMode Mode>
 static inline void tokenize_ascii_bytelevel_dfa(
@@ -3205,7 +3467,7 @@ static inline void tokenize_ascii_bytelevel_dfa(
     }
 }
 
-static inline void dispatch_ascii_bytelevel(
+HALO_INTERNAL void dispatch_ascii_bytelevel(
     const NativeBpeModel& model,
     const uint8_t* s,
     size_t len,
@@ -3236,7 +3498,7 @@ static inline void dispatch_ascii_bytelevel(
 // SentencePiece Space/Newline DFA:
 //   full:  \n+ | ' '*[^ \n]+ | ' '+
 //   ascii: \n+ | ' '*[A-Za-z]+ | ' '*[0-9] | ' '*[^ A-Za-z0-9\n]+ | ' '+  (when piece has no '<', '[', or non-ASCII)
-static inline void tokenize_spiece_segment(
+HALO_INTERNAL void tokenize_spiece_segment(
     const NativeBpeModel& model,
     const uint8_t* s,
     size_t len,
@@ -3314,32 +3576,19 @@ static inline void tokenize_spiece_segment(
     }
 }
 
+#endif
+
 // ---------------------------------------------------------------------------
 // Document-level tokenization (handles added_tokens, non-ASCII safe cuts, fallbacks)
 // ---------------------------------------------------------------------------
 
-struct FallbackSpan {
-    uint64_t byte_start;  // offset inside chunk's Arrow data buffer
-    uint32_t byte_len;
-    int32_t chunk_idx;
-};
-
-struct ArrowStringChunk {
-    const uint8_t* data_ptr;
-    const void* offsets_ptr;
-    const uint8_t* null_bitmap_ptr;
-    int64_t array_offset;
-    int64_t length;
-    int32_t is_large;
-};
-
-static inline bool is_safe_ascii_cut(const uint8_t* s, size_t len, size_t pos) noexcept {
+inline bool is_safe_ascii_cut(const uint8_t* s, size_t len, size_t pos) noexcept {
     const uint8_t* cc = ascii_class_table();
     return pos >= 1 && pos + 1 < len && s[pos] == ' ' &&
            (cc[s[pos - 1]] & CC_ALPHA) != 0 && (cc[s[pos + 1]] & CC_ALPHA) != 0;
 }
 
-static inline bool contains_literal_spiece_space(const uint8_t* s, size_t len) noexcept {
+inline bool contains_literal_spiece_space(const uint8_t* s, size_t len) noexcept {
     if (len < 3) return false;
     const uint8_t* cur = s;
     const uint8_t* lim = s + len - 2;
@@ -3352,6 +3601,7 @@ static inline bool contains_literal_spiece_space(const uint8_t* s, size_t len) n
     return false;
 }
 
+#if !defined(HALO_TU) || HALO_TU == 4
 // ---------------------------------------------------------------------------
 // 64 KB BMP Unicode General-Category + NFC-Quick-Check Table & DFA
 // ---------------------------------------------------------------------------
@@ -3368,9 +3618,6 @@ enum UniCat : uint8_t {
 };
 static constexpr uint8_t UC_CAT_MASK = 0x0F;
 static constexpr uint8_t UC_NFC_MAYBE = 0x10;
-
-alignas(64) static uint8_t g_ucd_bmp[65536];
-static bool g_ucd_bmp_ready = false;
 
 static inline int32_t decode_bmp_utf8_strict(const uint8_t* s, size_t len, size_t& pos) noexcept {
     if (pos >= len) return -1;
@@ -3776,7 +4023,7 @@ static inline void dispatch_unicode_bytelevel(
     }
 }
 
-static inline void tokenize_bytelevel_segment_with_non_ascii(
+HALO_INTERNAL void tokenize_bytelevel_segment_with_non_ascii(
     const NativeBpeModel& model,
     const uint8_t* s,
     size_t len,
@@ -3899,7 +4146,7 @@ static inline void tokenize_bytelevel_segment_with_non_ascii(
 // For SentencePiece docs when no guard/complex added_token contains '\n':
 // Cut ONLY at exact newline-run boundaries (never splitting a '\n'+ run, since no token crosses '\n' <-> non-'\n'),
 // routing only the individual line(s) containing literal U+2581 or a guard/complex match to Rust fallback.
-static inline void tokenize_spiece_line_carved(
+HALO_INTERNAL void tokenize_spiece_line_carved(
     const NativeBpeModel& model,
     const uint8_t* doc,
     size_t len,
@@ -3980,7 +4227,134 @@ static inline void tokenize_spiece_line_carved(
         pos = line_end;
     }
 }
+#endif
 
+#if !defined(HALO_TU) || HALO_TU == 5 || HALO_TU == 6
+// ---------------------------------------------------------------------------
+// Parallel Tokenization Result Handle (Zero-Init Raw Buffer + Deferred Single-Copy Splice)
+// ---------------------------------------------------------------------------
+
+struct RawInt32Buf {
+    int32_t* ptr = nullptr;
+    size_t len = 0;
+
+    RawInt32Buf() = default;
+    ~RawInt32Buf() { reset(); }
+    RawInt32Buf(const RawInt32Buf&) = delete;
+    RawInt32Buf& operator=(const RawInt32Buf&) = delete;
+
+    void reset() noexcept {
+        if (ptr) {
+            std::free(ptr);
+            ptr = nullptr;
+        }
+        len = 0;
+    }
+
+    bool alloc(size_t n) noexcept {
+        reset();
+        if (n == 0) return true;
+        ptr = static_cast<int32_t*>(std::malloc(n * sizeof(int32_t)));
+        if (!ptr) return false;
+        len = n;
+        return true;
+    }
+};
+
+struct RawU8Buf {
+    uint8_t* ptr = nullptr;
+    size_t len = 0;
+
+    RawU8Buf() = default;
+    ~RawU8Buf() { reset(); }
+    RawU8Buf(const RawU8Buf&) = delete;
+    RawU8Buf& operator=(const RawU8Buf&) = delete;
+
+    void reset() noexcept {
+        if (ptr) {
+            std::free(ptr);
+            ptr = nullptr;
+        }
+        len = 0;
+    }
+
+    bool alloc(size_t n) noexcept {
+        reset();
+        if (n == 0) return true;
+        ptr = static_cast<uint8_t*>(std::malloc(n));
+        if (!ptr) return false;
+        len = n;
+        return true;
+    }
+};
+
+struct TaskOut {
+    std::vector<int32_t> tokens;
+    std::vector<int32_t> row_lens;
+    std::vector<uint8_t> row_has_fb;
+    std::vector<FallbackSpan> fallbacks;
+};
+
+struct TokenizeResult {
+    RawInt32Buf tokens;
+    RawU8Buf mask;
+    std::vector<int64_t> row_offsets;    // length = out_rows + 1
+    std::vector<int32_t> row_offsets32;  // populated when total_tokens <= INT32_MAX for zero-copy ListArray
+    std::vector<FallbackSpan> fallbacks;
+    // Retained only when !fallbacks.empty() so splice_fallbacks writes directly into final tokens in ONE copy!
+    std::vector<TaskOut> pending_tasks;
+    bool needs_splice = false;
+
+    void refresh_offsets32() {
+        if (!row_offsets.empty() && row_offsets.back() <= INT32_MAX) {
+            row_offsets32.resize(row_offsets.size());
+            for (size_t i = 0; i < row_offsets.size(); ++i) {
+                row_offsets32[i] = static_cast<int32_t>(row_offsets[i]);
+            }
+        } else {
+            row_offsets32.clear();
+        }
+    }
+};
+
+inline void read_arrow_str_bounds(
+    const void* offsets_ptr, int is_large, int64_t phys_idx, int64_t& out_start, int64_t& out_end
+) noexcept {
+    if (is_large) {
+        const auto* off = static_cast<const int64_t*>(offsets_ptr);
+        out_start = off[phys_idx];
+        out_end = off[phys_idx + 1];
+    } else {
+        const auto* off = static_cast<const int32_t*>(offsets_ptr);
+        out_start = static_cast<int64_t>(off[phys_idx]);
+        out_end = static_cast<int64_t>(off[phys_idx + 1]);
+    }
+}
+
+HALO_INTERNAL TokenizeResult* tokenize_arrow_chunks_impl(
+    const NativeBpeModel& model,
+    const ArrowStringChunk* chunks,
+    int32_t n_chunks,
+    const int64_t* indices_ptr,
+    int64_t num_rows,
+    int32_t max_length,
+    int32_t eos_id,
+    int split_special_tokens,
+    int num_threads
+);
+
+HALO_INTERNAL void splice_fallbacks_impl(
+    TokenizeResult& res,
+    const int32_t* fb_tokens,
+    const int64_t* fb_offsets,
+    int64_t num_fb,
+    int32_t max_length,
+    int32_t eos_id,
+    int num_threads
+);
+#endif
+
+#if !defined(HALO_TU) || HALO_TU == 5
 static inline void tokenize_one_document(
     const NativeBpeModel& model,
     const uint8_t* doc,
@@ -4100,113 +4474,12 @@ static inline void tokenize_one_document(
     emit_plain(cursor, len);
 }
 
-// ---------------------------------------------------------------------------
-// Parallel Tokenization Result Handle (Zero-Init Raw Buffer + Deferred Single-Copy Splice)
-// ---------------------------------------------------------------------------
-
-struct RawInt32Buf {
-    int32_t* ptr = nullptr;
-    size_t len = 0;
-
-    RawInt32Buf() = default;
-    ~RawInt32Buf() { reset(); }
-    RawInt32Buf(const RawInt32Buf&) = delete;
-    RawInt32Buf& operator=(const RawInt32Buf&) = delete;
-
-    void reset() noexcept {
-        if (ptr) {
-            std::free(ptr);
-            ptr = nullptr;
-        }
-        len = 0;
-    }
-
-    bool alloc(size_t n) noexcept {
-        reset();
-        if (n == 0) return true;
-        ptr = static_cast<int32_t*>(std::malloc(n * sizeof(int32_t)));
-        if (!ptr) return false;
-        len = n;
-        return true;
-    }
-};
-
-struct RawU8Buf {
-    uint8_t* ptr = nullptr;
-    size_t len = 0;
-
-    RawU8Buf() = default;
-    ~RawU8Buf() { reset(); }
-    RawU8Buf(const RawU8Buf&) = delete;
-    RawU8Buf& operator=(const RawU8Buf&) = delete;
-
-    void reset() noexcept {
-        if (ptr) {
-            std::free(ptr);
-            ptr = nullptr;
-        }
-        len = 0;
-    }
-
-    bool alloc(size_t n) noexcept {
-        reset();
-        if (n == 0) return true;
-        ptr = static_cast<uint8_t*>(std::malloc(n));
-        if (!ptr) return false;
-        len = n;
-        return true;
-    }
-};
-
-struct TaskOut {
-    std::vector<int32_t> tokens;
-    std::vector<int32_t> row_lens;
-    std::vector<uint8_t> row_has_fb;
-    std::vector<FallbackSpan> fallbacks;
-};
-
-struct TokenizeResult {
-    RawInt32Buf tokens;
-    RawU8Buf mask;
-    std::vector<int64_t> row_offsets;    // length = out_rows + 1
-    std::vector<int32_t> row_offsets32;  // populated when total_tokens <= INT32_MAX for zero-copy ListArray
-    std::vector<FallbackSpan> fallbacks;
-    // Retained only when !fallbacks.empty() so splice_fallbacks writes directly into final tokens in ONE copy!
-    std::vector<TaskOut> pending_tasks;
-    bool needs_splice = false;
-
-    void refresh_offsets32() {
-        if (!row_offsets.empty() && row_offsets.back() <= INT32_MAX) {
-            row_offsets32.resize(row_offsets.size());
-            for (size_t i = 0; i < row_offsets.size(); ++i) {
-                row_offsets32[i] = static_cast<int32_t>(row_offsets[i]);
-            }
-        } else {
-            row_offsets32.clear();
-        }
-    }
-};
-
 static inline bool arrow_is_valid(const uint8_t* bitmap, int64_t idx) noexcept {
     if (!bitmap) return true;
     return ((bitmap[idx >> 3] >> (idx & 7)) & 1) != 0;
 }
 
-static inline void read_arrow_str_bounds(
-    const void* offsets_ptr, int is_large, int64_t phys_idx, int64_t& out_start, int64_t& out_end
-) noexcept {
-    if (is_large) {
-        const auto* off = static_cast<const int64_t*>(offsets_ptr);
-        out_start = off[phys_idx];
-        out_end = off[phys_idx + 1];
-    } else {
-        const auto* off = static_cast<const int32_t*>(offsets_ptr);
-        out_start = static_cast<int64_t>(off[phys_idx]);
-        out_end = static_cast<int64_t>(off[phys_idx + 1]);
-    }
-}
-
-static TokenizeResult* tokenize_arrow_chunks_impl(
+HALO_INTERNAL TokenizeResult* tokenize_arrow_chunks_impl(
     const NativeBpeModel& model,
     const ArrowStringChunk* chunks,
     int32_t n_chunks,
@@ -4450,7 +4723,7 @@ static TokenizeResult* tokenize_arrow_chunks_impl(
     return res;
 }
 
-static void splice_fallbacks_impl(
+HALO_INTERNAL void splice_fallbacks_impl(
     TokenizeResult& res,
     const int32_t* fb_tokens,
     const int64_t* fb_offsets,
@@ -4627,6 +4900,11 @@ static void splice_fallbacks_impl(
     res.needs_splice = false;
     res.refresh_offsets32();
 }
+#endif
+
+#if !defined(HALO_TU) || HALO_TU == 6
+alignas(64) HALO_INTERNAL uint8_t g_ucd_bmp[65536];
+HALO_INTERNAL bool g_ucd_bmp_ready = false;
 
 // ---------------------------------------------------------------------------
 // O(1) 3-Level 64-Bit Hierarchical Bitset Exact Best-Fit-Decreasing Packer
@@ -5054,9 +5332,11 @@ static PackBfdResult* pack_bfd_impl(
     }
     return res;
 }
+#endif
 
 }  // namespace halo_native
 
+#if !defined(HALO_TU) || HALO_TU == 6
 // ---------------------------------------------------------------------------
 // Stable C ABI exports for ctypes
 // ---------------------------------------------------------------------------
@@ -5294,3 +5574,4 @@ void halo_pack_result_free(void* res_ptr) {
 }
 
 }  // extern "C"
+#endif
