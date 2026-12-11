@@ -4,6 +4,7 @@ import hashlib
 import os
 import pickle
 from collections.abc import Mapping
+from concurrent.futures import ThreadPoolExecutor
 
 import pyarrow as pa
 import pyarrow.parquet as pq
@@ -36,7 +37,7 @@ from halo.data.sources.paths import (
 from halo.data.sources.replica_identity import reject_divergent_replicas
 from halo.data.sources.s3_dataset_store import load_dataset_from_s3_uri, share_control_files
 from halo.data.sources.sharded_dataset import ShardedDatasetLoader
-from halo.hardware import available_host_ram_bytes
+from halo.hardware import available_cpu_count, available_host_ram_bytes
 from halo.log import info_logger
 from halo.runtime.collectives import combine_across_ranks
 from halo.runtime.consensus import (
@@ -108,6 +109,26 @@ def _can_fast_read_parquet(path: str) -> bool:
     return decoded * _FAST_PARQUET_HEADROOM_FACTOR <= per_rank_ram
 
 
+def _read_local_parquet_fast(path: str) -> pa.Table:
+    """Read a local Parquet file in parallel across row groups when multiple row groups exist."""
+    pf = pq.ParquetFile(path)
+    n_rg = pf.metadata.num_row_groups
+    if n_rg <= 1:
+        return pq.read_table(path, use_threads=True)
+    workers = max(1, min(n_rg, available_cpu_count()))
+    if workers <= 1:
+        return pq.read_table(path, use_threads=True)
+    step = (n_rg + workers - 1) // workers
+    rg_slices = [list(range(start, min(start + step, n_rg))) for start in range(0, n_rg, step)]
+
+    def _read_slice(rgs: list[int]) -> pa.Table:
+        return pq.ParquetFile(path, pre_buffer=False).read_row_groups(rgs, use_threads=False)
+
+    with ThreadPoolExecutor(max_workers=len(rg_slices)) as pool:
+        tables = list(pool.map(_read_slice, rg_slices))
+    return pa.concat_tables(tables) if len(tables) > 1 else tables[0]
+
+
 def load_dataset_from_source(path: str) -> Dataset | DatasetDict:
     """S3 URI, Hub (``id:config`` suffix) or local path, auto-detected."""
     source_type, _bucket, key = parse_dataset_source(path)
@@ -142,7 +163,11 @@ def load_dataset_from_source(path: str) -> Dataset | DatasetDict:
         try:
             if builder is not None:
                 if builder == "parquet" and _can_fast_read_parquet(key):
-                    return DatasetDict({"train": Dataset(pq.read_table(key, use_threads=True))})
+                    st = os.stat(key)
+                    fp = hashlib.sha256(
+                        f"parquet:{os.path.realpath(key)}:{st.st_size}:{st.st_mtime_ns}".encode()
+                    ).hexdigest()[:16]
+                    return DatasetDict({"train": Dataset(_read_local_parquet_fast(key), fingerprint=fp)})
                 return load_dataset(builder, data_files=key, keep_in_memory=False)
             return load_from_disk(key, keep_in_memory=False)
         except (FileNotFoundError, OSError, ValueError) as e:

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import json
 import logging
 import multiprocessing as mp
@@ -25,6 +26,7 @@ from transformers import PreTrainedTokenizer
 
 from halo.data.pipeline.coordinated_map import ensure_cache_dir, run_load_rank_first
 from halo.data.pipeline.map_cache_key import map_cache_file_name, stamp_cache_key
+from halo.data.pipeline.native_text_engine import resolve_native_tokenizer
 from halo.env import env_flag, env_pinned
 from halo.runtime.ranks import get_global_world_size
 
@@ -723,6 +725,19 @@ def _write_single_arrow_file(shard_paths: list[str], target_path: str, schema: p
             os.unlink(tmp_path)
 
 
+def _write_batches_to_arrow_file(batches: list[pa.RecordBatch], target_path: str, schema: pa.Schema) -> None:
+    """Write Arrow record batches atomically to one Arrow IPC stream file for multi-rank cache reuse."""
+    tmp_path = f"{target_path}.tmp-{uuid.uuid4().hex}"
+    try:
+        with pa.OSFile(tmp_path, "wb") as sink, pa.ipc.new_stream(sink, schema) as writer:
+            for batch in batches:
+                writer.write_batch(batch)
+        os.replace(tmp_path, target_path)
+    finally:
+        if os.path.exists(tmp_path):
+            os.unlink(tmp_path)
+
+
 def _run_text_tokenization(
     dataset: Dataset,
     tokenizer: PreTrainedTokenizer,
@@ -735,26 +750,79 @@ def _run_text_tokenization(
     num_proc: int,
     cache_dir: str,
     target_cache_file: str | None,
+    fingerprint: str | None = None,
 ) -> Dataset:
     """Execute the fast raw-text bake into ``cache_dir`` (or ``target_cache_file`` when cached)."""
     features = _output_features(emit_mask)
     schema = _arrow_schema(emit_mask)
+    info = datasets.DatasetInfo(features=features)
     if len(dataset) == 0 or text_field not in dataset.column_names:
         empty_cols = {"input_ids": pa.array([], type=pa.list_(pa.int32()))}
         if emit_mask:
             empty_cols["attention_mask"] = pa.array([], type=pa.list_(pa.int8()))
-        return Dataset(pa.table(empty_cols), info=datasets.DatasetInfo(features=features))
+        return Dataset(pa.table(empty_cols), info=info)
 
     backend: tokenizers.Tokenizer = tokenizer.backend_tokenizer
     eos_id = tokenizer.eos_token_id
     add_eos = append_eos and eos_id is not None
+    cap_tokens = (max_length - 1 if add_eos else max_length) if truncate else None
     eos_bytes = struct.pack("<i", eos_id) if add_eos else b""
-    cap_bytes = ((max_length - 1 if add_eos else max_length) << 2) if truncate else None
+    cap_bytes = (cap_tokens << 2) if cap_tokens is not None else None
 
     saved_padding = backend.padding
     saved_truncation = backend.truncation
     saved_encode_special = backend.encode_special_tokens
     split_special = bool(getattr(tokenizer, "split_special_tokens", False))
+
+    column = dataset.with_format(None).data.table.column(text_field)
+    indices = dataset._indices.column(0) if dataset._indices is not None else None
+
+    # Fast path: zero-copy multi-threaded C++17 native BPE engine (no fork, no temporary shards).
+    if pa.types.is_string(column.type) or pa.types.is_large_string(column.type):
+        native_batches: list[pa.RecordBatch] | None = None
+        try:
+            backend.no_padding()
+            backend.no_truncation()
+            if backend.encode_special_tokens != split_special:
+                backend.encode_special_tokens = split_special
+            with env_pinned("TOKENIZERS_PARALLELISM", "false"):
+                native = resolve_native_tokenizer(tokenizer, backend, num_threads=num_proc)
+                if native is not None:
+                    native_batches = native.encode_column(
+                        column,
+                        indices,
+                        backend,
+                        cap_tokens=cap_tokens,
+                        append_eos=add_eos,
+                        eos_id=eos_id,
+                        emit_mask=emit_mask,
+                        num_threads=num_proc,
+                    )
+        finally:
+            if saved_padding is not None:
+                backend.enable_padding(**saved_padding)
+            if saved_truncation is not None:
+                backend.enable_truncation(**saved_truncation)
+            if backend.encode_special_tokens != saved_encode_special:
+                backend.encode_special_tokens = saved_encode_special
+
+        if native_batches is not None:
+            if not native_batches:
+                empty_cols = {"input_ids": pa.array([], type=pa.list_(pa.int32()))}
+                if emit_mask:
+                    empty_cols["attention_mask"] = pa.array([], type=pa.list_(pa.int8()))
+                if target_cache_file is not None:
+                    _write_batches_to_arrow_file(
+                        [pa.record_batch(list(empty_cols.values()), names=list(empty_cols))],
+                        target_cache_file,
+                        schema,
+                    )
+                    return Dataset(MemoryMappedTable.from_file(target_cache_file), info=info, fingerprint=fingerprint)
+                return Dataset(pa.table(empty_cols), info=info, fingerprint=fingerprint)
+            if target_cache_file is not None:
+                _write_batches_to_arrow_file(native_batches, target_cache_file, schema)
+                return Dataset(MemoryMappedTable.from_file(target_cache_file), info=info, fingerprint=fingerprint)
+            return Dataset(pa.Table.from_batches(native_batches, schema=schema), info=info, fingerprint=fingerprint)
 
     shard_dir = os.path.join(cache_dir, f"text-tok-{uuid.uuid4().hex}")
     os.makedirs(shard_dir, exist_ok=True)
@@ -769,8 +837,6 @@ def _run_text_tokenization(
             # Pin TOKENIZERS_PARALLELISM=false before any backend call so Rayon never spawns threads prior to fork().
             with env_pinned("TOKENIZERS_PARALLELISM", "false"):
                 plan = _resolve_piece_plan(backend)
-                column = dataset.with_format(None).data.table.column(text_field)
-                indices = dataset._indices.column(0) if dataset._indices is not None else None
                 use_fork = num_proc > 1 and len(dataset) >= _MIN_FORK_ROWS and "fork" in mp.get_all_start_methods()
                 workers = min(num_proc, len(dataset)) if use_fork else 1
                 n_chunks = workers * _CHUNKS_PER_WORKER if use_fork else 1
@@ -809,7 +875,6 @@ def _run_text_tokenization(
             if backend.encode_special_tokens != saved_encode_special:
                 backend.encode_special_tokens = saved_encode_special
 
-        info = datasets.DatasetInfo(features=features)
         if not shard_paths:
             empty_cols = {"input_ids": pa.array([], type=pa.list_(pa.int32()))}
             if emit_mask:
@@ -849,29 +914,34 @@ def tokenize_text_dataset_fast(
     HF's tokenizer output bit for bit."""
     cache_dir = ensure_cache_dir()
     caching = datasets.is_caching_enabled() or get_global_world_size() > 1
-    cache_key_extras = {
-        "max_length": max_length,
-        "text_field": text_field,
-        "append_eos": append_eos,
-        "truncate": truncate,
-        "emit_mask": emit_mask,
-        "eos_token_id": tokenizer.eos_token_id,
-        "split_special_tokens": bool(getattr(tokenizer, "split_special_tokens", False)),
-    }
-    cache_name = map_cache_file_name(
-        "map",
-        tokenize_text_dataset_fast,
-        dataset,
-        desc,
-        {"tokenizer": tokenizer},
-        cache_key_extras=cache_key_extras,
-    )
-    target_path = os.path.join(cache_dir, cache_name) if caching else None
+    if caching:
+        cache_key_extras = {
+            "max_length": max_length,
+            "text_field": text_field,
+            "append_eos": append_eos,
+            "truncate": truncate,
+            "emit_mask": emit_mask,
+            "eos_token_id": tokenizer.eos_token_id,
+            "split_special_tokens": bool(getattr(tokenizer, "split_special_tokens", False)),
+        }
+        cache_name = map_cache_file_name(
+            "map",
+            tokenize_text_dataset_fast,
+            dataset,
+            desc,
+            {"tokenizer": tokenizer},
+            cache_key_extras=cache_key_extras,
+        )
+        target_path: str | None = os.path.join(cache_dir, cache_name)
+    else:
+        cache_name = f"scratch-text-tok-{uuid.uuid4().hex}"
+        target_path = None
     info = datasets.DatasetInfo(features=_output_features(emit_mask))
+    result_fp = hashlib.sha256(cache_name.encode("utf-8")).hexdigest()[:16]
 
     def _work() -> Dataset:
         if target_path is not None and os.path.exists(target_path):
-            return Dataset(MemoryMappedTable.from_file(target_path), info=info)
+            return Dataset(MemoryMappedTable.from_file(target_path), info=info, fingerprint=result_fp)
         return _run_text_tokenization(
             dataset,
             tokenizer,
@@ -883,6 +953,7 @@ def tokenize_text_dataset_fast(
             num_proc=num_proc,
             cache_dir=cache_dir,
             target_cache_file=target_path,
+            fingerprint=result_fp,
         )
 
     result = run_load_rank_first(_work, f"map operation ({desc})")

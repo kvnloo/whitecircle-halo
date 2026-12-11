@@ -3,6 +3,7 @@ deterministic cache file and the others load it back. Set ``HF_DATASETS_CACHE`` 
 
 import contextlib
 import functools
+import hashlib
 import inspect
 import logging
 import multiprocessing as mp
@@ -30,6 +31,7 @@ from halo.data.pipeline.map_cache_key import (
     stamp_cache_key,
     transform_cache_name,
 )
+from halo.data.pipeline.native_text_engine import can_pack_arrow_table_native, pack_arrow_table_native
 from halo.data.pipeline.rejected_rows import dataset_total_size, is_valid_example, report_rejected_rows
 from halo.data.sources.dataset_cache import publish_cached_download
 from halo.env import env_int
@@ -37,7 +39,7 @@ from halo.hardware import available_cpu_count
 from halo.runtime.collectives import broadcast_from_rank0
 from halo.runtime.consensus import store_join_recorded_failure
 from halo.runtime.filesystem import fs_aware_makedirs, is_fs_load_rank
-from halo.runtime.ranks import get_global_rank, get_local_world_size, is_local_main_process
+from halo.runtime.ranks import get_global_rank, get_global_world_size, get_local_world_size, is_local_main_process
 
 logger = logging.getLogger(__name__)
 
@@ -508,6 +510,55 @@ def _pack_scratch_fork(
     return packed
 
 
+def _pack_native(
+    documents: Dataset,
+    seq_length: int,
+    strategy: str,
+    num_proc: int,
+    cache_file_name: str,
+    operation_name: str,
+    *,
+    caching: bool,
+) -> Dataset | None:
+    """Pack directly in C++17 ``std::thread`` on Arrow buffers; returns ``None`` if columns require TRL fallback."""
+    table = documents.with_format(None).data.table
+    indices = documents._indices.column(0) if documents._indices is not None else None
+    cache_path = os.path.join(ensure_cache_dir(), cache_file_name) if caching else None
+    result_fp = hashlib.sha256(cache_file_name.encode("utf-8")).hexdigest()[:16]
+
+    def _run() -> Dataset | None:
+        if cache_path is not None and os.path.exists(cache_path):
+            return Dataset(MemoryMappedTable.from_file(cache_path), fingerprint=result_fp)
+        packed_tbl = pack_arrow_table_native(
+            table,
+            indices,
+            seq_length=seq_length,
+            batch_rows=_PACK_BATCH_ROWS,
+            strategy=strategy,
+            num_threads=num_proc,
+        )
+        if packed_tbl is None:
+            return None
+        if cache_path is not None:
+            tmp_path = f"{cache_path}.tmp-{uuid.uuid4().hex}"
+            try:
+                with pa.OSFile(tmp_path, "wb") as sink, pa.ipc.new_stream(sink, packed_tbl.schema) as writer:
+                    for batch in packed_tbl.to_batches():
+                        writer.write_batch(batch)
+                os.replace(tmp_path, cache_path)
+            finally:
+                if os.path.exists(tmp_path):
+                    os.unlink(tmp_path)
+            return Dataset(MemoryMappedTable.from_file(cache_path), fingerprint=result_fp)
+        return Dataset(packed_tbl, fingerprint=result_fp)
+
+    packed = run_load_rank_first(_run, operation_name)
+    if packed is None:
+        return None
+    stamp_cache_key(packed, cache_file_name)
+    return packed
+
+
 def coordinated_pack(
     dataset: Dataset,
     seq_length: int,
@@ -527,7 +578,15 @@ def coordinated_pack(
     cache_file_name = packed_cache_file_name(documents, cache_strategy, seq_length, split)
     starts = list(range(0, len(dataset), _PACK_BATCH_ROWS))
     num_proc = max(1, min(num_proc, len(starts)))  # no idle worker, and no datasets warning about one
-    if (
+    packed: Dataset | None = None
+    if len(dataset) > 0 and can_pack_arrow_table_native(documents.with_format(None).data.table, strategy):
+        caching = datasets.is_caching_enabled() or get_global_world_size() > 1
+        packed = _pack_native(
+            documents, seq_length, strategy, num_proc, cache_file_name, operation_name, caching=caching
+        )
+    if packed is not None:
+        pass
+    elif (
         len(dataset) > 0
         and not datasets.is_caching_enabled()
         and _maps_in_workers(num_proc)

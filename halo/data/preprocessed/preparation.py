@@ -1,11 +1,15 @@
 """Offline dataset preparation: tokenize, optionally pack, then save or shard the artifact beside its stamp."""
 
+import json
 import logging
 import os
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import asdict
 from typing import Any
 
+import pyarrow as pa
 from datasets import Dataset, DatasetDict
+from datasets import config as ds_config
 
 from halo.data.chat_render import resolve_final_turn_closers
 from halo.data.pipeline.coordinated_map import coordinated_pack, resolve_map_num_proc
@@ -160,6 +164,70 @@ def _has_pixel_values(tokenized: dict[str, Dataset], config: PreprocessingConfig
     return has_pixels
 
 
+def _can_fast_save_split(split_data: Dataset, config: PreprocessingConfig) -> bool:
+    """True when ``split_data`` is a plain in-memory Arrow table with no media/index side effects."""
+    if config.is_vlm or split_data._indices is not None or split_data.list_indexes() or split_data._format_kwargs:
+        return False
+    if len(split_data) == 0:
+        return False
+    table = split_data.with_format(None).data.table
+    for field in table.schema:
+        ftype = field.type
+        if pa.types.is_list(ftype) or pa.types.is_large_list(ftype):
+            if not (pa.types.is_integer(ftype.value_type) or pa.types.is_floating(ftype.value_type)):
+                return False
+        elif not (pa.types.is_integer(ftype) or pa.types.is_floating(ftype)):
+            return False
+    return True
+
+
+def _save_split_arrow_parallel(split_data: Dataset, split_dir: str, num_workers: int) -> None:
+    """Write an unsharded Dataset split directly as parallel Arrow IPC shards compatible with ``load_from_disk``."""
+    os.makedirs(split_dir, exist_ok=True)
+    table = split_data.with_format(None).data.table
+    n_rows = table.num_rows
+    n_shards = max(1, min(num_workers, 4, n_rows))
+    if table.nbytes < (32 << 20):
+        n_shards = 1
+    step = (n_rows + n_shards - 1) // n_shards
+    shard_specs = [
+        (si, si * step, min(step, n_rows - si * step), f"data-{si:05d}-of-{n_shards:05d}.arrow")
+        for si in range(n_shards)
+        if si * step < n_rows
+    ]
+    actual_shards = len(shard_specs)
+    shard_specs = [
+        (si, start, length, f"data-{si:05d}-of-{actual_shards:05d}.arrow")
+        for si, (_, start, length, _) in enumerate(shard_specs)
+    ]
+
+    def _write_one(spec: tuple[int, int, int, str]) -> None:
+        _, start, length, fname = spec
+        sub = table.slice(start, length)
+        fpath = os.path.join(split_dir, fname)
+        with pa.OSFile(fpath, "wb") as sink, pa.ipc.new_stream(sink, table.schema) as writer:
+            writer.write_table(sub)
+
+    if actual_shards == 1:
+        _write_one(shard_specs[0])
+    else:
+        with ThreadPoolExecutor(max_workers=actual_shards) as pool:
+            list(pool.map(_write_one, shard_specs))
+
+    state = {
+        "_data_files": [{"filename": fname} for _, _, _, fname in shard_specs],
+        "_fingerprint": split_data._fingerprint,
+        "_format_columns": split_data._format_columns,
+        "_format_kwargs": split_data._format_kwargs,
+        "_format_type": split_data._format_type,
+        "_output_all_columns": split_data._output_all_columns,
+        "_split": str(split_data.split) if split_data.split is not None else split_data.split,
+    }
+    with open(os.path.join(split_dir, ds_config.DATASET_STATE_JSON_FILENAME), "w", encoding="utf-8") as fh:
+        json.dump(state, fh, indent=2, sort_keys=True)
+    split_data._info.write_to_directory(split_dir)
+
+
 def _write_artifact(
     splits: dict[str, Dataset], metadata: PreprocessedDatasetMetadata, config: PreprocessingConfig, output_dir: str
 ) -> dict[str, ShardIndex] | None:
@@ -174,6 +242,12 @@ def _write_artifact(
             shard_indices[split] = index
             write_stamped_sidecar(os.path.join(output_dir, split, SHARD_INDEX_FILE), index)
         _warn_on_shard_count_ceiling(shard_indices, config.num_shards)
+    elif splits and all(_can_fast_save_split(split_data, config) for split_data in splits.values()):
+        num_workers = resolve_map_num_proc(config.num_proc)
+        for split, split_data in splits.items():
+            _save_split_arrow_parallel(split_data, os.path.join(output_dir, split), num_workers)
+        with open(os.path.join(output_dir, ds_config.DATASETDICT_JSON_FILENAME), "w", encoding="utf-8") as fh:
+            json.dump({"splits": list(splits.keys())}, fh)
     else:
         # No shard index: every rank loads the whole dataset and its DataLoader splits by DP rank, at any DP size.
         DatasetDict(splits).save_to_disk(output_dir)
