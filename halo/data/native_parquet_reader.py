@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import atexit
 import contextlib
 import ctypes
 import hashlib
@@ -21,7 +22,6 @@ from typing import Any
 import pyarrow as pa
 import pyarrow.parquet as pq
 
-from halo.env import HALO_DATA_ROOT
 from halo.hardware import available_cpu_count
 
 logger = logging.getLogger(__name__)
@@ -56,17 +56,44 @@ class _NativeResultOwner:
                 self._free_fn(_c_void_p(ptr))
 
 
+_atexit_registered = False
+
+
+def _reap_proc(proc: subprocess.Popen[str] | None, tmp_so: Path | None) -> None:
+    """Terminate, reap, and clean up a timed-out or abandoned compiler subprocess."""
+    if proc is not None:
+        if proc.poll() is None:
+            with contextlib.suppress(OSError):
+                proc.kill()
+        with contextlib.suppress(Exception):
+            proc.wait(timeout=5)
+        for pipe in (proc.stdout, proc.stderr):
+            if pipe is not None:
+                with contextlib.suppress(OSError):
+                    pipe.close()
+    if tmp_so is not None:
+        tmp_so.unlink(missing_ok=True)
+
+
+def cancel_compile_async() -> None:
+    """Terminate and reap any pending background compiler subprocess and unlink its temp output."""
+    global _pending_proc, _pending_tmp_so, _pending_so_path
+    with _compile_lock:
+        proc = _pending_proc
+        tmp_so = _pending_tmp_so
+        _pending_proc = None
+        _pending_tmp_so = None
+        _pending_so_path = None
+    _reap_proc(proc, tmp_so)
+
+
 def _cache_dir() -> Path:
-    for directory in (
-        Path(HALO_DATA_ROOT) / "native_parquet_cache",
-        Path(tempfile.gettempdir()) / "halo_native_parquet_cache",
-    ):
-        try:
-            directory.mkdir(parents=True, exist_ok=True)
-            return directory
-        except OSError:
-            continue
-    return Path(tempfile.gettempdir())
+    directory = Path(tempfile.gettempdir()) / "halo_native_parquet_cache"
+    try:
+        directory.mkdir(parents=True, exist_ok=True)
+        return directory
+    except OSError:
+        return Path(tempfile.gettempdir())
 
 
 def _detect_compiler() -> str | None:
@@ -106,8 +133,8 @@ def _compile_c11(compiler: str, arch_flags: list[str], cache: Path, digest: str,
 
 
 def start_compile_async() -> None:
-    """Spawn the ``gcc -O1`` compiler subprocess immediately (outside Python's GIL) before tokenizer loading."""
-    global _pending_proc, _pending_tmp_so, _pending_so_path, _pending_started
+    """Spawn the C11 compiler subprocess immediately (outside Python's GIL) before tokenizer loading."""
+    global _pending_proc, _pending_tmp_so, _pending_so_path, _pending_started, _atexit_registered
     if _native_lib is not None:
         return
     with _compile_lock:
@@ -132,6 +159,9 @@ def start_compile_async() -> None:
             _pending_proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
             _pending_tmp_so = tmp_so
             _pending_so_path = so_path
+            if not _atexit_registered:
+                atexit.register(cancel_compile_async)
+                _atexit_registered = True
         except OSError:
             pass
 
@@ -143,6 +173,8 @@ def _compile_native() -> ctypes.CDLL | None:
         if _compile_attempted:
             return _native_lib
         _compile_attempted = True
+        proc: subprocess.Popen[str] | None = None
+        tmp_so: Path | None = None
         try:
             if _pending_proc is not None:
                 proc = _pending_proc
@@ -151,14 +183,20 @@ def _compile_native() -> ctypes.CDLL | None:
                 _pending_proc = None
                 _pending_tmp_so = None
                 _pending_so_path = None
-                _, stderr = proc.communicate(timeout=30)
+                try:
+                    _, stderr = proc.communicate(timeout=30)
+                except subprocess.TimeoutExpired as exc:
+                    _reap_proc(proc, tmp_so)
+                    _compile_error = f"compiler timed out: {exc}"
+                    return None
                 _compile_seconds = time.perf_counter() - _pending_started
                 if proc.returncode != 0 or tmp_so is None or so_path is None or not tmp_so.is_file():
                     _compile_error = (stderr or "compiler failed")[-2000:]
-                    if tmp_so is not None:
-                        tmp_so.unlink(missing_ok=True)
+                    _reap_proc(proc, tmp_so)
                     return None
                 os.replace(tmp_so, so_path)
+                tmp_so = None
+                proc = None
             else:
                 compiler = _detect_compiler()
                 if compiler is None or not _C_SOURCE_PATH.is_file():
@@ -183,6 +221,7 @@ def _compile_native() -> ctypes.CDLL | None:
             _compile_path = str(so_path)
             return lib
         except Exception as exc:
+            _reap_proc(proc, tmp_so)
             _compile_error = str(exc)
             return None
 

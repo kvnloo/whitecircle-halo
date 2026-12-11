@@ -11,6 +11,7 @@ import hashlib
 import json
 import logging
 import os
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import asdict
 from pathlib import Path
 from typing import Any
@@ -20,9 +21,13 @@ import numpy as np
 import pyarrow as pa
 import pyarrow.compute as pc
 import pyarrow.parquet as pq
+import tokenizers
 from datasets import Dataset, Features, Sequence, Value
 from transformers import PreTrainedTokenizer
 
+from halo.data.fast_c_ops import (
+    cancel_compile_async as cancel_fast_c_ops_compile,
+)
 from halo.data.fast_c_ops import (
     fast_c_ops_enabled,
     flat_tokens_to_arrow_table,
@@ -30,6 +35,9 @@ from halo.data.fast_c_ops import (
     pack_flat_tokens_bfd_arrow,
 )
 from halo.data.fast_c_ops import start_compile_async as start_fast_c_ops_compile
+from halo.data.native_parquet_reader import (
+    cancel_compile_async as cancel_native_parquet_compile,
+)
 from halo.data.native_parquet_reader import read_table_native
 from halo.data.native_parquet_reader import start_compile_async as start_native_parquet_compile
 from halo.data.pipeline.coordinated_map import _PACK_BATCH_ROWS, resolve_map_num_proc
@@ -125,11 +133,74 @@ def arrow_column_to_ak_chunks(column: pa.ChunkedArray | pa.Array, indices: pa.Ch
     return out
 
 
-def _verify_gigatoken_matches_hf(tokenizer: PreTrainedTokenizer, gt: Any) -> bool:
-    """Fast (<0.5 ms) parity probe verifying ``gt`` matches ``tokenizer.backend_tokenizer`` bit for bit."""
-    backend = getattr(tokenizer, "backend_tokenizer", None)
+def _available_memory_bytes() -> int | None:
+    """Return available RAM bytes respecting Linux cgroup v2/v1 limits and ``/proc/meminfo``."""
+    limits: list[int] = []
+    try:
+        cg2_max = Path("/sys/fs/cgroup/memory.max").read_text().strip()
+        if cg2_max.isdigit():
+            cg2_cur = int(Path("/sys/fs/cgroup/memory.current").read_text().strip())
+            limits.append(max(0, int(cg2_max) - cg2_cur))
+    except OSError:
+        pass
+    try:
+        cg1_max = int(Path("/sys/fs/cgroup/memory/memory.limit_in_bytes").read_text().strip())
+        if 0 < cg1_max < (1 << 60):
+            cg1_cur = int(Path("/sys/fs/cgroup/memory/memory.usage_in_bytes").read_text().strip())
+            limits.append(max(0, cg1_max - cg1_cur))
+    except (OSError, ValueError):
+        pass
+    try:
+        for line in Path("/proc/meminfo").read_text().splitlines():
+            if line.startswith("MemAvailable:"):
+                limits.append(int(line.split()[1]) * 1024)
+                break
+    except (OSError, ValueError, IndexError):
+        pass
+    if limits:
+        return min(limits)
+    try:
+        pages = os.sysconf("SC_PHYS_PAGES")
+        psize = os.sysconf("SC_PAGE_SIZE")
+        if pages > 0 and psize > 0:
+            return int(pages * psize)
+    except (AttributeError, OSError, ValueError):
+        pass
+    return None
+
+
+def _fits_whole_corpus_ram_budget(estimated_text_bytes: int, *, multiplier: int) -> bool:
+    """Return False when materializing the whole corpus risks exceeding 50% of available memory."""
+    if estimated_text_bytes <= 0:
+        return True
+    avail = _available_memory_bytes()
+    if avail is None:
+        return True
+    return estimated_text_bytes * multiplier <= avail // 2
+
+
+def _has_unsupported_added_token_flags(added_decoder: dict[Any, Any]) -> bool:
+    """Return True if any added token uses word-boundary/stripping/normalized rules where gigatoken may drift."""
+    for entry in added_decoder.values():
+        if isinstance(entry, dict):
+            if any(bool(entry.get(flag)) for flag in ("single_word", "lstrip", "rstrip", "normalized")):
+                return True
+        elif any(bool(getattr(entry, flag, False)) for flag in ("single_word", "lstrip", "rstrip", "normalized")):
+            return True
+    return False
+
+
+def _verify_gigatoken_matches_backend(backend: Any, gt: Any) -> bool:
+    """Fast (<1 ms) parity + metadata check verifying ``gt`` matches HF Rust ``backend`` bit for bit."""
     if backend is None:
         return False
+    try:
+        added_decoder = backend.get_added_tokens_decoder()
+    except Exception:
+        return False
+    if _has_unsupported_added_token_flags(added_decoder):
+        return False
+
     saved_padding = backend.padding
     saved_truncation = backend.truncation
     saved_encode_special = backend.encode_special_tokens
@@ -139,9 +210,16 @@ def _verify_gigatoken_matches_hf(tokenizer: PreTrainedTokenizer, gt: Any) -> boo
         if backend.encode_special_tokens:
             backend.encode_special_tokens = False
         probes = list(_PARITY_PROBES)
-        specials = [tok for tok in (getattr(tokenizer, "all_special_tokens", None) or ()) if isinstance(tok, str)]
-        if specials:
-            probes.append(" mid ".join(specials[:_MAX_SPECIAL_PROBES]))
+        added_contents = [
+            tok.content
+            for tok in added_decoder.values()
+            if isinstance(getattr(tok, "content", None), str) and tok.content
+        ]
+        sample_added = added_contents[:_MAX_SPECIAL_PROBES]
+        if sample_added:
+            probes.append(" mid ".join(sample_added))
+            # In-word probe catches single_word / boundary-matching drift immediately.
+            probes.extend(f"foo{tok}bar" for tok in sample_added)
         for text in probes:
             expected = backend.encode(text, add_special_tokens=False).ids
             actual = gt.encode(text).tolist()
@@ -157,6 +235,12 @@ def _verify_gigatoken_matches_hf(tokenizer: PreTrainedTokenizer, gt: Any) -> boo
             backend.enable_truncation(**saved_truncation)
         if backend.encode_special_tokens != saved_encode_special:
             backend.encode_special_tokens = saved_encode_special
+
+
+def _verify_gigatoken_matches_hf(tokenizer: PreTrainedTokenizer, gt: Any) -> bool:
+    """Fast (<1 ms) parity probe verifying ``gt`` matches ``tokenizer.backend_tokenizer`` bit for bit."""
+    backend = getattr(tokenizer, "backend_tokenizer", None)
+    return _verify_gigatoken_matches_backend(backend, gt)
 
 
 def load_gigatoken_for_hf(tokenizer: PreTrainedTokenizer) -> Any | None:
@@ -249,6 +333,11 @@ def tokenize_arrow_gigatoken(
     if bool(getattr(tokenizer, "split_special_tokens", False)):
         return None
 
+    est_bytes = sum(chunk.nbytes for chunk in column.chunks)
+    if not _fits_whole_corpus_ram_budget(est_bytes, multiplier=6):
+        logger.debug("Skipping whole-corpus gigatoken fast path: %d bytes exceeds RAM budget", est_bytes)
+        return None
+
     _ensure_rayon_threads(num_proc)
     eos_id = tokenizer.eos_token_id
     add_eos = append_eos and eos_id is not None
@@ -258,10 +347,10 @@ def tokenize_arrow_gigatoken(
     start_fast_c_ops_compile()
     ak_chunks = arrow_column_to_ak_chunks(column, indices)
     gt = load_gigatoken_for_hf(tokenizer)
-    load_fast_c_ops()
-
     if gt is None:
+        cancel_fast_c_ops_compile()
         return None
+    load_fast_c_ops()
     if not ak_chunks:
         empty: dict[str, pa.Array] = {"input_ids": pa.array([], type=pa.list_(pa.int32()))}
         if emit_mask:
@@ -289,12 +378,11 @@ def _extract_token_str(value: Any) -> str | None:
     return None
 
 
-def _load_gigatoken_standalone(config: PreprocessingConfig) -> tuple[Any, int | None, int] | None:
-    """Load ``gigatoken.Tokenizer`` directly from a local tokenizer directory without ``AutoTokenizer``.
-
-    Returns ``(gt, eos_token_id, vocab_size)`` or ``None`` if any config feature requires full ``AutoTokenizer``.
-    """
-    if not is_gigatoken_bulk_available():
+def _validate_standalone_tokenizer_files(
+    config: PreprocessingConfig,
+) -> tuple[Path, dict[str, Any], str | None] | None:
+    """Validate local tokenizer config files before bypassing ``AutoTokenizer``; return ``None`` on any override/risk."""
+    if not is_gigatoken_bulk_available() or config.pad_token or config.bos_token or config.chat_template:
         return None
     model_path = Path(config.model_name_or_path)
     if not model_path.is_dir():
@@ -309,29 +397,81 @@ def _load_gigatoken_standalone(config: PreprocessingConfig) -> tuple[Any, int | 
         return None
     if not isinstance(tcfg, dict):
         return None
-    if tcfg.get("auto_map") or tcfg.get("split_special_tokens"):
+    if any(
+        tcfg.get(k) for k in ("auto_map", "split_special_tokens", "add_prefix_space", "add_bos_token", "add_eos_token")
+    ):
+        return None
+    cfg_added = tcfg.get("added_tokens_decoder")
+    if isinstance(cfg_added, dict) and _has_unsupported_added_token_flags(cfg_added):
         return None
 
-    eos_token_str = config.eos_token if config.eos_token else _extract_token_str(tcfg.get("eos_token"))
+    smap_eos: str | None = None
+    smap_path = model_path / "special_tokens_map.json"
+    if smap_path.is_file():
+        try:
+            smap = json.loads(smap_path.read_bytes())
+        except Exception:
+            return None
+        if not isinstance(smap, dict) or _has_unsupported_added_token_flags(smap):
+            return None
+        smap_eos = _extract_token_str(smap.get("eos_token"))
+
+    tcfg_eos = _extract_token_str(tcfg.get("eos_token"))
+    if smap_eos is not None and tcfg_eos is not None and smap_eos != tcfg_eos:
+        return None
+    eos_token_str = config.eos_token if config.eos_token else (tcfg_eos or smap_eos)
     if config.append_eos and eos_token_str is None:
         return None
+    return tjson, tcfg, eos_token_str
 
-    try:
-        gt = gigatoken.Tokenizer(tjson)
-    except Exception:
+
+def _verify_standalone_against_rust_backend(
+    gt: Any,
+    ref_backend: Any,
+    tcfg: dict[str, Any],
+    eos_token_str: str | None,
+) -> tuple[int | None, int] | None:
+    """Verify standalone ``gigatoken`` against HF Rust ``tokenizers.Tokenizer`` (exact parity + config checks)."""
+    if ref_backend is None:
+        return None
+    if int(gt.vocab_size) != ref_backend.get_vocab_size(with_added_tokens=True):
+        return None
+    # Ensure tokenizer_config.json does not declare added/extra tokens absent from tokenizer.json.
+    cfg_added = tcfg.get("added_tokens_decoder")
+    if isinstance(cfg_added, dict):
+        for tid_str, entry in cfg_added.items():
+            content = _extract_token_str(entry)
+            if content is None:
+                return None
+            actual_id = ref_backend.token_to_id(content)
+            if actual_id is None or (str(tid_str).isdigit() and actual_id != int(tid_str)):
+                return None
+    extra_spec = tcfg.get("extra_special_tokens")
+    if isinstance(extra_spec, list):
+        for item in extra_spec:
+            tok = _extract_token_str(item)
+            if tok is not None and ref_backend.token_to_id(tok) is None:
+                return None
+    elif isinstance(extra_spec, dict):
+        for item in extra_spec.values():
+            tok = _extract_token_str(item)
+            if tok is not None and ref_backend.token_to_id(tok) is None:
+                return None
+
+    if not _verify_gigatoken_matches_backend(ref_backend, gt):
         return None
 
     eos_id: int | None = None
     if eos_token_str is not None:
         try:
-            encoded = gt.encode(eos_token_str)
+            ref_ids = ref_backend.encode(eos_token_str, add_special_tokens=False).ids
+            gt_ids = gt.encode(eos_token_str).tolist()
         except Exception:
             return None
-        if len(encoded) != 1:
+        if len(ref_ids) != 1 or gt_ids != ref_ids:
             return None
-        eos_id = int(encoded[0])
-
-    return gt, eos_id, int(gt.vocab_size)
+        eos_id = int(ref_ids[0])
+    return eos_id, int(gt.vocab_size)
 
 
 def _write_fast_artifact(
@@ -382,9 +522,10 @@ def try_run_fast_text_parquet_bake(
     if source_type != "local" or not local_key.endswith(".parquet") or not os.path.isfile(local_key):
         return None
 
-    # Validate Parquet schema quickly (<1 ms) so missing text_field or unconsumed image columns go through stock errors.
+    # Validate Parquet schema & uncompressed byte budget (<1 ms) before compiling or loading whole corpus into RAM.
     try:
-        schema = pq.ParquetFile(local_key).schema_arrow
+        pf = pq.ParquetFile(local_key)
+        schema = pf.schema_arrow
     except Exception:
         return None
     col_names = set(schema.names)
@@ -395,6 +536,21 @@ def try_run_fast_text_parquet_bake(
     text_type = schema.field(config.text_field).type
     if not (pa.types.is_string(text_type) or pa.types.is_large_string(text_type)):
         return None
+    col_idx = schema.get_field_index(config.text_field)
+    meta = pf.metadata
+    est_uncompressed = sum(
+        meta.row_group(rg).column(col_idx).total_uncompressed_size for rg in range(meta.num_row_groups)
+    )
+    if not _fits_whole_corpus_ram_budget(est_uncompressed, multiplier=8):
+        logger.debug(
+            "Skipping whole-corpus fast parquet bake: %d uncompressed bytes exceeds RAM budget", est_uncompressed
+        )
+        return None
+
+    validated = _validate_standalone_tokenizer_files(config)
+    if validated is None:
+        return None
+    tjson, tcfg, eos_token_str = validated
 
     num_proc = resolve_map_num_proc(config.num_proc)
     _ensure_rayon_threads(num_proc)
@@ -403,22 +559,38 @@ def try_run_fast_text_parquet_bake(
     start_fast_c_ops_compile()
     start_native_parquet_compile()
 
-    tok_result = _load_gigatoken_standalone(config)
-    if tok_result is None:
+    try:
+        gt = gigatoken.Tokenizer(tjson)
+    except Exception:
+        cancel_fast_c_ops_compile()
+        cancel_native_parquet_compile()
         return None
     if load_fast_c_ops() is None:
+        cancel_native_parquet_compile()
         return None
 
+    # Overlap Rust tokenizers.Tokenizer.from_file() parity load with C11 Parquet decode (both release GIL!).
     decode_threads = max(1, num_proc)
-    tbl, _reason = read_table_native(local_key, columns=[config.text_field], num_threads=decode_threads)
-    if tbl is None:
-        tbl = pq.read_table(local_key, columns=[config.text_field], use_threads=True)
+    with ThreadPoolExecutor(max_workers=1) as ref_pool:
+        ref_fut = ref_pool.submit(tokenizers.Tokenizer.from_file, str(tjson))
+        tbl, _reason = read_table_native(local_key, columns=[config.text_field], num_threads=decode_threads)
+        if tbl is None:
+            tbl = pq.read_table(local_key, columns=[config.text_field], use_threads=True)
+        try:
+            ref_backend = ref_fut.result()
+        except Exception:
+            ref_backend = None
+
+    verified = _verify_standalone_against_rust_backend(gt, ref_backend, tcfg, eos_token_str)
+    if verified is None:
+        return None
+    eos_id, vocab_size = verified
+
     original_rows = tbl.num_rows
     if original_rows == 0:
         return None
     ak_chunks = arrow_column_to_ak_chunks(tbl.column(config.text_field))
 
-    gt, eos_id, vocab_size = tok_result
     valid_rows = sum(len(c) for c in ak_chunks)
     if valid_rows == 0:
         return None

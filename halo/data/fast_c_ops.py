@@ -7,6 +7,7 @@ tokenizer loading so compilation adds 0 ms to the critical path. Thread parallel
 
 from __future__ import annotations
 
+import atexit
 import contextlib
 import ctypes
 import hashlib
@@ -38,24 +39,60 @@ _build_error: str | None = None
 _pending_proc: subprocess.Popen[str] | None = None
 _pending_tmp_so: Path | None = None
 _pending_so_path: Path | None = None
+_atexit_registered = False
+
+
+def _reap_proc(proc: subprocess.Popen[str] | None, tmp_so: Path | None) -> None:
+    """Terminate, reap, and unlink temp files for a timed-out or abandoned compiler subprocess."""
+    if proc is not None:
+        if proc.poll() is None:
+            with contextlib.suppress(OSError):
+                proc.kill()
+        with contextlib.suppress(Exception):
+            proc.wait(timeout=5)
+        for pipe in (proc.stdout, proc.stderr):
+            if pipe is not None:
+                with contextlib.suppress(OSError):
+                    pipe.close()
+    if tmp_so is not None:
+        tmp_so.unlink(missing_ok=True)
+
+
+def cancel_compile_async() -> None:
+    """Terminate and reap any pending background compiler subprocess and unlink its temp output."""
+    global _pending_proc, _pending_tmp_so, _pending_so_path
+    with _lock:
+        proc = _pending_proc
+        tmp_so = _pending_tmp_so
+        _pending_proc = None
+        _pending_tmp_so = None
+        _pending_so_path = None
+    _reap_proc(proc, tmp_so)
 
 
 class _BufOwner:
     """Keeps a ``halo_alloc_buf`` allocation alive while a zero-copy ``pa.foreign_buffer`` references it."""
 
-    __slots__ = ("_ptr", "_nbytes", "_free_fn")
+    __slots__ = ("_ptr", "_nbytes", "_used_mmap", "_free_fn")
 
-    def __init__(self, ptr: int, nbytes: int, free_fn: Any) -> None:
+    def __init__(self, ptr: int, nbytes: int, used_mmap: int, free_fn: Any) -> None:
         self._ptr = ptr
         self._nbytes = nbytes
+        self._used_mmap = used_mmap
         self._free_fn = free_fn
 
-    def __del__(self, _c_vp: Any = ctypes.c_void_p, _c_sz: Any = ctypes.c_size_t, _sup: Any = contextlib.suppress) -> None:
+    def __del__(
+        self,
+        _c_vp: Any = ctypes.c_void_p,
+        _c_sz: Any = ctypes.c_size_t,
+        _c_i32: Any = ctypes.c_int32,
+        _sup: Any = contextlib.suppress,
+    ) -> None:
         ptr = self._ptr
         if ptr:
             self._ptr = 0
             with _sup(Exception):
-                self._free_fn(_c_vp(ptr), _c_sz(self._nbytes))
+                self._free_fn(_c_vp(ptr), _c_sz(self._nbytes), _c_i32(self._used_mmap))
 
 
 def _alloc_foreign_array(lib: ctypes.CDLL, count: int, pa_type: pa.DataType, elem_bytes: int) -> tuple[int, pa.Array]:
@@ -63,10 +100,11 @@ def _alloc_foreign_array(lib: ctypes.CDLL, count: int, pa_type: pa.DataType, ele
     nbytes = count * elem_bytes
     if nbytes == 0:
         return 0, pa.array([], type=pa_type)
-    ptr = int(lib.halo_alloc_buf(nbytes) or 0)
+    used_mmap = ctypes.c_int32(0)
+    ptr = int(lib.halo_alloc_buf(nbytes, ctypes.byref(used_mmap)) or 0)
     if ptr == 0:
         raise MemoryError(f"halo_alloc_buf({nbytes}) failed")
-    owner = _BufOwner(ptr, nbytes, lib.halo_free_buf)
+    owner = _BufOwner(ptr, nbytes, int(used_mmap.value), lib.halo_free_buf)
     buf = pa.foreign_buffer(ptr, nbytes, owner)
     return ptr, pa.Array.from_buffers(pa_type, count, [None, buf])
 
@@ -93,22 +131,45 @@ def _bind_lib(lib: ctypes.CDLL) -> ctypes.CDLL:
     c_i32p = ctypes.POINTER(ctypes.c_int32)
     c_vpp = ctypes.POINTER(ctypes.c_void_p)
 
-    lib.halo_alloc_buf.argtypes = [c_sz]
+    lib.halo_alloc_buf.argtypes = [c_sz, c_i32p]
     lib.halo_alloc_buf.restype = c_vp
 
-    lib.halo_free_buf.argtypes = [c_vp, c_sz]
+    lib.halo_free_buf.argtypes = [c_vp, c_sz, c_i32]
     lib.halo_free_buf.restype = None
 
     lib.halo_count_eos_range.argtypes = [c_vp, c_i64, c_i64, c_i32, c_i32, c_i64p, c_i64p]
     lib.halo_count_eos_range.restype = None
 
     lib.halo_copy_eos_range.argtypes = [
-        c_vp, c_vp, c_i64, c_i64, c_i32, c_i32, c_i32, c_i64, c_i64, c_vp, c_i32, c_vp, c_vp
+        c_vp,
+        c_vp,
+        c_i64,
+        c_i64,
+        c_i32,
+        c_i32,
+        c_i32,
+        c_i64,
+        c_i64,
+        c_vp,
+        c_i32,
+        c_vp,
+        c_vp,
     ]
     lib.halo_copy_eos_range.restype = None
 
     lib.halo_pack_create.argtypes = [
-        c_i32, c_vpp, c_vpp, c_i32p, c_i64p, c_i32p, c_i64, c_i32, c_i32, c_i64, c_i32, c_i32
+        c_i32,
+        c_vpp,
+        c_vpp,
+        c_i32p,
+        c_i64p,
+        c_i32p,
+        c_i64,
+        c_i32,
+        c_i32,
+        c_i64,
+        c_i32,
+        c_i32,
     ]
     lib.halo_pack_create.restype = c_vp
 
@@ -142,8 +203,8 @@ def _so_cache_path() -> Path | None:
 
 
 def start_compile_async() -> None:
-    """Spawn the ``gcc -O1`` compiler subprocess immediately (outside Python's GIL) before tokenizer loading."""
-    global _pending_proc, _pending_tmp_so, _pending_so_path
+    """Spawn the C11 compiler subprocess immediately (outside Python's GIL) before tokenizer loading."""
+    global _pending_proc, _pending_tmp_so, _pending_so_path, _atexit_registered
     if not fast_c_ops_enabled() or _lib is not None:
         return
     with _lock:
@@ -159,10 +220,13 @@ def start_compile_async() -> None:
             _pending_proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
             _pending_tmp_so = tmp_so
             _pending_so_path = so_path
+            if not _atexit_registered:
+                atexit.register(cancel_compile_async)
+                _atexit_registered = True
 
 
 def load_fast_c_ops() -> ctypes.CDLL | None:
-    """Compile (once per process temp dir) and load ``fast_c_ops.c``, returning ``None`` on failure."""
+    """Compile (once per launch temp dir) and load ``fast_c_ops.c``, returning ``None`` on failure."""
     global _lib, _compiled_attempted, _build_error, _pending_proc, _pending_tmp_so, _pending_so_path
     if not fast_c_ops_enabled():
         return None
@@ -174,6 +238,8 @@ def load_fast_c_ops() -> ctypes.CDLL | None:
         if _compiled_attempted:
             return None
         _compiled_attempted = True
+        proc: subprocess.Popen[str] | None = None
+        tmp_so: Path | None = None
         try:
             if _pending_proc is not None:
                 proc = _pending_proc
@@ -182,13 +248,19 @@ def load_fast_c_ops() -> ctypes.CDLL | None:
                 _pending_proc = None
                 _pending_tmp_so = None
                 _pending_so_path = None
-                _, stderr = proc.communicate(timeout=30)
+                try:
+                    _, stderr = proc.communicate(timeout=30)
+                except subprocess.TimeoutExpired as exc:
+                    _reap_proc(proc, tmp_so)
+                    _build_error = f"cc timed out: {exc}"
+                    return None
                 if proc.returncode != 0 or tmp_so is None or so_path is None or not tmp_so.is_file():
                     _build_error = (stderr or f"cc exited {proc.returncode}").strip()
-                    if tmp_so is not None:
-                        tmp_so.unlink(missing_ok=True)
+                    _reap_proc(proc, tmp_so)
                     return None
                 os.replace(tmp_so, so_path)
+                tmp_so = None
+                proc = None
             else:
                 cc = _detect_cc()
                 so_path = _so_cache_path()
@@ -198,16 +270,18 @@ def load_fast_c_ops() -> ctypes.CDLL | None:
                 if not so_path.is_file():
                     tmp_so = so_path.parent / f".fast_c_ops_{os.getpid()}_{threading.get_ident()}.so"
                     cmd = [cc, "-O2", "-pipe", "-std=c11", "-shared", "-fPIC", str(_SRC_PATH), "-o", str(tmp_so)]
-                    res = subprocess.run(cmd, capture_output=True, text=True, check=False)
+                    res = subprocess.run(cmd, capture_output=True, text=True, timeout=30, check=False)
                     if res.returncode != 0 or not tmp_so.is_file():
                         _build_error = res.stderr.strip() or f"cc exited {res.returncode}"
                         tmp_so.unlink(missing_ok=True)
                         logger.debug("fast_c_ops compile failed: %s", _build_error)
                         return None
                     os.replace(tmp_so, so_path)
+                    tmp_so = None
             _lib = _bind_lib(ctypes.CDLL(str(so_path)))
             return _lib
         except Exception as exc:
+            _reap_proc(proc, tmp_so)
             _build_error = f"{type(exc).__name__}: {exc}"
             logger.debug("fast_c_ops load failed: %s", _build_error)
             return None
@@ -390,9 +464,7 @@ def flat_tokens_to_arrow_table(
     out_off_np = np.empty(total_rows + 1, dtype=np.int64 if large_off else np.int32)
     out_off_np[0] = 0
     out_val_ptr, out_val_arr = _alloc_foreign_array(lib, total_tokens, pa.int32(), 4)
-    out_mask_ptr, out_mask_arr = (
-        _alloc_foreign_array(lib, total_tokens, pa.int8(), 1) if emit_mask else (0, None)
-    )
+    out_mask_ptr, out_mask_arr = _alloc_foreign_array(lib, total_tokens, pa.int8(), 1) if emit_mask else (0, None)
     out_off_ptr = out_off_np.ctypes.data
 
     def _copy_one(idx: int) -> None:

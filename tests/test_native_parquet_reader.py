@@ -4,6 +4,9 @@ from __future__ import annotations
 
 import hashlib
 import random
+import struct
+import subprocess
+import sys
 import time
 from pathlib import Path
 
@@ -11,6 +14,7 @@ import pyarrow as pa
 import pyarrow.parquet as pq
 import pytest
 
+from halo.data import native_parquet_reader as npr
 from halo.data.native_parquet_reader import native_reader_build_info, read_table, read_table_native
 from halo.data.sources.loading import load_dataset_from_source
 
@@ -209,3 +213,72 @@ def test_loading_local_parquet_uses_native_reader_and_falls_back_cleanly(tmp_pat
     pq.write_table(mixed_tbl, mixed_path, compression="zstd")
     loaded_mixed = load_dataset_from_source(str(mixed_path))
     assert loaded_mixed["train"].to_dict() == mixed_tbl.to_pydict()
+
+
+def test_native_parquet_cache_strictly_launch_local_and_reaps_abandoned(tmp_path, monkeypatch):
+    """Build artifacts stay strictly in TMPDIR (ignoring HALO_DATA_ROOT) and abandoned compilers are reaped."""
+    fake_data_root = tmp_path / "shared_data_root"
+    fake_tmp = tmp_path / "isolated_tmp"
+    fake_data_root.mkdir()
+    fake_tmp.mkdir()
+    monkeypatch.setenv("HALO_DATA_ROOT", str(fake_data_root))
+    monkeypatch.setenv("TMPDIR", str(fake_tmp))
+    monkeypatch.setattr("tempfile.tempdir", str(fake_tmp))
+
+    cache = npr._cache_dir()
+    assert str(cache).startswith(str(fake_tmp))
+    assert not str(cache).startswith(str(fake_data_root))
+
+    # Simulate an abandoned background compiler subprocess and verify cancel_compile_async kills, reaps, and unlinks.
+    dummy_so = fake_tmp / ".abandoned.so"
+    dummy_so.write_bytes(b"partial")
+    proc = subprocess.Popen(
+        [sys.executable, "-c", "import time; time.sleep(30)"],
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+    )
+    monkeypatch.setattr(npr, "_pending_proc", proc)
+    monkeypatch.setattr(npr, "_pending_tmp_so", dummy_so)
+    monkeypatch.setattr(npr, "_pending_so_path", fake_tmp / "final.so")
+    npr.cancel_compile_async()
+    assert proc.poll() is not None
+    assert not dummy_so.exists()
+
+
+def test_native_parquet_rejects_negative_and_oob_page_lengths(tmp_path):
+    """Corrupted Thrift page headers with negative or out-of-bounds sizes fail cleanly without crashing."""
+    pq_path = tmp_path / "valid.parquet"
+    tbl = pa.table({"text": pa.array(["alpha", "beta", "gamma"], type=pa.string())})
+    pq.write_table(tbl, pq_path, compression="snappy")
+    raw = bytearray(pq_path.read_bytes())
+
+    # Locate data page offset from Parquet footer metadata and corrupt the Thrift PageHeader compressed_page_size
+    # (field 3 zigzag varint) to a negative/huge value; native reader must reject cleanly without crashing.
+    pf = pq.ParquetFile(pq_path)
+    data_off = pf.metadata.row_group(0).column(0).data_page_offset
+    # Write a minimal Thrift Compact PageHeader with type=0 (field 1), uncompressed_size=-1 (field 2 = zigzag 1),
+    # compressed_size=0x7FFFFFFF (field 3) at data_off in a copy.
+    bad_path = tmp_path / "corrupt_page_hdr.parquet"
+    corrupt = bytearray(raw)
+    # Compact Thrift: field 1 i32=0 -> 0x15 0x00; field 2 i32=-1 -> 0x15 0x01; field 3 i32=-1 -> 0x15 0x01; stop -> 0x00
+    hdr = bytes([0x15, 0x00, 0x15, 0x01, 0x15, 0x01, 0x00])
+    corrupt[data_off : data_off + len(hdr)] = hdr
+    bad_path.write_bytes(bytes(corrupt))
+
+    out, reason = read_table_native(bad_path, columns=["text"])
+    assert out is None
+    assert reason is not None
+
+    # Also test huge OOB positive compressed_page_size exceeding file size.
+    oob_path = tmp_path / "oob_page_hdr.parquet"
+    oob = bytearray(raw)
+    # field 1 i32=0 (0x15, 0x00), field 2 i32=16 (zigzag 32 = 0x20), field 3 i32=0x3fffffff (zigzag 0x7ffffffe)
+    oob_hdr = bytes([0x15, 0x00, 0x15, 0x20, 0x15, 0xFE, 0xFF, 0xFF, 0xFF, 0x07, 0x00])
+    oob[data_off : data_off + len(oob_hdr)] = oob_hdr
+    oob_path.write_bytes(bytes(oob))
+
+    out2, reason2 = read_table_native(oob_path, columns=["text"])
+    assert out2 is None
+    assert reason2 is not None
+    assert struct.unpack("<I", raw[-8:-4])[0] > 0

@@ -577,9 +577,17 @@ static bool enum_pages(
         }
         size_t hlen = (size_t)(r.p - (fdata + dict_off));
         memset(out_dict, 0, sizeof(*out_dict));
+        int64_t dict_uncomp = tv_i64(&h, 2, -1);
+        int64_t dict_comp = tv_i64(&h, 3, -1);
+        size_t dict_rem = fsize - (size_t)dict_off - hlen;
+        if (dict_uncomp <= 0 || dict_comp <= 0 || (uint64_t)dict_comp > (uint64_t)dict_rem) {
+            tv_free(&h);
+            strncpy(errbuf, "malformed dictionary page bounds", errcap - 1);
+            return false;
+        }
         out_dict->type = (int)tv_i64(&h, 1, -1);
-        out_dict->uncompressed_size = (size_t)tv_i64(&h, 2, 0);
-        out_dict->compressed_size = (size_t)tv_i64(&h, 3, 0);
+        out_dict->uncompressed_size = (size_t)dict_uncomp;
+        out_dict->compressed_size = (size_t)dict_comp;
         out_dict->file_offset = dict_off;
         out_dict->header_size = hlen;
         out_dict->compressed = true;
@@ -589,13 +597,14 @@ static bool enum_pages(
             strncpy(errbuf, "unsupported dictionary page layout", errcap - 1);
             return false;
         }
-        out_dict->num_values = (int32_t)tv_i64(dh, 1, -1);
+        int64_t dict_nvals = tv_i64(dh, 1, -1);
         out_dict->encoding = (int)tv_i64(dh, 2, -1);
         tv_free(&h);
-        if (out_dict->encoding != 0) {
-            strncpy(errbuf, "dictionary page is not PLAIN", errcap - 1);
+        if (dict_nvals < 0 || dict_nvals > INT32_MAX || out_dict->encoding != 0) {
+            strncpy(errbuf, "dictionary page is not PLAIN or has invalid count", errcap - 1);
             return false;
         }
+        out_dict->num_values = (int32_t)dict_nvals;
     }
 
     size_t cap = 64, np = 0;
@@ -621,33 +630,47 @@ static bool enum_pages(
         size_t hlen = (size_t)(r.p - (fdata + offset));
         PageInput pi;
         memset(&pi, 0, sizeof(pi));
+        int64_t uncomp_i64 = tv_i64(&h, 2, -1);
+        int64_t comp_i64 = tv_i64(&h, 3, -1);
+        size_t rem_bytes = fsize - (size_t)offset - hlen;
         pi.type = (int)tv_i64(&h, 1, -1);
-        pi.uncompressed_size = (size_t)tv_i64(&h, 2, 0);
-        pi.compressed_size = (size_t)tv_i64(&h, 3, 0);
         pi.file_offset = offset;
         pi.header_size = hlen;
-        if (pi.compressed_size == 0 || pi.uncompressed_size == 0 ||
-            pi.file_offset + (int64_t)(pi.header_size + pi.compressed_size) > (int64_t)fsize) {
+        if (uncomp_i64 <= 0 || comp_i64 <= 0 || (uint64_t)comp_i64 > (uint64_t)rem_bytes) {
             tv_free(&h);
             free(pages);
             strncpy(errbuf, "malformed page bounds", errcap - 1);
             return false;
         }
+        pi.uncompressed_size = (size_t)uncomp_i64;
+        pi.compressed_size = (size_t)comp_i64;
         if (pi.type == 0) {
             const TValue* dh = tv_field(&h, 5);
             if (!dh) { tv_free(&h); free(pages); strncpy(errbuf, "missing v1 page header", errcap - 1); return false; }
-            pi.num_values = (int32_t)tv_i64(dh, 1, -1);
+            int64_t nvals = tv_i64(dh, 1, -1);
+            if (nvals <= 0 || nvals > INT32_MAX) {
+                tv_free(&h); free(pages); strncpy(errbuf, "invalid page row count", errcap - 1); return false;
+            }
+            pi.num_values = (int32_t)nvals;
             pi.encoding = (int)tv_i64(dh, 2, -1);
             pi.num_rows = pi.num_values;
             pi.compressed = true;
         } else if (pi.type == 3) {
             const TValue* dh = tv_field(&h, 8);
             if (!dh) { tv_free(&h); free(pages); strncpy(errbuf, "missing v2 page header", errcap - 1); return false; }
-            pi.num_values = (int32_t)tv_i64(dh, 1, -1);
-            pi.num_nulls = (int32_t)tv_i64(dh, 2, 0);
-            pi.num_rows = (int32_t)tv_i64(dh, 3, pi.num_values);
+            int64_t nvals = tv_i64(dh, 1, -1);
+            int64_t nnulls = tv_i64(dh, 2, 0);
+            int64_t nrows = tv_i64(dh, 3, nvals);
+            int64_t def_b = tv_i64(dh, 5, 0);
+            if (nvals <= 0 || nvals > INT32_MAX || nrows < 0 || nrows > INT32_MAX ||
+                nnulls < 0 || nnulls > INT32_MAX || def_b < 0 || def_b > uncomp_i64 || def_b > INT32_MAX) {
+                tv_free(&h); free(pages); strncpy(errbuf, "invalid v2 page header", errcap - 1); return false;
+            }
+            pi.num_values = (int32_t)nvals;
+            pi.num_nulls = (int32_t)nnulls;
+            pi.num_rows = (int32_t)nrows;
             pi.encoding = (int)tv_i64(dh, 4, -1);
-            pi.def_bytes = (int32_t)tv_i64(dh, 5, 0);
+            pi.def_bytes = (int32_t)def_b;
             pi.compressed = tv_i64(dh, 7, 1) != 0;
         } else {
             tv_free(&h);
@@ -682,15 +705,19 @@ static bool enum_pages(
 }
 
 static bool inflate_page(const uint8_t* fdata, size_t fsize, const PageInput* input, int codec, PageDecoded* out) {
-    size_t begin = (size_t)input->file_offset + input->header_size;
-    if (begin + input->compressed_size > fsize) return false;
+    if (input->file_offset < 0 || (uint64_t)input->file_offset > (uint64_t)fsize) return false;
+    size_t off = (size_t)input->file_offset;
+    if (input->header_size > fsize - off) return false;
+    size_t begin = off + input->header_size;
+    if (input->compressed_size > fsize - begin) return false;
     const uint8_t* encoded = fdata + begin;
     size_t encoded_size = input->compressed_size;
     size_t payload_uncompressed = input->uncompressed_size;
     size_t level_prefix = 0;
     if (input->type == 3) {
+        if (input->def_bytes < 0) return false;
         level_prefix = (size_t)input->def_bytes;
-        if (level_prefix > input->uncompressed_size) return false;
+        if (level_prefix > input->uncompressed_size || level_prefix > encoded_size) return false;
         payload_uncompressed = input->uncompressed_size - level_prefix;
     }
     if (codec == 0 || !input->compressed) {
@@ -753,12 +780,12 @@ static bool scan_data_page(const ColumnPlan* col, const ChunkPlan* chunk, PagePl
         if (in->type == 0) {
             if (size < 4) return false;
             uint32_t level_len = load_u32le(data);
-            if (4ULL + level_len > size) return false;
+            if ((size_t)level_len > size - 4) return false;
             lp = data + 4;
             lend = lp + level_len;
-            value_start = 4ULL + level_len;
+            value_start = 4 + (size_t)level_len;
         } else {
-            if ((size_t)in->def_bytes > size) return false;
+            if (in->def_bytes < 0 || (size_t)in->def_bytes > size) return false;
             lp = data;
             lend = data + in->def_bytes;
             value_start = (size_t)in->def_bytes;

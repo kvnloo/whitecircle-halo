@@ -14,14 +14,16 @@
 #include <string.h>
 
 /* Large-buffer allocator: anonymous mmap + MADV_HUGEPAGE on Linux (>= 2 MB) to cut 4 KB page-fault traps,
- * plain malloc elsewhere. Paired with halo_free_buf. */
-void* halo_alloc_buf(size_t nbytes) {
+ * plain malloc elsewhere. Exact allocator provenance is recorded in *out_used_mmap for halo_free_buf. */
+void* halo_alloc_buf(size_t nbytes, int32_t* out_used_mmap) {
+    if (out_used_mmap) *out_used_mmap = 0;
     if (nbytes == 0) return NULL;
 #if defined(__linux__) && defined(MADV_HUGEPAGE)
     if (nbytes >= (2U << 20)) {
         void* p = mmap(NULL, nbytes, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
         if (p != MAP_FAILED) {
             madvise(p, nbytes, MADV_HUGEPAGE);
+            if (out_used_mmap) *out_used_mmap = 1;
             return p;
         }
     }
@@ -29,15 +31,16 @@ void* halo_alloc_buf(size_t nbytes) {
     return malloc(nbytes);
 }
 
-void halo_free_buf(void* ptr, size_t nbytes) {
+void halo_free_buf(void* ptr, size_t nbytes, int32_t used_mmap) {
     if (!ptr) return;
 #if defined(__linux__) && defined(MADV_HUGEPAGE)
-    if (nbytes >= (2U << 20)) {
+    if (used_mmap) {
         munmap(ptr, nbytes);
         return;
     }
 #endif
     (void)nbytes;
+    (void)used_mmap;
     free(ptr);
 }
 
@@ -141,6 +144,7 @@ typedef struct {
     int64_t num_frags;
     int64_t num_bins;
     int64_t total_elems;
+    int32_t status; /* per-batch worker status, reduced only after worker join */
 } BatchPlan;
 
 typedef struct {
@@ -337,6 +341,7 @@ int32_t halo_pack_plan_range(void* ctx_ptr, int64_t b_start, int64_t b_end) {
     PackContext* ctx = (PackContext*)ctx_ptr;
     if (!ctx || ctx->status != 0) return -1;
     if (b_start >= b_end) return 0;
+    if (b_start < 0 || b_end > ctx->num_batches) return -1;
 
     const int32_t seq_len = ctx->seq_length;
     const int32_t mode = ctx->overflow_mode;
@@ -689,7 +694,10 @@ int32_t halo_pack_plan_range(void* ctx_ptr, int64_t b_start, int64_t b_end) {
         hbitset_free(&bs);
         free(q_head); free(q_tail); free(cnt_head); free(cnt_tail); free(touched);
     }
-    if (rc != 0) ctx->status = -1;
+    if (rc != 0) {
+        /* Record failure in this worker's own disjoint batch slot (no shared writes). */
+        ctx->plans[b_start].status = rc;
+    }
     return rc;
 }
 
@@ -701,6 +709,12 @@ int32_t halo_pack_finalize_plans(
 ) {
     PackContext* ctx = (PackContext*)ctx_ptr;
     if (!ctx || ctx->status != 0) return -1;
+    for (int64_t bi = 0; bi < ctx->num_batches; ++bi) {
+        if (ctx->plans[bi].status != 0) {
+            ctx->status = -1;
+            return -1;
+        }
+    }
     if (ctx->num_batches == 0) {
         *out_num_bins = 0;
         *out_total_elements = 0;

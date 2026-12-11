@@ -3,11 +3,17 @@ local Parquet loading."""
 
 from __future__ import annotations
 
+import ctypes
 import hashlib
+import json
 import os
 import random
+import subprocess
+import sys
 from concurrent.futures.process import BrokenProcessPool
+from types import SimpleNamespace
 
+import numpy as np
 import pyarrow as pa
 import pyarrow.parquet as pq
 import pytest
@@ -543,6 +549,121 @@ def test_parallel_parquet_multi_row_group_and_parallel_arrow_save_roundtrip(tmp_
     _save_split_arrow_parallel(res["train"], str(multi_dir), num_workers=4)
     reloaded_split = load_from_disk(str(multi_dir))
     assert reloaded_split[:] == res["train"][:]
+
+
+def test_gigatoken_rejects_single_word_added_tokens_and_ram_budget_overflow(tmp_path, monkeypatch):
+    """single_word/lstrip/rstrip/normalized added tokens and RAM-budget-exceeding corpora fall back cleanly."""
+    # 1. Added-token flag guard rejects single_word/lstrip/rstrip/normalized metadata.
+    assert gigatoken_text._has_unsupported_added_token_flags(
+        {1: SimpleNamespace(single_word=True, lstrip=False, rstrip=False, normalized=False)}
+    )
+    assert gigatoken_text._has_unsupported_added_token_flags(
+        {1: {"single_word": False, "lstrip": True, "rstrip": False, "normalized": False}}
+    )
+    assert not gigatoken_text._has_unsupported_added_token_flags(
+        {1: SimpleNamespace(single_word=False, lstrip=False, rstrip=False, normalized=False)}
+    )
+
+    # 2. In-word probe rejects a mock gigatoken backend that drifts on 'foo<tok>bar'.
+    class _FakeEnc:
+        def __init__(self, ids):
+            self.ids = ids
+
+    class _FakeBackend:
+        padding = None
+        truncation = None
+        encode_special_tokens = False
+
+        def get_added_tokens_decoder(self):
+            return {
+                99: SimpleNamespace(content="<TOK>", single_word=False, lstrip=False, rstrip=False, normalized=False)
+            }
+
+        def no_padding(self):
+            pass
+
+        def no_truncation(self):
+            pass
+
+        def encode(self, text, add_special_tokens=False):
+            return _FakeEnc([1, 99, 2] if "foo<TOK>bar" in text else [1, 2])
+
+    class _DriftingGt:
+        def encode(self, text):
+            return np.array([1, 2], dtype=np.int32)
+
+    assert not gigatoken_text._verify_gigatoken_matches_backend(_FakeBackend(), _DriftingGt())
+
+    # 3. Standalone config guard rejects add_prefix_space / special_tokens_map eos conflict / pad_token override.
+    mdir = tmp_path / "tok_dir"
+    mdir.mkdir()
+    (mdir / "tokenizer.json").write_text("{}")
+    (mdir / "tokenizer_config.json").write_text(json.dumps({"eos_token": "</s>", "add_prefix_space": True}))
+    monkeypatch.setattr(gigatoken_text, "is_gigatoken_bulk_available", lambda: True)
+    cfg = PreprocessingConfig(model_name_or_path=str(mdir), mode="text", max_length=64, pack_sequences=True)
+    assert gigatoken_text._validate_standalone_tokenizer_files(cfg) is None
+
+    (mdir / "tokenizer_config.json").write_text(json.dumps({"eos_token": "</s>"}))
+    (mdir / "special_tokens_map.json").write_text(json.dumps({"eos_token": "<|eot|>"}))
+    assert gigatoken_text._validate_standalone_tokenizer_files(cfg) is None
+
+    # 4. RAM budget guard forces clean fallback when available RAM is smaller than estimated working set.
+    monkeypatch.setattr(gigatoken_text, "_available_memory_bytes", lambda: 1024)
+    assert not gigatoken_text._fits_whole_corpus_ram_budget(1024, multiplier=6)
+    col = pa.chunked_array([pa.array(["hello world " * 100], type=pa.string())])
+    tok = load_cached_tokenizer(MODEL)
+    assert (
+        gigatoken_text.tokenize_arrow_gigatoken(
+            col, tok, max_length=64, append_eos=True, truncate=True, emit_mask=False, indices=None, num_proc=1
+        )
+        is None
+    )
+
+
+def test_fast_c_ops_alloc_provenance_reaper_and_worker_status_reduction(tmp_path, monkeypatch):
+    """fast_c_ops tracks exact mmap/malloc provenance, reaps abandoned compiles, and reduces per-batch status."""
+    lib = fast_c_ops.load_fast_c_ops()
+    assert lib is not None
+
+    # Verify exact provenance on small (<2MB) and large (>=2MB) buffers plus explicit malloc-provenance free.
+    for nbytes in (4096, 3 * 1024 * 1024):
+        used_mmap = ctypes.c_int32(-1)
+        ptr = lib.halo_alloc_buf(nbytes, ctypes.byref(used_mmap))
+        assert ptr
+        assert used_mmap.value in (0, 1)
+        lib.halo_free_buf(ptr, nbytes, used_mmap.value)
+
+    # Verify per-worker batch status reduction catches invalid range cleanly without shared status races.
+    vals = np.array([1, 2, 3, 4], dtype=np.int32)
+    offs = np.array([0, 2, 4], dtype=np.int64)
+    vp = (ctypes.c_void_p * 1)(vals.ctypes.data)
+    op = (ctypes.c_void_p * 1)(offs.ctypes.data)
+    lg = (ctypes.c_int32 * 1)(1)
+    ao = (ctypes.c_int64 * 1)(0)
+    eb = (ctypes.c_int32 * 1)(4)
+    ctx = lib.halo_pack_create(1, vp, op, lg, ao, eb, 2, 4, 0, 1, 0, 0)
+    assert ctx
+    try:
+        assert lib.halo_pack_plan_range(ctx, -1, 1) == -1
+        assert lib.halo_pack_plan_range(ctx, 0, 2) == 0
+    finally:
+        lib.halo_pack_free(ctx)
+
+    # Verify abandoned compiler subprocess reaper kills and unlinks temp file.
+    dummy_so = tmp_path / ".abandoned_fco.so"
+    dummy_so.write_bytes(b"partial")
+    proc = subprocess.Popen(
+        [sys.executable, "-c", "import time; time.sleep(30)"],
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+    )
+    monkeypatch.setattr(fast_c_ops, "_pending_proc", proc)
+    monkeypatch.setattr(fast_c_ops, "_pending_tmp_so", dummy_so)
+    monkeypatch.setattr(fast_c_ops, "_pending_so_path", tmp_path / "final_fco.so")
+    fast_c_ops.cancel_compile_async()
+    assert proc.poll() is not None
+    assert not dummy_so.exists()
 
 
 if __name__ == "__main__":
