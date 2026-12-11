@@ -186,7 +186,7 @@ def _save_split_arrow_parallel(split_data: Dataset, split_dir: str, num_workers:
     os.makedirs(split_dir, exist_ok=True)
     table = split_data.with_format(None).data.table
     n_rows = table.num_rows
-    n_shards = max(1, min(num_workers, 4, n_rows))
+    n_shards = max(1, min(num_workers, 8, n_rows))
     if table.nbytes < (32 << 20):
         n_shards = 1
     step = (n_rows + n_shards - 1) // n_shards

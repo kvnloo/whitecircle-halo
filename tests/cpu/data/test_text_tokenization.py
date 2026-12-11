@@ -12,16 +12,17 @@ import pyarrow as pa
 import pyarrow.parquet as pq
 import pytest
 from datasets import Dataset, DatasetDict, load_dataset, load_from_disk
-from tokenizers import AddedToken, Regex, Tokenizer, models, normalizers, pre_tokenizers
+from tokenizers import AddedToken
 
-from halo.data import native_cpu_engine
-from halo.data.pipeline import text_tokenization
+from halo.data import fast_c_ops
+from halo.data.pipeline import gigatoken_text, text_tokenization
 from halo.data.pipeline.coordinated_map import coordinated_pack, scratch_dataset_maps
 from halo.data.pipeline.rejected_rows import is_valid_example
 from halo.data.pipeline.text_rows import build_text_batch_processor
 from halo.data.pipeline.text_tokenization import _resolve_piece_plan
-from halo.data.preprocessed.metadata import PreprocessingConfig
+from halo.data.preprocessed.metadata import PreprocessingConfig, load_preprocessed_metadata
 from halo.data.preprocessed.preparation import _save_split_arrow_parallel, preprocess_dataset
+from halo.data.preprocessed.prepare_dataset_tool import PrepareDatasetArguments, run_dataset_preparation
 from halo.data.preprocessed.tokenization import tokenize_dataset
 from halo.data.sources import loading
 from halo.data.sources.loading import load_dataset_from_source
@@ -341,217 +342,76 @@ def test_batch_processor_supports_str_only_tokenizer():
     assert out["attention_mask"] == [[1, 1, 1], [1, 1, 1, 1]]
 
 
-def _build_synthetic_bpe_backend(
-    pattern: str | None, *, nfc: bool = False, ignore_merges: bool = False, spiece_replace: bool = False
-) -> Tokenizer:
-    """Construct a real HF ``tokenizers.Tokenizer`` BPE backend exercising all native pre-tokenizer and merge modes."""
-    byte_to_uni = pre_tokenizers.ByteLevel.alphabet()
-    vocab: dict[str, int] = {}
-    if spiece_replace:
-        vocab["<unk>"] = 0
-        for b in range(256):
-            vocab[f"<0x{b:02X}>"] = len(vocab)
-        for ch in "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789.,!?'\"-\n\t\r/:;\u2581":
-            if ch not in vocab:
-                vocab[ch] = len(vocab)
-        merges_pairs = [
-            ("\u2581", "t"),
-            ("\u2581t", "h"),
-            ("\u2581th", "e"),
-            ("i", "n"),
-            ("in", "g"),
-            ("a", "b"),
-            ("ab", "a"),
-            ("aba", "b"),
-            ("e", "r"),
-            ("\u2581", "a"),
-        ]
-        for a, b in merges_pairs:
-            if a + b not in vocab:
-                vocab[a + b] = len(vocab)
-        model = models.BPE(
-            vocab=vocab,
-            merges=merges_pairs,
-            unk_token="<unk>",
-            byte_fallback=True,
-            ignore_merges=ignore_merges,
-        )
-        tok = Tokenizer(model)
-        tok.normalizer = normalizers.Replace(" ", "\u2581")
-        tok.add_special_tokens([AddedToken("<|eos|>", special=True)])
-        tok.add_tokens([AddedToken("\u2581SPECIAL", normalized=True)])
-        return tok
+def test_fast_text_parquet_bake_matches_stock_end_to_end(tmp_path, monkeypatch):
+    """End-to-end run_dataset_preparation fast local-Parquet gigatoken+C11 path matches stock bake bit for bit."""
+    tokenizer = load_cached_tokenizer(MODEL)
+    tok_dir = tmp_path / "local_tok"
+    tokenizer.save_pretrained(str(tok_dir))
+    # Minimal config.json so reject_unpackable_family passes offline.
+    (tok_dir / "config.json").write_text('{"model_type": "qwen3"}\n', encoding="utf-8")
 
-    for ch in byte_to_uni:
-        vocab[ch] = len(vocab)
-    merges_pairs = [
-        ("\u0120", "t"),
-        ("\u0120t", "h"),
-        ("\u0120th", "e"),
-        ("i", "n"),
-        ("in", "g"),
-        ("a", "b"),
-        ("ab", "a"),
-        ("aba", "b"),
-        ("'", "s"),
-        ("'", "r"),
-        ("'r", "e"),
-        ("1", "2"),
-        ("12", "3"),
-        ("\u0120", "a"),
-        ("a", "a"),
-        ("aa", "a"),
-    ]
-    for a, b in merges_pairs:
-        if a + b not in vocab:
-            vocab[a + b] = len(vocab)
-    model = models.BPE(vocab=vocab, merges=merges_pairs, ignore_merges=ignore_merges)
-    tok = Tokenizer(model)
-    if nfc:
-        tok.normalizer = normalizers.NFC()
-    assert pattern is not None
-    tok.pre_tokenizer = pre_tokenizers.Sequence(
-        [
-            pre_tokenizers.Split(pattern=Regex(pattern), behavior="isolated", invert=False),
-            pre_tokenizers.ByteLevel(add_prefix_space=False, use_regex=False),
-        ]
-    )
-    tok.add_special_tokens([AddedToken("<|eos|>", special=True)])
-    tok.add_tokens([AddedToken("GUARD_TOK", normalized=False)])
-    return tok
-
-
-@pytest.mark.parametrize(
-    "case",
-    [
-        ("o200k", False, False, False),
-        ("tekken", False, False, False),
-        ("qwen2", True, False, False),
-        ("cl100k", False, True, False),
-        ("spiece", False, False, True),
-        ("spiece_ig", False, True, True),
-    ],
-)
-def test_native_bpe_synthetic_all_pretok_modes_and_edge_cases(case):
-    """Native C++17 BPE matches HF tokenizers bit-for-bit across all pre-tokenizer families, long heap pieces,
-    Unicode/NFC/emoji, added tokens, LargeStringArray, and randomized fuzz strings."""
-    mode_name, nfc, ignore_merges, spiece_replace = case
-    mode_patterns = {
-        "o200k": (
-            r"[^\r\n\p{L}\p{N}]?[\p{Lu}\p{Lt}\p{Lm}\p{Lo}\p{M}]*[\p{Ll}\p{Lm}\p{Lo}\p{M}]+(?i:'s|'t|'re|'ve|'m|'ll|'d)?"
-            r"|[^\r\n\p{L}\p{N}]?[\p{Lu}\p{Lt}\p{Lm}\p{Lo}\p{M}]+[\p{Ll}\p{Lm}\p{Lo}\p{M}]*(?i:'s|'t|'re|'ve|'m|'ll|'d)?"
-            r"|\p{N}{1,3}"
-            r"| ?[^\s\p{L}\p{N}]+[\r\n/]*"
-            r"|\s*[\r\n]+"
-            r"|\s+(?!\S)"
-            r"|\s+"
-        ),
-        "tekken": (
-            r"[^\r\n\p{L}\p{N}]?[\p{Lu}\p{Lt}\p{Lm}\p{Lo}\p{M}]*[\p{Ll}\p{Lm}\p{Lo}\p{M}]+"
-            r"|[^\r\n\p{L}\p{N}]?[\p{Lu}\p{Lt}\p{Lm}\p{Lo}\p{M}]+[\p{Ll}\p{Lm}\p{Lo}\p{M}]*"
-            r"|\p{N}"
-            r"| ?[^\s\p{L}\p{N}]+[\r\n/]*"
-            r"|\s*[\r\n]+"
-            r"|\s+(?!\S)"
-            r"|\s+"
-        ),
-        "qwen2": (
-            r"(?i:'s|'t|'re|'ve|'m|'ll|'d)"
-            r"|[^\r\n\p{L}\p{N}]?\p{L}+"
-            r"|\p{N}"
-            r"| ?[^\s\p{L}\p{N}]+[\r\n]*"
-            r"|\s*[\r\n]+"
-            r"|\s+(?!\S)"
-            r"|\s+"
-        ),
-        "cl100k": (
-            r"(?i:'s|'t|'re|'ve|'m|'ll|'d)"
-            r"|[^\r\n\p{L}\p{N}]?\p{L}+"
-            r"|\p{N}{1,3}"
-            r"| ?[^\s\p{L}\p{N}]+[\r\n]*"
-            r"|\s*[\r\n]+"
-            r"|\s+(?!\S)"
-            r"|\s+"
-        ),
-    }
-    pattern = None if spiece_replace else mode_patterns[mode_name]
-
-    backend = _build_synthetic_bpe_backend(
-        pattern, nfc=nfc, ignore_merges=ignore_merges, spiece_replace=spiece_replace
-    )
-    eos_id = backend.token_to_id("<|eos|>")
-    assert eos_id is not None
-
-    native = native_cpu_engine.NativeTokenizerEngine(backend, verify_parity=True)
-    assert native.uses_native_bpe, f"expected native C++20 BPE to activate for {mode_name}"
-
-    rng = random.Random(20261211)
-    alphabet = list("abtheing0123456789'sre .,!?\n\t\r/\u2014\u201c\u00e9\u0301\u65e5\U0001f680\u2581")
-    fuzz = ["".join(rng.choices(alphabet, k=rng.randint(1, 120))) for _ in range(80)]
-    docs: list[str | None] = [
+    pq_path = tmp_path / "sample.parquet"
+    texts = [
         "",
         None,
-        " ",
-        "a",
-        "the",
-        "the quick brown fox 1234567890 it's we're",
-        "abab" * 30,  # > 48 symbols to exercise the O(L log L) min-heap merge path
-        "a" * 95,
-        "prefix <|eos|> middle GUARD_TOK suffix",
-        "leading \u2581SPECIAL trailing and \u2581raw",
-        "cafe\u0301 na\u00efve \u1100\u1161 \u65e5\u672c\u8a9e \U0001f680 ascii tail",
-        "///\r\n  tabs\t\t  end   ",
-        *fuzz,
-    ]
+        "Hello world — café naïve 🚀 12345!",
+        "def f(x):\n\treturn x * 2  # comment\n",
+        "word " * 90,
+        f"inline eos {tokenizer.eos_token} tail",
+    ] * 45
+    pq.write_table(
+        pa.table({"id": pa.array([f"doc-{i}" for i in range(len(texts))]), "text": pa.array(texts, type=pa.string())}),
+        str(pq_path),
+        compression="snappy",
+    )
 
-    # Exercise both StringArray (chunked) and LargeStringArray with truncation + EOS and without truncation.
-    for arr_type in (pa.string(), pa.large_string()):
-        half = len(docs) // 2
-        col = pa.chunked_array([pa.array(docs[:half], type=arr_type), pa.array(docs[half:], type=arr_type)])
-        for cap_tokens, append_eos in ((24, True), (None, False)):
-            out_tbl = native.tokenize_arrow(
-                col,
-                max_length=(cap_tokens + 1) if (cap_tokens is not None and append_eos) else cap_tokens,
-                eos_token_id=eos_id if append_eos else None,
-                truncate=cap_tokens is not None,
-                emit_mask=True,
-                num_threads=4,
-            )
-            actual_ids = out_tbl.column("input_ids").to_pylist()
-            actual_masks = out_tbl.column("attention_mask").to_pylist()
+    out_fast = tmp_path / "out_fast"
+    out_stock = tmp_path / "out_stock"
+    cfg = PreprocessingConfig(
+        model_name_or_path=str(tok_dir),
+        mode="text",
+        max_length=64,
+        pack_sequences=True,
+        packing_strategy="bfd",
+        num_proc=4,
+    )
 
-            expected_ids: list[list[int]] = []
-            for doc in docs:
-                if not isinstance(doc, str) or not doc:
-                    continue
-                ids = list(backend.encode(doc, add_special_tokens=False).ids)
-                if cap_tokens is not None and len(ids) > cap_tokens:
-                    ids = ids[:cap_tokens]
-                if append_eos:
-                    ids.append(eos_id)
-                if ids:
-                    expected_ids.append(ids)
+    monkeypatch.setenv("HF_DATASETS_CACHE", str(tmp_path / "cache_fast"))
+    monkeypatch.setenv("HALO_FAST_TEXT_TOKENIZATION", "1")
+    monkeypatch.setenv("HALO_FAST_C_OPS", "1")
+    run_dataset_preparation(PrepareDatasetArguments(input=str(pq_path), output=str(out_fast)), cfg)
 
-            assert actual_ids == expected_ids
-            assert actual_masks == [[1] * len(r) for r in expected_ids]
-            assert _corpus_digest(actual_ids) == _corpus_digest(expected_ids)
+    monkeypatch.setenv("HF_DATASETS_CACHE", str(tmp_path / "cache_stock"))
+    monkeypatch.setenv("HALO_FAST_TEXT_TOKENIZATION", "0")
+    monkeypatch.setenv("HALO_FAST_C_OPS", "0")
+    run_dataset_preparation(PrepareDatasetArguments(input=str(pq_path), output=str(out_stock)), cfg)
+
+    ds_fast = load_from_disk(str(out_fast))["train"]
+    ds_stock = load_from_disk(str(out_stock))["train"]
+    assert ds_fast[:] == ds_stock[:]
+    meta_fast = load_preprocessed_metadata(str(out_fast))
+    meta_stock = load_preprocessed_metadata(str(out_stock))
+    assert meta_fast.total_train_examples == meta_stock.total_train_examples
+    assert meta_fast.tokenizer_vocab_size == meta_stock.tokenizer_vocab_size
+    assert meta_fast.packed == meta_stock.packed
+    assert meta_fast.packing_strategy == meta_stock.packing_strategy
 
 
-def test_native_engine_toggle_and_missing_compiler_fallback(tmp_path, monkeypatch):
-    """Disabling HALO_NATIVE_TEXT_ENGINE or lacking a C++ compiler falls back cleanly with bit-exact outputs."""
+def test_fast_c_ops_toggle_and_missing_compiler_fallback(tmp_path, monkeypatch):
+    """Disabling HALO_FAST_C_OPS or lacking a C compiler falls back cleanly with bit-exact outputs."""
     tokenizer = load_cached_tokenizer(MODEL)
-    texts = [f"Row {i}: testing native vs fallback — café {i % 7}.\n" for i in range(160)]
+    texts = [f"Row {i}: testing fast C ops vs fallback — café {i % 7}.\n" for i in range(160)]
     ds = Dataset.from_dict({"text": texts})
     cfg = PreprocessingConfig(model_name_or_path=MODEL, mode="text", max_length=64, pack_sequences=True, num_proc=2)
 
     monkeypatch.setenv("HF_DATASETS_CACHE", str(tmp_path / "c_on"))
-    monkeypatch.setenv("HALO_NATIVE_TEXT_ENGINE", "1")
+    monkeypatch.setenv("HALO_FAST_C_OPS", "1")
     with scratch_dataset_maps(str(tmp_path / "s_on")):
         tok_on = tokenize_dataset(ds, tokenizer, cfg, "train")
         pack_on = coordinated_pack(tok_on, seq_length=64, strategy="bfd", split="train", num_proc=2)
 
     monkeypatch.setenv("HF_DATASETS_CACHE", str(tmp_path / "c_off"))
-    monkeypatch.setenv("HALO_NATIVE_TEXT_ENGINE", "0")
+    monkeypatch.setenv("HALO_FAST_C_OPS", "0")
     with scratch_dataset_maps(str(tmp_path / "s_off")):
         tok_off = tokenize_dataset(ds, tokenizer, cfg, "train")
         pack_off = coordinated_pack(tok_off, seq_length=64, strategy="bfd", split="train", num_proc=2)
@@ -559,18 +419,32 @@ def test_native_engine_toggle_and_missing_compiler_fallback(tmp_path, monkeypatc
     assert tok_on["input_ids"] == tok_off["input_ids"]
     assert pack_on.with_format(None)[:] == pack_off.with_format(None)[:]
 
-    # Simulate missing C++ compiler without touching global module state permanently.
-    monkeypatch.setenv("HALO_NATIVE_TEXT_ENGINE", "1")
-    monkeypatch.setattr(native_cpu_engine, "_native_lib", None)
-    monkeypatch.setattr(native_cpu_engine, "_compile_attempted", False)
-    monkeypatch.setattr(native_cpu_engine, "_detect_compiler", lambda: None)
-    assert native_cpu_engine.is_native_engine_available() is False
+    # Verify fused virtual-EOS pack matches tokenize + pack bit for bit across all strategies.
+    monkeypatch.setenv("HALO_FAST_C_OPS", "1")
+    if gigatoken_text.is_gigatoken_bulk_available():
+        gt = gigatoken_text.load_gigatoken_for_hf(tokenizer)
+        assert gt is not None
+        ak_chunks = gigatoken_text.arrow_column_to_ak_chunks(pa.chunked_array([pa.array(texts, type=pa.string())]))
+        in_offs, in_vals = gigatoken_text._encode_ak_chunks_flat(gt, ak_chunks, parallel=True)
+        for strat in ("bfd", "bfd_split", "wrapped"):
+            fused = fast_c_ops.pack_flat_tokens_bfd_arrow(
+                in_offs, in_vals, 64, strategy=strat, eos_id=tokenizer.eos_token_id, batch_size=1000, num_threads=2
+            )
+            assert fused is not None
+            ref_packed = coordinated_pack(tok_on, seq_length=64, strategy=strat, split="train", num_proc=2)
+            assert fused.to_pydict() == ref_packed.with_format(None)[:]
+
+    # Simulate missing C compiler without touching global module state permanently.
+    monkeypatch.setattr(fast_c_ops, "_lib", None)
+    monkeypatch.setattr(fast_c_ops, "_compiled_attempted", False)
+    monkeypatch.setattr(fast_c_ops, "_detect_cc", lambda: None)
+    assert fast_c_ops.is_fast_c_ops_available() is False
 
 
 @pytest.mark.parametrize("use_large_list", [False, True])
 @pytest.mark.parametrize("strategy", ["bfd", "bfd_split", "wrapped"])
 def test_native_pack_bit_exact_ties_multicolumn_large_list_and_cached(tmp_path, monkeypatch, strategy, use_large_list):
-    """Native C++17 packer matches TRL fallback across tie-breaking, overflow, multi-column types, LargeListArray,
+    """C11 O(1) bitset packer matches TRL fallback across tie-breaking, overflow, multi-column types, LargeListArray,
     _indices slices, and cached atomic Arrow IPC output."""
     rng = random.Random(42)
     # Deliberate tie-heavy lengths + rows exceeding seq_length=32 + single-token rows.
@@ -590,13 +464,13 @@ def test_native_pack_bit_exact_ties_multicolumn_large_list_and_cached(tmp_path, 
     ds = Dataset(table).select(list(range(0, len(lengths), 2)))  # exercises _indices + >1000 rows
 
     monkeypatch.setenv("HF_DATASETS_CACHE", str(tmp_path / "cache_nat"))
-    monkeypatch.setenv("HALO_NATIVE_TEXT_ENGINE", "1")
+    monkeypatch.setenv("HALO_FAST_C_OPS", "1")
     nat_cached = coordinated_pack(ds, seq_length=32, strategy=strategy, split="train", num_proc=4)
     # Second call hits the cached atomic IPC file.
     nat_reloaded = coordinated_pack(ds, seq_length=32, strategy=strategy, split="train", num_proc=4)
 
     monkeypatch.setenv("HF_DATASETS_CACHE", str(tmp_path / "cache_ref"))
-    monkeypatch.setenv("HALO_NATIVE_TEXT_ENGINE", "0")
+    monkeypatch.setenv("HALO_FAST_C_OPS", "0")
     ref = coordinated_pack(ds, seq_length=32, strategy=strategy, split="train", num_proc=1)
 
     assert nat_cached.column_names == ref.column_names
@@ -607,7 +481,7 @@ def test_native_pack_bit_exact_ties_multicolumn_large_list_and_cached(tmp_path, 
 def test_native_pack_rejects_mismatched_column_lengths(tmp_path, monkeypatch):
     """Mismatched per-row lengths across columns fail loud identically to TRL rather than packing silently."""
     monkeypatch.setenv("HF_DATASETS_CACHE", str(tmp_path / "cache"))
-    monkeypatch.setenv("HALO_NATIVE_TEXT_ENGINE", "1")
+    monkeypatch.setenv("HALO_FAST_C_OPS", "1")
     bad = Dataset(
         pa.table(
             {

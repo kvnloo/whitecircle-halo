@@ -25,7 +25,7 @@ from datasets.table import MemoryMappedTable, concat_tables
 from multiprocess.reduction import ForkingPickler
 from trl.data_utils import _pack_bfd, _pack_wrapped
 
-from halo.data.native_cpu_engine import can_pack_arrow_table_native, pack_bfd_arrow
+from halo.data.fast_c_ops import can_pack_arrow_table_fast, pack_bfd_arrow
 from halo.data.pipeline.map_cache_key import (
     map_cache_file_name,
     packed_cache_file_name,
@@ -578,7 +578,7 @@ def coordinated_pack(
     starts = list(range(0, len(dataset), _PACK_BATCH_ROWS))
     num_proc = max(1, min(num_proc, len(starts)))  # no idle worker, and no datasets warning about one
     packed: Dataset | None = None
-    if len(dataset) > 0 and can_pack_arrow_table_native(documents.with_format(None).data.table, strategy):
+    if len(dataset) > 0 and can_pack_arrow_table_fast(documents.with_format(None).data.table, strategy):
         caching = datasets.is_caching_enabled() or get_global_world_size() > 1
         packed = _pack_native(
             documents, seq_length, strategy, num_proc, cache_file_name, operation_name, caching=caching

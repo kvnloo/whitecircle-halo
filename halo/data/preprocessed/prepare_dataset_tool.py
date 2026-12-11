@@ -7,10 +7,7 @@ import logging
 import os
 import shutil
 import sys
-import time
-from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
-from typing import Any
 
 from accelerate import PartialState
 from datasets import Dataset, DatasetDict
@@ -22,17 +19,11 @@ from transformers import AutoConfig, AutoProcessor, AutoTokenizer, PreTrainedTok
 from halo.checkpoint.atomic import DISPLACED_SUFFIX, clear_staging_path
 from halo.data.collators.collator_rules import reject_unpackable_family
 from halo.data.conversation import TEMPLATE_COLUMN_KNOBS
-from halo.data.native_cpu_engine import (
-    attach_native_tokenizer_engine,
-    compile_bpe_handle_from_file,
-    is_native_engine_available,
-    native_text_engine_enabled,
-    resolve_local_tokenizer_json_path,
-)
 from halo.data.pipeline.coordinated_map import dataset_num_proc_override, ensure_cache_dir, scratch_dataset_maps
+from halo.data.pipeline.gigatoken_text import try_run_fast_text_parquet_bake
 from halo.data.pipeline.text_tokenization import fast_text_tokenization_enabled
 from halo.data.preprocessed.metadata import PreprocessingConfig
-from halo.data.preprocessed.preparation import preprocess_dataset
+from halo.data.preprocessed.preparation import _write_artifact, preprocess_dataset
 from halo.data.render_columns import reject_missing_render_column
 from halo.data.sources.loading import load_dataset_from_source, split_train_test
 from halo.data.sources.paths import EVAL_SPLIT_NAMES, METADATA_FILE, parse_dataset_destination, parse_s3_uri
@@ -356,47 +347,49 @@ def run_dataset_preparation(args: PrepareDatasetArguments, config: Preprocessing
         else:
             staged = stage_remote_output(output_type, output_key, scratch, args)
 
-        # Overlap independent tokenizer load, dataset load, and native BPE table compile inside the bake.
-        use_native_text = (
-            not config.is_vlm
-            and getattr(config, "mode", None) == "text"
-            and fast_text_tokenization_enabled()
-            and native_text_engine_enabled()
-        )
-        local_json = resolve_local_tokenizer_json_path(config.model_name_or_path) if use_native_text else None
+        fast_meta = None
+        if fast_text_tokenization_enabled():
+            try:
+                fast_meta = try_run_fast_text_parquet_bake(
+                    args.input,
+                    config,
+                    staged,
+                    test_size=args.test_size,
+                    write_artifact=_write_artifact,
+                )
+            except BaseException:
+                shutil.rmtree(staged, ignore_errors=True)
+                raise
 
-        def _warm_native() -> Any:
-            if local_json is not None:
-                return compile_bpe_handle_from_file(local_json)
-            if use_native_text:
-                is_native_engine_available()
-            return None
-
-        def _load_tok() -> Any:
-            return load_vlm_processor(config) if config.is_vlm else load_tokenizer(config)
-
-        with ThreadPoolExecutor(max_workers=2) as pool:
-            native_future = pool.submit(_warm_native)
-            ds_future = pool.submit(load_input_dataset, args)
-            # Yield briefly so both background workers spawn their native compiler/C++ work before AutoTokenizer holds the GIL.
-            time.sleep(0.015)
-            tokenizer_or_processor = _load_tok()
-            precompiled = None
-            with contextlib.suppress(Exception):
-                precompiled = native_future.result()
-            dataset = ds_future.result()
-        if use_native_text:
-            with contextlib.suppress(Exception):
-                attach_native_tokenizer_engine(tokenizer_or_processor, precompiled_handle=precompiled)
-        require_declared_columns(dataset, config, args.input)
-        try:
-            bake(dataset, tokenizer_or_processor, config, staged, scratch)
-            if output_type == "local":
-                publish_local_output(staged, destination)
-        except BaseException:
-            shutil.rmtree(staged, ignore_errors=True)
-            raise
-        if output_type != "local":
-            publish_remote_output(staged, output_type, output_key, args)
+        if fast_meta is not None:
+            logger.info("=" * 60)
+            logger.info("Preprocessing Complete")
+            logger.info("=" * 60)
+            logger.info(f"Train examples: {fast_meta.total_train_examples}")
+            logger.info(f"Test examples: {fast_meta.total_test_examples}")
+            logger.info(f"Num shards: {fast_meta.num_shards}")
+            logger.info(f"Packed: {fast_meta.packed}")
+            logger.info("=" * 60)
+            try:
+                if output_type == "local":
+                    publish_local_output(staged, destination)
+            except BaseException:
+                shutil.rmtree(staged, ignore_errors=True)
+                raise
+            if output_type != "local":
+                publish_remote_output(staged, output_type, output_key, args)
+        else:
+            tokenizer_or_processor = load_vlm_processor(config) if config.is_vlm else load_tokenizer(config)
+            dataset = load_input_dataset(args)
+            require_declared_columns(dataset, config, args.input)
+            try:
+                bake(dataset, tokenizer_or_processor, config, staged, scratch)
+                if output_type == "local":
+                    publish_local_output(staged, destination)
+            except BaseException:
+                shutil.rmtree(staged, ignore_errors=True)
+                raise
+            if output_type != "local":
+                publish_remote_output(staged, output_type, output_key, args)
 
     logger.info("Done!")

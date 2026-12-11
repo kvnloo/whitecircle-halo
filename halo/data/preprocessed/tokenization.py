@@ -39,7 +39,6 @@ from halo.data.vlm_render import (
 from halo.kernels.logprobs import LABEL_IGNORE_INDEX
 from halo.model_loading.model_preparation import find_generation_config
 from halo.model_loading.tokenizer_backend import (
-    GigatokenTokenizerProxy,
     install_processor_backend,
     resolve_tokenizer_backend,
 )
@@ -256,9 +255,7 @@ def tokenize_dataset(
 
 
 def _can_use_fast_text_tokenizer(tokenizer: PreTrainedTokenizer) -> bool:
-    """True when ``tokenizer`` exposes a real HF fast ``tokenizers.Tokenizer`` backend."""
-    if type(tokenizer) is GigatokenTokenizerProxy:
-        return False
+    """True when ``tokenizer`` exposes a fast HF ``tokenizers.Tokenizer`` backend (directly or via ``gigatoken``)."""
     return isinstance(getattr(tokenizer, "backend_tokenizer", None), tokenizers.Tokenizer)
 
 

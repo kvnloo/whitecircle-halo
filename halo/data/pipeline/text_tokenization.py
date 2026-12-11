@@ -24,8 +24,8 @@ from datasets import Dataset, Features, Sequence, Value
 from datasets.table import MemoryMappedTable, concat_tables
 from transformers import PreTrainedTokenizer
 
-from halo.data.native_cpu_engine import resolve_native_tokenizer_engine
 from halo.data.pipeline.coordinated_map import ensure_cache_dir, run_load_rank_first
+from halo.data.pipeline.gigatoken_text import tokenize_arrow_gigatoken
 from halo.data.pipeline.map_cache_key import map_cache_file_name, stamp_cache_key
 from halo.env import env_flag, env_pinned
 from halo.runtime.ranks import get_global_world_size
@@ -777,21 +777,18 @@ def _run_text_tokenization(
     column = dataset.with_format(None).data.table.column(text_field)
     indices = dataset._indices.column(0) if dataset._indices is not None else None
 
-    # Fast path: zero-copy multi-threaded C++20/SIMD native BPE engine (no fork, no temporary shards).
+    # Fast path: zero-compile pre-built Rust gigatoken bulk encoder on zero-copy Arrow buffers.
     if pa.types.is_string(column.type) or pa.types.is_large_string(column.type):
-        native_table: pa.Table | None = None
-        engine = resolve_native_tokenizer_engine(tokenizer, backend)
-        if engine is not None and engine.uses_native_bpe:
-            native_table = engine.tokenize_arrow(
-                column,
-                max_length=max_length if truncate else None,
-                eos_token_id=eos_id if add_eos else None,
-                truncate=truncate,
-                emit_mask=emit_mask,
-                split_special_tokens=split_special,
-                indices=indices,
-                num_threads=num_proc,
-            )
+        native_table = tokenize_arrow_gigatoken(
+            column,
+            tokenizer,
+            max_length=max_length,
+            append_eos=append_eos,
+            truncate=truncate,
+            emit_mask=emit_mask,
+            indices=indices,
+            num_proc=num_proc,
+        )
 
         if native_table is not None:
             if native_table.num_rows == 0:

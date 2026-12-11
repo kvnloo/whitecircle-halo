@@ -1,4 +1,4 @@
-"""Parallel clean-room Parquet string-column reader with transparent PyArrow fallback."""
+"""Parallel header-free C11 Parquet string-column reader with transparent PyArrow fallback."""
 
 from __future__ import annotations
 
@@ -14,6 +14,7 @@ import tempfile
 import threading
 import time
 import uuid
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from typing import Any
 
@@ -25,17 +26,21 @@ from halo.hardware import available_cpu_count
 
 logger = logging.getLogger(__name__)
 
-_CPP_SOURCE_PATH = Path(__file__).with_suffix(".cpp")
+_C_SOURCE_PATH = Path(__file__).with_suffix(".c")
 _compile_lock = threading.Lock()
 _compile_attempted = False
 _native_lib: ctypes.CDLL | None = None
 _compile_error: str | None = None
 _compile_seconds = 0.0
 _compile_path: str | None = None
+_pending_proc: subprocess.Popen[str] | None = None
+_pending_tmp_so: Path | None = None
+_pending_so_path: Path | None = None
+_pending_started = 0.0
 
 
 class _NativeResultOwner:
-    """Owns the C++ result allocation until every zero-copy Arrow buffer is released."""
+    """Owns the C11 result allocation until every zero-copy Arrow buffer is released."""
 
     __slots__ = ("_ptr", "_free_fn")
 
@@ -65,7 +70,7 @@ def _cache_dir() -> Path:
 
 
 def _detect_compiler() -> str | None:
-    candidates = ("clang++", "g++", "c++") if platform.system() == "Darwin" else ("g++", "clang++", "c++")
+    candidates = ("clang", "gcc", "cc") if platform.system() == "Darwin" else ("gcc", "cc", "clang")
     for name in candidates:
         path = shutil.which(name)
         if path:
@@ -73,135 +78,158 @@ def _detect_compiler() -> str | None:
     return None
 
 
-_READER_TU_SPECS: tuple[tuple[int, str], ...] = (
-    (1, "-O1"),
-    (2, "-O2"),
-)
-
-
-def _compile_parquet_parallel(
-    compiler: str,
-    arch_flags: list[str],
-    cache: Path,
-    digest: str,
-    so_path: Path,
-) -> str | None:
-    """Compile the 2 balanced Parquet reader translation units concurrently and link once."""
+def _compile_c11(compiler: str, arch_flags: list[str], cache: Path, digest: str, so_path: Path) -> str | None:
     build_tag = f"{digest}.{os.getpid()}.{uuid.uuid4().hex[:8]}"
-    obj_paths: list[Path] = []
-    procs: list[tuple[Path, subprocess.Popen[str]]] = []
     tmp_so = cache / f".native_parquet_reader_{build_tag}.so"
     try:
-        base = ["-pipe", "-std=c++20", "-c", "-fPIC", "-pthread", "-fno-exceptions", "-fno-rtti", *arch_flags]
-        for tu_id, opt_flag in _READER_TU_SPECS:
-            obj = cache / f".native_parquet_tu{tu_id}_{build_tag}.o"
-            obj_paths.append(obj)
-            cmd = [compiler, opt_flag, *base, f"-DHALO_NP_TU={tu_id}", str(_CPP_SOURCE_PATH), "-o", str(obj)]
-            procs.append((obj, subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)))
-
-        first_err: str | None = None
-        for obj, proc in procs:
-            _, stderr = proc.communicate(timeout=45)
-            if (proc.returncode != 0 or not obj.is_file()) and first_err is None:
-                first_err = (stderr or "compiler failed")[-2000:]
-        if first_err is not None:
-            return first_err
-
-        link_cmd = [compiler, "-shared", "-pthread", *(str(p) for p in obj_paths), "-o", str(tmp_so)]
-        link_proc = subprocess.run(link_cmd, capture_output=True, text=True, timeout=30, check=False)
-        if link_proc.returncode != 0 or not tmp_so.is_file():
-            return (link_proc.stderr or link_proc.stdout or "linker failed")[-2000:]
+        cmd = [
+            compiler,
+            "-O2",
+            "-pipe",
+            "-std=c11",
+            "-shared",
+            "-fPIC",
+            *arch_flags,
+            str(_C_SOURCE_PATH),
+            "-o",
+            str(tmp_so),
+        ]
+        proc = subprocess.run(cmd, capture_output=True, text=True, timeout=30, check=False)
+        if proc.returncode != 0 or not tmp_so.is_file():
+            return (proc.stderr or proc.stdout or "compiler failed")[-2000:]
         os.replace(tmp_so, so_path)
         return None
     except Exception as exc:
-        for _, proc in procs:
-            if proc.poll() is None:
-                with contextlib.suppress(OSError):
-                    proc.kill()
-                with contextlib.suppress(Exception):
-                    proc.wait(timeout=5)
         return str(exc)
     finally:
-        for obj in obj_paths:
-            obj.unlink(missing_ok=True)
         tmp_so.unlink(missing_ok=True)
+
+
+def start_compile_async() -> None:
+    """Spawn the ``gcc -O1`` compiler subprocess immediately (outside Python's GIL) before tokenizer loading."""
+    global _pending_proc, _pending_tmp_so, _pending_so_path, _pending_started
+    if _native_lib is not None:
+        return
+    with _compile_lock:
+        if _compile_attempted or _pending_proc is not None:
+            return
+        compiler = _detect_compiler()
+        if compiler is None or not _C_SOURCE_PATH.is_file():
+            return
+        try:
+            source = _C_SOURCE_PATH.read_bytes()
+            arch = platform.machine().lower()
+            sys_name = platform.system().lower()
+            digest = hashlib.sha256(source + f"|c11-v2|{compiler}|{sys_name}|{arch}".encode()).hexdigest()[:20]
+            cache = _cache_dir()
+            so_path = cache / f"native_parquet_reader_{digest}.so"
+            if so_path.exists():
+                return
+            build_tag = f"{digest}.{os.getpid()}.{uuid.uuid4().hex[:8]}"
+            tmp_so = cache / f".native_parquet_reader_{build_tag}.so"
+            cmd = [compiler, "-O2", "-pipe", "-std=c11", "-shared", "-fPIC", str(_C_SOURCE_PATH), "-o", str(tmp_so)]
+            _pending_started = time.perf_counter()
+            _pending_proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+            _pending_tmp_so = tmp_so
+            _pending_so_path = so_path
+        except OSError:
+            pass
 
 
 def _compile_native() -> ctypes.CDLL | None:
     global _compile_attempted, _native_lib, _compile_error, _compile_seconds, _compile_path
+    global _pending_proc, _pending_tmp_so, _pending_so_path
     with _compile_lock:
         if _compile_attempted:
             return _native_lib
         _compile_attempted = True
-        compiler = _detect_compiler()
-        if compiler is None:
-            _compile_error = "no C++ compiler found"
-            return None
         try:
-            source = _CPP_SOURCE_PATH.read_bytes()
-            arch = platform.machine().lower()
-            sys_name = platform.system().lower()
-            arch_flag = "-mcpu=native" if (sys_name == "darwin" and "arm" in arch) else "-march=native"
-            digest = hashlib.sha256(source + f"|v2|{compiler}|{sys_name}|{arch}|{arch_flag}".encode()).hexdigest()[:20]
-            cache = _cache_dir()
-            so_path = cache / f"native_parquet_reader_{digest}.so"
-            if not so_path.exists():
-                started = time.perf_counter()
-                err = _compile_parquet_parallel(compiler, [arch_flag], cache, digest, so_path)
-                if err is not None:
-                    err = _compile_parquet_parallel(compiler, [], cache, digest, so_path)
-                _compile_seconds = time.perf_counter() - started
-                if err is not None or not so_path.exists():
-                    _compile_error = err or "compiler failed"
+            if _pending_proc is not None:
+                proc = _pending_proc
+                tmp_so = _pending_tmp_so
+                so_path = _pending_so_path
+                _pending_proc = None
+                _pending_tmp_so = None
+                _pending_so_path = None
+                _, stderr = proc.communicate(timeout=30)
+                _compile_seconds = time.perf_counter() - _pending_started
+                if proc.returncode != 0 or tmp_so is None or so_path is None or not tmp_so.is_file():
+                    _compile_error = (stderr or "compiler failed")[-2000:]
+                    if tmp_so is not None:
+                        tmp_so.unlink(missing_ok=True)
                     return None
+                os.replace(tmp_so, so_path)
+            else:
+                compiler = _detect_compiler()
+                if compiler is None or not _C_SOURCE_PATH.is_file():
+                    _compile_error = "no C compiler or native_parquet_reader.c missing"
+                    return None
+                source = _C_SOURCE_PATH.read_bytes()
+                arch = platform.machine().lower()
+                sys_name = platform.system().lower()
+                digest = hashlib.sha256(source + f"|c11-v2|{compiler}|{sys_name}|{arch}".encode()).hexdigest()[:20]
+                cache = _cache_dir()
+                so_path = cache / f"native_parquet_reader_{digest}.so"
+                if not so_path.exists():
+                    started = time.perf_counter()
+                    err = _compile_c11(compiler, [], cache, digest, so_path)
+                    _compile_seconds = time.perf_counter() - started
+                    if err is not None or not so_path.exists():
+                        _compile_error = err or "compiler failed"
+                        return None
             lib = ctypes.CDLL(str(so_path))
             _configure_signatures(lib)
             _native_lib = lib
             _compile_path = str(so_path)
             return lib
-        except Exception as exc:  # compile/load failure must fall back, never break data loading
+        except Exception as exc:
             _compile_error = str(exc)
             return None
 
 
 def _configure_signatures(lib: ctypes.CDLL) -> None:
     c_vp = ctypes.c_void_p
-    lib.halo_np_read_file.argtypes = [ctypes.c_char_p, ctypes.c_char_p, ctypes.c_int32]
-    lib.halo_np_read_file.restype = c_vp
+    c_i32 = ctypes.c_int32
+    c_i64 = ctypes.c_int64
+    lib.halo_np_open_plan.argtypes = [ctypes.c_char_p, ctypes.c_char_p]
+    lib.halo_np_open_plan.restype = c_vp
     lib.halo_np_free.argtypes = [c_vp]
     lib.halo_np_free.restype = None
+    lib.halo_np_num_dict_tasks.argtypes = [c_vp]
+    lib.halo_np_num_dict_tasks.restype = c_i64
+    lib.halo_np_num_page_tasks.argtypes = [c_vp]
+    lib.halo_np_num_page_tasks.restype = c_i64
+    lib.halo_np_run_dict_range.argtypes = [c_vp, c_i64, c_i64]
+    lib.halo_np_run_dict_range.restype = c_i32
+    lib.halo_np_run_page_range.argtypes = [c_vp, c_i64, c_i64]
+    lib.halo_np_run_page_range.restype = c_i32
+    lib.halo_np_alloc_output.argtypes = [c_vp]
+    lib.halo_np_alloc_output.restype = c_i32
+    lib.halo_np_run_fill_range.argtypes = [c_vp, c_i64, c_i64]
+    lib.halo_np_run_fill_range.restype = None
+    lib.halo_np_finalize.argtypes = [c_vp]
+    lib.halo_np_finalize.restype = None
     lib.halo_np_status.argtypes = [c_vp]
-    lib.halo_np_status.restype = ctypes.c_int32
+    lib.halo_np_status.restype = c_i32
     lib.halo_np_error.argtypes = [c_vp]
     lib.halo_np_error.restype = ctypes.c_char_p
     lib.halo_np_num_rows.argtypes = [c_vp]
-    lib.halo_np_num_rows.restype = ctypes.c_int64
+    lib.halo_np_num_rows.restype = c_i64
     lib.halo_np_num_columns.argtypes = [c_vp]
-    lib.halo_np_num_columns.restype = ctypes.c_int64
-    for name in ("column_name",):
+    lib.halo_np_num_columns.restype = c_i64
+    lib.halo_np_column_name.argtypes = [c_vp, c_i64]
+    lib.halo_np_column_name.restype = ctypes.c_char_p
+    for name in ("column_utf8", "column_has_validity", "column_large_offsets"):
         fn = getattr(lib, f"halo_np_{name}")
-        fn.argtypes = [c_vp, ctypes.c_int64]
-        fn.restype = ctypes.c_char_p
-    for name in (
-        "column_utf8",
-        "column_has_validity",
-        "column_large_offsets",
-    ):
+        fn.argtypes = [c_vp, c_i64]
+        fn.restype = c_i32
+    for name in ("column_null_count", "column_values_size", "column_offsets_size", "column_validity_size"):
         fn = getattr(lib, f"halo_np_{name}")
-        fn.argtypes = [c_vp, ctypes.c_int64]
-        fn.restype = ctypes.c_int32
-    for name in (
-        "column_null_count",
-        "column_values_size",
-        "column_offsets_size",
-        "column_validity_size",
-    ):
-        fn = getattr(lib, f"halo_np_{name}")
-        fn.argtypes = [c_vp, ctypes.c_int64]
-        fn.restype = ctypes.c_int64
+        fn.argtypes = [c_vp, c_i64]
+        fn.restype = c_i64
     for name in ("column_values_ptr", "column_offsets_ptr", "column_validity_ptr"):
         fn = getattr(lib, f"halo_np_{name}")
-        fn.argtypes = [c_vp, ctypes.c_int64]
+        fn.argtypes = [c_vp, c_i64]
         fn.restype = ctypes.c_uint64
 
 
@@ -222,6 +250,13 @@ def _buffer(ptr: int, size: int, owner: _NativeResultOwner) -> pa.Buffer:
     return pa.foreign_buffer(ptr, size, owner)
 
 
+def _split_ranges(total: int, workers: int) -> list[tuple[int, int]]:
+    if total <= 0:
+        return []
+    w = max(1, min(workers, total))
+    return [(total * t // w, total * (t + 1) // w) for t in range(w) if (total * t // w) < (total * (t + 1) // w)]
+
+
 def read_table_native(
     path: str | os.PathLike[str],
     columns: list[str] | tuple[str, ...] | None = None,
@@ -237,16 +272,63 @@ def read_table_native(
     if lib is None:
         return None, _compile_error or "native reader unavailable"
     csv = "" if columns is None else ",".join(columns)
-    threads = num_threads or min(16, available_cpu_count())
-    ptr = lib.halo_np_read_file(os.fspath(path).encode(), csv.encode(), int(threads))
+    threads = max(1, int(num_threads or min(16, available_cpu_count())))
+    ptr = lib.halo_np_open_plan(os.fspath(path).encode(), csv.encode())
     if not ptr:
         return None, "native reader allocation failed"
-    status = lib.halo_np_status(ptr)
-    if status != 0:
+    if lib.halo_np_status(ptr) != 0:
         raw_error = lib.halo_np_error(ptr)
         reason = raw_error.decode(errors="replace") if raw_error else "unsupported parquet layout"
         lib.halo_np_free(ptr)
         return None, reason
+
+    try:
+        n_dict = int(lib.halo_np_num_dict_tasks(ptr))
+        n_pages = int(lib.halo_np_num_page_tasks(ptr))
+        pool_size = min(threads, max(1, max(n_dict, n_pages)))
+
+        if pool_size <= 1:
+            if n_dict > 0 and lib.halo_np_run_dict_range(ptr, 0, n_dict) != 0:
+                lib.halo_np_free(ptr)
+                return None, "dictionary decode failed"
+            if n_pages > 0 and lib.halo_np_run_page_range(ptr, 0, n_pages) != 0:
+                lib.halo_np_free(ptr)
+                return None, "page decode failed"
+            if lib.halo_np_alloc_output(ptr) != 0:
+                raw_error = lib.halo_np_error(ptr)
+                reason = raw_error.decode(errors="replace") if raw_error else "output allocation failed"
+                lib.halo_np_free(ptr)
+                return None, reason
+            if n_pages > 0:
+                lib.halo_np_run_fill_range(ptr, 0, n_pages)
+        else:
+            with ThreadPoolExecutor(max_workers=pool_size) as pool:
+                if n_dict > 0:
+                    d_ranges = _split_ranges(n_dict, pool_size)
+                    rcs = list(pool.map(lambda r: lib.halo_np_run_dict_range(ptr, r[0], r[1]), d_ranges))
+                    if any(rc != 0 for rc in rcs):
+                        lib.halo_np_free(ptr)
+                        return None, "dictionary decode failed"
+                if n_pages > 0:
+                    # Fine-grained page chunks balance variable Snappy page sizes cleanly across workers.
+                    p_ranges = _split_ranges(n_pages, min(n_pages, pool_size * 4))
+                    rcs = list(pool.map(lambda r: lib.halo_np_run_page_range(ptr, r[0], r[1]), p_ranges))
+                    if any(rc != 0 for rc in rcs):
+                        lib.halo_np_free(ptr)
+                        return None, "page decode failed"
+                if lib.halo_np_alloc_output(ptr) != 0:
+                    raw_error = lib.halo_np_error(ptr)
+                    reason = raw_error.decode(errors="replace") if raw_error else "output allocation failed"
+                    lib.halo_np_free(ptr)
+                    return None, reason
+                if n_pages > 0:
+                    f_ranges = _split_ranges(n_pages, min(n_pages, pool_size * 2))
+                    list(pool.map(lambda r: lib.halo_np_run_fill_range(ptr, r[0], r[1]), f_ranges))
+
+        lib.halo_np_finalize(ptr)
+    except Exception as exc:
+        lib.halo_np_free(ptr)
+        return None, f"native parquet decode failed: {exc}"
 
     owner = _NativeResultOwner(ptr, lib.halo_np_free)
     rows = int(lib.halo_np_num_rows(ptr))
@@ -275,7 +357,6 @@ def read_table_native(
             names.append(name)
         return pa.Table.from_arrays(arrays, names=names), None
     except Exception as exc:
-        # ``owner`` is the only owner at this point; dropping it releases the C++ result.
         return None, f"arrow assembly failed: {exc}"
 
 
@@ -285,11 +366,7 @@ def read_table(
     num_threads: int | None = None,
     **kwargs: Any,
 ) -> pa.Table:
-    """Read a Parquet table through the parallel native fast path, falling back to PyArrow.
-
-    Fallback is intentional and loud in logs: unsupported nesting, codecs, encryptions,
-    malformed headers, and non-BYTE_ARRAY selections never change results or fail silently.
-    """
+    """Read a Parquet table through the parallel native fast path, falling back to PyArrow."""
     table, reason = read_table_native(path, columns=columns, num_threads=num_threads)
     if table is not None:
         return table
