@@ -9,6 +9,7 @@ import shutil
 import sys
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
+from typing import Any
 
 from accelerate import PartialState
 from datasets import Dataset, DatasetDict
@@ -20,8 +21,9 @@ from transformers import AutoConfig, AutoProcessor, AutoTokenizer, PreTrainedTok
 from halo.checkpoint.atomic import DISPLACED_SUFFIX, clear_staging_path
 from halo.data.collators.collator_rules import reject_unpackable_family
 from halo.data.conversation import TEMPLATE_COLUMN_KNOBS
+from halo.data.native_cpu_engine import is_native_engine_available, resolve_native_tokenizer_engine
 from halo.data.pipeline.coordinated_map import dataset_num_proc_override, ensure_cache_dir, scratch_dataset_maps
-from halo.data.pipeline.native_text_engine import load_native_library
+from halo.data.pipeline.text_tokenization import fast_text_tokenization_enabled
 from halo.data.preprocessed.metadata import PreprocessingConfig
 from halo.data.preprocessed.preparation import preprocess_dataset
 from halo.data.render_columns import reject_missing_render_column
@@ -346,15 +348,21 @@ def run_dataset_preparation(args: PrepareDatasetArguments, config: Preprocessing
             staged = stage_local_output(destination, args.overwrite)
         else:
             staged = stage_remote_output(output_type, output_key, scratch, args)
-        # Overlap independent tokenizer load, dataset load, and native C++17 library warm-up.
-        load_tok_fn = load_vlm_processor if config.is_vlm else load_tokenizer
+
+        # Overlap independent tokenizer load (+ native BPE compile), dataset load, and native library warm-up.
+        def _load_tok_and_warm() -> Any:
+            tok = load_vlm_processor(config) if config.is_vlm else load_tokenizer(config)
+            if not config.is_vlm and getattr(config, "mode", None) == "text" and fast_text_tokenization_enabled():
+                resolve_native_tokenizer_engine(tok)
+            return tok
+
         with ThreadPoolExecutor(max_workers=3) as pool:
-            tok_future = pool.submit(load_tok_fn, config)
+            lib_future = pool.submit(is_native_engine_available)
+            tok_future = pool.submit(_load_tok_and_warm)
             ds_future = pool.submit(load_input_dataset, args)
-            lib_future = pool.submit(load_native_library)
+            lib_future.result()
             tokenizer_or_processor = tok_future.result()
             dataset = ds_future.result()
-            lib_future.result()
         require_declared_columns(dataset, config, args.input)
         try:
             bake(dataset, tokenizer_or_processor, config, staged, scratch)

@@ -24,9 +24,9 @@ from datasets import Dataset, Features, Sequence, Value
 from datasets.table import MemoryMappedTable, concat_tables
 from transformers import PreTrainedTokenizer
 
+from halo.data.native_cpu_engine import resolve_native_tokenizer_engine
 from halo.data.pipeline.coordinated_map import ensure_cache_dir, run_load_rank_first
 from halo.data.pipeline.map_cache_key import map_cache_file_name, stamp_cache_key
-from halo.data.pipeline.native_text_engine import resolve_native_tokenizer
 from halo.env import env_flag, env_pinned
 from halo.runtime.ranks import get_global_world_size
 
@@ -777,37 +777,24 @@ def _run_text_tokenization(
     column = dataset.with_format(None).data.table.column(text_field)
     indices = dataset._indices.column(0) if dataset._indices is not None else None
 
-    # Fast path: zero-copy multi-threaded C++17 native BPE engine (no fork, no temporary shards).
+    # Fast path: zero-copy multi-threaded C++20/SIMD native BPE engine (no fork, no temporary shards).
     if pa.types.is_string(column.type) or pa.types.is_large_string(column.type):
-        native_batches: list[pa.RecordBatch] | None = None
-        try:
-            backend.no_padding()
-            backend.no_truncation()
-            if backend.encode_special_tokens != split_special:
-                backend.encode_special_tokens = split_special
-            with env_pinned("TOKENIZERS_PARALLELISM", "false"):
-                native = resolve_native_tokenizer(tokenizer, backend, num_threads=num_proc)
-                if native is not None:
-                    native_batches = native.encode_column(
-                        column,
-                        indices,
-                        backend,
-                        cap_tokens=cap_tokens,
-                        append_eos=add_eos,
-                        eos_id=eos_id,
-                        emit_mask=emit_mask,
-                        num_threads=num_proc,
-                    )
-        finally:
-            if saved_padding is not None:
-                backend.enable_padding(**saved_padding)
-            if saved_truncation is not None:
-                backend.enable_truncation(**saved_truncation)
-            if backend.encode_special_tokens != saved_encode_special:
-                backend.encode_special_tokens = saved_encode_special
+        native_table: pa.Table | None = None
+        engine = resolve_native_tokenizer_engine(tokenizer, backend)
+        if engine is not None and engine.uses_native_bpe:
+            native_table = engine.tokenize_arrow(
+                column,
+                max_length=max_length if truncate else None,
+                eos_token_id=eos_id if add_eos else None,
+                truncate=truncate,
+                emit_mask=emit_mask,
+                split_special_tokens=split_special,
+                indices=indices,
+                num_threads=num_proc,
+            )
 
-        if native_batches is not None:
-            if not native_batches:
+        if native_table is not None:
+            if native_table.num_rows == 0:
                 empty_cols = {"input_ids": pa.array([], type=pa.list_(pa.int32()))}
                 if emit_mask:
                     empty_cols["attention_mask"] = pa.array([], type=pa.list_(pa.int8()))
@@ -820,9 +807,9 @@ def _run_text_tokenization(
                     return Dataset(MemoryMappedTable.from_file(target_cache_file), info=info, fingerprint=fingerprint)
                 return Dataset(pa.table(empty_cols), info=info, fingerprint=fingerprint)
             if target_cache_file is not None:
-                _write_batches_to_arrow_file(native_batches, target_cache_file, schema)
+                _write_batches_to_arrow_file(native_table.to_batches(), target_cache_file, native_table.schema)
                 return Dataset(MemoryMappedTable.from_file(target_cache_file), info=info, fingerprint=fingerprint)
-            return Dataset(pa.Table.from_batches(native_batches, schema=schema), info=info, fingerprint=fingerprint)
+            return Dataset(native_table, info=info, fingerprint=fingerprint)
 
     shard_dir = os.path.join(cache_dir, f"text-tok-{uuid.uuid4().hex}")
     os.makedirs(shard_dir, exist_ok=True)

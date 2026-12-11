@@ -25,13 +25,13 @@ from datasets.table import MemoryMappedTable, concat_tables
 from multiprocess.reduction import ForkingPickler
 from trl.data_utils import _pack_bfd, _pack_wrapped
 
+from halo.data.native_cpu_engine import can_pack_arrow_table_native, pack_bfd_arrow
 from halo.data.pipeline.map_cache_key import (
     map_cache_file_name,
     packed_cache_file_name,
     stamp_cache_key,
     transform_cache_name,
 )
-from halo.data.pipeline.native_text_engine import can_pack_arrow_table_native, pack_arrow_table_native
 from halo.data.pipeline.rejected_rows import dataset_total_size, is_valid_example, report_rejected_rows
 from halo.data.sources.dataset_cache import publish_cached_download
 from halo.env import env_int
@@ -520,25 +520,24 @@ def _pack_native(
     *,
     caching: bool,
 ) -> Dataset | None:
-    """Pack directly in C++17 ``std::thread`` on Arrow buffers; returns ``None`` if columns require TRL fallback."""
+    """Pack directly in C++20 O(1) bitset/wrapped engine on Arrow buffers; returns ``None`` if fallback is needed."""
     table = documents.with_format(None).data.table
     indices = documents._indices.column(0) if documents._indices is not None else None
     cache_path = os.path.join(ensure_cache_dir(), cache_file_name) if caching else None
     result_fp = hashlib.sha256(cache_file_name.encode("utf-8")).hexdigest()[:16]
+    overflow_by_strategy = {"bfd": "truncate", "bfd_split": "split", "wrapped": "wrapped"}
 
     def _run() -> Dataset | None:
         if cache_path is not None and os.path.exists(cache_path):
             return Dataset(MemoryMappedTable.from_file(cache_path), fingerprint=result_fp)
-        packed_tbl = pack_arrow_table_native(
-            table,
-            indices,
-            seq_length=seq_length,
-            batch_rows=_PACK_BATCH_ROWS,
-            strategy=strategy,
+        src_table = table.take(indices) if indices is not None else table
+        packed_tbl = pack_bfd_arrow(
+            src_table,
+            seq_length,
+            on_seq_length_overflow=overflow_by_strategy[strategy],
+            batch_size=_PACK_BATCH_ROWS,
             num_threads=num_proc,
         )
-        if packed_tbl is None:
-            return None
         if cache_path is not None:
             tmp_path = f"{cache_path}.tmp-{uuid.uuid4().hex}"
             try:

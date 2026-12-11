@@ -14,7 +14,8 @@ import pytest
 from datasets import Dataset, DatasetDict, load_dataset, load_from_disk
 from tokenizers import AddedToken, Regex, Tokenizer, models, normalizers, pre_tokenizers
 
-from halo.data.pipeline import native_text_engine, text_tokenization
+from halo.data import native_cpu_engine
+from halo.data.pipeline import text_tokenization
 from halo.data.pipeline.coordinated_map import coordinated_pack, scratch_dataset_maps
 from halo.data.pipeline.rejected_rows import is_valid_example
 from halo.data.pipeline.text_rows import build_text_batch_processor
@@ -435,16 +436,45 @@ def test_native_bpe_synthetic_all_pretok_modes_and_edge_cases(case):
     """Native C++17 BPE matches HF tokenizers bit-for-bit across all pre-tokenizer families, long heap pieces,
     Unicode/NFC/emoji, added tokens, LargeStringArray, and randomized fuzz strings."""
     mode_name, nfc, ignore_merges, spiece_replace = case
-    mode_by_name = {
-        "o200k": native_text_engine.PRETOK_O200K,
-        "tekken": native_text_engine.PRETOK_TEKKEN,
-        "qwen2": native_text_engine.PRETOK_QWEN2,
-        "cl100k": native_text_engine.PRETOK_CL100K,
+    mode_patterns = {
+        "o200k": (
+            r"[^\r\n\p{L}\p{N}]?[\p{Lu}\p{Lt}\p{Lm}\p{Lo}\p{M}]*[\p{Ll}\p{Lm}\p{Lo}\p{M}]+(?i:'s|'t|'re|'ve|'m|'ll|'d)?"
+            r"|[^\r\n\p{L}\p{N}]?[\p{Lu}\p{Lt}\p{Lm}\p{Lo}\p{M}]+[\p{Ll}\p{Lm}\p{Lo}\p{M}]*(?i:'s|'t|'re|'ve|'m|'ll|'d)?"
+            r"|\p{N}{1,3}"
+            r"| ?[^\s\p{L}\p{N}]+[\r\n/]*"
+            r"|\s*[\r\n]+"
+            r"|\s+(?!\S)"
+            r"|\s+"
+        ),
+        "tekken": (
+            r"[^\r\n\p{L}\p{N}]?[\p{Lu}\p{Lt}\p{Lm}\p{Lo}\p{M}]*[\p{Ll}\p{Lm}\p{Lo}\p{M}]+"
+            r"|[^\r\n\p{L}\p{N}]?[\p{Lu}\p{Lt}\p{Lm}\p{Lo}\p{M}]+[\p{Ll}\p{Lm}\p{Lo}\p{M}]*"
+            r"|\p{N}"
+            r"| ?[^\s\p{L}\p{N}]+[\r\n/]*"
+            r"|\s*[\r\n]+"
+            r"|\s+(?!\S)"
+            r"|\s+"
+        ),
+        "qwen2": (
+            r"(?i:'s|'t|'re|'ve|'m|'ll|'d)"
+            r"|[^\r\n\p{L}\p{N}]?\p{L}+"
+            r"|\p{N}"
+            r"| ?[^\s\p{L}\p{N}]+[\r\n]*"
+            r"|\s*[\r\n]+"
+            r"|\s+(?!\S)"
+            r"|\s+"
+        ),
+        "cl100k": (
+            r"(?i:'s|'t|'re|'ve|'m|'ll|'d)"
+            r"|[^\r\n\p{L}\p{N}]?\p{L}+"
+            r"|\p{N}{1,3}"
+            r"| ?[^\s\p{L}\p{N}]+[\r\n]*"
+            r"|\s*[\r\n]+"
+            r"|\s+(?!\S)"
+            r"|\s+"
+        ),
     }
-    pattern = None
-    if not spiece_replace:
-        target = mode_by_name[mode_name]
-        pattern = next(pat for pat, m in native_text_engine._PRETOK_MODE_BY_PATTERN.items() if m == target)
+    pattern = None if spiece_replace else mode_patterns[mode_name]
 
     backend = _build_synthetic_bpe_backend(
         pattern, nfc=nfc, ignore_merges=ignore_merges, spiece_replace=spiece_replace
@@ -452,8 +482,8 @@ def test_native_bpe_synthetic_all_pretok_modes_and_edge_cases(case):
     eos_id = backend.token_to_id("<|eos|>")
     assert eos_id is not None
 
-    native = native_text_engine.resolve_native_tokenizer(object(), backend, num_threads=4)
-    assert native is not None, f"expected native C++17 BPE to activate for {mode_name}"
+    native = native_cpu_engine.NativeTokenizerEngine(backend, verify_parity=True)
+    assert native.uses_native_bpe, f"expected native C++20 BPE to activate for {mode_name}"
 
     rng = random.Random(20261211)
     alphabet = list("abtheing0123456789'sre .,!?\n\t\r/\u2014\u201c\u00e9\u0301\u65e5\U0001f680\u2581")
@@ -479,21 +509,16 @@ def test_native_bpe_synthetic_all_pretok_modes_and_edge_cases(case):
         half = len(docs) // 2
         col = pa.chunked_array([pa.array(docs[:half], type=arr_type), pa.array(docs[half:], type=arr_type)])
         for cap_tokens, append_eos in ((24, True), (None, False)):
-            batches = native.encode_column(
+            out_tbl = native.tokenize_arrow(
                 col,
-                None,
-                backend,
-                cap_tokens=cap_tokens,
-                append_eos=append_eos,
-                eos_id=eos_id,
+                max_length=(cap_tokens + 1) if (cap_tokens is not None and append_eos) else cap_tokens,
+                eos_token_id=eos_id if append_eos else None,
+                truncate=cap_tokens is not None,
                 emit_mask=True,
                 num_threads=4,
             )
-            actual_ids: list[list[int]] = []
-            actual_masks: list[list[int]] = []
-            for batch in batches:
-                actual_ids.extend(batch.column("input_ids").to_pylist())
-                actual_masks.extend(batch.column("attention_mask").to_pylist())
+            actual_ids = out_tbl.column("input_ids").to_pylist()
+            actual_masks = out_tbl.column("attention_mask").to_pylist()
 
             expected_ids: list[list[int]] = []
             for doc in docs:
@@ -536,10 +561,10 @@ def test_native_engine_toggle_and_missing_compiler_fallback(tmp_path, monkeypatc
 
     # Simulate missing C++ compiler without touching global module state permanently.
     monkeypatch.setenv("HALO_NATIVE_TEXT_ENGINE", "1")
-    monkeypatch.setattr(native_text_engine, "_cached_lib", None)
-    monkeypatch.setattr(native_text_engine, "_lib_load_attempted", False)
-    monkeypatch.setattr(native_text_engine, "_find_cxx_compiler", lambda: None)
-    assert native_text_engine.load_native_library() is None
+    monkeypatch.setattr(native_cpu_engine, "_native_lib", None)
+    monkeypatch.setattr(native_cpu_engine, "_compile_attempted", False)
+    monkeypatch.setattr(native_cpu_engine, "_detect_compiler", lambda: None)
+    assert native_cpu_engine.is_native_engine_available() is False
 
 
 @pytest.mark.parametrize("use_large_list", [False, True])
