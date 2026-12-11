@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
+import json
 import pathlib
+import pickle
 from collections import defaultdict, deque
 from typing import Literal
 
@@ -13,6 +15,7 @@ import pytest
 import tokenizers
 from tokenizers import AddedToken, Tokenizer, decoders, normalizers, pre_tokenizers
 from tokenizers.models import BPE, WordPiece
+from transformers import PreTrainedTokenizerFast
 
 from halo.data import native_cpu_engine
 from halo.data.native_cpu_engine import (
@@ -724,6 +727,157 @@ def test_pack_bfd_parallel_batches_and_fused_pipeline():
         )
         assert fused_8.column("input_ids").combine_chunks().equals(ref_packed.column("input_ids").combine_chunks())
         assert fused_8.column("seq_lengths").combine_chunks().equals(ref_packed.column("seq_lengths").combine_chunks())
+
+
+def test_multi_chunk_single_call_with_fallbacks_and_indices():
+    """Verify multi-chunk Arrow inputs execute in one C++ call, returning 1 contiguous chunk bit-exact with Rust."""
+    o200k = (
+        r"[^\r\n\p{L}\p{N}]?[\p{Lu}\p{Lt}\p{Lm}\p{Lo}\p{M}]*[\p{Ll}\p{Lm}\p{Lo}\p{M}]+(?i:'s|'t|'re|'ve|'m|'ll|'d)?"
+        r"|[^\r\n\p{L}\p{N}]?[\p{Lu}\p{Lt}\p{Lm}\p{Lo}\p{M}]+[\p{Ll}\p{Lm}\p{Lo}\p{M}]*(?i:'s|'t|'re|'ve|'m|'ll|'d)?"
+        r"|\p{N}{1,3}| ?[^\s\p{L}\p{N}]+[\r\n/]*|\s*[\r\n]+|\s+(?!\S)|\s+"
+    )
+    tok = _build_synthetic_bytelevel_tokenizer(o200k)
+    eng = NativeTokenizerEngine(tok, verify_parity=True)
+
+    c0 = [f"chunk0 row {i} abab {'🚀' if i % 4 == 0 else 'ascii'}" for i in range(40)]
+    c1 = [f"chunk1 row {i} the {'😀' if i % 3 == 0 else 'plain'}" if i % 7 != 0 else None for i in range(50)]
+    c2 = [f"chunk2 row {i} 1234 {'🔥' if i % 5 == 0 else 'tail'}" for i in range(30)]
+    all_texts = c0 + c1 + c2
+    chunked = pa.chunked_array(
+        [pa.array(c0, type=pa.string()), pa.array(c1, type=pa.string()), pa.array(c2, type=pa.string())]
+    )
+
+    got = eng.tokenize_arrow(chunked, max_length=20, eos_token_id=7, truncate=True, emit_mask=True, num_threads=4)
+    assert got.column("input_ids").num_chunks == 1
+    assert got.column("attention_mask").num_chunks == 1
+    expected = _reference_encode_rows(
+        tok, all_texts, max_length=20, eos_token_id=7, truncate=True, split_special_tokens=False
+    )
+    assert got.column("input_ids").to_pylist() == expected
+    assert got.column("attention_mask").to_pylist() == [[1] * len(r) for r in expected]
+
+    # Multi-chunk with logical indices crossing chunk boundaries (including repeated indices)
+    sel = np.array([119, 0, 40, 41, 89, 90, 40, 12, 7, 119], dtype=np.int64)
+    got_sel = eng.tokenize_arrow(
+        chunked, max_length=20, eos_token_id=7, truncate=True, emit_mask=True, indices=sel, num_threads=4
+    )
+    assert got_sel.column("input_ids").num_chunks == 1
+    expected_sel = _reference_encode_rows(
+        tok, [all_texts[int(i)] for i in sel], max_length=20, eos_token_id=7, truncate=True, split_special_tokens=False
+    )
+    assert got_sel.column("input_ids").to_pylist() == expected_sel
+    assert got_sel.column("attention_mask").to_pylist() == [[1] * len(r) for r in expected_sel]
+
+
+def test_parallel_json_compile_pretty_and_minified_parity():
+    """Verify multi-threaded JSON vocab/merges parsing matches single-threaded on both pretty and minified JSON."""
+    o200k = (
+        r"[^\r\n\p{L}\p{N}]?[\p{Lu}\p{Lt}\p{Lm}\p{Lo}\p{M}]*[\p{Ll}\p{Lm}\p{Lo}\p{M}]+(?i:'s|'t|'re|'ve|'m|'ll|'d)?"
+        r"|[^\r\n\p{L}\p{N}]?[\p{Lu}\p{Lt}\p{Lm}\p{Lo}\p{M}]+[\p{Ll}\p{Lm}\p{Lo}\p{M}]*(?i:'s|'t|'re|'ve|'m|'ll|'d)?"
+        r"|\p{N}{1,3}| ?[^\s\p{L}\p{N}]+[\r\n/]*|\s*[\r\n]+|\s+(?!\S)|\s+"
+    )
+    tok = _build_synthetic_bytelevel_tokenizer(o200k)
+    parsed = json.loads(tok.to_str())
+    # Pad vocab + merges past the 32 KB parallel threshold with synthetic unused entries to exercise all threads.
+    vocab = parsed["model"]["vocab"]
+    merges = parsed["model"]["merges"]
+    next_id = max(vocab.values()) + 1
+    for i in range(2200):
+        a = f"z{i:04d}"
+        b = f"q{i:04d}"
+        ab = a + b
+        vocab[a] = next_id
+        vocab[b] = next_id + 1
+        vocab[ab] = next_id + 2
+        merges.append([a, b])
+        next_id += 3
+
+    pretty_bytes = json.dumps(parsed, indent=2).encode("utf-8")
+    minified_bytes = json.dumps(parsed, separators=(",", ":")).encode("utf-8")
+    assert len(pretty_bytes) > 65536
+    backend = Tokenizer.from_str(minified_bytes.decode("utf-8"))
+
+    texts = ["Hello, world! z0001q0001 abab 12345 🚀", "the in ing café\nsecond line"]
+    arr = pa.array(texts, type=pa.string())
+    ref = _reference_encode_rows(
+        backend, texts, max_length=None, eos_token_id=None, truncate=False, split_special_tokens=False
+    )
+
+    for raw in (pretty_bytes, minified_bytes):
+        h1 = native_cpu_engine.compile_bpe_handle_from_bytes(raw, num_threads=1)
+        h8 = native_cpu_engine.compile_bpe_handle_from_bytes(raw, num_threads=8)
+        assert h1 is not None and h8 is not None
+        assert h1.vocab_size == h8.vocab_size == len(vocab)
+        assert h1.merge_count == h8.merge_count == len(merges)
+        e1 = NativeTokenizerEngine(backend, precompiled_handle=h1, verify_parity=True)
+        e8 = NativeTokenizerEngine(backend, precompiled_handle=h8, verify_parity=True)
+        assert (
+            e1.tokenize_arrow(arr, truncate=False, emit_mask=False, num_threads=2).column("input_ids").to_pylist()
+            == ref
+        )
+        assert (
+            e8.tokenize_arrow(arr, truncate=False, emit_mask=False, num_threads=2).column("input_ids").to_pylist()
+            == ref
+        )
+
+
+def test_spiece_line_carved_guard_and_literal_space_fallback():
+    """Verify multi-line SentencePiece docs with guard tokens and literal U+2581 carve per line bit-identically."""
+    tok = _build_synthetic_spiece_tokenizer()
+    eng = NativeTokenizerEngine(tok, verify_parity=True)
+    assert eng.uses_native_bpe is True
+
+    samples = [
+        "line1 hello world\n\nline2 has > </ guard here\nline3 plain hello world",
+        "first line\nsecond line with \u2581 literal spiece\n\n\nthird line hello world!",
+        "line0 <eos> special\nline1 > </ guard and <bos>\nline2 \u2581 and > </ both\nline3 tail",
+        "> </ only guard",
+        "\n\n> </\n\n",
+    ]
+    arr = pa.array(samples, type=pa.string())
+    for split_special in (False, True):
+        got = eng.tokenize_arrow(
+            arr, truncate=False, emit_mask=True, split_special_tokens=split_special, num_threads=4
+        )
+        expected = _reference_encode_rows(
+            tok, samples, max_length=None, eos_token_id=None, truncate=False, split_special_tokens=split_special
+        )
+        assert got.column("input_ids").to_pylist() == expected
+        assert got.column("attention_mask").to_pylist() == [[1] * len(r) for r in expected]
+
+
+def test_in_memory_engine_attachment_invalidation_and_pickle_safety():
+    """Verify attach/resolve reuses the in-memory engine, invalidates on mutation, and keeps tokenizer picklable."""
+    o200k = (
+        r"[^\r\n\p{L}\p{N}]?[\p{Lu}\p{Lt}\p{Lm}\p{Lo}\p{M}]*[\p{Ll}\p{Lm}\p{Lo}\p{M}]+(?i:'s|'t|'re|'ve|'m|'ll|'d)?"
+        r"|[^\r\n\p{L}\p{N}]?[\p{Lu}\p{Lt}\p{Lm}\p{Lo}\p{M}]+[\p{Ll}\p{Lm}\p{Lo}\p{M}]*(?i:'s|'t|'re|'ve|'m|'ll|'d)?"
+        r"|\p{N}{1,3}| ?[^\s\p{L}\p{N}]+[\r\n/]*|\s*[\r\n]+|\s+(?!\S)|\s+"
+    )
+    backend = _build_synthetic_bytelevel_tokenizer(o200k)
+    raw = backend.to_str().encode("utf-8")
+    hf_tok = PreTrainedTokenizerFast(tokenizer_object=backend)
+    handle = native_cpu_engine.compile_bpe_handle_from_bytes(raw, num_threads=2)
+    assert handle is not None
+
+    eng1 = native_cpu_engine.attach_native_tokenizer_engine(hf_tok, precompiled_handle=handle)
+    assert eng1 is not None and eng1.uses_native_bpe
+    eng2 = native_cpu_engine.resolve_native_tokenizer_engine(hf_tok)
+    assert eng2 is eng1
+
+    # Tokenizer stays 100% picklable (no ctypes objects stored in tokenizer.__dict__)
+    roundtripped = pickle.loads(pickle.dumps(hf_tok))
+    assert roundtripped.encode("hello world", add_special_tokens=False) == hf_tok.encode(
+        "hello world", add_special_tokens=False
+    )
+
+    # Mutating tokenizer via add_tokens() must invalidate and recompile seamlessly
+    hf_tok.add_tokens(["<CUSTOM_ADDED_TOK>"])
+    eng3 = native_cpu_engine.resolve_native_tokenizer_engine(hf_tok)
+    assert eng3 is not None and eng3 is not eng1
+    got = eng3.tokenize_arrow(pa.array(["pre <CUSTOM_ADDED_TOK> post"]), truncate=False, emit_mask=False)
+    assert got.column("input_ids").to_pylist() == [
+        hf_tok.encode("pre <CUSTOM_ADDED_TOK> post", add_special_tokens=False)
+    ]
 
 
 if __name__ == "__main__":

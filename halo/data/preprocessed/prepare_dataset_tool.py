@@ -21,7 +21,13 @@ from transformers import AutoConfig, AutoProcessor, AutoTokenizer, PreTrainedTok
 from halo.checkpoint.atomic import DISPLACED_SUFFIX, clear_staging_path
 from halo.data.collators.collator_rules import reject_unpackable_family
 from halo.data.conversation import TEMPLATE_COLUMN_KNOBS
-from halo.data.native_cpu_engine import is_native_engine_available, resolve_native_tokenizer_engine
+from halo.data.native_cpu_engine import (
+    attach_native_tokenizer_engine,
+    compile_bpe_handle_from_file,
+    is_native_engine_available,
+    native_text_engine_enabled,
+    resolve_local_tokenizer_json_path,
+)
 from halo.data.pipeline.coordinated_map import dataset_num_proc_override, ensure_cache_dir, scratch_dataset_maps
 from halo.data.pipeline.text_tokenization import fast_text_tokenization_enabled
 from halo.data.preprocessed.metadata import PreprocessingConfig
@@ -87,8 +93,27 @@ def apply_tokenizer_overrides(tokenizer, config: PreprocessingConfig) -> None:
 
 def load_tokenizer(config: PreprocessingConfig) -> PreTrainedTokenizer:
     logger.info(f"Loading tokenizer from {config.model_name_or_path}")
-    tokenizer = AutoTokenizer.from_pretrained(config.model_name_or_path, trust_remote_code=config.trust_remote_code)
+    use_native = fast_text_tokenization_enabled() and native_text_engine_enabled()
+    local_json = resolve_local_tokenizer_json_path(config.model_name_or_path) if use_native else None
+    precompiled = None
+    if local_json is not None:
+        # Overlap C++20 native BPE table build with AutoTokenizer.from_pretrained() on a dedicated thread.
+        with ThreadPoolExecutor(max_workers=1) as pool:
+            compile_future = pool.submit(compile_bpe_handle_from_file, local_json)
+            tokenizer = AutoTokenizer.from_pretrained(
+                config.model_name_or_path, trust_remote_code=config.trust_remote_code
+            )
+            with contextlib.suppress(Exception):
+                precompiled = compile_future.result()
+    else:
+        tokenizer = AutoTokenizer.from_pretrained(
+            config.model_name_or_path, trust_remote_code=config.trust_remote_code
+        )
+
     apply_tokenizer_overrides(tokenizer, config)
+    if use_native:
+        with contextlib.suppress(Exception):
+            attach_native_tokenizer_engine(tokenizer, precompiled_handle=precompiled)
 
     logger.info(f"Tokenizer vocab size: {len(tokenizer)}")
     logger.info(f"Pad token: {tokenizer.pad_token}")
@@ -349,12 +374,9 @@ def run_dataset_preparation(args: PrepareDatasetArguments, config: Preprocessing
         else:
             staged = stage_remote_output(output_type, output_key, scratch, args)
 
-        # Overlap independent tokenizer load (+ native BPE compile), dataset load, and native library warm-up.
+        # Overlap independent tokenizer load (with concurrent native BPE build), dataset load, and library warm-up.
         def _load_tok_and_warm() -> Any:
-            tok = load_vlm_processor(config) if config.is_vlm else load_tokenizer(config)
-            if not config.is_vlm and getattr(config, "mode", None) == "text" and fast_text_tokenization_enabled():
-                resolve_native_tokenizer_engine(tok)
-            return tok
+            return load_vlm_processor(config) if config.is_vlm else load_tokenizer(config)
 
         with ThreadPoolExecutor(max_workers=3) as pool:
             lib_future = pool.submit(is_native_engine_available)

@@ -15,6 +15,7 @@ import threading
 import time
 import unicodedata
 import uuid
+import weakref
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -23,6 +24,7 @@ import numpy as np
 import pyarrow as pa
 import pyarrow.compute as pc
 import tokenizers
+from huggingface_hub import try_to_load_from_cache
 
 from halo.env import HALO_DATA_ROOT, env_flag
 
@@ -68,6 +70,9 @@ _native_lib: ctypes.CDLL | None = None
 _compiler_info: dict[str, Any] = {}
 _engine_cache_lock = threading.Lock()
 _engine_cache: dict[tuple[Any, ...], NativeTokenizerEngine] = {}
+_attached_engines: weakref.WeakKeyDictionary[Any, tuple[tuple[Any, ...], NativeTokenizerEngine]] = (
+    weakref.WeakKeyDictionary()
+)
 
 
 def native_text_engine_enabled() -> bool:
@@ -145,6 +150,19 @@ def _build_bmp_unicode_table(cache_dir: Path) -> bytes:
     return raw
 
 
+class _ArrowStringChunk(ctypes.Structure):
+    """C ABI layout matching ``halo_native::ArrowStringChunk`` for zero-copy multi-chunk tokenization."""
+
+    _fields_ = [
+        ("data_ptr", ctypes.c_void_p),
+        ("offsets_ptr", ctypes.c_void_p),
+        ("null_bitmap_ptr", ctypes.c_void_p),
+        ("array_offset", ctypes.c_int64),
+        ("length", ctypes.c_int64),
+        ("is_large", ctypes.c_int32),
+    ]
+
+
 class _NativeResultOwner:
     """Keeps a C++ result allocation alive until every zero-copy PyArrow buffer referencing it is released."""
 
@@ -154,12 +172,12 @@ class _NativeResultOwner:
         self._ptr = ptr
         self._free_fn = free_fn
 
-    def __del__(self) -> None:
+    def __del__(self, _c_void_p: Any = ctypes.c_void_p, _suppress: Any = contextlib.suppress) -> None:
         ptr = self._ptr
         if ptr:
             self._ptr = 0
-            with contextlib.suppress(Exception):
-                self._free_fn(ctypes.c_void_p(ptr))
+            with _suppress(Exception):
+                self._free_fn(_c_void_p(ptr))
 
 
 @dataclass(frozen=True)
@@ -219,6 +237,17 @@ def _configure_ctypes_signatures(lib: ctypes.CDLL) -> None:
     lib.halo_native_has_openmp.argtypes = []
     lib.halo_native_has_openmp.restype = ctypes.c_int
 
+    lib.halo_bpe_load_json_mt.argtypes = [
+        ctypes.c_char_p,
+        ctypes.c_size_t,
+        ctypes.c_int,
+        ctypes.POINTER(ctypes.c_int),
+        ctypes.POINTER(ctypes.c_size_t),
+        ctypes.POINTER(ctypes.c_size_t),
+        ctypes.POINTER(ctypes.c_size_t),
+    ]
+    lib.halo_bpe_load_json_mt.restype = c_vp
+
     lib.halo_bpe_load_json.argtypes = [
         ctypes.c_char_p,
         ctypes.c_size_t,
@@ -230,6 +259,19 @@ def _configure_ctypes_signatures(lib: ctypes.CDLL) -> None:
 
     lib.halo_bpe_free.argtypes = [c_vp]
     lib.halo_bpe_free.restype = None
+
+    lib.halo_bpe_tokenize_arrow_chunks.argtypes = [
+        c_vp,
+        ctypes.POINTER(_ArrowStringChunk),
+        ctypes.c_int32,
+        c_vp,
+        ctypes.c_int64,
+        ctypes.c_int32,
+        ctypes.c_int32,
+        ctypes.c_int,
+        ctypes.c_int,
+    ]
+    lib.halo_bpe_tokenize_arrow_chunks.restype = c_vp
 
     lib.halo_bpe_tokenize_arrow.argtypes = [
         c_vp,
@@ -261,6 +303,9 @@ def _configure_ctypes_signatures(lib: ctypes.CDLL) -> None:
     lib.halo_tok_result_copy_fallbacks.argtypes = [c_vp, c_u64_p, c_u32_p]
     lib.halo_tok_result_copy_fallbacks.restype = None
 
+    lib.halo_tok_result_copy_fallbacks_ex.argtypes = [c_vp, c_i32_p, c_u64_p, c_u32_p]
+    lib.halo_tok_result_copy_fallbacks_ex.restype = None
+
     lib.halo_tok_result_splice_fallbacks.argtypes = [
         c_vp,
         c_vp,
@@ -271,6 +316,9 @@ def _configure_ctypes_signatures(lib: ctypes.CDLL) -> None:
         ctypes.c_int,
     ]
     lib.halo_tok_result_splice_fallbacks.restype = None
+
+    lib.halo_tok_result_build_mask.argtypes = [c_vp, ctypes.c_int]
+    lib.halo_tok_result_build_mask.restype = c_u8_p
 
     lib.halo_tok_result_free.argtypes = [c_vp]
     lib.halo_tok_result_free.restype = None
@@ -474,6 +522,7 @@ def _wrap_tokenize_result(
     res_ptr: int,
     *,
     emit_mask: bool,
+    num_threads: int = 1,
 ) -> pa.Table:
     """Wrap a C++ ``TokenizeResult*`` zero-copy into an Arrow table via ``pa.foreign_buffer``."""
     tok_p = ctypes.POINTER(ctypes.c_int32)()
@@ -521,8 +570,15 @@ def _wrap_tokenize_result(
     arrays: list[pa.Array] = [ids_col]
     names = ["input_ids"]
     if emit_mask:
-        mask_np = np.ones(n_tok, dtype=np.int8)
-        mask_vals = pa.Array.from_buffers(pa.int8(), n_tok, [None, pa.py_buffer(mask_np)])
+        mask_buf = None
+        if n_tok > 0:
+            mask_p = lib.halo_tok_result_build_mask(ctypes.c_void_p(res_ptr), ctypes.c_int(max(1, num_threads)))
+            mask_addr = ctypes.cast(mask_p, ctypes.c_void_p).value or 0
+            if mask_addr:
+                mask_buf = pa.foreign_buffer(mask_addr, n_tok, base=owner)
+        if mask_buf is None:
+            mask_buf = pa.py_buffer(np.ones(n_tok, dtype=np.int8)) if n_tok > 0 else pa.py_buffer(b"")
+        mask_vals = pa.Array.from_buffers(pa.int8(), n_tok, [None, mask_buf])
         mask_col = (
             pa.ListArray.from_arrays(off_arr, mask_vals)
             if off32_addr
@@ -609,6 +665,88 @@ def _rust_fallback_tokenize_arrow(
     return pa.Table.from_arrays(arrays, names=names)
 
 
+class PrecompiledBpeHandle:
+    """In-memory RAII handle for a C++20 BPE model compiled concurrently with HF tokenizer load."""
+
+    __slots__ = ("_lib", "_ptr", "mode_id", "vocab_size", "merge_count", "json_added_count", "load_seconds")
+
+    def __init__(
+        self,
+        lib: ctypes.CDLL,
+        ptr: int,
+        *,
+        mode_id: int,
+        vocab_size: int,
+        merge_count: int,
+        json_added_count: int,
+        load_seconds: float,
+    ) -> None:
+        self._lib = lib
+        self._ptr = ptr
+        self.mode_id = mode_id
+        self.vocab_size = vocab_size
+        self.merge_count = merge_count
+        self.json_added_count = json_added_count
+        self.load_seconds = load_seconds
+
+    def take(self) -> int:
+        ptr = self._ptr
+        self._ptr = 0
+        return ptr
+
+    def __del__(self, _c_void_p: Any = ctypes.c_void_p, _suppress: Any = contextlib.suppress) -> None:
+        ptr = self._ptr
+        if ptr:
+            self._ptr = 0
+            with _suppress(Exception):
+                self._lib.halo_bpe_free(_c_void_p(ptr))
+
+
+def compile_bpe_handle_from_bytes(raw_json: bytes, *, num_threads: int = 0) -> PrecompiledBpeHandle | None:
+    """Compile a ``tokenizer.json`` payload into an in-memory native BPE handle using parallel parsing."""
+    lib = _load_or_compile_native_lib()
+    if lib is None or not raw_json:
+        return None
+    t0 = time.perf_counter()
+    out_mode = ctypes.c_int(0)
+    out_vocab = ctypes.c_size_t(0)
+    out_merges = ctypes.c_size_t(0)
+    out_added = ctypes.c_size_t(0)
+    ptr = lib.halo_bpe_load_json_mt(
+        raw_json,
+        len(raw_json),
+        ctypes.c_int(max(0, num_threads)),
+        ctypes.byref(out_mode),
+        ctypes.byref(out_vocab),
+        ctypes.byref(out_merges),
+        ctypes.byref(out_added),
+    )
+    load_s = time.perf_counter() - t0
+    mode_id = int(out_mode.value)
+    if not ptr or mode_id == 0:
+        if ptr:
+            lib.halo_bpe_free(ctypes.c_void_p(ptr))
+        return None
+    return PrecompiledBpeHandle(
+        lib,
+        int(ptr),
+        mode_id=mode_id,
+        vocab_size=int(out_vocab.value),
+        merge_count=int(out_merges.value),
+        json_added_count=int(out_added.value),
+        load_seconds=load_s,
+    )
+
+
+def compile_bpe_handle_from_file(json_path: str | Path, *, num_threads: int = 0) -> PrecompiledBpeHandle | None:
+    """Read and compile a local ``tokenizer.json`` file into an in-memory native BPE handle."""
+    try:
+        raw = Path(json_path).read_bytes()
+    except OSError:
+        return None
+    return compile_bpe_handle_from_bytes(raw, num_threads=num_threads)
+
+
 class NativeTokenizerEngine:
     """Dynamic universal BPE tokenizer engine with self-verifying parity gate and zero-copy Arrow I/O."""
 
@@ -617,6 +755,8 @@ class NativeTokenizerEngine:
         backend_tokenizer: tokenizers.Tokenizer,
         *,
         tokenizer_json_bytes: bytes | None = None,
+        precompiled_handle: PrecompiledBpeHandle | None = None,
+        compile_threads: int = 0,
         verify_parity: bool = True,
     ) -> None:
         self._backend = backend_tokenizer
@@ -626,6 +766,7 @@ class NativeTokenizerEngine:
         self.uses_native_bpe: bool = False
         self.vocab_size: int = 0
         self.merge_count: int = 0
+        self.json_added_count: int = 0
         self.load_seconds: float = 0.0
         self.parity_probe_seconds: float = 0.0
         self.parity_passed: bool = False
@@ -633,23 +774,37 @@ class NativeTokenizerEngine:
         if self._lib is None:
             return
 
-        t0 = time.perf_counter()
-        raw_json = tokenizer_json_bytes if tokenizer_json_bytes is not None else backend_tokenizer.to_str().encode()
-        out_mode = ctypes.c_int(0)
-        out_vocab = ctypes.c_size_t(0)
-        out_merges = ctypes.c_size_t(0)
-        ptr = self._lib.halo_bpe_load_json(
-            raw_json,
-            len(raw_json),
-            ctypes.byref(out_mode),
-            ctypes.byref(out_vocab),
-            ctypes.byref(out_merges),
-        )
-        self.load_seconds = time.perf_counter() - t0
-        self.vocab_size = int(out_vocab.value)
-        self.merge_count = int(out_merges.value)
+        if precompiled_handle is not None:
+            ptr = precompiled_handle.take()
+            mode_id = precompiled_handle.mode_id
+            self.load_seconds = precompiled_handle.load_seconds
+            self.vocab_size = precompiled_handle.vocab_size
+            self.merge_count = precompiled_handle.merge_count
+            self.json_added_count = precompiled_handle.json_added_count
+        else:
+            t0 = time.perf_counter()
+            raw_json = (
+                tokenizer_json_bytes if tokenizer_json_bytes is not None else backend_tokenizer.to_str().encode()
+            )
+            out_mode = ctypes.c_int(0)
+            out_vocab = ctypes.c_size_t(0)
+            out_merges = ctypes.c_size_t(0)
+            out_added = ctypes.c_size_t(0)
+            ptr = self._lib.halo_bpe_load_json_mt(
+                raw_json,
+                len(raw_json),
+                ctypes.c_int(max(0, compile_threads)),
+                ctypes.byref(out_mode),
+                ctypes.byref(out_vocab),
+                ctypes.byref(out_merges),
+                ctypes.byref(out_added),
+            )
+            self.load_seconds = time.perf_counter() - t0
+            self.vocab_size = int(out_vocab.value)
+            self.merge_count = int(out_merges.value)
+            self.json_added_count = int(out_added.value)
+            mode_id = int(out_mode.value)
 
-        mode_id = int(out_mode.value)
         if not ptr or mode_id == 0:
             if ptr:
                 self._lib.halo_bpe_free(ctypes.c_void_p(ptr))
@@ -683,14 +838,14 @@ class NativeTokenizerEngine:
         backend = tokenizers.Tokenizer.from_str(raw.decode("utf-8"))
         return cls(backend, tokenizer_json_bytes=raw, verify_parity=verify_parity)
 
-    def _free_model(self) -> None:
+    def _free_model(self, _c_void_p: Any = ctypes.c_void_p) -> None:
         if self._model_ptr and self._lib is not None:
             ptr = self._model_ptr
             self._model_ptr = 0
-            self._lib.halo_bpe_free(ctypes.c_void_p(ptr))
+            self._lib.halo_bpe_free(_c_void_p(ptr))
 
-    def __del__(self) -> None:
-        with contextlib.suppress(Exception):
+    def __del__(self, _suppress: Any = contextlib.suppress) -> None:
+        with _suppress(Exception):
             self._free_model()
 
     def _run_dynamic_parity_probe(self) -> bool:
@@ -742,9 +897,9 @@ class NativeTokenizerEngine:
                 self._backend.encode_special_tokens = saved_encode_special
         return True
 
-    def _tokenize_single_array_native(
+    def _tokenize_chunks_native(
         self,
-        arr: pa.Array,
+        chunks: list[pa.Array],
         *,
         max_length: int | None,
         eos_token_id: int | None,
@@ -755,30 +910,49 @@ class NativeTokenizerEngine:
         num_threads: int,
     ) -> pa.Table:
         assert self._lib is not None and self._model_ptr != 0
-        data_ptr, off_ptr, null_ptr, arr_off, length, is_large, data_buf = _extract_arrow_string_buffers(arr)
-        num_rows = len(indices) if indices is not None else length
+        non_empty = [c for c in chunks if len(c) > 0]
+        if not non_empty or (indices is not None and len(indices) == 0):
+            cols: dict[str, pa.Array] = {"input_ids": pa.array([], type=pa.list_(pa.int32()))}
+            if emit_mask:
+                cols["attention_mask"] = pa.array([], type=pa.list_(pa.int8()))
+            return pa.table(cols)
+
+        n_chunks = len(non_empty)
+        c_chunks = (_ArrowStringChunk * n_chunks)()
+        data_bufs: list[Any] = []
+        total_chunk_rows = 0
+        for ci, arr in enumerate(non_empty):
+            data_ptr, off_ptr, null_ptr, arr_off, length, is_large, data_buf = _extract_arrow_string_buffers(arr)
+            c_chunks[ci].data_ptr = data_ptr
+            c_chunks[ci].offsets_ptr = off_ptr
+            c_chunks[ci].null_bitmap_ptr = null_ptr
+            c_chunks[ci].array_offset = arr_off
+            c_chunks[ci].length = length
+            c_chunks[ci].is_large = is_large
+            data_bufs.append(data_buf)
+            total_chunk_rows += length
+
+        num_rows = len(indices) if indices is not None else total_chunk_rows
         idx_ptr = int(indices.ctypes.data) if indices is not None else 0
         eff_max_len = int(max_length) if (truncate and max_length is not None and max_length > 0) else 0
         eff_eos = int(eos_token_id) if eos_token_id is not None else -1
 
-        res_ptr = self._lib.halo_bpe_tokenize_arrow(
+        res_ptr = self._lib.halo_bpe_tokenize_arrow_chunks(
             ctypes.c_void_p(self._model_ptr),
-            ctypes.c_void_p(data_ptr),
-            ctypes.c_void_p(off_ptr),
-            ctypes.c_void_p(null_ptr),
-            ctypes.c_int64(arr_off),
+            c_chunks,
+            ctypes.c_int32(n_chunks),
             ctypes.c_void_p(idx_ptr),
             ctypes.c_int64(num_rows),
-            ctypes.c_int(is_large),
             ctypes.c_int32(eff_max_len),
             ctypes.c_int32(eff_eos),
             ctypes.c_int(1 if split_special_tokens else 0),
             ctypes.c_int(max(1, num_threads)),
         )
         if not res_ptr:
+            combined = non_empty[0] if n_chunks == 1 else pa.chunked_array(non_empty).combine_chunks()
             return _rust_fallback_tokenize_arrow(
                 self._backend,
-                arr,
+                combined,
                 max_length=max_length,
                 eos_token_id=eos_token_id,
                 truncate=truncate,
@@ -805,26 +979,39 @@ class NativeTokenizerEngine:
 
         n_fb = int(num_fb.value)
         if n_fb > 0:
+            fb_chunks = np.empty(n_fb, dtype=np.int32)
             starts = np.empty(n_fb, dtype=np.uint64)
             lens = np.empty(n_fb, dtype=np.uint32)
-            self._lib.halo_tok_result_copy_fallbacks(
+            self._lib.halo_tok_result_copy_fallbacks_ex(
                 ctypes.c_void_p(res_ptr),
+                fb_chunks.ctypes.data_as(ctypes.POINTER(ctypes.c_int32)),
                 starts.ctypes.data_as(ctypes.POINTER(ctypes.c_uint64)),
                 lens.ctypes.data_as(ctypes.POINTER(ctypes.c_uint32)),
             )
-            mv = memoryview(data_buf)
-            # Deduplicate identical fallback slices before calling Rust tokenizers.
+            mvs = [memoryview(db) for db in data_bufs]
+            # Deduplicate identical fallback spans across all chunks before calling Rust tokenizers once.
             uniq_map: dict[bytes, int] = {}
             uniq_texts: list[str] = []
             fb_to_uniq: list[int] = []
-            for s, ln in zip(starts.tolist(), lens.tolist(), strict=True):
-                raw_slice = bytes(mv[s : s + ln])
-                uid = uniq_map.get(raw_slice)
-                if uid is None:
-                    uid = len(uniq_texts)
-                    uniq_map[raw_slice] = uid
-                    uniq_texts.append(raw_slice.decode("utf-8"))
-                fb_to_uniq.append(uid)
+            if n_chunks == 1:
+                mv = mvs[0]
+                for s, ln in zip(starts.tolist(), lens.tolist(), strict=True):
+                    raw_slice = bytes(mv[s : s + ln])
+                    uid = uniq_map.get(raw_slice)
+                    if uid is None:
+                        uid = len(uniq_texts)
+                        uniq_map[raw_slice] = uid
+                        uniq_texts.append(raw_slice.decode("utf-8"))
+                    fb_to_uniq.append(uid)
+            else:
+                for ci, s, ln in zip(fb_chunks.tolist(), starts.tolist(), lens.tolist(), strict=True):
+                    raw_slice = bytes(mvs[ci][s : s + ln])
+                    uid = uniq_map.get(raw_slice)
+                    if uid is None:
+                        uid = len(uniq_texts)
+                        uniq_map[raw_slice] = uid
+                        uniq_texts.append(raw_slice.decode("utf-8"))
+                    fb_to_uniq.append(uid)
 
             saved_padding = self._backend.padding
             saved_truncation = self._backend.truncation
@@ -863,7 +1050,30 @@ class NativeTokenizerEngine:
                 ctypes.c_int(max(1, num_threads)),
             )
 
-        return _wrap_tokenize_result(self._lib, res_ptr, emit_mask=emit_mask)
+        return _wrap_tokenize_result(self._lib, res_ptr, emit_mask=emit_mask, num_threads=num_threads)
+
+    def _tokenize_single_array_native(
+        self,
+        arr: pa.Array,
+        *,
+        max_length: int | None,
+        eos_token_id: int | None,
+        truncate: bool,
+        emit_mask: bool,
+        split_special_tokens: bool,
+        indices: np.ndarray | None,
+        num_threads: int,
+    ) -> pa.Table:
+        return self._tokenize_chunks_native(
+            [arr],
+            max_length=max_length,
+            eos_token_id=eos_token_id,
+            truncate=truncate,
+            emit_mask=emit_mask,
+            split_special_tokens=split_special_tokens,
+            indices=indices,
+            num_threads=num_threads,
+        )
 
     def tokenize_arrow(
         self,
@@ -886,10 +1096,24 @@ class NativeTokenizerEngine:
             else:
                 idx_np = np.ascontiguousarray(indices.to_numpy(zero_copy_only=False), dtype=np.int64)
 
+        if self.uses_native_bpe and self._lib is not None and self._model_ptr != 0:
+            chunks = list(column.chunks) if isinstance(column, pa.ChunkedArray) else [column]
+            return self._tokenize_chunks_native(
+                chunks,
+                max_length=max_length,
+                eos_token_id=eos_token_id,
+                truncate=truncate,
+                emit_mask=emit_mask,
+                split_special_tokens=split_special_tokens,
+                indices=idx_np,
+                num_threads=num_threads,
+            )
+
         if isinstance(column, pa.ChunkedArray):
             if idx_np is not None or column.num_chunks <= 1:
                 arr = column.combine_chunks() if column.num_chunks > 0 else pa.array([], type=column.type)
-                return self._tokenize_array_dispatch(
+                return _rust_fallback_tokenize_arrow(
+                    self._backend,
                     arr,
                     max_length=max_length,
                     eos_token_id=eos_token_id,
@@ -897,10 +1121,10 @@ class NativeTokenizerEngine:
                     emit_mask=emit_mask,
                     split_special_tokens=split_special_tokens,
                     indices=idx_np,
-                    num_threads=num_threads,
                 )
             tables = [
-                self._tokenize_array_dispatch(
+                _rust_fallback_tokenize_arrow(
+                    self._backend,
                     chunk,
                     max_length=max_length,
                     eos_token_id=eos_token_id,
@@ -908,7 +1132,6 @@ class NativeTokenizerEngine:
                     emit_mask=emit_mask,
                     split_special_tokens=split_special_tokens,
                     indices=None,
-                    num_threads=num_threads,
                 )
                 for chunk in column.chunks
                 if len(chunk) > 0
@@ -920,7 +1143,8 @@ class NativeTokenizerEngine:
                 return pa.table(cols)
             return pa.concat_tables(tables) if len(tables) > 1 else tables[0]
 
-        return self._tokenize_array_dispatch(
+        return _rust_fallback_tokenize_arrow(
+            self._backend,
             column,
             max_length=max_length,
             eos_token_id=eos_token_id,
@@ -928,51 +1152,65 @@ class NativeTokenizerEngine:
             emit_mask=emit_mask,
             split_special_tokens=split_special_tokens,
             indices=idx_np,
-            num_threads=num_threads,
         )
 
-    def _tokenize_array_dispatch(
-        self,
-        arr: pa.Array,
-        *,
-        max_length: int | None,
-        eos_token_id: int | None,
-        truncate: bool,
-        emit_mask: bool,
-        split_special_tokens: bool,
-        indices: np.ndarray | None,
-        num_threads: int,
-    ) -> pa.Table:
-        if self.uses_native_bpe and self._lib is not None and self._model_ptr != 0:
-            return self._tokenize_single_array_native(
-                arr,
-                max_length=max_length,
-                eos_token_id=eos_token_id,
-                truncate=truncate,
-                emit_mask=emit_mask,
-                split_special_tokens=split_special_tokens,
-                indices=indices,
-                num_threads=num_threads,
+
+def _backend_engine_key(tokenizer: Any, backend: tokenizers.Tokenizer) -> tuple[Any, ...]:
+    """O(1) in-memory identity + live vocab/added-token signature (avoids 10 ms full-vocab HashMap clone)."""
+    base_vocab = backend.get_vocab_size(with_added_tokens=False)
+    added = backend.get_added_tokens_decoder()
+    if len(added) <= 64:
+        added_sig: Any = tuple(
+            sorted(
+                (k, v.content, v.normalized, v.special, v.lstrip, v.rstrip, v.single_word) for k, v in added.items()
             )
-        return _rust_fallback_tokenize_arrow(
-            self._backend,
-            arr,
-            max_length=max_length,
-            eos_token_id=eos_token_id,
-            truncate=truncate,
-            emit_mask=emit_mask,
-            split_special_tokens=split_special_tokens,
-            indices=indices,
         )
+    else:
+        added_sig = (len(added), hash(tuple((k, v.content, v.normalized, v.special) for k, v in added.items())))
+    return (id(backend), base_vocab, added_sig)
+
+
+def _get_attached_engine(tokenizer: Any, key: tuple[Any, ...]) -> NativeTokenizerEngine | None:
+    with _engine_cache_lock:
+        try:
+            entry = _attached_engines.get(tokenizer)
+        except TypeError:
+            entry = None
+        if entry is not None and entry[0] == key:
+            return entry[1]
+        cached = _engine_cache.get(key)
+        if cached is not None:
+            with contextlib.suppress(TypeError):
+                _attached_engines[tokenizer] = (key, cached)
+            return cached
+    return None
+
+
+def _store_attached_engine(tokenizer: Any, key: tuple[Any, ...], eng: NativeTokenizerEngine) -> None:
+    with _engine_cache_lock:
+        _engine_cache[key] = eng
+        with contextlib.suppress(TypeError):
+            _attached_engines[tokenizer] = (key, eng)
+
+
+def resolve_local_tokenizer_json_path(model_name_or_path: str | None) -> str | None:
+    """Resolve an already-local ``tokenizer.json`` path (directory or HF cache) without network calls."""
+    if not isinstance(model_name_or_path, str) or not model_name_or_path:
+        return None
+    direct = os.path.join(model_name_or_path, "tokenizer.json")
+    if os.path.isfile(direct):
+        return direct
+    try:
+        cached = try_to_load_from_cache(model_name_or_path, "tokenizer.json")
+    except Exception:
+        return None
+    return cached if isinstance(cached, str) and os.path.isfile(cached) else None
 
 
 def _read_local_tokenizer_json_bytes(tokenizer: Any, backend: tokenizers.Tokenizer) -> bytes | None:
     """Read local ``tokenizer.json`` directly when it has not been mutated in memory, avoiding ``backend.to_str()``."""
-    name_or_path = getattr(tokenizer, "name_or_path", None)
-    if not isinstance(name_or_path, str) or not name_or_path:
-        return None
-    json_path = os.path.join(name_or_path, "tokenizer.json")
-    if not os.path.isfile(json_path):
+    json_path = resolve_local_tokenizer_json_path(getattr(tokenizer, "name_or_path", None))
+    if json_path is None:
         return None
     try:
         raw = Path(json_path).read_bytes()
@@ -985,10 +1223,48 @@ def _read_local_tokenizer_json_bytes(tokenizer: Any, backend: tokenizers.Tokeniz
     return raw
 
 
+def attach_native_tokenizer_engine(
+    tokenizer: Any,
+    *,
+    precompiled_handle: PrecompiledBpeHandle | None = None,
+) -> NativeTokenizerEngine | None:
+    """Verify and attach a compiled :class:`NativeTokenizerEngine` directly onto ``tokenizer`` in memory.
+
+    Accepts an optional :class:`PrecompiledBpeHandle` built concurrently during ``AutoTokenizer.from_pretrained``;
+    if the live tokenizer's base vocab or ``added_tokens`` differ from the precompiled JSON (for example after
+    ``apply_tokenizer_overrides`` or ``add_tokens``), recompiles from the live ``backend_tokenizer`` automatically.
+    """
+    if not is_native_engine_available():
+        return None
+    backend = getattr(tokenizer, "backend_tokenizer", None)
+    if not isinstance(backend, tokenizers.Tokenizer):
+        return None
+
+    key = _backend_engine_key(tokenizer, backend)
+    existing = _get_attached_engine(tokenizer, key)
+    if existing is not None:
+        return existing
+
+    expected_base_vocab = backend.get_vocab_size(with_added_tokens=False)
+    added_dec = getattr(tokenizer, "_added_tokens_decoder", None)
+    expected_added = len(added_dec) if isinstance(added_dec, dict) else len(backend.get_added_tokens_decoder())
+    if (
+        precompiled_handle is not None
+        and precompiled_handle.vocab_size == expected_base_vocab
+        and precompiled_handle.json_added_count == expected_added
+    ):
+        eng = NativeTokenizerEngine(backend, precompiled_handle=precompiled_handle, verify_parity=True)
+        if eng.uses_native_bpe and eng.parity_passed:
+            _store_attached_engine(tokenizer, key, eng)
+            return eng
+
+    return resolve_native_tokenizer_engine(tokenizer, backend=backend)
+
+
 def resolve_native_tokenizer_engine(
     tokenizer: Any, backend: tokenizers.Tokenizer | None = None
 ) -> NativeTokenizerEngine | None:
-    """Return a cached, parity-verified :class:`NativeTokenizerEngine` for ``tokenizer``, or ``None`` if disabled."""
+    """Return an attached or cached, parity-verified :class:`NativeTokenizerEngine` for ``tokenizer``."""
     if not is_native_engine_available():
         return None
     if backend is None:
@@ -996,54 +1272,29 @@ def resolve_native_tokenizer_engine(
     if not isinstance(backend, tokenizers.Tokenizer):
         return None
 
-    added = backend.get_added_tokens_decoder()
-    added_sig = (
-        tuple(
-            sorted(
-                (k, v.content, v.normalized, v.special, v.lstrip, v.rstrip, v.single_word) for k, v in added.items()
-            )
-        )
-        if len(added) <= 64
-        else (len(added), hash(tuple((k, v.content, v.normalized, v.special) for k, v in added.items())))
-    )
-    key = (id(backend), backend.get_vocab_size(with_added_tokens=True), added_sig)
-    with _engine_cache_lock:
-        cached = _engine_cache.get(key)
-        if cached is not None:
-            return cached
+    key = _backend_engine_key(tokenizer, backend)
+    existing = _get_attached_engine(tokenizer, key)
+    if existing is not None:
+        return existing
 
     # Fast local tokenizer.json path when unmutated; falls back to backend.to_str() if parity fails or mutated.
     local_bytes = _read_local_tokenizer_json_bytes(tokenizer, backend)
     if local_bytes is not None:
         eng = NativeTokenizerEngine(backend, tokenizer_json_bytes=local_bytes, verify_parity=True)
-        # Ensure disk file matches live added_tokens (guards against post-load tokenizer.add_tokens()).
+        added_dec = getattr(tokenizer, "_added_tokens_decoder", None)
+        expected_added = len(added_dec) if isinstance(added_dec, dict) else len(backend.get_added_tokens_decoder())
         if (
             eng.uses_native_bpe
             and eng.parity_passed
             and eng.vocab_size == backend.get_vocab_size(with_added_tokens=False)
+            and eng.json_added_count == expected_added
         ):
-            # Confirm live added_tokens count matches compiled JSON added_tokens; else recompile from backend.to_str().
-            expected_added = len(added)
-            if expected_added == 0 or _json_added_count_matches(local_bytes, expected_added):
-                with _engine_cache_lock:
-                    _engine_cache[key] = eng
-                return eng
+            _store_attached_engine(tokenizer, key, eng)
+            return eng
 
     eng = NativeTokenizerEngine(backend, verify_parity=True)
-    with _engine_cache_lock:
-        _engine_cache[key] = eng
+    _store_attached_engine(tokenizer, key, eng)
     return eng
-
-
-def _json_added_count_matches(raw_json: bytes, expected_added: int) -> bool:
-    """Cheap sanity check that disk ``tokenizer.json`` has at least ``expected_added`` entries in ``added_tokens``."""
-    marker = raw_json.find(b'"added_tokens"')
-    if marker < 0:
-        return expected_added == 0
-    end_marker = raw_json.find(b'"normalizer"', marker)
-    if end_marker < 0:
-        end_marker = len(raw_json)
-    return raw_json.count(b'"content"', marker, end_marker) == expected_added
 
 
 def can_pack_arrow_table_native(table: pa.Table, strategy: str) -> bool:
