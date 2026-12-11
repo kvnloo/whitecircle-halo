@@ -10,6 +10,7 @@ import pyarrow as pa
 import pyarrow.parquet as pq
 from datasets import Dataset, DatasetDict, concatenate_datasets, load_dataset, load_from_disk
 
+from halo.data.native_parquet_reader import read_table_native
 from halo.data.pipeline.coordinated_map import datasets_cache_dir, run_load_rank_first
 from halo.data.pipeline.map_cache_key import stamp_cache_key
 from halo.data.preprocessed.metadata import is_preprocessed_dataset, load_preprocessed_metadata
@@ -110,15 +111,18 @@ def _can_fast_read_parquet(path: str) -> bool:
 
 
 def _read_local_parquet_fast(path: str) -> pa.Table:
-    """Read a local Parquet file in parallel across row groups when multiple row groups exist."""
+    """Read a local Parquet file via the page-parallel native reader, falling back to PyArrow."""
+    workers = max(1, available_cpu_count())
+    native_table, reason = read_table_native(path, num_threads=workers)
+    if native_table is not None:
+        return native_table
+    logger.debug("Native Parquet reader fallback for %s: %s", path, reason)
     pf = pq.ParquetFile(path)
     n_rg = pf.metadata.num_row_groups
-    if n_rg <= 1:
+    if n_rg <= 1 or workers <= 1:
         return pq.read_table(path, use_threads=True)
-    workers = max(1, min(n_rg, available_cpu_count()))
-    if workers <= 1:
-        return pq.read_table(path, use_threads=True)
-    step = (n_rg + workers - 1) // workers
+    rg_workers = min(n_rg, workers)
+    step = (n_rg + rg_workers - 1) // rg_workers
     rg_slices = [list(range(start, min(start + step, n_rg))) for start in range(0, n_rg, step)]
 
     def _read_slice(rgs: list[int]) -> pa.Table:
