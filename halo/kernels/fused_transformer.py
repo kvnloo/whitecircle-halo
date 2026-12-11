@@ -42,8 +42,10 @@ from halo.kernels.sm120_dense_lowp import (
     attach_amax_partials,
     get_sm120_weight_proj_names,
     register_sm120_weight_proj_names,
+    restore_offloaded_sm120_weight,
     sm120_dense_linear_bwd_dx,
     sm120_dense_linear_fwd,
+    supports_sm120_dense_lowp_fwd,
     supports_swiglu_bwd_amax,
 )
 
@@ -1791,6 +1793,20 @@ def _down_proj_prepare_forward(
     autocast_enabled = torch.is_autocast_enabled(gate_2d.device.type)
     autocast_dtype = torch.get_autocast_dtype(gate_2d.device.type) if autocast_enabled else None
     base_dtype = autocast_dtype if autocast_enabled else down_weight.dtype
+    down_names = get_sm120_weight_proj_names(down_weight) or ("down_proj",)
+    register_sm120_weight_proj_names(down_weight, down_names)
+    if down_weight.untyped_storage().nbytes() == 0:
+        base_is_frozen = not down_weight.requires_grad and (down_bias is None or not down_bias.requires_grad)
+        probe_x = gate_2d if gate_2d.dtype == base_dtype else gate_2d.to(base_dtype)
+        b_probe = (
+            None if down_bias is None else (down_bias if down_bias.dtype == base_dtype else down_bias.to(base_dtype))
+        )
+        if (
+            not base_is_frozen
+            or down_weight.dtype != base_dtype
+            or not supports_sm120_dense_lowp_fwd(probe_x, down_weight, b_probe)
+        ):
+            restore_offloaded_sm120_weight(down_weight)
     if lora_a_weight is None or lora_b_weight is None:
         plan = _DownProjOutputPlan(
             act=None,

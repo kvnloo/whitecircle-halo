@@ -21,6 +21,7 @@ from halo.env import (
     sm120_dense_lowp_min_free_gb,
     sm120_dense_lowp_mode,
     sm120_dense_lowp_offload_bf16_enabled,
+    sm120_dense_lowp_residual_min_tokens,
     sm120_dense_lowp_skip_edge_layers,
     sm120_fused_nvfp4_amax_enabled,
     sm120_nvfp4_philox4x_ldg128_enabled,
@@ -305,6 +306,20 @@ def _is_weight_fwd_excluded(weight: torch.Tensor) -> bool:
     return bool(names and any(name in excluded for name in names))
 
 
+def _is_fwd_gated_to_bf16(x_2d: torch.Tensor, weight: torch.Tensor) -> bool:
+    names = _weight_proj_names.get(id(weight))
+    if not names:
+        return False
+    excluded = sm120_dense_lowp_fwd_exclude_projs()
+    if excluded and any(name in excluded for name in names):
+        return True
+    if not _RESIDUAL_PROJECTIONS.isdisjoint(names):
+        residual_min = sm120_dense_lowp_residual_min_tokens()
+        if residual_min > 0 and x_2d.shape[0] < residual_min:
+            return True
+    return False
+
+
 def compute_trainable_storage_keys(model: nn.Module) -> set[tuple[torch.device, int]]:
     """Return ``(device, storage_data_ptr)`` keys for all non-empty, non-meta trainable parameters on ``model``."""
     keys: set[tuple[torch.device, int]] = set()
@@ -436,8 +451,8 @@ def supports_sm120_dense_lowp_fwd(
     mode: str | None = None,
 ) -> bool:
     """Whether ``x_2d @ weight.T [+ bias]`` forward should run on native ``sm_120`` block-scaled Tensor Cores,
-    honoring ``HALO_SM120_DENSE_LOWP_FWD_EXCLUDE_PROJS``."""
-    if mode is None and _is_weight_fwd_excluded(weight):
+    honoring ``HALO_SM120_DENSE_LOWP_FWD_EXCLUDE_PROJS`` and ``HALO_SM120_DENSE_LOWP_RESIDUAL_MIN_TOKENS``."""
+    if mode is None and _is_fwd_gated_to_bf16(x_2d, weight):
         return False
     return supports_sm120_dense_lowp(x_2d, weight, bias, mode=mode)
 
@@ -1663,9 +1678,10 @@ class _SM120FrozenLinearFunction(torch.autograd.Function):
         weight: torch.Tensor,
         bias: torch.Tensor | None,
     ) -> torch.Tensor:
+        out = sm120_dense_linear_fwd(x_2d, weight, bias)
         ctx.save_for_backward(weight)
         ctx.has_bias = bias is not None
-        return sm120_dense_linear_fwd(x_2d, weight, bias)
+        return out
 
     @staticmethod
     def backward(ctx, grad_out: torch.Tensor):

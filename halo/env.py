@@ -277,6 +277,12 @@ def sm120_dense_lowp_skip_edge_layers() -> int:
     return env_non_negative_int("HALO_SM120_DENSE_LOWP_SKIP_EDGE_LAYERS", 0)
 
 
+def sm120_dense_lowp_residual_min_tokens() -> int:
+    """Minimum flattened token row count ``M`` for SM120 low-precision forward GEMMs on residual-stream projections
+    (``o_proj``, ``down_proj``); below this threshold their forward stays on exact BF16 cuBLAS (``0`` disables)."""
+    return env_non_negative_int("HALO_SM120_DENSE_LOWP_RESIDUAL_MIN_TOKENS", 2048)
+
+
 def sm120_dense_lowp_fwd_exclude_projs() -> frozenset[str]:
     """Comma-separated canonical projection names (e.g. ``down_proj,o_proj``) excluded from SM120 low-precision forward
     GEMMs without changing their backward precision; unset or ``none``/``off``/``0`` excludes none."""

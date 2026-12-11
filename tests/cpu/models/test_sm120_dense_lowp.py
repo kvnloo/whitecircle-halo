@@ -987,6 +987,7 @@ def test_sft_trainer_post_peft_wrap_prewarms_sm120_before_capture(monkeypatch, t
         env_pinned("HALO_QWEN3_FUSED_OPS", "1"),
         env_pinned("HALO_QWEN3_FUSED_WEIGHTS", "1"),
         env_pinned("HALO_SM120_DENSE_LOWP", "hybrid"),
+        env_pinned("HALO_SM120_DENSE_LOWP_RESIDUAL_MIN_TOKENS", "0"),
     ):
         # Step 1 (model load): pre-PEFT warm_qwen3_kernels sees no PeftLoraLinear -> 0 caches built.
         warm_qwen3_kernels(base)
@@ -1303,6 +1304,7 @@ def test_sm120_dense_lowp_skip_edge_layers_pins_edge_layers_to_bf16(monkeypatch)
             env_pinned("HALO_QWEN3_FUSED_OPS", "1"),
             env_pinned("HALO_QWEN3_FUSED_WEIGHTS", "1"),
             env_pinned("HALO_SM120_DENSE_LOWP", "hybrid"),
+            env_pinned("HALO_SM120_DENSE_LOWP_RESIDUAL_MIN_TOKENS", "0"),
             env_pinned("HALO_SM120_DENSE_LOWP_SKIP_EDGE_LAYERS", "1"),
             env_pinned("HALO_SM120_DENSE_LOWP_OFFLOAD_BF16", "0"),
         ):
@@ -1368,6 +1370,7 @@ def test_sm120_dense_lowp_skip_edge_layers_pins_edge_layers_to_bf16(monkeypatch)
             env_pinned("HALO_QWEN3_FUSED_OPS", "1"),
             env_pinned("HALO_QWEN3_FUSED_WEIGHTS", "1"),
             env_pinned("HALO_SM120_DENSE_LOWP", "hybrid"),
+            env_pinned("HALO_SM120_DENSE_LOWP_RESIDUAL_MIN_TOKENS", "0"),
             env_pinned("HALO_SM120_DENSE_LOWP_SKIP_EDGE_LAYERS", "1"),
             env_pinned("HALO_SM120_DENSE_LOWP_OFFLOAD_BF16", "0"),
         ):
@@ -2147,6 +2150,7 @@ def test_sm120_dense_lowp_fwd_exclude_projs_dispatch(monkeypatch):
             env_pinned("HALO_QWEN3_FUSED_OPS", "1"),
             env_pinned("HALO_QWEN3_FUSED_WEIGHTS", "1"),
             env_pinned("HALO_SM120_DENSE_LOWP", "hybrid"),
+            env_pinned("HALO_SM120_DENSE_LOWP_RESIDUAL_MIN_TOKENS", "0"),
             env_pinned("HALO_SM120_DENSE_LOWP_FWD_EXCLUDE_PROJS", "q_proj,o_proj"),
             env_pinned("HALO_SM120_DENSE_LOWP_OFFLOAD_BF16", "0"),
         ):
@@ -2166,6 +2170,7 @@ def test_sm120_dense_lowp_fwd_exclude_projs_dispatch(monkeypatch):
             env_pinned("HALO_QWEN3_FUSED_OPS", "1"),
             env_pinned("HALO_QWEN3_FUSED_WEIGHTS", "0"),
             env_pinned("HALO_SM120_DENSE_LOWP", "hybrid"),
+            env_pinned("HALO_SM120_DENSE_LOWP_RESIDUAL_MIN_TOKENS", "0"),
             env_pinned("HALO_SM120_DENSE_LOWP_FWD_EXCLUDE_PROJS", "o_proj"),
             env_pinned("HALO_SM120_DENSE_LOWP_OFFLOAD_BF16", "0"),
         ):
@@ -2252,10 +2257,10 @@ def test_sm120_down_and_o_proj_bf16_gate_reduces_initial_loss_drift(monkeypatch)
 
     rel_l2: dict[str, float] = {}
     try:
-        for label, exclude in (
-            ("all_mxfp8", ""),
-            ("down_bf16", "down_proj"),
-            ("down_o_bf16", "down_proj,o_proj"),
+        for label, residual_min, exclude in (
+            ("all_mxfp8", "0", ""),
+            ("down_bf16", "0", "down_proj"),
+            ("down_o_bf16", "2048", ""),
         ):
             clear_sm120_dense_weight_cache()
             clear_packed_weight_cache()
@@ -2264,6 +2269,7 @@ def test_sm120_down_and_o_proj_bf16_gate_reduces_initial_loss_drift(monkeypatch)
                 env_pinned("HALO_QWEN3_FUSED_OPS", "1"),
                 env_pinned("HALO_QWEN3_FUSED_WEIGHTS", "1"),
                 env_pinned("HALO_SM120_DENSE_LOWP", "hybrid"),
+                env_pinned("HALO_SM120_DENSE_LOWP_RESIDUAL_MIN_TOKENS", residual_min),
                 env_pinned("HALO_SM120_DENSE_LOWP_FWD_EXCLUDE_PROJS", exclude),
                 env_pinned("HALO_SM120_DENSE_LOWP_OFFLOAD_BF16", "0"),
                 torch.no_grad(),
@@ -2367,18 +2373,33 @@ def test_sm120_hybrid_projection_precision_is_independent_of_rows(monkeypatch, p
     with (
         env_pinned("HALO_SM120_DENSE_LOWP", ""),
         env_pinned("HALO_SM120_DENSE_LOWP_BWD_SR", "0"),
+        env_pinned("HALO_SM120_DENSE_LOWP_RESIDUAL_MIN_TOKENS", ""),
         env_pinned("HALO_SM120_DENSE_LOWP_FWD_EXCLUDE_PROJS", ""),
     ):
-        expected_y = sm120_dense_linear_fwd_ref(input_row, weight)
+        expected_y_mxfp8 = sm120_dense_linear_fwd_ref(input_row, weight)
+        expected_y_bf16 = F.linear(input_row, weight)
         expected_dx = sm120_dense_linear_bwd_dx_ref(grad_row, weight, quant_format=backward_format, use_sr=False)
         pack = get_or_build_sm120_dense_weight_cache(weight)
         monkeypatch.setattr(torch.cuda, "is_current_stream_capturing", lambda: True)
         for rows in (1, 2047, 2048, 32768, 32769):
             y = sm120_dense_lowp.sm120_dense_linear_fwd(input_row.expand(rows, -1), weight)
             dx = sm120_dense_lowp.sm120_dense_linear_bwd_dx(grad_row.expand(rows, -1), weight)
+            expected_y = (
+                expected_y_bf16 if (proj_name in ("o_proj", "down_proj") and rows < 2048) else expected_y_mxfp8
+            )
             torch.testing.assert_close(y, expected_y.expand_as(y), atol=0, rtol=0)
             torch.testing.assert_close(dx, expected_dx.expand_as(dx), atol=0, rtol=0)
             assert get_or_build_sm120_dense_weight_cache(weight) is pack
+
+    with (
+        env_pinned("HALO_SM120_DENSE_LOWP", ""),
+        env_pinned("HALO_SM120_DENSE_LOWP_BWD_SR", "0"),
+        env_pinned("HALO_SM120_DENSE_LOWP_RESIDUAL_MIN_TOKENS", "0"),
+        env_pinned("HALO_SM120_DENSE_LOWP_FWD_EXCLUDE_PROJS", ""),
+    ):
+        for rows in (1, 2047, 2048):
+            y = sm120_dense_lowp.sm120_dense_linear_fwd(input_row.expand(rows, -1), weight)
+            torch.testing.assert_close(y, expected_y_mxfp8.expand_as(y), atol=0, rtol=0)
 
 
 if __name__ == "__main__":

@@ -1030,6 +1030,7 @@ def test_fused_lora_matches_precision_specific_oracle(monkeypatch, device_type, 
         env_pinned("HALO_SM120_DENSE_LOWP_BWD_SR", ""),
         env_pinned("HALO_SM120_DENSE_LOWP_FOUR_SIX", "1"),
         env_pinned("HALO_SM120_DENSE_LOWP_MIN_FREE_GB", "0"),
+        env_pinned("HALO_SM120_DENSE_LOWP_RESIDUAL_MIN_TOKENS", "0"),
         env_pinned("HALO_SM120_DENSE_LOWP_FWD_EXCLUDE_PROJS", ""),
         env_pinned("HALO_QWEN3_LORAFUSION_BWD", "0"),
     ):
