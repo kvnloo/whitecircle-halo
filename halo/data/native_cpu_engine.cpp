@@ -1101,6 +1101,7 @@ struct NativeBpeModel {
     bool fuse_unk = false;
     bool fallback_non_ascii_all = false;
     bool has_complex_added = false;
+    bool has_strip_added = false;
     bool any_guard_has_nl = false;
     int32_t unk_id = -1;
 
@@ -1709,7 +1710,7 @@ struct NativeBpeModel {
                 added_entries.push_back({g, -1, kTrieFlagGuard});
             }
         }
-        any_guard_has_nl = false;
+        any_guard_has_nl = has_strip_added;
         for (const auto& e : added_entries) {
             if ((e.flags & (kTrieFlagGuard | kTrieFlagComplex)) != 0 || e.token_id < 0) {
                 if (e.bytes.find('\n') != std::string::npos) {
@@ -2240,6 +2241,9 @@ private:
             if (!content.empty() && id >= 0) {
                 uint8_t flags = 0;
                 if (special) flags |= kTrieFlagSpecial;
+                if (lstrip || rstrip) {
+                    has_strip_added = true;
+                }
                 if (single_word || lstrip || rstrip || normalized) {
                     flags |= kTrieFlagComplex;
                     has_complex_added = true;

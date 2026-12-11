@@ -93,27 +93,8 @@ def apply_tokenizer_overrides(tokenizer, config: PreprocessingConfig) -> None:
 
 def load_tokenizer(config: PreprocessingConfig) -> PreTrainedTokenizer:
     logger.info(f"Loading tokenizer from {config.model_name_or_path}")
-    use_native = fast_text_tokenization_enabled() and native_text_engine_enabled()
-    local_json = resolve_local_tokenizer_json_path(config.model_name_or_path) if use_native else None
-    precompiled = None
-    if local_json is not None:
-        # Overlap C++20 native BPE table build with AutoTokenizer.from_pretrained() on a dedicated thread.
-        with ThreadPoolExecutor(max_workers=1) as pool:
-            compile_future = pool.submit(compile_bpe_handle_from_file, local_json)
-            tokenizer = AutoTokenizer.from_pretrained(
-                config.model_name_or_path, trust_remote_code=config.trust_remote_code
-            )
-            with contextlib.suppress(Exception):
-                precompiled = compile_future.result()
-    else:
-        tokenizer = AutoTokenizer.from_pretrained(
-            config.model_name_or_path, trust_remote_code=config.trust_remote_code
-        )
-
+    tokenizer = AutoTokenizer.from_pretrained(config.model_name_or_path, trust_remote_code=config.trust_remote_code)
     apply_tokenizer_overrides(tokenizer, config)
-    if use_native:
-        with contextlib.suppress(Exception):
-            attach_native_tokenizer_engine(tokenizer, precompiled_handle=precompiled)
 
     logger.info(f"Tokenizer vocab size: {len(tokenizer)}")
     logger.info(f"Pad token: {tokenizer.pad_token}")
@@ -374,17 +355,37 @@ def run_dataset_preparation(args: PrepareDatasetArguments, config: Preprocessing
         else:
             staged = stage_remote_output(output_type, output_key, scratch, args)
 
-        # Overlap independent tokenizer load (with concurrent native BPE build), dataset load, and library warm-up.
-        def _load_tok_and_warm() -> Any:
+        # Overlap independent tokenizer load, dataset load, and native BPE table compile inside the bake.
+        use_native_text = (
+            not config.is_vlm
+            and getattr(config, "mode", None) == "text"
+            and fast_text_tokenization_enabled()
+            and native_text_engine_enabled()
+        )
+        local_json = resolve_local_tokenizer_json_path(config.model_name_or_path) if use_native_text else None
+
+        def _warm_native() -> Any:
+            if local_json is not None:
+                return compile_bpe_handle_from_file(local_json)
+            if use_native_text:
+                is_native_engine_available()
+            return None
+
+        def _load_tok() -> Any:
             return load_vlm_processor(config) if config.is_vlm else load_tokenizer(config)
 
         with ThreadPoolExecutor(max_workers=3) as pool:
-            lib_future = pool.submit(is_native_engine_available)
-            tok_future = pool.submit(_load_tok_and_warm)
+            native_future = pool.submit(_warm_native)
+            tok_future = pool.submit(_load_tok)
             ds_future = pool.submit(load_input_dataset, args)
-            lib_future.result()
+            precompiled = None
+            with contextlib.suppress(Exception):
+                precompiled = native_future.result()
             tokenizer_or_processor = tok_future.result()
             dataset = ds_future.result()
+        if use_native_text:
+            with contextlib.suppress(Exception):
+                attach_native_tokenizer_engine(tokenizer_or_processor, precompiled_handle=precompiled)
         require_declared_columns(dataset, config, args.input)
         try:
             bake(dataset, tokenizer_or_processor, config, staged, scratch)

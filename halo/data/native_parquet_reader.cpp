@@ -697,7 +697,6 @@ static void fill_task_fn(FillTask& task) {
     PagePlan& page = *task.page;
     uint8_t* values = col.values.get();
     uint8_t* offsets = col.offsets.data();
-    uint8_t* validity = col.validity.empty() ? nullptr : col.validity.data();
     int64_t cursor = page.data_begin;
     for (size_t i = 0; i < page.defs.size(); ++i) {
         const int64_t row = page.row_begin + static_cast<int64_t>(i);
@@ -715,8 +714,23 @@ static void fill_task_fn(FillTask& task) {
             len = r.len;
         }
         if (len != 0) std::memcpy(values + cursor, src, len);
-        if (validity) validity[row >> 3] |= static_cast<uint8_t>(1U << (row & 7U));
         cursor += len;
+    }
+}
+
+static void build_validity_bitmap(ColumnPlan& col) {
+    if (!col.optional || col.rows <= 0) return;
+    col.validity.assign(static_cast<size_t>((col.rows + 7) / 8), 0);
+    uint8_t* dst = col.validity.data();
+    int64_t row = 0;
+    for (const auto& chunk : col.chunks) {
+        for (const auto& page : chunk.pages) {
+            const uint8_t* defs = page.defs.data();
+            const size_t n = page.defs.size();
+            for (size_t i = 0; i < n; ++i, ++row) {
+                if (defs[i] != 0) dst[row >> 3] |= static_cast<uint8_t>(1U << (row & 7));
+            }
+        }
     }
 }
 
@@ -801,6 +815,9 @@ static ReadResult read_parquet_impl(const char* path, const char* columns_csv, i
 
                 ChunkPlan chunk;
                 chunk.rows = rg.get_i64(3, cmeta->get_i64(5, 0));
+                if (chunk.rows < 0 || col->rows > INT64_MAX - chunk.rows) {
+                    result.error = "invalid row group row count"; return result;
+                }
                 std::vector<PageInput> inputs;
                 std::string err;
                 if (!enum_pages(file, *cmeta, inputs, chunk.dictionary_input, chunk.has_dictionary, err)) {
@@ -851,27 +868,49 @@ static ReadResult read_parquet_impl(const char* path, const char* columns_csv, i
         parallel_for_each(data_tasks, threads, data_task_fn);
         if (!scan_ok.load()) { result.error = "page decode failed"; return result; }
 
-        // Prefix-sum row and byte positions, allocate exactly one contiguous output per column.
+        // Reconcile decoded page row counts with checked arithmetic, then allocate contiguous output buffers.
+        if (result.rows < 0) { result.error = "negative row count"; return result; }
         for (auto& cuptr : result.columns) {
             int64_t row_cursor = 0;
             uint64_t byte_cursor = 0;
-            uint32_t nulls = 0;
+            int64_t nulls = 0;
             for (auto& chunk : cuptr->chunks) {
+                int64_t chunk_rows = 0;
                 for (auto& page : chunk.pages) {
+                    const int64_t page_rows = static_cast<int64_t>(page.defs.size());
+                    if (page.input.num_rows < 0 || page_rows != page.input.num_rows || page.data_begin < 0 ||
+                        chunk_rows > INT64_MAX - page_rows || row_cursor > INT64_MAX - page_rows) {
+                        result.error = "page row count mismatch or overflow";
+                        return result;
+                    }
                     const uint64_t page_bytes = static_cast<uint64_t>(page.data_begin);
+                    if (byte_cursor > UINT64_MAX - page_bytes) {
+                        result.error = "column byte size overflow";
+                        return result;
+                    }
                     page.row_begin = row_cursor;
                     page.data_begin = static_cast<int64_t>(byte_cursor);
-                    row_cursor += page.input.num_rows;
+                    chunk_rows += page_rows;
+                    row_cursor += page_rows;
                     byte_cursor += page_bytes;
-                    nulls += page.nulls;
+                    nulls += static_cast<int64_t>(page.nulls);
                 }
+                if (chunk_rows != chunk.rows) {
+                    result.error = "row group page row count mismatch";
+                    return result;
+                }
+            }
+            if (row_cursor != cuptr->rows || row_cursor != result.rows ||
+                static_cast<uint64_t>(cuptr->rows) >= (SIZE_MAX / 8) - 1 ||
+                byte_cursor > static_cast<uint64_t>(INT64_MAX)) {
+                result.error = "decoded column row count mismatch or overflow";
+                return result;
             }
             cuptr->value_bytes = byte_cursor;
             cuptr->null_count = nulls;
             cuptr->use_large_offsets = byte_cursor > INT32_MAX || cuptr->rows > INT32_MAX;
             cuptr->values.reset(new uint8_t[static_cast<size_t>(byte_cursor)]);
             cuptr->offsets.resize(static_cast<size_t>(cuptr->rows + 1) * (cuptr->use_large_offsets ? 8 : 4));
-            if (cuptr->optional) cuptr->validity.assign(static_cast<size_t>((cuptr->rows + 7) / 8), 0);
         }
 
         std::vector<FillTask> fill_tasks;
@@ -882,6 +921,7 @@ static ReadResult read_parquet_impl(const char* path, const char* columns_csv, i
         }
         parallel_for_each(fill_tasks, threads, fill_task_fn);
         for (auto& cuptr : result.columns) {
+            build_validity_bitmap(*cuptr);
             write_offset(cuptr->offsets.data(), cuptr->rows, static_cast<int64_t>(cuptr->value_bytes), cuptr->use_large_offsets);
             cuptr->ok = true;
         }

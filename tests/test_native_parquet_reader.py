@@ -132,28 +132,58 @@ def test_fallback_gzip_integer_nested_and_zstd(tmp_path: Path) -> None:
         assert read_table(path).equals(pq.read_table(path))
 
 
-def test_real_fineweb_sample_bitexact_and_parallel_speed() -> None:
-    path = Path("/tmp/w202/sample.parquet")
-    if not path.exists():
-        pytest.skip("FineWeb-Edu pinned sample is not present on this host")
+def test_multipage_snappy_parallel_bitexact(tmp_path: Path) -> None:
+    rows = [f"document {i}: " + ("alpha beta gamma delta " * (1 + (i % 7))) for i in range(4000)]
+    table = pa.table({"id": pa.array([f"doc-{i:06d}" for i in range(len(rows))]), "text": pa.array(rows)})
+    path = tmp_path / "multipage_snappy.parquet"
+    pq.write_table(table, path, compression="snappy", use_dictionary=False, data_page_size=4096)
     assert native_reader_build_info()["available"]
 
-    reference_started = time.perf_counter()
     reference = pq.read_table(path, columns=["text"])
-    reference_ms = (time.perf_counter() - reference_started) * 1000.0
-
-    timings: list[float] = []
-    native = None
-    for _ in range(3):
-        started = time.perf_counter()
-        native, reason = read_table_native(path, columns=["text"], num_threads=16)
-        assert native is not None, reason
-        timings.append((time.perf_counter() - started) * 1000.0)
+    native, reason = read_table_native(path, columns=["text"], num_threads=16)
+    assert native is not None, reason
     _assert_same_table(native, reference)
-    best_ms = min(timings)
-    print(f"native_parquet_sample_ms={timings} pyarrow_ms={reference_ms:.3f} speedup={reference_ms / best_ms:.3f}")
-    # Keep the correctness gate deterministic; record the speed in the output rather than baking in host-specific timing.
-    assert best_ms > 0
+
+
+def test_multipage_non_byte_aligned_nulls_parallel_race_free(tmp_path: Path) -> None:
+    """Verify parallel page fill + validity assembly has zero race at non-byte-aligned page boundaries."""
+    rng = random.Random(2026)
+    # Prime row count and tiny page size force dozens of non-byte-aligned page boundaries with dense nulls.
+    n_rows = 4099
+    for use_dict in (False, True):
+        vals = [None if rng.random() < 0.37 else f"v{i % 23}_{rng.randint(0, 999)}" for i in range(n_rows)]
+        table = pa.table({"text": pa.array(vals, type=pa.string())})
+        path = tmp_path / f"unaligned_nulls_dict_{int(use_dict)}.parquet"
+        pq.write_table(table, path, compression="snappy", use_dictionary=use_dict, data_page_size=256)
+        reference = pq.read_table(path)
+        for _ in range(8):
+            native, reason = read_table_native(path, num_threads=16)
+            assert native is not None, reason
+            _assert_same_table(native, reference)
+
+
+def test_page_row_count_mismatch_falls_back_cleanly(tmp_path: Path) -> None:
+    """Verify mismatched page/row-group row counts decline cleanly before allocating output buffers."""
+    path = tmp_path / "mismatch.parquet"
+    # Long strings ensure compressed/uncompressed byte sizes are >> 31, so zigzag(31)=0x3E in footer is uniquely num_rows.
+    table = pa.table({"x": pa.array([f"row-{i:04d}-" + ("a" * 40) for i in range(31)], type=pa.string())})
+    pq.write_table(table, path, compression="none", use_dictionary=False, data_page_size=256)
+    raw = bytearray(path.read_bytes())
+    footer_len = int.from_bytes(raw[-8:-4], "little")
+    footer_start = len(raw) - 8 - footer_len
+    footer = bytearray(raw[footer_start : footer_start + footer_len])
+    patched = 0
+    for idx in range(1, len(footer)):
+        if footer[idx] == 0x3E and footer[idx - 1] in (0x16, 0x26, 0x36):
+            footer[idx] = 0x3C  # zigzag(30) while pages actually decode 31 rows (buffer-overrun guard!)
+            patched += 1
+    assert patched >= 2
+    raw[footer_start : footer_start + footer_len] = footer
+    bad_path = tmp_path / "mismatch_corrupt.parquet"
+    bad_path.write_bytes(raw)
+    native, reason = read_table_native(bad_path)
+    assert native is None
+    assert reason is not None and "mismatch" in reason
 
 
 def test_empty_file_and_missing_column_fall_back(tmp_path: Path) -> None:

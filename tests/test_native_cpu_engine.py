@@ -880,5 +880,37 @@ def test_in_memory_engine_attachment_invalidation_and_pickle_safety():
     ]
 
 
+def test_spiece_lstrip_rstrip_added_token_across_newline_parity():
+    """Verify SentencePiece lstrip/rstrip added tokens crossing newline boundaries match Rust bit-for-bit."""
+    tok = _build_synthetic_spiece_tokenizer()
+    tok.add_special_tokens(
+        [
+            AddedToken("<LSTRIP>", lstrip=True, special=True),
+            AddedToken("<RSTRIP>", rstrip=True, special=True),
+        ]
+    )
+    eng = NativeTokenizerEngine(tok, verify_parity=True)
+    assert eng.uses_native_bpe is True
+
+    samples = [
+        "hello\n<LSTRIP>world",
+        "hello\n\n  <LSTRIP>world",
+        "hello<RSTRIP>\nworld",
+        "hello<RSTRIP>  \n\nworld",
+        "line1\n  <LSTRIP>line2\n\u2581line3",
+        "line1\n> </ line2\n<LSTRIP>line3<RSTRIP>\nline4",
+    ]
+    arr = pa.array(samples, type=pa.string())
+    for split_special in (False, True):
+        got = eng.tokenize_arrow(
+            arr, truncate=False, emit_mask=True, split_special_tokens=split_special, num_threads=4
+        )
+        expected = _reference_encode_rows(
+            tok, samples, max_length=None, eos_token_id=None, truncate=False, split_special_tokens=split_special
+        )
+        assert got.column("input_ids").to_pylist() == expected
+        assert got.column("attention_mask").to_pylist() == [[1] * len(r) for r in expected]
+
+
 if __name__ == "__main__":
     raise SystemExit(pytest.main([__file__, "-v"]))
