@@ -1,4 +1,4 @@
-"""Unified launch-local compiler and loader for Halo's header-free C11 data-pipeline library.
+"""Launch-local compiler and loader for Halo's C11 data-pipeline library.
 
 Compiles the C11 Parquet reader, parallel BPE tokenizer, and O(1) bitset sequence packer into a single
 launch-local shared library in ``TMPDIR`` across parallel translation units (linked once via ``ld -shared``
@@ -23,6 +23,7 @@ import time
 import unicodedata
 import uuid
 from concurrent.futures import ThreadPoolExecutor
+from functools import cache
 from pathlib import Path
 from typing import Any
 
@@ -36,19 +37,22 @@ logger = logging.getLogger(__name__)
 _NATIVE_DATA_ENV = "HALO_NATIVE_DATA_LIB"
 _DATA_DIR = Path(__file__).resolve().parent
 
-# Source units paired with whether to enable -O2 and AVX2 vector instructions.
-_C11_UNITS: tuple[tuple[str, bool], ...] = (
-    ("native_bpe_tables.c", False),
-    ("native_bpe_json.c", False),
-    ("native_bpe_merge.c", True),
-    ("native_bpe_bytelevel.c", True),
-    ("native_bpe_unicode.c", False),
-    ("native_bpe_spiece.c", True),
-    ("native_bpe_driver.c", False),
-    ("native_parquet_reader.c", False),
-    ("fast_c_ops.c", False),
+# Source, optimization level and eligibility for AVX2. Start the longest
+# units first; the JSON loader runs once, unlike the per-piece hot loops.
+_C11_UNITS: tuple[tuple[str, str, bool], ...] = (
+    ("native_bpe_bytelevel.c", "-O2", True),
+    ("native_bpe_spiece.c", "-O2", True),
+    ("native_bpe_merge.c", "-O2", True),
+    ("native_parquet_reader.c", "-O1", False),
+    ("native_bpe_json.c", "-Og", False),
+    ("native_bpe_driver.c", "-O1", False),
+    ("native_bpe_pairs.c", "-O2", True),
+    ("native_bpe_unicode.c", "-O1", False),
+    ("fast_c_ops.c", "-O1", False),
+    ("native_bpe_tables.c", "-O1", False),
 )
 _HEADERS: tuple[str, ...] = ("native_bpe_internal.h",)
+type _UnicodeTables = tuple[bytes, np.ndarray, np.ndarray, np.ndarray]
 
 # Unicode category codes matching HALO_UC_* in native_bpe_internal.h.
 _UC_OTHER = 0
@@ -136,6 +140,7 @@ def _detect_cc() -> str | None:
     return None
 
 
+@cache
 def _host_supports_avx2() -> bool:
     if platform.machine().lower() not in ("x86_64", "amd64"):
         return False
@@ -158,8 +163,8 @@ def _cache_dir() -> Path:
 
 
 def _source_digest() -> str | None:
-    h = hashlib.sha256()
-    for name in (*_HEADERS, *(u for u, _ in _C11_UNITS)):
+    h = hashlib.sha256(repr(_C11_UNITS).encode())
+    for name in (*_HEADERS, *(u for u, _, _ in _C11_UNITS)):
         path = _DATA_DIR / name
         if not path.is_file():
             return None
@@ -171,7 +176,7 @@ def _source_digest() -> str | None:
     return h.hexdigest()[:20]
 
 
-def _build_unicode_tables() -> tuple[bytes, np.ndarray, np.ndarray, np.ndarray]:
+def _build_unicode_tables() -> _UnicodeTables:
     """Build the 64 KB BMP table and compact supplementary-plane range table for Python's UCD version."""
     cache = _cache_dir()
     ucd_ver = unicodedata.unidata_version
@@ -474,11 +479,11 @@ def _bind_all_symbols(lib: ctypes.CDLL) -> ctypes.CDLL:
     return lib
 
 
-def _ensure_unicode_initialized(lib: ctypes.CDLL) -> None:
+def _ensure_unicode_initialized(lib: ctypes.CDLL, tables: _UnicodeTables | None = None) -> None:
     global _unicode_inited
     if _unicode_inited:
         return
-    bmp_raw, starts_arr, ends_arr, vals_arr = _build_unicode_tables()
+    bmp_raw, starts_arr, ends_arr, vals_arr = tables if tables is not None else _build_unicode_tables()
     bmp_np = np.frombuffer(bmp_raw, dtype=np.uint8)
     lib.halo_bpe_init_unicode_tables(
         bmp_np.ctypes.data,
@@ -490,7 +495,7 @@ def _ensure_unicode_initialized(lib: ctypes.CDLL) -> None:
     _unicode_inited = True
 
 
-def _compile_unified_so(cc: str, cache: Path, digest: str, so_path: Path) -> str | None:
+def _compile_unified_so(cc: str, cache: Path, digest: str, so_path: Path) -> tuple[str | None, _UnicodeTables | None]:
     global _active_tmp_dir, _atexit_registered
     build_dir = cache / f".build_{digest}_{os.getpid()}_{uuid.uuid4().hex[:8]}"
     build_dir.mkdir(parents=True, exist_ok=True)
@@ -504,12 +509,12 @@ def _compile_unified_so(cc: str, cache: Path, digest: str, so_path: Path) -> str
     is_linux = platform.system() == "Linux"
     objs: list[Path] = []
     specs: list[tuple[Path, Path, list[str]]] = []
-    for fname, is_hot in _C11_UNITS:
+    for fname, optimization, vectorized in _C11_UNITS:
         src = _DATA_DIR / fname
         obj = build_dir / f"{Path(fname).stem}.o"
         objs.append(obj)
-        flags = ["-O3" if is_hot else "-O1", "-pipe", "-std=c11", "-fPIC", "-I", str(_DATA_DIR)]
-        if is_hot and use_avx2:
+        flags = [optimization, "-pipe", "-std=c11", "-fPIC", "-I", str(_DATA_DIR)]
+        if vectorized and use_avx2:
             flags.append("-mavx2")
         specs.append((src, obj, flags))
 
@@ -543,15 +548,20 @@ def _compile_unified_so(cc: str, cache: Path, digest: str, so_path: Path) -> str
         return None
 
     try:
-        workers = max(1, min(len(specs), available_cpu_count()))
+        workers = max(1, min(len(specs) + 1, available_cpu_count()))
+        tables = None
         if workers == 1:
             errs = [_compile_tu(s) for s in specs]
         else:
             with ThreadPoolExecutor(max_workers=workers) as pool:
-                errs = list(pool.map(_compile_tu, specs))
+                # Submit the compiler jobs before the Unicode scan competes for the GIL.
+                jobs = pool.map(_compile_tu, specs)
+                unicode_job = pool.submit(_build_unicode_tables)
+                errs = list(jobs)
+                tables = unicode_job.result()
         failed = [e for e in errs if e is not None]
         if failed:
-            return "; ".join(failed)
+            return "; ".join(failed), None
 
         tmp_so = build_dir / f"halo_native_data_{digest}.so"
         ld_bin = shutil.which("ld") if is_linux else None
@@ -565,10 +575,10 @@ def _compile_unified_so(cc: str, cache: Path, digest: str, so_path: Path) -> str
                 link_cmd.append("-pthread")
             rc, stderr = _run_tool(link_cmd, "link")
             if rc != 0 or not tmp_so.is_file():
-                return stderr or f"link rc={rc}"
+                return stderr or f"link rc={rc}", None
 
         os.replace(tmp_so, so_path)
-        return None
+        return None, tables
     finally:
         with _proc_lock:
             if _active_tmp_dir == build_dir:
@@ -578,7 +588,7 @@ def _compile_unified_so(cc: str, cache: Path, digest: str, so_path: Path) -> str
 
 def load_native_data_lib(*, init_unicode: bool = False) -> ctypes.CDLL | None:
     """Compile (once per launch-local ``TMPDIR``) and load Halo's unified C11 data-pipeline library."""
-    global _lib, _compile_attempted, _compile_error, _compile_seconds, _compile_path, _unicode_inited
+    global _lib, _compile_attempted, _compile_error, _compile_seconds, _compile_path
     if not native_data_lib_enabled():
         return None
     if _lib is not None:
@@ -605,36 +615,18 @@ def load_native_data_lib(*, init_unicode: bool = False) -> ctypes.CDLL | None:
 
         cache = _cache_dir()
         so_path = cache / f"halo_native_data_{digest}.so"
-        ucd_future = None
-        ucd_pool: ThreadPoolExecutor | None = None
-        if not _unicode_inited and not so_path.is_file():
-            # Overlap Python UCD table construction (~12 ms) with gcc subprocesses so both
-            # tokenization and data-processing pay 0 ms for UCD table init.
-            ucd_pool = ThreadPoolExecutor(max_workers=1)
-            ucd_future = ucd_pool.submit(_build_unicode_tables)
+        tables = None
         try:
             if not so_path.is_file():
-                err = _compile_unified_so(cc, cache, digest, so_path)
+                err, tables = _compile_unified_so(cc, cache, digest, so_path)
                 if err is not None:
                     _compile_error = err
                     logger.debug("Unified C11 native data library compile failed: %s", err)
                     return None
 
             loaded = _bind_all_symbols(ctypes.CDLL(str(so_path)))
-            if not _unicode_inited:
-                if ucd_future is not None:
-                    bmp_raw, starts_arr, ends_arr, vals_arr = ucd_future.result()
-                    bmp_np = np.frombuffer(bmp_raw, dtype=np.uint8)
-                    loaded.halo_bpe_init_unicode_tables(
-                        bmp_np.ctypes.data,
-                        starts_arr.ctypes.data_as(ctypes.POINTER(ctypes.c_uint32)) if len(starts_arr) else None,
-                        ends_arr.ctypes.data_as(ctypes.POINTER(ctypes.c_uint32)) if len(ends_arr) else None,
-                        vals_arr.ctypes.data if len(vals_arr) else None,
-                        len(starts_arr),
-                    )
-                    _unicode_inited = True
-                elif init_unicode:
-                    _ensure_unicode_initialized(loaded)
+            if init_unicode or tables is not None:
+                _ensure_unicode_initialized(loaded, tables)
             _lib = loaded
             _compile_seconds = time.perf_counter() - t0
             _compile_path = str(so_path)
@@ -643,9 +635,6 @@ def load_native_data_lib(*, init_unicode: bool = False) -> ctypes.CDLL | None:
             _compile_error = f"dlopen failed: {exc}"
             logger.debug("Unified C11 native data library dlopen failed: %s", exc)
             return None
-        finally:
-            if ucd_pool is not None:
-                ucd_pool.shutdown(wait=True)
 
 
 def is_native_data_lib_loaded() -> bool:

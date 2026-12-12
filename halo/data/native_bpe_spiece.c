@@ -12,6 +12,50 @@ typedef char halo_sp_v16i8 __attribute__((vector_size(16)));
 #if defined(__AVX2__)
 typedef uint8_t halo_sp_v32u8 __attribute__((vector_size(32)));
 typedef char halo_sp_v32i8 __attribute__((vector_size(32)));
+
+typedef struct {
+    uint32_t unsafe, spaces, nl, alpha, digits;
+} SpByteMasks;
+
+static HALO_ALWAYS_INLINE SpByteMasks sp_classify(const uint8_t* s) {
+    halo_sp_v32u8 v;
+    memcpy(&v, s, sizeof(v));
+#define SP_MASK(x) ((uint32_t)__builtin_ia32_pmovmskb256((halo_sp_v32i8)(x)))
+    return (SpByteMasks){
+        SP_MASK(v | (v == '<') | (v == '[')),
+        SP_MASK(v == ' '),
+        SP_MASK(v == '\n'),
+        SP_MASK(((v | 0x20) - 'a') < 26),
+        SP_MASK((v - '0') < 10)
+    };
+#undef SP_MASK
+}
+
+static HALO_ALWAYS_INLINE uint64_t sp_join(uint32_t lo, uint32_t hi) {
+    return lo | ((uint64_t)hi << 32);
+}
+
+/* A set bit i marks a split just before s[i]. Stop at the last whole
+ * whitespace-delimited word: a bracket or non-ASCII byte in the next
+ * block can still suppress every internal split in the trailing word. */
+static HALO_ALWAYS_INLINE uint64_t sp_ascii_splits(const uint8_t* s, bool* blocked) {
+    SpByteMasks lo = sp_classify(s);
+    SpByteMasks hi = sp_classify(s + 32);
+    uint64_t unsafe = sp_join(lo.unsafe, hi.unsafe);
+    *blocked = unsafe != 0;
+    uint64_t spaces = sp_join(lo.spaces, hi.spaces);
+    uint64_t nl = sp_join(lo.nl, hi.nl);
+    uint64_t words = ((spaces & ~(spaces << 1)) | (nl ^ (nl << 1))) & ~1ULL;
+    words &= (unsafe & -unsafe) - 1U;
+    if (!words) return 0;
+
+    uint64_t alpha = sp_join(lo.alpha, hi.alpha);
+    uint64_t digits = sp_join(lo.digits, hi.digits);
+    uint64_t splits = (alpha ^ (alpha << 1)) | digits | (digits << 1);
+    /* Leading spaces belong to the first piece of the word. */
+    splits &= ~((spaces << 1) | 1U);
+    return (words | splits) & (UINT64_MAX >> __builtin_clzll(words));
+}
 #endif
 
 static inline size_t sp_find_next_trigger(
@@ -146,20 +190,28 @@ static HALO_NOINLINE int32_t* emit_sp_slow(
     return dst->oom ? NULL : (dst->data + dst->len);
 }
 
-static HALO_ALWAYS_INLINE int32_t* emit_sp_hot(
+static HALO_NOINLINE int32_t* emit_sp_piece(
     const HaloBpeModel* model,
     const uint8_t* p,
     size_t plen,
     bool is_ascii,
     const uint8_t* buf_end,
-    const int32_t* restrict a2id,
-    const HaloInlineSlot* restrict cache,
-    const HaloFast16Slot* restrict f16_cache,
-    bool ignore_merges,
+    WordBatch* batch,
     HaloThreadScratch* sc,
     HaloTokenBuf* dst,
     int32_t* out_p
 ) {
+    if (sc->words && plen <= 16 && (size_t)(buf_end - p) >= 16) {
+        return halo_queue_word(model, batch, p, plen, true, is_ascii, sc, out_p);
+    }
+    if (batch->count) {
+        out_p = halo_drain_words(model, batch, true, sc, out_p);
+        if (!out_p) return NULL;
+    }
+    const int32_t* a2id = model->ascii_to_id;
+    const HaloInlineSlot* cache = sc->inline_cache;
+    const HaloFast16Slot* f16_cache = sc->fast16_cache;
+    const bool ignore_merges = model->ignore_merges;
     if (plen == 1U && is_ascii && !ignore_merges) {
         *out_p++ = a2id[p[0]];
         return out_p;
@@ -227,24 +279,33 @@ static void tokenize_spiece_segment(
     HaloThreadScratch* sc,
     HaloTokenBuf* dst
 ) {
-    if (HALO_UNLIKELY(!halo_tokbuf_reserve(dst, len + 2))) return;
+    if (HALO_UNLIKELY(!halo_tokbuf_reserve(dst, len + WORD_SLACK))) return;
     int32_t* restrict out_p = dst->data + dst->len;
-    const int32_t* restrict a2id = model->ascii_to_id;
-    const HaloInlineSlot* restrict cache = sc->inline_cache;
-    const HaloFast16Slot* restrict f16_cache = sc->fast16_cache;
-    const bool ignore_merges = model->ignore_merges;
     size_t pos = 0;
+    WordBatch batch;
+    batch.count = 0;
 
 #define EMIT_SP_HOT(start_idx, end_idx, is_asc)                                                                  \
     do {                                                                                                         \
-        out_p = emit_sp_hot(                                                                                     \
-            model, s + (start_idx), (end_idx) - (start_idx), (is_asc), buf_end, a2id, cache, f16_cache,          \
-            ignore_merges, sc, dst, out_p                                                                        \
-        );                                                                                                       \
+        out_p = emit_sp_piece(model, s + (start_idx), (end_idx) - (start_idx), (is_asc), buf_end,                \
+                              &batch, sc, dst, out_p);                                                           \
         if (HALO_UNLIKELY(!out_p)) return;                                                                       \
     } while (0)
 
     while (pos < len) {
+#if defined(__AVX2__)
+        if (ascii_subsplit && sc->words && len - pos >= 78) {
+            bool blocked;
+            uint64_t splits = sp_ascii_splits(s + pos, &blocked);
+            if (HALO_LIKELY(splits)) {
+                const size_t base = pos;
+                out_p = halo_queue_tile(model, &batch, s, &pos, splits, true, sc, out_p);
+                if (HALO_UNLIKELY(!out_p)) return;
+                /* The guarded word must be scanned whole, not tiled again. */
+                if (!blocked && pos != base) continue;
+            }
+        }
+#endif
         uint8_t b0 = s[pos];
         if (b0 == '\n') {
             size_t st = pos++;
@@ -358,6 +419,10 @@ static void tokenize_spiece_segment(
         }
         pos = p;
     }
+    if (batch.count) {
+        out_p = halo_drain_words(model, &batch, true, sc, out_p);
+        if (!out_p) return;
+    }
     dst->len = (size_t)(out_p - dst->data);
 #undef EMIT_SP_HOT
 }
@@ -433,10 +498,19 @@ HALO_INTERNAL void halo_tokenize_spiece_doc(
     const bool check_trie = model->trie.has_entries;
     const uint8_t* starters = model->trie.starters;
 
-    /* Fast single-pass check: if the entire doc has zero trie starters and zero 0xE2 bytes,
-     * tokenize the entire doc in ONE pass with zero line-carving or rescanning! */
+    /* Ordinary UTF-8 punctuation shares a lead byte with the literal space
+     * marker. Only a real marker or trie match requires line carving. */
     if (!model->has_guard_nl) {
         size_t first_trig = sp_find_next_trigger(doc, 0, len, &model->trie, true);
+        while (first_trig < len) {
+            if (doc[first_trig] == 0xE2 && first_trig + 2 < len &&
+                doc[first_trig + 1] == 0x96 && doc[first_trig + 2] == 0x81) break;
+            if (check_trie && starters[doc[first_trig]]) {
+                HaloTrieMatch m = halo_trie_longest_match(&model->trie, doc + first_trig, len - first_trig, skip_special);
+                if (m.length) break;
+            }
+            first_trig = sp_find_next_trigger(doc, first_trig + 1, len, &model->trie, true);
+        }
         if (HALO_LIKELY(first_trig >= len)) {
             tokenize_spiece_segment(model, doc, len, buf_end, ascii_subsplit, sc, dst);
             return;

@@ -4,6 +4,10 @@
 
 #include "native_bpe_internal.h"
 
+#if defined(__linux__)
+#include <sys/mman.h>
+#endif
+
 /* -------------------------------------------------------------------------
  * Arrow string helpers
  * ------------------------------------------------------------------------- */
@@ -119,7 +123,7 @@ typedef struct {
     int32_t max_length;
     int32_t emit_mask;
     int32_t split_special;
-    const HaloThreadScratch* warm_sc;
+    HaloMemo* words;
     TokTaskChunk* out_chunks;
 } TokWorkShared;
 
@@ -145,12 +149,7 @@ static void* tok_chunked_worker(void* arg) {
     TokWorkShared* sh = (TokWorkShared*)arg;
     HaloThreadScratch sc;
     if (!halo_scratch_init(&sc)) return NULL;
-    if (sh->warm_sc) {
-        if (!halo_scratch_copy_warm(&sc, sh->warm_sc)) {
-            halo_scratch_free(&sc);
-            return NULL;
-        }
-    }
+    sc.words = sh->words;
 
     const bool add_eos = (sh->eos_id >= 0);
     const bool do_trunc = (sh->max_length > 0);
@@ -313,10 +312,14 @@ void* halo_bpe_tokenize_arrow_chunked(
     if (threads > 32) threads = 32;
     if ((int64_t)threads > num_rows) threads = (int)num_rows;
 
-    /* Dynamic work-stealing with 2 tasks/thread balances KVM vCPU stragglers while keeping only 32 VMAs. */
-    int64_t n_tasks = (threads == 1 || num_rows < 2048) ? (int64_t)threads : (int64_t)threads * 2;
+    /* Keep byte-balanced chunks small enough that one slow worker doesn't
+     * determine the wall time. The last task still owns its Arrow buffers. */
+    bool parallel = threads > 1 && num_rows >= 2048;
+    bool shared = parallel && total_bytes >= (1U << 20) &&
+                  (m->mode == HALO_MODE_BYTELEVEL_O200K || m->mode == HALO_MODE_BYTELEVEL_TEKKEN ||
+                   m->mode == HALO_MODE_SPIECE_ASCII || m->mode == HALO_MODE_SPIECE_FULL);
+    int64_t n_tasks = threads * (shared ? 8 : parallel ? 2 : 1);
     if (n_tasks > num_rows) n_tasks = num_rows;
-    if (n_tasks > 64) n_tasks = 64;
 
     int64_t* bounds = (int64_t*)calloc((size_t)(n_tasks + 1), sizeof(int64_t));
     TokTaskChunk* out_chunks = (TokTaskChunk*)calloc((size_t)n_tasks, sizeof(TokTaskChunk));
@@ -367,16 +370,33 @@ void* halo_bpe_tokenize_arrow_chunked(
     sh.max_length = max_length;
     sh.emit_mask = emit_mask;
     sh.split_special = split_special_tokens;
-    sh.warm_sc = NULL;
     sh.out_chunks = out_chunks;
-
-    if (threads == 1) {
-        tok_chunked_worker(&sh);
-    } else {
-        pthread_t th[32];
-        for (int t = 0; t < threads; ++t) pthread_create(&th[t], NULL, tok_chunked_worker, &sh);
-        for (int t = 0; t < threads; ++t) pthread_join(th[t], NULL);
+    int32_t mapped = 0;
+    size_t table_bytes = sizeof(HaloMemo);
+    if (shared) {
+        sh.words = halo_bpe_alloc_buf(table_bytes, &mapped);
+        /* The full record array is probed at random. Establish writable
+         * pages before workers compete for the same first faults. */
+        if (sh.words && mapped) {
+#if defined(__linux__) && defined(MADV_POPULATE_WRITE)
+            if (madvise(sh.words, table_bytes, MADV_POPULATE_WRITE) != 0)
+#endif
+            {
+                volatile unsigned char* bytes = (volatile unsigned char*)sh.words;
+                for (size_t i = 0; i < table_bytes; i += 4096) bytes[i] = 0;
+            }
+        }
+        if (sh.words && !mapped) memset(sh.words, 0, table_bytes);
     }
+
+    pthread_t th[32];
+    int started = 0;
+    for (int t = 1; t < threads; ++t) {
+        if (pthread_create(&th[started], NULL, tok_chunked_worker, &sh) == 0) ++started;
+    }
+    tok_chunked_worker(&sh);
+    for (int t = 0; t < started; ++t) pthread_join(th[t], NULL);
+    halo_bpe_free_buf(sh.words, table_bytes, mapped);
 
     int32_t worst = 0;
     int64_t tot_r = 0, tot_t = 0;

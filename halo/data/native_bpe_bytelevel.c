@@ -126,7 +126,7 @@ static HALO_NOINLINE int32_t* emit_bl_slow(
     return dst->oom ? NULL : (dst->data + dst->len);
 }
 
-static HALO_ALWAYS_INLINE int32_t* emit_bl_hot(
+static HALO_NOINLINE int32_t* emit_bl_hot(
     const HaloBpeModel* model,
     const uint8_t* p,
     size_t plen,
@@ -150,12 +150,12 @@ static HALO_ALWAYS_INLINE int32_t* emit_bl_hot(
             uint32_t meta = sl->meta;
             if (HALO_LIKELY(sl->tag == raw && (meta >> 28) == (uint32_t)plen)) {
                 uint32_t mode = (meta >> 24) & 0xFU;
-                if (HALO_LIKELY(mode == 1U)) {
-                    *out_p++ = (int32_t)sl->val_or_off;
-                } else if (mode == 2U) {
+                if (HALO_LIKELY(mode <= 2U)) {
+                    /* Segment reserve includes two spare IDs; the next piece
+                     * overwrites the extra store for one-token hits. */
                     out_p[0] = (int32_t)sl->val_or_off;
                     out_p[1] = (int32_t)(meta & 0xFFFFFFU);
-                    out_p += 2;
+                    out_p += mode;
                 } else {
                     uint32_t cnt = meta & 0xFFFFFFU;
                     memcpy(out_p, sc->val_arena + sl->val_or_off, cnt * sizeof(int32_t));
@@ -177,12 +177,10 @@ static HALO_ALWAYS_INLINE int32_t* emit_bl_hot(
         uint32_t meta = sl->meta;
         if (HALO_LIKELY(sl->k0 == k0 && sl->k1 == k1 && (meta >> 27) == (uint32_t)plen)) {
             uint32_t mode = (meta >> 24) & 7U;
-            if (HALO_LIKELY(mode == 1U)) {
-                *out_p++ = (int32_t)sl->val_or_off;
-            } else if (mode == 2U) {
+            if (HALO_LIKELY(mode <= 2U)) {
                 out_p[0] = (int32_t)sl->val_or_off;
                 out_p[1] = (int32_t)(meta & 0xFFFFFFU);
-                out_p += 2;
+                out_p += mode;
             } else {
                 uint32_t cnt = meta & 0xFFFFFFU;
                 memcpy(out_p, sc->val_arena + sl->val_or_off, cnt * sizeof(int32_t));
@@ -197,6 +195,52 @@ static HALO_ALWAYS_INLINE int32_t* emit_bl_hot(
 /* -------------------------------------------------------------------------
  * Unified Mixed-UTF8 / ASCII ByteLevel DFAs (stay in AVX2 hot loop for 99.8%!)
  * ------------------------------------------------------------------------- */
+#if defined(__AVX2__)
+typedef int8_t halo_v32s8 __attribute__((vector_size(32)));
+
+static inline uint64_t mask64(halo_v32u8 a, halo_v32u8 b) {
+    uint32_t lo = __builtin_ia32_pmovmskb256((halo_v32i8)a);
+    uint32_t hi = __builtin_ia32_pmovmskb256((halo_v32i8)b);
+    return lo | ((uint64_t)hi << 32);
+}
+
+static inline halo_v32u8 ascii_range(halo_v32u8 v, uint8_t first, uint8_t count) {
+    /* Bias the start of the interval to INT8_MIN for a signed byte compare. */
+    return (halo_v32u8)((halo_v32s8)(v + (uint8_t)(128 - first)) < (int8_t)(count - 128));
+}
+
+/* Bit i marks a boundary just before byte i. Stop before ambiguous joins
+ * (including Unicode, newlines and contractions) and let the scalar scanner
+ * restart on the last, not yet committed, piece. */
+static inline uint64_t ascii_piece_breaks(const uint8_t* p, bool contractions, bool* blocked) {
+    halo_v32u8 a, b;
+    memcpy(&a, p, 32);
+    memcpy(&b, p + 32, 32);
+    uint64_t stop = mask64((halo_v32u8)((halo_v32s8)a < ' '), (halo_v32u8)((halo_v32s8)b < ' '));
+    uint64_t space = mask64(a == ' ', b == ' ');
+    uint64_t lower = mask64(ascii_range(a, 'a', 26), ascii_range(b, 'a', 26));
+    uint64_t upper = mask64(ascii_range(a, 'A', 26), ascii_range(b, 'A', 26));
+    uint64_t digit = mask64(ascii_range(a, '0', 10), ascii_range(b, '0', 10));
+    uint64_t punct = ~(lower | upper | digit | space);
+    /* A single punctuation byte may introduce a word unless already
+     * consumed by a punctuation run (which may start with a space). */
+    uint64_t in_punct = punct & ((punct | space) << 1);
+    uint64_t prefix = space | (punct & ~in_punct);
+    uint64_t joined = in_punct | ((lower | upper) & ((prefix | upper) << 1))
+                               | (lower & (lower << 1));
+    stop |= space & (space << 1);
+    if (contractions) {
+        stop |= mask64(a == '\'', b == '\'');
+        uint64_t pairs = digit & (digit << 1);
+        joined |= pairs;
+        stop |= pairs & (pairs << 2);
+    }
+    /* Retain only complete pieces; unsigned wrap keeps all bits when
+     * there is no stop. The start of the block isn't an end boundary. */
+    *blocked = stop != 0;
+    return ~joined & ((stop & -stop) - 1U) & ~UINT64_C(1);
+}
+#endif
 
 static void tokenize_bl_o200k_tekken(
     const HaloBpeModel* model,
@@ -209,18 +253,36 @@ static void tokenize_bl_o200k_tekken(
     HaloTokenBuf* dst,
     bool* out_has_fb
 ) {
-    if (HALO_UNLIKELY(!halo_tokbuf_reserve(dst, len + 2))) return;
+    if (HALO_UNLIKELY(!halo_tokbuf_reserve(dst, len + WORD_SLACK))) return;
     int32_t* restrict out_p = dst->data + dst->len;
     const int32_t* restrict b2id = model->byte_to_id;
     const HaloInlineSlot* restrict cache = sc->inline_cache;
     const HaloFast16Slot* restrict f16_cache = sc->fast16_cache;
     const uint8_t* cc = g_halo_ascii_cc;
     size_t pos = 0;
+    WordBatch batch;
+    batch.count = 0;
 
     while (pos < len) {
-        const size_t start = pos;
-        const uint8_t b0 = s[pos];
+        size_t start = pos;
+        uint8_t b0 = s[pos];
         size_t ep;
+#if defined(__AVX2__)
+        /* Last possible piece starts at byte 62; the key load reads 16. */
+        if (sc->words && len - pos >= 78 && (int8_t)b0 >= ' ') {
+            bool blocked;
+            uint64_t splits = ascii_piece_breaks(s + pos, has_contraction, &blocked);
+            if (HALO_LIKELY(splits)) {
+                out_p = halo_queue_tile(model, &batch, s, &pos, splits, false, sc, out_p);
+                if (HALO_UNLIKELY(!out_p)) return;
+                if (!blocked && pos != start) continue;
+                /* A stop or a long piece needs the scalar scanner. Do not
+                 * classify another overlapping tile from that same piece. */
+                start = pos;
+                b0 = s[pos];
+            }
+        }
+#endif
 
         if (HALO_LIKELY(b0 < 0x80U)) {
             const uint8_t c0 = cc[b0];
@@ -316,8 +378,21 @@ static void tokenize_bl_o200k_tekken(
 
     emit_piece:
         pos = ep;
+        if (sc->words && pos - start <= 16 && (size_t)(buf_end - (s + start)) >= 16) {
+            out_p = halo_queue_word(model, &batch, s + start, pos - start, false, false, sc, out_p);
+            if (HALO_UNLIKELY(!out_p)) return;
+            continue;
+        }
+        if (batch.count) {
+            out_p = halo_drain_words(model, &batch, false, sc, out_p);
+            if (!out_p) return;
+        }
         out_p = emit_bl_hot(model, s + start, pos - start, buf_end, b2id, cache, f16_cache, sc, dst, out_p);
-        if (HALO_UNLIKELY(!out_p)) return;
+        if (!out_p) return;
+    }
+    if (batch.count) {
+        out_p = halo_drain_words(model, &batch, false, sc, out_p);
+        if (!out_p) return;
     }
     dst->len = (size_t)(out_p - dst->data);
 }

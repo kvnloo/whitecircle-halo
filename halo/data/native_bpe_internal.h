@@ -1,6 +1,4 @@
-/* Internal definitions for Halo's pure-C11 multi-TU BPE tokenization and fused BFD packing engine.
- * Zero C++ STL, zero <immintrin.h> for sub-250ms cold parallel GCC 13 compilation.
- */
+/* Shared internals of the C11 tokenizer and sequence packer. */
 
 #ifndef HALO_NATIVE_BPE_INTERNAL_H
 #define HALO_NATIVE_BPE_INTERNAL_H
@@ -81,11 +79,7 @@ enum {
 #define HALO_CC_NL 16U
 #define HALO_CC_PUNCT 32U
 
-/* Ephemeral per-call word cache geometry:
- * - 32K * 16B = 512 KB inline cache for 1..8B words (zero arena for 1-2 tok results)
- * - 16K * 32B = 512 KB inline16 cache for 9..16B words (zero key_arena, zero memcmp!)
- * - 4K  * 32B = 128 KB med cache for 17..96B words (capped 512 KB key_arena, zero 64MB thrash!)
- */
+/* Per-worker caches for short (1..8), medium (9..16) and longer pieces. */
 #define HALO_L1_CACHE_SLOTS 65536U
 #define HALO_L1_CACHE_MASK (HALO_L1_CACHE_SLOTS - 1U)
 #define HALO_FAST16_SLOTS 32768U
@@ -107,17 +101,29 @@ typedef struct {
     int32_t merged;
 } HaloMergeSlot;
 
+/* A packed slot has a 20-bit quotient, 6-bit probe distance, 19-bit
+ * rank and 18-bit token ID. The top bit terminates a probe chain.
+ * Distance 63 is reserved for empty slots. */
+enum {
+    HALO_PAIR_STRIPE = 4096, HALO_MAX_PROBE = 63,
+    HALO_PAIR_ID_BITS = 18, HALO_PAIR_RANK_BITS = 19,
+    HALO_PAIR_ID_LIMIT = 1U << HALO_PAIR_ID_BITS,
+    HALO_PAIR_PAYLOAD_BITS = HALO_PAIR_ID_BITS + HALO_PAIR_RANK_BITS,
+    HALO_PAIR_DISTANCE_SHIFT = HALO_PAIR_PAYLOAD_BITS + 20,
+    HALO_VOCAB_FILTER_BYTES = 1U << 17
+};
+
 typedef struct {
     HaloMergeSlot* slots;
+    uint64_t* packed;
     uint32_t mask;
     uint32_t cap;
     uint32_t size;
 } HaloMergeTable;
 
 typedef struct {
-    uint64_t hash;
-    uint32_t off;
-    uint32_t len;
+    uint64_t tag;    /* exact for 0..7 bytes; longer keys include length */
+    uint32_t off;    /* arena offset for longer keys */
     int32_t id;
 } HaloBytesSlot;
 
@@ -128,6 +134,7 @@ typedef struct {
     uint32_t cap;
     uint32_t arena_len;
     uint32_t arena_cap;
+    uint8_t* present; /* Optional negative filter for raw-vocabulary probes. */
 } HaloBytesTable;
 
 typedef struct {
@@ -172,11 +179,17 @@ typedef struct {
 } HaloUcdRange;
 
 typedef struct {
+    uint64_t left, right;
+    int32_t id;
+} HaloCut;
+
+typedef struct {
     int mode;
     int normalizer;
     bool byte_fallback;
     bool fuse_unk;
     bool ignore_merges;
+    bool raw_miss_no_single;
     bool has_complex_added;
     bool has_guard_nl;
     bool has_guard_space;
@@ -192,6 +205,7 @@ typedef struct {
     HaloBytesTable full_vocab; /* UTF-8 token string -> id (for O(1) config validation) */
     HaloU32Table spiece_cp;
     HaloPrefixTrie trie;
+    HaloCut* cuts;
 } HaloBpeModel;
 
 /* -------------------------------------------------------------------------
@@ -204,7 +218,8 @@ typedef struct __attribute__((aligned(16))) {
     uint32_t meta;       /* [31:28]=len(1..8, 0=empty) | [27:24]=mode(1,2,3) | [23:0]=tok1 or n_out */
 } HaloInlineSlot;
 
-typedef struct __attribute__((aligned(32))) {
+/* Keep the 32-byte stride, but require only the alignment calloc guarantees. */
+typedef struct {
     uint64_t k0;         /* bytes 0..7 */
     uint64_t k1;         /* zero-padded bytes 8..(len-1) */
     uint32_t val_or_off; /* mode 1/2: tok0; mode 3: offset in val_arena */
@@ -241,7 +256,20 @@ typedef struct {
     int32_t chunk_idx;
 } HaloFallbackSpan;
 
+/* Keep the memo an exact power of two. Only displaced probes need to wrap. */
+enum { WORD_BITS = 19, WORD_CAP = 1U << WORD_BITS, WORD_PROBES = 15, WORD_BATCH = 128 };
 typedef struct {
+    uint64_t k0, k1;
+    int32_t ids[3];
+    uint32_t meta;  /* 0 = empty, UINT32_MAX = writing, else (piece code << 8) | ID count */
+} WordRecord;
+
+typedef struct {
+    WordRecord cells[WORD_CAP];
+} HaloMemo;
+
+typedef struct {
+    HaloMemo* words;
     HaloInlineSlot* inline_cache;
     HaloFast16Slot* fast16_cache;
     HaloMedSlot* med_cache;
@@ -318,12 +346,60 @@ static inline uint64_t halo_hash_bytes64(const uint8_t* p, size_t len) {
 }
 
 static inline uint64_t halo_hash_pair64(uint64_t key) {
-    key ^= key >> 33;
-    key *= 0xff51afd7ed558ccdULL;
-    key ^= key >> 33;
-    key *= 0xc4ceb9fe1a85ec53ULL;
-    key ^= key >> 33;
-    return key;
+    /* Eight packed slots fit in a cache line. For a fixed left ID, keep
+     * groups of eight right IDs together, permuting the group number by
+     * 17 and the slot within it by XOR. The tag supplies the left ID and
+     * high two right bits. Undoing the XOR leaves the low 3 bits and
+     * 17 * group mod 2^13; odd 17 is invertible, so the key is exact. */
+    uint32_t left = (uint32_t)(key >> 32), right = (uint32_t)key;
+    uint32_t grouped = right + ((right >> 3) << 7);
+    uint32_t home = (left * UINT32_C(0x9e3779b1)) ^ grouped;
+    uint32_t tag = (left << 2) | (right >> 16);
+    return ((uint64_t)tag << 44) | home;
+}
+
+static inline uint64_t halo_pair_tag(uint64_t hash) {
+    return (hash >> 44) << HALO_PAIR_PAYLOAD_BITS;
+}
+
+/* Break up contiguous runs of related IDs on collision. An odd step
+ * permutes each power-of-two stripe. The probe count still identifies
+ * the home slot, and no two builders touch the same stripe. */
+static inline uint32_t halo_next_pair_slot(uint32_t idx) {
+    return (idx & ~(HALO_PAIR_STRIPE - 1U)) | ((idx + 3U) & (HALO_PAIR_STRIPE - 1U));
+}
+
+static inline bool halo_advance_pair(uint32_t* idx, uint64_t* tag) {
+    *tag += UINT64_C(1) << HALO_PAIR_DISTANCE_SHIFT;
+    *idx = halo_next_pair_slot(*idx);
+    return (*tag >> HALO_PAIR_DISTANCE_SHIFT) < HALO_MAX_PROBE;
+}
+
+/* XOR cancels the quotient and displacement on an exact hit. Shift out
+ * the chain terminator: all mismatches then sort above all (rank, ID)
+ * payloads, including a hit at maximum rank and maximum token ID. */
+#define HALO_PAIR_LIMIT (UINT64_C(2) << HALO_PAIR_PAYLOAD_BITS)
+
+static inline bool halo_pair_matches(uint64_t score) {
+    return score < HALO_PAIR_LIMIT;
+}
+
+static inline int32_t halo_pair_id(uint64_t score) {
+    return (int32_t)((score >> 1) & (HALO_PAIR_ID_LIMIT - 1));
+}
+
+/* The loader uses packed slots only when every model ID fits in 18 bits.
+ * Merging two model symbols therefore preserves this bound inductively. */
+static HALO_ALWAYS_INLINE uint64_t halo_packed_score(const HaloMergeTable* t, uint32_t left, uint32_t right) {
+    uint64_t hash = halo_hash_pair64(((uint64_t)left << 32) | right);
+    uint32_t idx = (uint32_t)hash & t->mask;
+    uint64_t tag = halo_pair_tag(hash);
+    for (;;) {
+        uint64_t diff = t->packed[idx] ^ tag;
+        /* Negative = terminal slot; non-negative and < 2^37 = match. */
+        if (HALO_LIKELY((int64_t)diff < (INT64_C(1) << HALO_PAIR_PAYLOAD_BITS))) return diff << 1;
+        if (!halo_advance_pair(&idx, &tag)) return UINT64_MAX;
+    }
 }
 
 static inline uint64_t halo_load_u64_fast(const uint8_t* p, size_t len, const uint8_t* buf_end) {
@@ -339,8 +415,17 @@ static inline uint64_t halo_load_u64_fast(const uint8_t* p, size_t len, const ui
     return v;
 }
 
+/* A miss always writes UINT32_MAX; merged ID is only valid on a hit. */
 static inline bool halo_merge_find(const HaloMergeTable* t, int32_t left, int32_t right, uint32_t* out_rk, int32_t* out_mg) {
-    if (HALO_UNLIKELY(t->cap == 0)) return false;
+    if (HALO_LIKELY(t->packed != NULL)) {
+        if (HALO_UNLIKELY(((uint32_t)left | (uint32_t)right) >= HALO_PAIR_ID_LIMIT)) goto miss;
+        uint64_t score = halo_packed_score(t, left, right);
+        if (!halo_pair_matches(score)) goto miss;
+        *out_rk = (uint32_t)(score >> (HALO_PAIR_ID_BITS + 1));
+        *out_mg = halo_pair_id(score);
+        return true;
+    }
+    if (HALO_UNLIKELY(!t->cap)) goto miss;
     uint64_t key = ((uint64_t)(uint32_t)left << 32) | (uint32_t)right;
     uint32_t idx = (uint32_t)halo_hash_pair64(key) & t->mask;
     for (;;) {
@@ -350,21 +435,79 @@ static inline bool halo_merge_find(const HaloMergeTable* t, int32_t left, int32_
             *out_mg = s->merged;
             return true;
         }
-        if (s->key == UINT64_MAX) return false;
+        if (s->key == UINT64_MAX) break;
         idx = (idx + 1U) & t->mask;
     }
+miss:
+    *out_rk = UINT32_MAX;
+    return false;
+}
+
+/* Keep short strings inline. Their top byte is the length; for larger
+ * strings set bit 63 and store a fingerprint and the full 32-bit length.
+ * This leaves each probe in one cache line, with no arena load for a
+ * short hit. A fingerprint match alone never identifies a long key. */
+static inline uint64_t halo_vocab_long_tag(const uint8_t* p, size_t len) {
+    uint64_t h;
+    memcpy(&h, p, 8);
+    for (size_t i = 8; i + 8 < len; i += 8) {
+        uint64_t x;
+        memcpy(&x, p + i, 8);
+        h = h * UINT64_C(0x9e3779b185ebca87) ^ x;
+    }
+    uint64_t tail;
+    memcpy(&tail, p + len - 8, 8);
+    h = (h * UINT64_C(0x9e3779b185ebca87) ^ tail) * UINT64_C(0xd6e8feb86659fd93);
+    return (UINT64_C(1) << 63) | (h & UINT64_C(0xffffffff00000000)) | len;
+}
+
+static HALO_ALWAYS_INLINE uint64_t halo_vocab_tag(const uint8_t* p, size_t len) {
+    if (len >= 8) return halo_vocab_long_tag(p, len);
+    uint64_t key = 0;
+#if defined(__BYTE_ORDER__) && __BYTE_ORDER__ == __ORDER_LITTLE_ENDIAN__
+    if (len >= 4) {
+        uint32_t lo, hi;
+        memcpy(&lo, p, 4);
+        memcpy(&hi, p + len - 4, 4);
+        key = lo | ((uint64_t)hi << ((len - 4) * 8));
+    } else if (len) {
+        key = p[0] | ((uint64_t)p[len / 2] << ((len / 2) * 8)) |
+              ((uint64_t)p[len - 1] << ((len - 1) * 8));
+    }
+#else
+    for (size_t i = 0; i < len; ++i) key |= (uint64_t)p[i] << (8 * i);
+#endif
+    return key | ((uint64_t)len << 56);
+}
+
+static HALO_ALWAYS_INLINE uint32_t halo_vocab_index(uint64_t tag) {
+    tag ^= tag >> 29;
+    return (uint32_t)((tag * UINT64_C(0x9e3779b185ebca87)) >> 32);
+}
+
+static inline uint8_t halo_vocab_bit(uint32_t hash) {
+    return (uint8_t)(1U << ((hash / HALO_VOCAB_FILTER_BYTES) & 7));
+}
+
+static inline void halo_note_vocab(HaloBytesTable* t, uint32_t hash) {
+    if (t->present) t->present[hash % HALO_VOCAB_FILTER_BYTES] |= halo_vocab_bit(hash);
+}
+
+static HALO_ALWAYS_INLINE bool halo_vocab_matches(const HaloBytesTable* t, const HaloBytesSlot* s,
+                                                  uint64_t tag, const uint8_t* p) {
+    return s->tag == tag && (!(tag >> 63) || !memcmp(t->arena + s->off, p, (uint32_t)tag));
 }
 
 static inline int32_t halo_bytes_find(const HaloBytesTable* t, const uint8_t* p, size_t len) {
-    if (HALO_UNLIKELY(t->cap == 0)) return -1;
-    uint64_t h = halo_hash_bytes64(p, len);
-    uint32_t idx = (uint32_t)h & t->mask;
+    if (HALO_UNLIKELY(t->cap == 0 || len > UINT32_MAX)) return -1;
+    uint64_t tag = halo_vocab_tag(p, len);
+    uint32_t hash = halo_vocab_index(tag);
+    if (t->present && !(t->present[hash % HALO_VOCAB_FILTER_BYTES] & halo_vocab_bit(hash))) return -1;
+    uint32_t idx = hash & t->mask;
     for (;;) {
         const HaloBytesSlot* s = &t->slots[idx];
         if (s->id < 0) return -1;
-        if (s->hash == h && s->len == (uint32_t)len && memcmp(t->arena + s->off, p, len) == 0) {
-            return s->id;
-        }
+        if (halo_vocab_matches(t, s, tag, p)) return s->id;
         idx = (idx + 1U) & t->mask;
     }
 }
@@ -445,14 +588,47 @@ static inline void halo_tokbuf_pushn(HaloTokenBuf* b, const int32_t* src, size_t
  * Cross-TU internal function declarations
  * ------------------------------------------------------------------------- */
 
+/* Bucket by a fixed slice of the hash while parsing, before final capacity
+ * is known. Each bin owns every 32nd stripe of 4096 open-addressed slots. */
+enum { BIN_COUNT = 32, STRIPE_SIZE = HALO_PAIR_STRIPE };
+/* The filter byte index preserves the bin, so only one worker sets its bits. */
+_Static_assert(HALO_VOCAB_FILTER_BYTES % (BIN_COUNT * STRIPE_SIZE) == 0, "shared filter stripe");
+typedef struct {
+    void* items;
+    size_t len, cap;
+} RecordBin;
+
+typedef struct {
+    RecordBin bins[BIN_COUNT];
+    size_t count;
+    size_t initial;
+    uint32_t base;  /* arena offset or merge rank */
+    uint8_t* arena;
+    size_t arena_len, arena_cap;
+} TableRows;
+
+enum { HALO_BUILD_THREADS = 32 };
+/* The builders copy their own arena chunks while filling disjoint stripes.
+ * Defer probes crossing a stripe or needing an exact duplicate check until
+ * after the join. Both passes retain JSON order within each bin. */
+typedef struct {
+    HaloBytesTable* bytes;
+    HaloMergeTable* pairs;
+    TableRows* rows[HALO_BUILD_THREADS];
+    HaloBpeModel* cut_model;
+    bool spiece, raw;
+} TableBuild;
+
 /* TU 0: native_bpe_tables.c */
+HALO_INTERNAL void halo_run_workers(int n, void* (*work)(void*), void* chunks, size_t stride);
+HALO_INTERNAL bool halo_build_tables(TableBuild* tables, int table_count, int n);
 HALO_INTERNAL void* halo_bpe_alloc_buf(size_t nbytes, int32_t* out_used_mmap);
 HALO_INTERNAL void halo_bpe_free_buf(void* ptr, size_t nbytes, int32_t used_mmap);
 HALO_INTERNAL void halo_bpe_ensure_static_tables(void);
 HALO_INTERNAL bool halo_bytes_table_init(HaloBytesTable* t, uint32_t expected_items, size_t arena_cap);
 HALO_INTERNAL void halo_bytes_table_free(HaloBytesTable* t);
 HALO_INTERNAL bool halo_bytes_table_insert(HaloBytesTable* t, const uint8_t* p, size_t len, int32_t id);
-HALO_INTERNAL bool halo_merge_table_init(HaloMergeTable* t, uint32_t expected_items);
+HALO_INTERNAL bool halo_merge_table_init(HaloMergeTable* t, uint32_t expected_items, bool pack);
 HALO_INTERNAL void halo_merge_table_free(HaloMergeTable* t);
 HALO_INTERNAL bool halo_u32_table_init(HaloU32Table* t, uint32_t expected_items);
 HALO_INTERNAL void halo_u32_table_free(HaloU32Table* t);
@@ -481,7 +657,7 @@ HALO_INTERNAL HaloTrieMatch halo_trie_longest_match(
 );
 HALO_INTERNAL bool halo_bytelevel_str_to_raw(const uint8_t* s, size_t len, uint8_t* out, size_t* out_len, size_t out_cap);
 
-/* TU 2: native_bpe_merge.c */
+/* Thread scratch, token buffers, rank-ordered merges and piece caches. */
 HALO_INTERNAL bool halo_scratch_init(HaloThreadScratch* sc);
 HALO_INTERNAL bool halo_scratch_init_tiny(HaloThreadScratch* sc);
 HALO_INTERNAL bool halo_scratch_copy_warm(HaloThreadScratch* dst, const HaloThreadScratch* src);
@@ -537,6 +713,109 @@ HALO_INTERNAL HALO_NOINLINE void halo_encode_spiece_unsplit(
     HaloThreadScratch* sc,
     HaloTokenBuf* dst
 );
+
+typedef struct {
+    uint64_t key[2];
+    uint32_t home_offset;
+    uint32_t code;  /* (byte length << 1) | SentencePiece ASCII conversion */
+} WordProbe;
+
+enum { WORD_RECORD_BITS = 5 };
+_Static_assert(sizeof(WordRecord) == (1U << WORD_RECORD_BITS), "memo record stride");
+enum { WORD_COPY_IDS = 4, WORD_SLACK = WORD_COPY_IDS - 1 };
+_Static_assert(sizeof(WordRecord) - offsetof(WordRecord, ids) == WORD_COPY_IDS * sizeof(int32_t),
+               "memo payload must occupy one 16-byte lane");
+_Static_assert(WORD_BITS + WORD_RECORD_BITS <= 32, "memo offset overflow");
+
+static HALO_ALWAYS_INLINE WordRecord* halo_word_home(HaloMemo* words, const WordProbe* q) {
+    return (WordRecord*)((uint8_t*)words + q->home_offset);
+}
+
+typedef struct {
+    unsigned count;
+    WordProbe probes[WORD_BATCH];
+} WordBatch;
+
+HALO_INTERNAL int32_t* halo_drain_words(
+    const HaloBpeModel* model, WordBatch* batch, bool spiece, HaloThreadScratch* sc, int32_t* out
+);
+
+/* The scanner proves 16 readable bytes. Mask away bytes past the piece,
+ * but retain its length: an embedded NUL is data. Issue the home lookup
+ * now and carry its byte displacement to the in-order drain. */
+static HALO_ALWAYS_INLINE WordProbe halo_probe_piece(HaloMemo* words, const uint8_t* p, size_t n, bool ascii) {
+    static const uint8_t mask[32] = {
+        255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255
+    };
+    uint64_t k0, k1, h;
+#if defined(__AVX2__) && (defined(__clang__) || __GNUC__ >= 12)
+    typedef uint64_t Lane64 __attribute__((vector_size(16)));
+    typedef uint32_t Lane32 __attribute__((vector_size(16)));
+    Lane64 key, keep;
+    memcpy(&key, p, sizeof(key));
+    memcpy(&keep, mask + 16 - n, sizeof(keep));
+    key &= keep;
+    /* Reversing four 32-bit lanes folds the rotated high half into the
+     * low half with one shuffle. The unmodified key checks every hit. */
+    Lane64 reversed = (Lane64)__builtin_shufflevector((Lane32)key, (Lane32)key, 3, 2, 1, 0);
+    h = (key ^ reversed)[0];
+    k0 = key[0];
+    k1 = key[1];
+#else
+    uint64_t m0, m1;
+    memcpy(&k0, p, 8);
+    memcpy(&k1, p + 8, 8);
+    memcpy(&m0, mask + 16 - n, 8);
+    memcpy(&m1, mask + 24 - n, 8);
+    k0 &= m0;
+    k1 &= m1;
+    h = k0 ^ ((k1 << 32) | (k1 >> 32));
+#endif
+    /* The top WORD_BITS select the record. Prefetch a byte within it
+     * directly from the product, without waiting for the alignment mask. */
+    uint64_t hash = h * UINT64_C(0x9e3779b97f4a7c15);
+    uint32_t offset = (uint32_t)(hash >> (64 - WORD_BITS - WORD_RECORD_BITS));
+    __builtin_prefetch((const uint8_t*)words + offset);
+    offset &= ~(uint32_t)(sizeof(WordRecord) - 1);
+    return (WordProbe){{k0, k1}, offset, (uint32_t)(n << 1) | ascii};
+}
+
+static HALO_ALWAYS_INLINE int32_t* halo_queue_word(
+    const HaloBpeModel* model, WordBatch* batch, const uint8_t* p, size_t n, bool spiece, bool ascii,
+    HaloThreadScratch* sc, int32_t* out
+) {
+    batch->probes[batch->count++] = halo_probe_piece(sc->words, p, n, ascii);
+    if (HALO_UNLIKELY(batch->count == WORD_BATCH)) return halo_drain_words(model, batch, spiece, sc, out);
+    return out;
+}
+
+#if defined(__AVX2__)
+/* At most 63 boundaries in a tile. Reserve the whole tile once, then
+ * consume its set bits in order. Leave long pieces to the scalar scanner. */
+static HALO_ALWAYS_INLINE int32_t* halo_queue_tile(
+    const HaloBpeModel* model, WordBatch* batch, const uint8_t* s, size_t* pos, uint64_t splits,
+    bool spiece, HaloThreadScratch* sc, int32_t* out
+) {
+    if (batch->count > WORD_BATCH - 64) {
+        out = halo_drain_words(model, batch, spiece, sc, out);
+        if (!out) return NULL;
+    }
+    HaloMemo* words = sc->words;
+    WordProbe* q = batch->probes + batch->count;
+    const size_t base = *pos;
+    size_t cursor = base;
+    do {
+        size_t end = base + __builtin_ctzll(splits);
+        if (end - cursor > 16) break;
+        *q++ = halo_probe_piece(words, s + cursor, end - cursor, spiece);
+        cursor = end;
+        splits &= splits - 1;
+    } while (splits);
+    *pos = cursor;
+    batch->count = (unsigned)(q - batch->probes);
+    return out;
+}
+#endif
 
 /* TU 3: native_bpe_bytelevel.c */
 HALO_INTERNAL void halo_tokenize_bytelevel_doc(

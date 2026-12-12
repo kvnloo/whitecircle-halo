@@ -1,6 +1,4 @@
-/* TU 1: Zero-dependency RFC-8259 JSON parser & 16-thread parallel tokenizer.json loader.
- * Strictly validates model.type, normalizer, pre_tokenizer, added_tokens flags, vocab, and merges.
- */
+/* Parse tokenizer.json and validate the model before exposing it to the encoder. */
 
 #include "native_bpe_internal.h"
 
@@ -81,6 +79,7 @@ static void strbuf_free(StrBuf* b) {
 }
 
 static bool strbuf_reserve(StrBuf* b, size_t extra) {
+    if (!b->data) return false;
     if (HALO_LIKELY(b->len + extra + 1 <= b->cap)) return true;
     size_t ncap = b->cap * 2U;
     while (ncap < b->len + extra + 1) ncap *= 2U;
@@ -118,15 +117,25 @@ static inline int hex_digit(char c) {
     return -1;
 }
 
-static inline void jr_skip_ws(JsonReader* r) {
-    while (r->cur < r->end) {
-        unsigned char c = (unsigned char)*r->cur;
-        if (c == ' ' || c == '\n' || c == '\r' || c == '\t') {
-            ++r->cur;
-        } else {
-            break;
+#if defined(__SSE2__) && (defined(__GNUC__) || defined(__clang__))
+typedef char Bytes16 __attribute__((vector_size(16)));
+#endif
+
+static HALO_ALWAYS_INLINE void jr_skip_ws(JsonReader* r) {
+    const char* p = r->cur;
+    if (p < r->end && *p == '\n') {
+        ++p;
+#if defined(__SSE2__) && (defined(__GNUC__) || defined(__clang__))
+        if (r->end - p >= 16) {
+            Bytes16 bytes;
+            memcpy(&bytes, p, sizeof(bytes));
+            unsigned spaces = (unsigned)__builtin_ia32_pmovmskb128((Bytes16)(bytes == ' '));
+            p += __builtin_ctz(~spaces);
         }
+#endif
     }
+    while (p < r->end && (*p == ' ' || *p == '\n' || *p == '\r' || *p == '\t')) ++p;
+    r->cur = p;
 }
 
 static inline char jr_peek(JsonReader* r) {
@@ -206,24 +215,31 @@ static bool jr_read_str_view(JsonReader* r, const char** out_p, size_t* out_len,
     const char* start = r->cur;
     const char* p = start;
     const char* end = r->end;
-    while (p < end) {
-        unsigned char c = (unsigned char)*p;
-        if (c == '"') {
-            *out_p = start;
-            *out_len = (size_t)(p - start);
-            r->cur = p + 1;
-            return true;
-        }
-        if (c == '\\') break;
-        ++p;
+#if defined(__SSE2__) && (defined(__GNUC__) || defined(__clang__))
+    /* Stop at quotes, backslashes or unescaped controls within this chunk. */
+    if (end - p >= 16) {
+        Bytes16 bytes;
+        memcpy(&bytes, p, sizeof(bytes));
+        Bytes16 stop = (Bytes16)((bytes == '"') | (bytes == '\\') | ((bytes & (char)0xe0) == 0));
+        unsigned hits = (unsigned)__builtin_ia32_pmovmskb128(stop);
+        p += hits ? __builtin_ctz(hits) : 16;
     }
-    if (p >= end) return false;
+#endif
+    while (p < end && (unsigned char)*p >= 0x20 && *p != '"' && *p != '\\') ++p;
+    if (p < end && *p == '"') {
+        *out_p = start;
+        *out_len = (size_t)(p - start);
+        r->cur = p + 1;
+        return true;
+    }
+    if (p == end || *p != '\\') return false;
 
     scratch->len = 0;
     if (!strbuf_push_bytes(scratch, start, (size_t)(p - start))) return false;
     r->cur = p;
     while (r->cur < r->end) {
         char c = *r->cur++;
+        if ((unsigned char)c < 0x20) return false;
         if (c == '"') {
             *out_p = scratch->data;
             *out_len = scratch->len;
@@ -251,7 +267,7 @@ static bool jr_read_str_view(JsonReader* r, const char** out_p, size_t* out_len,
                         uint32_t u2 = 0;
                         if (!jr_read_u4(r, &u2) || u2 < 0xDC00U || u2 > 0xDFFFU) return false;
                         cp = 0x10000U + (((u1 - 0xD800U) << 10) | (u2 - 0xDC00U));
-                    }
+                    } else if (u1 >= 0xDC00U && u1 <= 0xDFFFU) return false;
                     if (!append_utf8_cp(scratch, cp)) return false;
                     break;
                 }
@@ -278,21 +294,19 @@ static bool jr_read_string(JsonReader* r, StrBuf* out) {
     return ok;
 }
 
-static bool jr_read_int64(JsonReader* r, int64_t* out) {
+/* Token IDs must fit signed storage including the one-past vocabulary size. */
+static bool jr_read_id(JsonReader* r, int32_t* out) {
     jr_skip_ws(r);
-    if (r->cur >= r->end) return false;
-    bool neg = false;
-    if (*r->cur == '-') {
-        neg = true;
-        ++r->cur;
-    }
-    if (r->cur >= r->end || *r->cur < '0' || *r->cur > '9') return false;
+    const char* p = r->cur;
+    if (p == r->end || *p < '0' || *p > '9') return false;
+    if (*p == '0' && r->end - p > 1 && p[1] >= '0' && p[1] <= '9') return false;
     uint64_t v = 0;
-    while (r->cur < r->end && *r->cur >= '0' && *r->cur <= '9') {
-        v = v * 10ULL + (uint64_t)(*r->cur - '0');
-        ++r->cur;
-    }
-    *out = neg ? -(int64_t)v : (int64_t)v;
+    do {
+        v = v * 10 + (unsigned)(*p++ - '0');
+        if (v >= INT32_MAX) return false;
+    } while (p < r->end && *p >= '0' && *p <= '9');
+    r->cur = p;
+    *out = (int32_t)v;
     return true;
 }
 
@@ -367,15 +381,15 @@ static bool jr_skip_value(JsonReader* r) {
 }
 
 /* Fast-skip huge pretty-printed objects/arrays (vocab/merges) without scanning every character. */
-static const char* find_pretty_block_end(const char* open_ptr, const char* end, char close_ch) {
+static const char* find_pretty_block_end(const char* begin, const char* open_ptr, const char* end, char close_ch) {
     if (open_ptr >= end) return NULL;
     /* Check if pretty-printed: open_ptr + 1 has '\n' followed by indentation spaces. */
     const char* p = open_ptr + 1;
     while (p < end && (*p == ' ' || *p == '\t' || *p == '\r')) ++p;
     if (p >= end || *p != '\n') return NULL;
-    /* Determine line indent of open_ptr's closing bracket: indent of first child minus 2 spaces. */
+    /* Read the enclosing member's indentation, staying within the model object. */
     const char* line_start = open_ptr;
-    while (line_start > open_ptr - 64 && *(line_start - 1) != '\n') --line_start;
+    while (line_start > begin && open_ptr - line_start < 64 && line_start[-1] != '\n') --line_start;
     size_t base_indent = 0;
     while (line_start + base_indent < open_ptr && line_start[base_indent] == ' ') ++base_indent;
     /* Scan backwards from end for '\n' + base_indent spaces + close_ch when close_ch == ']',
@@ -436,7 +450,7 @@ static const char* find_pretty_block_end(const char* open_ptr, const char* end, 
     } else {
         /* Scan backwards from end for '\n' + base_indent spaces + ']' (merges is near the end of file). */
         const char* cur = end;
-        while (cur > p + base_indent + 1) {
+        while ((size_t)(cur - p) > base_indent + 1) {
             --cur;
             if (*cur == ']' && (size_t)(cur - open_ptr) > base_indent) {
                 const char* q = cur - base_indent;
@@ -755,7 +769,7 @@ static bool parse_added_tokens(JsonReader* r, AddedVec* out) {
         jr_skip_ws(r);
         if (jr_peek(r) == ']') { ++r->cur; break; }
         if (!jr_expect(r, '{')) { ok = false; break; }
-        int64_t tid = -1;
+        int32_t tid = -1;
         content.len = 0;
         bool single_word = false, lstrip = false, rstrip = false, normalized = false, special = false;
         for (;;) {
@@ -763,7 +777,7 @@ static bool parse_added_tokens(JsonReader* r, AddedVec* out) {
             if (jr_peek(r) == '}') { ++r->cur; break; }
             if (!jr_read_string(r, &k) || !jr_expect(r, ':')) { ok = false; break; }
             if (strbuf_eq(&k, "id")) {
-                if (!jr_read_int64(r, &tid)) { ok = false; break; }
+                if (!jr_read_id(r, &tid)) { ok = false; break; }
             } else if (strbuf_eq(&k, "content")) {
                 if (!jr_read_string(r, &content)) { ok = false; break; }
             } else if (strbuf_eq(&k, "single_word")) {
@@ -791,7 +805,7 @@ static bool parse_added_tokens(JsonReader* r, AddedVec* out) {
                 flags |= HALO_TRIE_FLAG_COMPLEX;
                 out->has_complex = true;
             }
-            if (!added_vec_push(out, content.data, content.len, (int32_t)tid, flags)) {
+            if (!added_vec_push(out, content.data, content.len, tid, flags)) {
                 ok = false;
                 break;
             }
@@ -820,6 +834,7 @@ typedef struct {
 } ModelHeader;
 
 static bool parse_model_header(JsonReader* r, ModelHeader* mh) {
+    const char* begin = r->cur;
     if (!jr_expect(r, '{')) return false;
     StrBuf k, tmp;
     strbuf_init(&k, 32);
@@ -854,23 +869,27 @@ static bool parse_model_header(JsonReader* r, ModelHeader* mh) {
             if (!jr_read_bool(r, &mh->ignore_merges)) { ok = false; break; }
         } else if (strbuf_eq(&k, "vocab")) {
             mh->vocab_start = r->cur;
-            const char* fast_end = find_pretty_block_end(r->cur, r->end, '}');
+            if (jr_peek(r) != '{') { ok = false; break; }
+            const char* fast_end = find_pretty_block_end(begin, r->cur, r->end, '}');
             if (fast_end) {
                 mh->vocab_end = fast_end;
                 r->cur = fast_end + 1;
             } else {
                 if (!jr_skip_value(r)) { ok = false; break; }
                 mh->vocab_end = r->cur - 1;
+                if (*mh->vocab_end != '}') { ok = false; break; }
             }
         } else if (strbuf_eq(&k, "merges")) {
             mh->merges_start = r->cur;
-            const char* fast_end = find_pretty_block_end(r->cur, r->end, ']');
+            if (jr_peek(r) != '[') { ok = false; break; }
+            const char* fast_end = find_pretty_block_end(begin, r->cur, r->end, ']');
             if (fast_end) {
                 mh->merges_end = fast_end;
                 r->cur = fast_end + 1;
             } else {
                 if (!jr_skip_value(r)) { ok = false; break; }
                 mh->merges_end = r->cur - 1;
+                if (*mh->merges_end != ']') { ok = false; break; }
             }
         } else {
             if (!jr_skip_value(r)) { ok = false; break; }
@@ -884,16 +903,62 @@ static bool parse_model_header(JsonReader* r, ModelHeader* mh) {
     return ok;
 }
 
-/* -------------------------------------------------------------------------
- * 16-thread Parallel Vocab & Merges Loaders
- * ------------------------------------------------------------------------- */
+/* Parse independent chunks only at line-aligned entry boundaries. Compact
+ * JSON and small tables use the same parser with a single chunk. */
+static int split_entries(const char* body, const char* end, char entry, int threads, const char** splits) {
+    size_t len = (size_t)(end - body);
+    int n = 1;
+    splits[0] = body;
+    if (threads > 1 && len >= 32768 && memchr(body, '\n', 128)) {
+        for (int i = 1; i < threads; ++i) {
+            const char* p = body + len * (size_t)i / (size_t)threads;
+            if (p <= splits[n - 1]) continue;
+            while ((p = memchr(p, '\n', (size_t)(end - p))) != NULL) {
+                ++p;
+                while (p < end && (*p == ' ' || *p == '\t' || *p == '\r')) ++p;
+                if (p < end && *p == entry) {
+                    splits[n++] = p;
+                    break;
+                }
+            }
+        }
+    }
+    splits[n] = end;
+    return n;
+}
 
-typedef struct {
-    uint64_t hash;
-    uint32_t off;
-    uint32_t len;
-    int32_t id;
-} VocabRec;
+/* A non-final chunk owns the comma before the next worker's first entry.
+ * The closing delimiter is outside the final chunk. */
+static inline bool next_entry(JsonReader* r, bool last, bool* ok) {
+    jr_skip_ws(r);
+    if (r->cur == r->end || *r->cur != ',') {
+        *ok = last && r->cur == r->end;
+        return false;
+    }
+    ++r->cur;
+    jr_skip_ws(r);
+    if (r->cur < r->end) return true;
+    *ok = !last;
+    return false;
+}
+
+static HALO_ALWAYS_INLINE void* append_record(TableRows* rows, uint64_t hash, size_t size) {
+    RecordBin* bin = &rows->bins[(hash / STRIPE_SIZE) % BIN_COUNT];
+    if (bin->len == bin->cap) {
+        size_t cap = bin->cap ? bin->cap * 2 : rows->initial;
+        void* items = realloc(bin->items, cap * size);
+        if (!items) return NULL;
+        bin->items = items;
+        bin->cap = cap;
+    }
+    ++rows->count;
+    return (char*)bin->items + size * bin->len++;
+}
+
+static void free_rows(TableRows* rows) {
+    free(rows->arena);
+    for (int i = 0; i < BIN_COUNT; ++i) free(rows->bins[i].items);
+}
 
 typedef struct {
     uint32_t cp;
@@ -903,24 +968,14 @@ typedef struct {
 typedef struct {
     const char* lo;
     const char* hi;
+    bool last;
     const char* unk_ptr;
     size_t unk_len;
     bool is_spiece;
     bool ignore_merges;
 
-    uint8_t* arena;
-    size_t arena_len;
-    size_t arena_cap;
-    VocabRec* recs;
-    size_t recs_len;
-    size_t recs_cap;
-
-    uint8_t* raw_arena;
-    size_t raw_arena_len;
-    size_t raw_arena_cap;
-    VocabRec* raw_recs;
-    size_t raw_recs_len;
-    size_t raw_recs_cap;
+    TableRows recs;
+    TableRows raw_recs;
 
     CpIdRec* cp_recs;
     size_t cp_len;
@@ -932,40 +987,33 @@ typedef struct {
     int32_t bf2id[256];
     int32_t local_unk_id;
     int32_t max_id;
+    int32_t first_id;
+    bool unordered_ids;
     bool spiece_ascii_ok;
     bool has_guard_nl;
     bool has_guard_space;
     bool ok;
 } VocabChunk;
 
-static bool vchunk_push_rec(
-    uint8_t** arena, size_t* alen, size_t* acap,
-    VocabRec** recs, size_t* rlen, size_t* rcap,
-    const uint8_t* p, size_t n, int32_t id
-) {
-    if (*alen + n > *acap) {
-        size_t nc = *acap < 4096 ? 4096 : *acap * 2U;
-        while (nc < *alen + n) nc *= 2U;
-        uint8_t* na = (uint8_t*)realloc(*arena, nc);
-        if (!na) return false;
-        *arena = na;
-        *acap = nc;
+static bool vchunk_push_rec(TableRows* recs, const uint8_t* p, size_t n, int32_t id) {
+    if (n > UINT32_MAX - recs->arena_len) return false;
+    uint32_t off = (uint32_t)recs->arena_len;
+    if (n >= 8) {
+        if (off + n > recs->arena_cap) {
+            size_t nc = recs->arena_cap < 4096 ? 4096 : recs->arena_cap * 2U;
+            while (nc < off + n) nc *= 2U;
+            uint8_t* na = (uint8_t*)realloc(recs->arena, nc);
+            if (!na) return false;
+            recs->arena = na;
+            recs->arena_cap = nc;
+        }
+        memcpy(recs->arena + off, p, n);
+        recs->arena_len += n;
     }
-    if (*rlen >= *rcap) {
-        size_t nc = *rcap < 256 ? 256 : *rcap * 2U;
-        VocabRec* nr = (VocabRec*)realloc(*recs, nc * sizeof(VocabRec));
-        if (!nr) return false;
-        *recs = nr;
-        *rcap = nc;
-    }
-    uint32_t off = (uint32_t)*alen;
-    if (n > 0) memcpy(*arena + off, p, n);
-    *alen += n;
-    VocabRec* rec = &(*recs)[(*rlen)++];
-    rec->hash = halo_hash_bytes64(p, n);
-    rec->off = off;
-    rec->len = (uint32_t)n;
-    rec->id = id;
+    uint64_t tag = halo_vocab_tag(p, n);
+    HaloBytesSlot* rec = append_record(recs, halo_vocab_index(tag), sizeof(*rec));
+    if (!rec) return false;
+    *rec = (HaloBytesSlot){.tag = tag, .off = off, .id = id};
     return true;
 }
 
@@ -996,11 +1044,10 @@ static void* parse_vocab_worker(void* arg) {
     VocabChunk* vc = (VocabChunk*)arg;
     JsonReader lr = {vc->lo, vc->hi};
     size_t approx = (size_t)(vc->hi - vc->lo) / 20U + 64U;
-    vc->arena_cap = approx * 8U;
-    vc->arena = (uint8_t*)malloc(vc->arena_cap);
-    vc->recs_cap = approx;
-    vc->recs = (VocabRec*)malloc(vc->recs_cap * sizeof(VocabRec));
-    if (!vc->arena || !vc->recs) {
+    vc->recs.arena_cap = approx * 8U;
+    vc->recs.arena = (uint8_t*)malloc(vc->recs.arena_cap);
+    vc->recs.initial = vc->raw_recs.initial = approx / BIN_COUNT + 8;
+    if (!vc->recs.arena) {
         vc->ok = false;
         return NULL;
     }
@@ -1010,21 +1057,20 @@ static void* parse_vocab_worker(void* arg) {
     uint8_t raw_tmp[1024];
 
     vc->ok = true;
-    for (;;) {
-        jr_skip_ws(&lr);
-        if (lr.cur >= lr.end || *lr.cur == '}') break;
+    jr_skip_ws(&lr);
+    while (lr.cur < lr.end) {
         const char* tok_p = NULL;
         size_t tlen = 0;
-        int64_t id_val = 0;
-        if (!jr_read_str_view(&lr, &tok_p, &tlen, &scratch) || !jr_expect(&lr, ':') || !jr_read_int64(&lr, &id_val)) {
+        int32_t id;
+        if (!jr_read_str_view(&lr, &tok_p, &tlen, &scratch) || !jr_expect(&lr, ':') || !jr_read_id(&lr, &id)) {
             vc->ok = false;
             break;
         }
-        int32_t id = (int32_t)id_val;
+        if (!vc->recs.count) vc->first_id = id;
+        if (id <= vc->max_id) vc->unordered_ids = true;
         if (id > vc->max_id) vc->max_id = id;
         const uint8_t* tp = (const uint8_t*)tok_p;
-        if (!vchunk_push_rec(&vc->arena, &vc->arena_len, &vc->arena_cap,
-                             &vc->recs, &vc->recs_len, &vc->recs_cap, tp, tlen, id)) {
+        if (!vchunk_push_rec(&vc->recs, tp, tlen, id)) {
             vc->ok = false;
             break;
         }
@@ -1037,9 +1083,7 @@ static void* parse_vocab_worker(void* arg) {
                 if (tlen <= sizeof(raw_tmp) && halo_bytelevel_str_to_raw(tp, tlen, raw_tmp, &rlen, sizeof(raw_tmp))) {
                     if (rlen == 1) vc->b2id[raw_tmp[0]] = id;
                     if (vc->ignore_merges) {
-                        if (!vchunk_push_rec(&vc->raw_arena, &vc->raw_arena_len, &vc->raw_arena_cap,
-                                             &vc->raw_recs, &vc->raw_recs_len, &vc->raw_recs_cap,
-                                             raw_tmp, rlen, id)) {
+                        if (!vchunk_push_rec(&vc->raw_recs, raw_tmp, rlen, id)) {
                             vc->ok = false;
                             break;
                         }
@@ -1139,18 +1183,7 @@ static void* parse_vocab_worker(void* arg) {
                 }
             }
         }
-        jr_skip_ws(&lr);
-        if (lr.cur >= lr.end || *lr.cur == '}') break;
-        if (*lr.cur != ',') {
-            vc->ok = false;
-            break;
-        }
-        ++lr.cur;
-        jr_skip_ws(&lr);
-        if (lr.cur < lr.end && *lr.cur == '}') {
-            vc->ok = false;
-            break;
-        }
+        if (!next_entry(&lr, vc->last, &vc->ok)) break;
     }
     strbuf_free(&scratch);
     strbuf_free(&guard_buf);
@@ -1158,64 +1191,189 @@ static void* parse_vocab_worker(void* arg) {
 }
 
 typedef struct {
-    uint64_t key;
-    uint32_t rank;
-    int32_t merged;
-} MergeRec;
-
-typedef struct {
     const char* lo;
     const char* hi;
+    bool last;
     const HaloBytesTable* vocab;
-    MergeRec* recs;
-    size_t len;
-    size_t cap;
+    TableRows recs;
+    int32_t max_merged_id;
     bool ok;
 } MergeChunk;
 
-static bool mchunk_push(MergeChunk* mc, int32_t left, int32_t right, int32_t merged) {
-    if (mc->len >= mc->cap) {
-        size_t nc = mc->cap < 512 ? 512 : mc->cap * 2U;
-        MergeRec* np = (MergeRec*)realloc(mc->recs, nc * sizeof(MergeRec));
-        if (!np) return false;
-        mc->recs = np;
-        mc->cap = nc;
-    }
-    mc->recs[mc->len].key = ((uint64_t)(uint32_t)left << 32) | (uint32_t)right;
-    mc->recs[mc->len].rank = (uint32_t)mc->len;
-    mc->recs[mc->len].merged = merged;
-    mc->len++;
+static HALO_ALWAYS_INLINE bool mchunk_push(MergeChunk* mc, int32_t left, int32_t right, int32_t merged) {
+    uint64_t key = ((uint64_t)(uint32_t)left << 32) | (uint32_t)right;
+    if (merged > mc->max_merged_id) mc->max_merged_id = merged;
+    uint32_t rank = (uint32_t)mc->recs.count;
+    HaloMergeSlot* r = append_record(&mc->recs, halo_hash_pair64(key), sizeof(*r));
+    if (!r) return false;
+    *r = (HaloMergeSlot){.key = key, .rank = rank, .merged = merged};
     return true;
 }
+
+/* The three lookups per merge are independent. Stage short batches to overlap
+ * cold hash-table loads; keep actual bytes for exact collision checks. */
+enum { MERGE_BATCH = 32 };
+typedef struct {
+    size_t off;
+    uint64_t tag;
+} MergeLookup;
+
+static HALO_ALWAYS_INLINE void stage_lookup(const HaloBytesTable* t, MergeLookup* q, const char* bytes,
+                                             size_t off, size_t len) {
+    q->off = off;
+    const uint8_t* p = (const uint8_t*)bytes + off;
+#if defined(__BYTE_ORDER__) && __BYTE_ORDER__ == __ORDER_LITTLE_ENDIAN__
+    /* The batch always reserves 16 bytes of tail space. */
+    if (len < 8) {
+        uint64_t key;
+        memcpy(&key, p, 8);
+        key &= (UINT64_C(1) << (8 * len)) - 1;
+        q->tag = key | ((uint64_t)len << 56);
+    } else {
+        q->tag = halo_vocab_long_tag(p, len);
+    }
+#else
+    q->tag = halo_vocab_tag(p, len);
+#endif
+    __builtin_prefetch(&t->slots[halo_vocab_index(q->tag) & t->mask]);
+}
+
+static bool resolve_merges(MergeChunk* mc, const MergeLookup* lookups, size_t count, StrBuf* joined) {
+    char* bytes = joined->data;
+    const HaloBytesTable* t = mc->vocab;
+    int32_t ids[MERGE_BATCH * 3];
+    for (size_t i = 0; i < count; ++i) {
+        const MergeLookup* q = &lookups[i];
+        uint32_t idx = halo_vocab_index(q->tag) & t->mask;
+        for (;;) {
+            const HaloBytesSlot* s = &t->slots[idx];
+            if (s->id < 0 || halo_vocab_matches(t, s, q->tag, (const uint8_t*)bytes + q->off)) {
+                ids[i] = s->id;
+                break;
+            }
+            idx = (idx + 1U) & t->mask;
+        }
+    }
+    for (size_t i = 0; i < count; i += 3) {
+        if (ids[i] >= 0 && ids[i + 1] >= 0 && ids[i + 2] >= 0 &&
+            !mchunk_push(mc, ids[i], ids[i + 1], ids[i + 2])) return false;
+    }
+    return true;
+}
+
+#if defined(__SSE2__) && (defined(__GNUC__) || defined(__clang__))
+/* Learn a pair's delimiters from the first array entry. Compare them in
+ * parallel with both string scans. This avoids a serial whitespace search
+ * between every pair of fields, without assuming any indentation width. */
+typedef struct {
+    Bytes16 bytes;
+    unsigned mask, len;
+} Separator;
+
+typedef struct {
+    Separator head, mid, tail;
+} PairLayout;
+
+static bool read_separator(Separator* sep, const char* a, const char* b) {
+    if (b - a > 16) return false;
+    sep->len = (unsigned)(b - a);
+    sep->mask = (1U << sep->len) - 1U;
+    memset(&sep->bytes, 0, 16);
+    memcpy(&sep->bytes, a, sep->len);
+    return true;
+}
+
+static bool read_layout(JsonReader r, PairLayout* fmt, StrBuf* scratch) {
+    const char *start = r.cur, *s;
+    size_t len;
+    if (!jr_expect(&r, '[')) return false;
+    jr_skip_ws(&r);
+    if (jr_peek(&r) != '"' || !read_separator(&fmt->head, start, r.cur + 1) ||
+        !jr_read_str_view(&r, &s, &len, scratch)) return false;
+    start = r.cur;
+    if (!jr_expect(&r, ',')) return false;
+    jr_skip_ws(&r);
+    if (jr_peek(&r) != '"' || !read_separator(&fmt->mid, start, r.cur + 1) ||
+        !jr_read_str_view(&r, &s, &len, scratch)) return false;
+    start = r.cur;
+    if (!jr_expect(&r, ']') || !jr_expect(&r, ',')) return false;
+    jr_skip_ws(&r);
+    return read_separator(&fmt->tail, start, r.cur);
+}
+
+static HALO_ALWAYS_INLINE bool matches_separator(const Separator* sep, const char* p) {
+    Bytes16 bytes;
+    memcpy(&bytes, p, 16);
+    unsigned diff = (unsigned)__builtin_ia32_pmovmskb128((Bytes16)(bytes != sep->bytes));
+    return !(diff & sep->mask);
+}
+
+static HALO_ALWAYS_INLINE unsigned plain_length(const char* p) {
+    Bytes16 bytes;
+    memcpy(&bytes, p, 16);
+    Bytes16 stop = (Bytes16)((bytes == '"') | (bytes == '\\') | ((bytes & (char)0xe0) == 0));
+    return (unsigned)__builtin_ctz(0x10000U | (unsigned)__builtin_ia32_pmovmskb128(stop));
+}
+
+static HALO_ALWAYS_INLINE bool read_plain_pair(JsonReader* r, const PairLayout* fmt,
+                                               const char** p1, size_t* n1, const char** p2, size_t* n2) {
+    /* Three separators of at most 16 bytes, two strings of at most 16
+     * bytes, and two quotes. The next entry must be present as well. */
+    if (r->end - r->cur <= 82) return false;
+    const char* a = r->cur + fmt->head.len;
+    unsigned x = plain_length(a);
+    const char* mid = a + x + 1;
+    const char* b = mid + fmt->mid.len;
+    unsigned y = plain_length(b);
+    const char* tail = b + y + 1;
+    if (!(matches_separator(&fmt->head, r->cur) & (a[x] == '"') &
+          matches_separator(&fmt->mid, mid) & (b[y] == '"') &
+          matches_separator(&fmt->tail, tail) & (tail[fmt->tail.len] == '['))) return false;
+    *p1 = a;
+    *n1 = x;
+    *p2 = b;
+    *n2 = y;
+    r->cur = tail + fmt->tail.len;
+    return true;
+}
+#endif
 
 static void* parse_merges_worker(void* arg) {
     MergeChunk* mc = (MergeChunk*)arg;
     JsonReader lr = {mc->lo, mc->hi};
-    size_t approx = (size_t)(mc->hi - mc->lo) / 28U + 64U;
-    mc->cap = approx;
-    mc->recs = (MergeRec*)malloc(mc->cap * sizeof(MergeRec));
-    if (!mc->recs) { mc->ok = false; return NULL; }
+    size_t approx = (size_t)(mc->hi - mc->lo) / 40U + 64U;
+    mc->recs.initial = approx / BIN_COUNT + 8;
 
     StrBuf s1, s2, joined;
     strbuf_init(&s1, 64);
     strbuf_init(&s2, 64);
-    strbuf_init(&joined, 128);
+    strbuf_init(&joined, MERGE_BATCH * 32);
+    MergeLookup lookups[MERGE_BATCH * 3];
+    size_t count = 0;
     mc->ok = true;
+    jr_skip_ws(&lr);
+#if defined(__SSE2__) && (defined(__GNUC__) || defined(__clang__))
+    PairLayout fmt;
+    bool regular = read_layout(lr, &fmt, &s1);
+#endif
 
-    for (;;) {
-        jr_skip_ws(&lr);
-        if (lr.cur >= lr.end || *lr.cur == ']') break;
+    while (lr.cur < lr.end) {
         const char* p1 = NULL;
         const char* p2 = NULL;
         size_t n1 = 0, n2 = 0;
-        if (*lr.cur == '[') {
+        bool pair = *lr.cur == '[';
+        bool has_separator = false;
+#if defined(__SSE2__) && (defined(__GNUC__) || defined(__clang__))
+        has_separator = regular && read_plain_pair(&lr, &fmt, &p1, &n1, &p2, &n2);
+#endif
+        if (pair && !has_separator) {
             ++lr.cur;
             if (!jr_read_str_view(&lr, &p1, &n1, &s1) || !jr_expect(&lr, ',') ||
                 !jr_read_str_view(&lr, &p2, &n2, &s2) || !jr_expect(&lr, ']')) {
                 mc->ok = false;
                 break;
             }
-        } else if (*lr.cur == '"') {
+        } else if (!pair && *lr.cur == '"') {
             const char* raw_p = NULL;
             size_t raw_n = 0;
             if (!jr_read_str_view(&lr, &raw_p, &raw_n, &s1)) {
@@ -1231,38 +1389,37 @@ static void* parse_merges_worker(void* arg) {
             n1 = (size_t)(sp - raw_p);
             p2 = sp + 1;
             n2 = raw_n - n1 - 1;
-        } else {
+        } else if (!pair) {
             mc->ok = false;
             break;
         }
 
-        int32_t lid = halo_bytes_find(mc->vocab, (const uint8_t*)p1, n1);
-        int32_t rid = halo_bytes_find(mc->vocab, (const uint8_t*)p2, n2);
-        if (lid >= 0 && rid >= 0) {
+        size_t off = joined.len;
+        if (n1 > UINT32_MAX || n2 > UINT32_MAX - n1 || !strbuf_reserve(&joined, n1 + n2 + 16)) {
+            mc->ok = false;
+            break;
+        }
+        /* For array pairs the views either point into the input before lr.cur
+         * or start at a scratch allocation of at least 64 bytes. */
+        if (pair && (n1 | n2) < 16 && lr.end - lr.cur >= 16) {
+            memcpy(joined.data + off, p1, 16);
+            memcpy(joined.data + off + n1, p2, 16);
+        } else {
+            memcpy(joined.data + off, p1, n1);
+            memcpy(joined.data + off + n1, p2, n2);
+        }
+        joined.len += n1 + n2;
+        stage_lookup(mc->vocab, &lookups[count++], joined.data, off, n1);
+        stage_lookup(mc->vocab, &lookups[count++], joined.data, off + n1, n2);
+        stage_lookup(mc->vocab, &lookups[count++], joined.data, off, n1 + n2);
+        if (count == MERGE_BATCH * 3) {
+            if (!resolve_merges(mc, lookups, count, &joined)) { mc->ok = false; break; }
+            count = 0;
             joined.len = 0;
-            strbuf_push_bytes(&joined, p1, n1);
-            strbuf_push_bytes(&joined, p2, n2);
-            int32_t mid = halo_bytes_find(mc->vocab, (const uint8_t*)joined.data, joined.len);
-            if (mid >= 0) {
-                if (!mchunk_push(mc, lid, rid, mid)) {
-                    mc->ok = false;
-                    break;
-                }
-            }
         }
-        jr_skip_ws(&lr);
-        if (lr.cur >= lr.end || *lr.cur == ']') break;
-        if (*lr.cur != ',') {
-            mc->ok = false;
-            break;
-        }
-        ++lr.cur;
-        jr_skip_ws(&lr);
-        if (lr.cur < lr.end && *lr.cur == ']') {
-            mc->ok = false;
-            break;
-        }
+        if (!has_separator && !next_entry(&lr, mc->last, &mc->ok)) break;
     }
+    if (mc->ok && count) mc->ok = resolve_merges(mc, lookups, count, &joined);
     strbuf_free(&s1);
     strbuf_free(&s2);
     strbuf_free(&joined);
@@ -1368,48 +1525,17 @@ void* halo_bpe_load_json(const char* json_bytes, size_t json_len, int compile_th
 
     const bool is_spiece = (m->mode == HALO_MODE_SPIECE_ASCII || m->mode == HALO_MODE_SPIECE_FULL);
     int n_thr = compile_threads > 0 ? compile_threads : 16;
-    if (n_thr > 32) n_thr = 32;
-    if (n_thr < 1) n_thr = 1;
+    if (n_thr > HALO_BUILD_THREADS) n_thr = HALO_BUILD_THREADS;
 
     /* 1. Parallel vocab parse */
-    const char* vbody = mh.vocab_start;
-    while (vbody < mh.vocab_end && *vbody != '{') ++vbody;
-    if (vbody >= mh.vocab_end) goto fail;
-    ++vbody;
-
-    const char* vsplits[33];
-    int vthr = 1;
-    vsplits[0] = vbody;
-    size_t vlen = (size_t)(mh.vocab_end - vbody);
-    if (n_thr > 1 && vlen >= 32768U && memchr(vbody, '\n', vlen < 128 ? vlen : 128) != NULL) {
-        int s = 1;
-        for (int t = 1; t < n_thr; ++t) {
-            const char* cur = vbody + (vlen * (size_t)t) / (size_t)n_thr;
-            if (cur <= vsplits[s - 1]) continue;
-            while (cur < mh.vocab_end) {
-                const char* nl = (const char*)memchr(cur, '\n', (size_t)(mh.vocab_end - cur));
-                if (!nl) break;
-                const char* q = nl + 1;
-                while (q < mh.vocab_end && (*q == ' ' || *q == '\t' || *q == '\r')) ++q;
-                if (q < mh.vocab_end && *q == '"') {
-                    if (q > vsplits[s - 1]) vsplits[s++] = q;
-                    break;
-                }
-                cur = nl + 1;
-            }
-        }
-        vsplits[s] = mh.vocab_end;
-        vthr = s;
-    } else {
-        vsplits[1] = mh.vocab_end;
-    }
-
-    VocabChunk vchunks[32];
+    const char* vsplits[HALO_BUILD_THREADS + 1];
+    int vthr = split_entries(mh.vocab_start + 1, mh.vocab_end, '"', n_thr, vsplits);
+    VocabChunk vchunks[HALO_BUILD_THREADS];
     memset(vchunks, 0, sizeof(vchunks));
-    pthread_t th[32];
     for (int t = 0; t < vthr; ++t) {
         vchunks[t].lo = vsplits[t];
         vchunks[t].hi = vsplits[t + 1];
+        vchunks[t].last = t + 1 == vthr;
         vchunks[t].unk_ptr = mh.unk_token.data;
         vchunks[t].unk_len = mh.unk_token.len;
         vchunks[t].is_spiece = is_spiece;
@@ -1420,26 +1546,26 @@ void* halo_bpe_load_json(const char* json_bytes, size_t json_len, int compile_th
         for (int i = 0; i < 256; ++i) { vchunks[t].b2id[i] = -1; vchunks[t].bf2id[i] = -1; }
         for (int i = 0; i < 128; ++i) vchunks[t].a2id[i] = -1;
     }
-    if (vthr == 1) {
-        parse_vocab_worker(&vchunks[0]);
-    } else {
-        for (int t = 0; t < vthr; ++t) pthread_create(&th[t], NULL, parse_vocab_worker, &vchunks[t]);
-        for (int t = 0; t < vthr; ++t) pthread_join(th[t], NULL);
-    }
+    halo_run_workers(vthr, parse_vocab_worker, vchunks, sizeof(*vchunks));
 
     size_t total_vocab = 0, total_arena = 0, total_raw = 0, total_raw_arena = 0, total_cp = 0;
     size_t total_guards = 0;
     int32_t max_id = -1;
     bool spiece_ascii_ok = true;
+    /* Strictly increasing IDs (including across chunk boundaries) suffice
+     * to prove each base ID has one spelling. Other orders still work, but
+     * must use the ordinary last-pair lookup. */
+    bool raw_proof = m->ignore_merges && !is_spiece;
     bool vok = true;
     for (int t = 0; t < vthr; ++t) {
         if (!vchunks[t].ok) vok = false;
-        total_vocab += vchunks[t].recs_len;
-        total_arena += vchunks[t].arena_len;
-        total_raw += vchunks[t].raw_recs_len;
-        total_raw_arena += vchunks[t].raw_arena_len;
+        total_vocab += vchunks[t].recs.count;
+        total_arena += vchunks[t].recs.arena_len;
+        total_raw += vchunks[t].raw_recs.count;
+        total_raw_arena += vchunks[t].raw_recs.arena_len;
         total_cp += vchunks[t].cp_len;
         total_guards += vchunks[t].guards.len;
+        if (vchunks[t].unordered_ids || vchunks[t].first_id <= max_id) raw_proof = false;
         if (vchunks[t].max_id > max_id) max_id = vchunks[t].max_id;
         if (vchunks[t].local_unk_id >= 0) m->unk_id = vchunks[t].local_unk_id;
         if (!vchunks[t].spiece_ascii_ok) spiece_ascii_ok = false;
@@ -1455,106 +1581,42 @@ void* halo_bpe_load_json(const char* json_bytes, size_t json_len, int compile_th
     }
 
     if (!vok || total_vocab == 0 || (is_spiece && total_guards > 64)) {
-        for (int t = 0; t < vthr; ++t) {
-            free(vchunks[t].arena);
-            free(vchunks[t].recs);
-            free(vchunks[t].raw_arena);
-            free(vchunks[t].raw_recs);
-            free(vchunks[t].cp_recs);
-            added_vec_free(&vchunks[t].guards);
-        }
-        goto fail;
+        goto fail_vocab;
     }
     if (is_spiece && !spiece_ascii_ok) m->mode = HALO_MODE_SPIECE_FULL;
 
-    /* Populate full_vocab (for merges lookup + fast config validation). */
-    if (!halo_bytes_table_init(&m->full_vocab, (uint32_t)(total_vocab + added.len), total_arena + 4096U)) {
-        for (int t = 0; t < vthr; ++t) {
-            free(vchunks[t].arena); free(vchunks[t].recs);
-            free(vchunks[t].raw_arena); free(vchunks[t].raw_recs);
-            free(vchunks[t].cp_recs); added_vec_free(&vchunks[t].guards);
-        }
-        goto fail;
-    }
-    if (m->ignore_merges && total_raw > 0) {
-        if (!halo_bytes_table_init(&m->raw_vocab, (uint32_t)total_raw, total_raw_arena + 256U)) {
-            for (int t = 0; t < vthr; ++t) {
-                free(vchunks[t].arena); free(vchunks[t].recs);
-                free(vchunks[t].raw_arena); free(vchunks[t].raw_recs);
-                free(vchunks[t].cp_recs); added_vec_free(&vchunks[t].guards);
-            }
-            goto fail;
-        }
-    }
-    if (is_spiece && total_cp > 0) {
-        if (!halo_u32_table_init(&m->spiece_cp, (uint32_t)total_cp)) {
-            for (int t = 0; t < vthr; ++t) {
-                free(vchunks[t].arena); free(vchunks[t].recs);
-                free(vchunks[t].raw_arena); free(vchunks[t].raw_recs);
-                free(vchunks[t].cp_recs); added_vec_free(&vchunks[t].guards);
-            }
-            goto fail;
-        }
-    }
+    for (size_t i = 0; i < added.len; ++i) total_arena += added.items[i].len;
+    if (total_vocab + added.len >= (1U << 30) ||
+        !halo_bytes_table_init(&m->full_vocab, (uint32_t)(total_vocab + added.len), total_arena) ||
+        (total_raw && !halo_bytes_table_init(&m->raw_vocab, (uint32_t)total_raw, total_raw_arena + 256U)) ||
+        (total_cp && !halo_u32_table_init(&m->spiece_cp, (uint32_t)total_cp))) goto fail_vocab;
+    if (total_raw >= 16384) m->raw_vocab.present = calloc(HALO_VOCAB_FILTER_BYTES, 1);
 
-    /* Fast bulk arena copy + sequential hash insert (zero atomic MESI cache-line bouncing!). */
-    uint32_t fv_mask = m->full_vocab.mask;
-    HaloBytesSlot* fv_slots = m->full_vocab.slots;
+    TableBuild vocab_tables[] = {{.bytes = &m->full_vocab}, {.bytes = &m->raw_vocab, .raw = true}};
     for (int t = 0; t < vthr; ++t) {
-        uint32_t base_off = m->full_vocab.arena_len;
-        if (vchunks[t].arena_len > 0) {
-            memcpy(m->full_vocab.arena + base_off, vchunks[t].arena, vchunks[t].arena_len);
-            m->full_vocab.arena_len += (uint32_t)vchunks[t].arena_len;
-        }
-        for (size_t i = 0; i < vchunks[t].recs_len; ++i) {
-            VocabRec rec = vchunks[t].recs[i];
-            uint32_t off = base_off + rec.off;
-            uint32_t idx = (uint32_t)rec.hash & fv_mask;
-            for (;;) {
-                HaloBytesSlot* s = &fv_slots[idx];
-                if (s->id < 0) {
-                    s->hash = rec.hash;
-                    s->off = off;
-                    s->len = rec.len;
-                    s->id = rec.id;
-                    break;
-                }
-                if (s->hash == rec.hash && s->len == rec.len &&
-                    memcmp(m->full_vocab.arena + s->off, m->full_vocab.arena + off, rec.len) == 0) {
-                    s->id = rec.id;
-                    break;
-                }
-                idx = (idx + 1U) & fv_mask;
-            }
-        }
-        if (m->ignore_merges && vchunks[t].raw_recs_len > 0) {
-            uint32_t rbase = m->raw_vocab.arena_len;
-            memcpy(m->raw_vocab.arena + rbase, vchunks[t].raw_arena, vchunks[t].raw_arena_len);
-            m->raw_vocab.arena_len += (uint32_t)vchunks[t].raw_arena_len;
-            uint32_t rmask = m->raw_vocab.mask;
-            HaloBytesSlot* rslots = m->raw_vocab.slots;
-            for (size_t i = 0; i < vchunks[t].raw_recs_len; ++i) {
-                VocabRec rec = vchunks[t].raw_recs[i];
-                uint32_t off = rbase + rec.off;
-                uint32_t idx = (uint32_t)rec.hash & rmask;
-                while (rslots[idx].id >= 0) idx = (idx + 1U) & rmask;
-                rslots[idx].hash = rec.hash;
-                rslots[idx].off = off;
-                rslots[idx].len = rec.len;
-                rslots[idx].id = rec.id;
-            }
-        }
-        if (is_spiece) {
-            for (size_t i = 0; i < vchunks[t].cp_len; ++i) {
-                halo_u32_table_insert(&m->spiece_cp, vchunks[t].cp_recs[i].cp, vchunks[t].cp_recs[i].id);
-            }
-        }
+        VocabChunk* v = &vchunks[t];
+        vocab_tables[0].rows[t] = &v->recs;
+        v->recs.base = m->full_vocab.arena_len;
+        m->full_vocab.arena_len += (uint32_t)v->recs.arena_len;
+        vocab_tables[1].rows[t] = &v->raw_recs;
+        v->raw_recs.base = m->raw_vocab.arena_len;
+        m->raw_vocab.arena_len += (uint32_t)v->raw_recs.arena_len;
+        for (size_t i = 0; i < v->cp_len; ++i)
+            halo_u32_table_insert(&m->spiece_cp, v->cp_recs[i].cp, v->cp_recs[i].id);
     }
+    halo_build_tables(vocab_tables, total_raw ? 2 : 1, vthr);
 
-    /* Insert added tokens into full_vocab & compute total vocab_size (matching HF get_vocab_size(True)). */
+    /* Added tokens enter full_vocab but not raw_vocab. For the proof, an
+     * in-range ID must retain its base spelling, and no merge may produce
+     * an out-of-range ID. Initial byte symbols always come from the base. */
+    const int32_t base_max_id = max_id;
     for (size_t i = 0; i < added.len; ++i) {
+        if (raw_proof && added.items[i].id <= base_max_id &&
+            halo_bytes_find(&m->full_vocab, added.items[i].bytes, added.items[i].len) != added.items[i].id)
+            raw_proof = false;
         if (added.items[i].id > max_id) max_id = added.items[i].id;
-        halo_bytes_table_insert(&m->full_vocab, added.items[i].bytes, added.items[i].len, added.items[i].id);
+        if (!halo_bytes_table_insert(&m->full_vocab, added.items[i].bytes, added.items[i].len,
+                                     added.items[i].id)) goto fail_vocab;
     }
     m->vocab_size = max_id + 1;
 
@@ -1562,14 +1624,7 @@ void* halo_bpe_load_json(const char* json_bytes, size_t json_len, int compile_th
     size_t trie_count = added.len + total_guards;
     if (trie_count > 0) {
         HaloRawTrieEntry* entries = (HaloRawTrieEntry*)malloc(trie_count * sizeof(HaloRawTrieEntry));
-        if (!entries) {
-            for (int t = 0; t < vthr; ++t) {
-                free(vchunks[t].arena); free(vchunks[t].recs);
-                free(vchunks[t].raw_arena); free(vchunks[t].raw_recs);
-                free(vchunks[t].cp_recs); added_vec_free(&vchunks[t].guards);
-            }
-            goto fail;
-        }
+        if (!entries) goto fail_vocab;
         size_t pos = 0;
         for (size_t i = 0; i < added.len; ++i) {
             entries[pos].bytes = added.items[i].bytes;
@@ -1589,24 +1644,20 @@ void* halo_bpe_load_json(const char* json_bytes, size_t json_len, int compile_th
         }
         bool tok_ok = halo_trie_build(&m->trie, entries, pos);
         free(entries);
-        if (!tok_ok) {
-            for (int t = 0; t < vthr; ++t) {
-                free(vchunks[t].arena); free(vchunks[t].recs);
-                free(vchunks[t].raw_arena); free(vchunks[t].raw_recs);
-                free(vchunks[t].cp_recs); added_vec_free(&vchunks[t].guards);
-            }
-            goto fail;
-        }
+        if (!tok_ok) goto fail_vocab;
     }
 
+    goto free_vocab;
+fail_vocab:
+    vok = false;
+free_vocab:
     for (int t = 0; t < vthr; ++t) {
-        free(vchunks[t].arena);
-        free(vchunks[t].recs);
-        free(vchunks[t].raw_arena);
-        free(vchunks[t].raw_recs);
+        free_rows(&vchunks[t].recs);
+        free_rows(&vchunks[t].raw_recs);
         free(vchunks[t].cp_recs);
         added_vec_free(&vchunks[t].guards);
     }
+    if (!vok) goto fail;
 
     /* Verify ByteLevel 256 byte_to_id coverage. */
     if (!is_spiece) {
@@ -1627,102 +1678,48 @@ void* halo_bpe_load_json(const char* json_bytes, size_t json_len, int compile_th
         }
     }
 
-    /* 2. Parallel merges parse + parallel lock-free insert into HaloMergeTable */
-    const char* mbody = mh.merges_start;
-    while (mbody < mh.merges_end && *mbody != '[') ++mbody;
-    if (mbody >= mh.merges_end) goto fail;
-    ++mbody;
+    /* 2. Parallel merges parse and striped table construction. */
+    const char* mbody = mh.merges_start + 1;
 
-    const char* mfirst = mbody;
-    while (mfirst < mh.merges_end && (*mfirst == ' ' || *mfirst == '\t' || *mfirst == '\r' || *mfirst == '\n')) ++mfirst;
-    bool merges_are_arrays = (mfirst < mh.merges_end && *mfirst == '[');
-
-    const char* msplits[33];
-    int mthr = 1;
-    msplits[0] = mbody;
-    size_t mlen = (size_t)(mh.merges_end - mbody);
-    if (n_thr > 1 && mlen >= 32768U && memchr(mbody, '\n', mlen < 128 ? mlen : 128) != NULL) {
-        int s = 1;
-        char target_ch = merges_are_arrays ? '[' : '"';
-        for (int t = 1; t < n_thr; ++t) {
-            const char* cur = mbody + (mlen * (size_t)t) / (size_t)n_thr;
-            if (cur <= msplits[s - 1]) continue;
-            while (cur < mh.merges_end) {
-                const char* nl = (const char*)memchr(cur, '\n', (size_t)(mh.merges_end - cur));
-                if (!nl) break;
-                const char* q = nl + 1;
-                while (q < mh.merges_end && (*q == ' ' || *q == '\t' || *q == '\r')) ++q;
-                if (q < mh.merges_end && *q == target_ch) {
-                    if (q > msplits[s - 1]) msplits[s++] = q;
-                    break;
-                }
-                cur = nl + 1;
-            }
-        }
-        msplits[s] = mh.merges_end;
-        mthr = s;
-    } else {
-        msplits[1] = mh.merges_end;
-    }
-
-    MergeChunk mchunks[32];
+    JsonReader first = {mbody, mh.merges_end};
+    jr_skip_ws(&first);
+    const char* msplits[HALO_BUILD_THREADS + 1];
+    int mthr = split_entries(mbody, mh.merges_end, jr_peek(&first) == '[' ? '[' : '"', n_thr, msplits);
+    MergeChunk mchunks[HALO_BUILD_THREADS];
     memset(mchunks, 0, sizeof(mchunks));
     for (int t = 0; t < mthr; ++t) {
         mchunks[t].lo = msplits[t];
         mchunks[t].hi = msplits[t + 1];
+        mchunks[t].last = t + 1 == mthr;
         mchunks[t].vocab = &m->full_vocab;
     }
-    if (mthr == 1) {
-        parse_merges_worker(&mchunks[0]);
-    } else {
-        for (int t = 0; t < mthr; ++t) pthread_create(&th[t], NULL, parse_merges_worker, &mchunks[t]);
-        for (int t = 0; t < mthr; ++t) pthread_join(th[t], NULL);
-    }
+    halo_run_workers(mthr, parse_merges_worker, mchunks, sizeof(*mchunks));
 
-    uint32_t rank_bases[32];
+    TableBuild pairs = {.pairs = &m->merges, .cut_model = m, .spiece = is_spiece};
     uint32_t total_merges = 0;
     bool mok = true;
     for (int t = 0; t < mthr; ++t) {
         if (!mchunks[t].ok) mok = false;
-        rank_bases[t] = total_merges;
-        total_merges += (uint32_t)mchunks[t].len;
+        if (mchunks[t].max_merged_id > base_max_id) raw_proof = false;
+        if (mchunks[t].recs.count >= (1U << 30) - total_merges) { mok = false; break; }
+        pairs.rows[t] = &mchunks[t].recs;
+        mchunks[t].recs.base = total_merges;
+        total_merges += (uint32_t)mchunks[t].recs.count;
     }
-    if (!mok || !halo_merge_table_init(&m->merges, total_merges)) {
-        for (int t = 0; t < mthr; ++t) free(mchunks[t].recs);
-        goto fail;
-    }
-    m->merges.size = total_merges;
-    if (total_merges > 0) {
-        /* Sequential fill into flat merge table avoids 16-core atomic CAS cache-line ping-pong on EPYC. */
-        HaloMergeSlot* mslots = m->merges.slots;
-        uint32_t mmask = m->merges.mask;
-        for (int c = 0; c < mthr; ++c) {
-            uint32_t base_rank = rank_bases[c];
-            const MergeRec* recs = mchunks[c].recs;
-            size_t n = mchunks[c].len;
-            for (size_t i = 0; i < n; ++i) {
-                uint64_t key = recs[i].key;
-                uint32_t rank = base_rank + recs[i].rank;
-                int32_t merged = recs[i].merged;
-                uint32_t idx = (uint32_t)halo_hash_pair64(key) & mmask;
-                for (;;) {
-                    HaloMergeSlot* s = &mslots[idx];
-                    if (s->key == UINT64_MAX) {
-                        s->key = key;
-                        s->rank = rank;
-                        s->merged = merged;
-                        break;
-                    }
-                    if (s->key == key) {
-                        if (rank < s->rank) { s->rank = rank; s->merged = merged; }
-                        break;
-                    }
-                    idx = (idx + 1U) & mmask;
-                }
-            }
+    if (mok && total_merges) {
+        mok = halo_merge_table_init(&m->merges, total_merges, (uint32_t)max_id < HALO_PAIR_ID_LIMIT);
+        if (mok && !halo_build_tables(&pairs, 1, mthr)) {
+            free(m->cuts);
+            m->cuts = NULL;
+            halo_merge_table_free(&m->merges);
+            mok = halo_merge_table_init(&m->merges, total_merges, false);
+            if (mok) mok = halo_build_tables(&pairs, 1, mthr);
         }
+        m->merges.size = total_merges;
     }
-    for (int t = 0; t < mthr; ++t) free(mchunks[t].recs);
+    for (int t = 0; t < mthr; ++t) free_rows(&mchunks[t].recs);
+    if (!mok) goto fail;
+    m->raw_miss_no_single = raw_proof;
 
     strbuf_free(&pinfo.regex);
     added_vec_free(&added);
@@ -1749,11 +1746,8 @@ void* halo_bpe_load_file(const char* path, int compile_threads) {
         return NULL;
     }
     size_t sz = (size_t)st.st_size;
-    int mflags = MAP_PRIVATE;
-#if defined(__linux__) && defined(MAP_POPULATE)
-    mflags |= MAP_POPULATE;
-#endif
-    void* mapped = mmap(NULL, sz, PROT_READ, mflags, fd, 0);
+    /* Fault input pages from the parallel readers, not a serial prefault pass. */
+    void* mapped = mmap(NULL, sz, PROT_READ, MAP_PRIVATE, fd, 0);
     close(fd);
     if (mapped == MAP_FAILED) return NULL;
     void* res = halo_bpe_load_json((const char*)mapped, sz, compile_threads);

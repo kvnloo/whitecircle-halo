@@ -220,12 +220,25 @@ def _verify_native_matches_backend(backend: Any, model: NativeBpeModel, *, split
     if backend is None or model.has_complex_added:
         return False
     try:
-        if model.vocab_size != backend.get_vocab_size(with_added_tokens=True):
-            return False
+        # get_vocab_size(True) materializes the entire vocabulary. Count |V ∪ A| as
+        # |V| + |A − V| instead: a special token can already belong to the BPE model.
         added_decoder = backend.get_added_tokens_decoder()
+        if _has_unsupported_added_token_flags(added_decoder):
+            return False
+        sample_added = []
+        base = backend.model
+        vocab_size = backend.get_vocab_size(with_added_tokens=False)
+        for token_id, token in added_decoder.items():
+            content = token.content
+            if model.lookup_token(content) != token_id:
+                return False
+            if base.token_to_id(content) is None:
+                vocab_size += 1
+            if content and len(sample_added) < _MAX_SPECIAL_PROBES:
+                sample_added.append(content)
+        if model.vocab_size != vocab_size:
+            return False
     except Exception:
-        return False
-    if _has_unsupported_added_token_flags(added_decoder):
         return False
 
     saved_padding = backend.padding
@@ -237,12 +250,6 @@ def _verify_native_matches_backend(backend: Any, model: NativeBpeModel, *, split
         if bool(backend.encode_special_tokens) != split_special:
             backend.encode_special_tokens = split_special
         probes = list(_PARITY_PROBES)
-        added_contents = [
-            tok.content
-            for tok in added_decoder.values()
-            if isinstance(getattr(tok, "content", None), str) and tok.content
-        ]
-        sample_added = added_contents[:_MAX_SPECIAL_PROBES]
         if sample_added:
             probes.append(" mid ".join(sample_added))
             probes.extend(f"foo{tok}bar" for tok in sample_added)

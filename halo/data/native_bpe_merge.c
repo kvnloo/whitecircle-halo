@@ -1,6 +1,4 @@
-/* TU 2: Ephemeral thread scratch, hugepage TokenBuf, stack/min-heap BPE merger,
- * and out-of-line word-cache miss/long handlers for ByteLevel & SentencePiece.
- */
+/* Thread scratch, token buffers and piece caches for ByteLevel and SentencePiece. */
 
 #include "native_bpe_internal.h"
 
@@ -164,221 +162,6 @@ static bool ensure_sym_cap(HaloThreadScratch* sc, size_t need) {
     sc->sym = p;
     sc->sym_cap = ncap;
     return true;
-}
-
-static bool ensure_link_cap(HaloThreadScratch* sc, size_t need) {
-    if (HALO_LIKELY(need <= sc->link_cap)) return true;
-    size_t ncap = sc->link_cap * 2U;
-    while (ncap < need) ncap *= 2U;
-    int32_t* p1 = (int32_t*)realloc(sc->prev, ncap * sizeof(int32_t));
-    if (!p1) { sc->oom = true; return false; }
-    sc->prev = p1;
-    int32_t* p2 = (int32_t*)realloc(sc->next, ncap * sizeof(int32_t));
-    if (!p2) { sc->oom = true; return false; }
-    sc->next = p2;
-    sc->link_cap = ncap;
-    return true;
-}
-
-static bool ensure_piece_out_cap(HaloThreadScratch* sc, size_t need) {
-    if (HALO_LIKELY(need <= sc->piece_out_cap)) return true;
-    size_t ncap = sc->piece_out_cap * 2U;
-    while (ncap < need) ncap *= 2U;
-    int32_t* p = (int32_t*)realloc(sc->piece_out, ncap * sizeof(int32_t));
-    if (!p) { sc->oom = true; return false; }
-    sc->piece_out = p;
-    sc->piece_out_cap = ncap;
-    return true;
-}
-
-static inline void heap_push(HaloThreadScratch* sc, uint64_t val) {
-    if (HALO_UNLIKELY(sc->heap_len >= sc->heap_cap)) {
-        size_t ncap = sc->heap_cap * 2U;
-        uint64_t* nh = (uint64_t*)realloc(sc->heap, ncap * sizeof(uint64_t));
-        if (!nh) { sc->oom = true; return; }
-        sc->heap = nh;
-        sc->heap_cap = ncap;
-    }
-    uint64_t* h = sc->heap;
-    size_t i = sc->heap_len++;
-    while (i > 0) {
-        size_t p = (i - 1U) >> 1;
-        if (h[p] <= val) break;
-        h[i] = h[p];
-        i = p;
-    }
-    h[i] = val;
-}
-
-static inline uint64_t heap_pop(HaloThreadScratch* sc) {
-    uint64_t* h = sc->heap;
-    uint64_t top = h[0];
-    size_t n = --sc->heap_len;
-    if (n > 0) {
-        uint64_t last = h[n];
-        size_t i = 0;
-        for (;;) {
-            size_t l = (i << 1) + 1U;
-            if (l >= n) break;
-            size_t r = l + 1U;
-            size_t best = (r < n && h[r] < h[l]) ? r : l;
-            if (last <= h[best]) break;
-            h[i] = h[best];
-            i = best;
-        }
-        h[i] = last;
-    }
-    return top;
-}
-
-/* Exact HF tokenizers (rank, pos) tie-breaking BPE merger.
- * Stack doubly-linked array for n <= 24 (zero heap), min-heap for n > 24.
- */
-HALO_INTERNAL HALO_NOINLINE void halo_run_bpe_merges(
-    const HaloBpeModel* model,
-    int32_t* syms,
-    int32_t n,
-    HaloThreadScratch* sc
-) {
-    sc->piece_out_len = 0;
-    if (n <= 0) return;
-    if (n == 1) {
-        sc->piece_out[0] = syms[0];
-        sc->piece_out_len = 1;
-        return;
-    }
-    if (HALO_UNLIKELY(!ensure_piece_out_cap(sc, (size_t)n))) return;
-
-    const HaloMergeTable* merges = &model->merges;
-    if (HALO_LIKELY(n <= 24)) {
-        int32_t prev_s[24];
-        int32_t next_s[24];
-        uint32_t rank_s[24];
-        int32_t merged_s[24];
-
-        for (int32_t i = 0; i < n; ++i) {
-            prev_s[i] = i - 1;
-            next_s[i] = (i + 1 < n) ? (i + 1) : -1;
-        }
-        for (int32_t i = 0; i < n - 1; ++i) {
-            uint32_t rk = UINT32_MAX;
-            int32_t mg = -1;
-            if (halo_merge_find(merges, syms[i], syms[i + 1], &rk, &mg)) {
-                rank_s[i] = rk;
-                merged_s[i] = mg;
-            } else {
-                rank_s[i] = UINT32_MAX;
-                merged_s[i] = -1;
-            }
-        }
-        rank_s[n - 1] = UINT32_MAX;
-
-        for (;;) {
-            uint32_t best_rk = UINT32_MAX;
-            int32_t best_i = -1;
-            for (int32_t i = 0; i >= 0; i = next_s[i]) {
-                if (rank_s[i] < best_rk) {
-                    best_rk = rank_s[i];
-                    best_i = i;
-                }
-            }
-            if (best_i < 0) break;
-
-            int32_t right = next_s[best_i];
-            int32_t after = next_s[right];
-            syms[best_i] = merged_s[best_i];
-            next_s[best_i] = after;
-            if (after >= 0) prev_s[after] = best_i;
-
-            int32_t before = prev_s[best_i];
-            if (before >= 0) {
-                uint32_t rk = UINT32_MAX;
-                int32_t mg = -1;
-                if (halo_merge_find(merges, syms[before], syms[best_i], &rk, &mg)) {
-                    rank_s[before] = rk;
-                    merged_s[before] = mg;
-                } else {
-                    rank_s[before] = UINT32_MAX;
-                }
-            }
-            if (after >= 0) {
-                uint32_t rk = UINT32_MAX;
-                int32_t mg = -1;
-                if (halo_merge_find(merges, syms[best_i], syms[after], &rk, &mg)) {
-                    rank_s[best_i] = rk;
-                    merged_s[best_i] = mg;
-                } else {
-                    rank_s[best_i] = UINT32_MAX;
-                }
-            } else {
-                rank_s[best_i] = UINT32_MAX;
-            }
-        }
-
-        size_t out_n = 0;
-        for (int32_t i = 0; i >= 0; i = next_s[i]) {
-            sc->piece_out[out_n++] = syms[i];
-        }
-        sc->piece_out_len = out_n;
-        return;
-    }
-
-    if (HALO_UNLIKELY(!ensure_link_cap(sc, (size_t)n))) return;
-    sc->heap_len = 0;
-    for (int32_t i = 0; i < n; ++i) {
-        sc->prev[i] = i - 1;
-        sc->next[i] = (i + 1 < n) ? (i + 1) : -1;
-    }
-    for (int32_t i = 0; i < n - 1; ++i) {
-        uint32_t rk = 0;
-        int32_t mg = -1;
-        if (halo_merge_find(merges, syms[i], syms[i + 1], &rk, &mg)) {
-            heap_push(sc, ((uint64_t)rk << 32) | (uint32_t)i);
-        }
-    }
-
-    while (sc->heap_len > 0) {
-        uint64_t top = heap_pop(sc);
-        uint32_t expected_rk = (uint32_t)(top >> 32);
-        int32_t pos = (int32_t)(top & 0xFFFFFFFFU);
-        if (syms[pos] < 0) continue;
-        int32_t right = sc->next[pos];
-        if (right < 0 || syms[right] < 0) continue;
-
-        uint32_t actual_rk = 0;
-        int32_t mg = -1;
-        if (!halo_merge_find(merges, syms[pos], syms[right], &actual_rk, &mg) || actual_rk != expected_rk) {
-            continue;
-        }
-
-        int32_t after = sc->next[right];
-        syms[pos] = mg;
-        syms[right] = -1;
-        sc->next[pos] = after;
-        if (after >= 0) sc->prev[after] = pos;
-
-        int32_t before = sc->prev[pos];
-        if (before >= 0) {
-            uint32_t rk = 0;
-            int32_t nmg = -1;
-            if (halo_merge_find(merges, syms[before], syms[pos], &rk, &nmg)) {
-                heap_push(sc, ((uint64_t)rk << 32) | (uint32_t)before);
-            }
-        }
-        if (after >= 0) {
-            uint32_t rk = 0;
-            int32_t nmg = -1;
-            if (halo_merge_find(merges, syms[pos], syms[after], &rk, &nmg)) {
-                heap_push(sc, ((uint64_t)rk << 32) | (uint32_t)pos);
-            }
-        }
-    }
-
-    size_t out_n = 0;
-    for (int32_t i = 0; i >= 0; i = sc->next[i]) {
-        if (syms[i] >= 0) sc->piece_out[out_n++] = syms[i];
-    }
-    sc->piece_out_len = out_n;
 }
 
 static bool arena_append_val(HaloThreadScratch* sc, const int32_t* vals, size_t n, uint32_t* out_off) {
@@ -883,4 +666,124 @@ HALO_INTERNAL HALO_NOINLINE void halo_encode_spiece_unsplit(
     size_t n = populate_spiece_symbols(model, p, len, false, sc);
     halo_run_bpe_merges(model, sc->sym, (int32_t)n, sc);
     halo_tokbuf_pushn(dst, sc->piece_out, sc->piece_out_len);
+}
+
+/* Space and both cases of A-Z have unique, nonzero low six bits. */
+static inline bool cut_alphabet(const uint8_t* p, size_t n) {
+#if defined(__SSE2__) && (defined(__GNUC__) || defined(__clang__))
+    typedef uint8_t Bytes __attribute__((vector_size(16)));
+    typedef char Mask __attribute__((vector_size(16)));
+    Bytes v;
+    memcpy(&v, p, 16);
+    Mask bad = (Mask)((((v | 32) - 'a') > 25) & (v != ' '));
+    return !(__builtin_ia32_pmovmskb128(bad) & ((1U << n) - 1));
+#else
+    for (size_t i = 0; i < n; ++i)
+        if (p[i] != ' ' && (p[i] | 32U) - 'a' >= 26) return false;
+    return true;
+#endif
+}
+
+/* A certified pair cannot be stolen by either neighbor, even if that
+ * neighbor grows. These disjoint contractions commute with earlier
+ * work. Test the original adjacent bytes, not the compacted output.
+ * The masked probe key provides a zero right sentinel for n < 16. */
+static inline size_t cut_symbols(const HaloCut* cuts, const uint8_t* p, size_t n,
+                                 int32_t* sym, const int32_t* ids) {
+    size_t count = 0;
+    unsigned last = 0;
+    size_t i = 0;
+    while (i + 1 < n) {
+        unsigned key = (p[i] & 63) * 64 + (p[i + 1] & 63);
+        const HaloCut* cut = &cuts[key];
+        bool win = ((cut->left >> last) & (cut->right >> (p[i + 2] & 63))) & 1;
+        sym[count++] = win ? cut->id : ids[p[i]];
+        if (win) ++i;
+        last = p[i++] & 63;
+    }
+    if (i < n) sym[count++] = ids[p[i]];
+    return count;
+}
+
+/* Meta transitions only from empty to writing to a published answer.
+ * Neither sentinel can match a nonempty piece code. Only read the key
+ * and IDs after an acquire observes a matching, committed code. */
+static HALO_NOINLINE int32_t* resolve_word(
+    const HaloBpeModel* model, const WordProbe* q, bool spiece, HaloThreadScratch* sc, int32_t* out
+) {
+    WordRecord* cell = NULL;
+    unsigned home = q->home_offset >> WORD_RECORD_BITS;
+    for (unsigned i = 0; i < WORD_PROBES; ++i) {
+        WordRecord* slot = &sc->words->cells[(home + i) & (WORD_CAP - 1)];
+        uint32_t meta = __atomic_load_n(&slot->meta, __ATOMIC_ACQUIRE);
+        if (!meta) {
+            cell = slot;
+            break;
+        }
+        if ((meta >> 8) == q->code && slot->k0 == q->key[0] && slot->k1 == q->key[1]) {
+            memcpy(out, slot->ids, sizeof(slot->ids));
+            return out + (uint8_t)meta;
+        }
+    }
+
+    const uint8_t* p = (const uint8_t*)q->key;
+    size_t n = q->code >> 1;
+    int32_t id = model->ignore_merges ? halo_bytes_find(&model->raw_vocab, p, n) : -1;
+    size_t count;
+    if (id >= 0) {
+        out[0] = id;
+        count = 1;
+    } else {
+        size_t nsym = n;
+        if (model->cuts && n >= 3 && n < 16 && (!spiece || (q->code & 1U)) && cut_alphabet(p, n)) {
+            const int32_t* ids = spiece ? model->ascii_to_id : model->byte_to_id;
+            nsym = cut_symbols(model->cuts, p, n, sc->sym, ids);
+        } else if (spiece) {
+            nsym = populate_spiece_symbols(model, p, n, q->code & 1U, sc);
+        } else {
+            for (size_t i = 0; i < n; ++i) sc->sym[i] = model->byte_to_id[p[i]];
+        }
+        halo_run_bpe_merges(model, sc->sym, (int32_t)nsym, sc);
+        if (sc->oom) return NULL;
+        count = sc->piece_out_len;
+        memcpy(out, sc->piece_out, count * sizeof(int32_t));
+    }
+
+    /* Losing the claim only costs a future lookup; the caller already
+     * has the exact result. Never wait for or overwrite another writer. */
+    uint32_t empty = 0;
+    if (cell && count > 0 && count <= 3 &&
+        __atomic_compare_exchange_n(&cell->meta, &empty, UINT32_MAX, false,
+                                    __ATOMIC_RELAXED, __ATOMIC_RELAXED)) {
+        cell->k0 = q->key[0];
+        cell->k1 = q->key[1];
+        memcpy(cell->ids, out, count * sizeof(int32_t));
+        __atomic_store_n(&cell->meta, (q->code << 8) | (uint32_t)count, __ATOMIC_RELEASE);
+    }
+    return out + count;
+}
+
+HALO_INTERNAL int32_t* halo_drain_words(
+    const HaloBpeModel* model, WordBatch* batch, bool spiece, HaloThreadScratch* sc, int32_t* out
+) {
+    const WordProbe* list = batch->probes;
+    unsigned count = batch->count;
+    batch->count = 0;
+    HaloMemo* m = sc->words;
+    for (unsigned i = 0; i < count; i++) {
+        const WordProbe* q = &list[i];
+        const WordRecord* slot = halo_word_home(m, q);
+        uint32_t meta = __atomic_load_n(&slot->meta, __ATOMIC_ACQUIRE);
+        if (HALO_LIKELY((meta >> 8) == q->code && !memcmp(slot, q->key, sizeof(q->key)))) {
+            /* One lane copies the IDs and the immutable metadata. Only the
+             * published IDs advance out. Both scanners reserve WORD_SLACK
+             * extra IDs for the worst case: a final one-ID hit. */
+            memcpy(out, (const uint8_t*)slot + offsetof(WordRecord, ids), WORD_COPY_IDS * sizeof(*out));
+            out += (uint8_t)meta;
+        } else {
+            out = resolve_word(model, q, spiece, sc, out);
+            if (!out) return NULL;
+        }
+    }
+    return out;
 }

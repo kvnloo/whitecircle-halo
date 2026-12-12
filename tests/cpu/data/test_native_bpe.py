@@ -221,6 +221,68 @@ def test_native_bpe_bytelevel_and_fused_bfd_match_stock(tmp_path: Path, monkeypa
         assert native_meta.total_train_examples == stock_res["metadata"].total_train_examples
 
 
+@pytest.mark.parametrize("spiece", [False, True])
+def test_native_bpe_parallel_piece_boundaries(tmp_path: Path, spiece: bool) -> None:
+    make = _make_spiece_bpe_tokenizer if spiece else _make_bytelevel_bpe_tokenizer
+    tok, _ = make(tmp_path)
+    # Vary alignment across the 64-byte scanner boundary and mix short,
+    # long, repeated and special pieces in a sliced, multi-chunk input.
+    cases = [
+        "x" * i
+        + (" the hello it's ABCdef 123456  the!!hi... " * 7)
+        + " abcdefghijklmnop abcdefghijklmnopq eé\n\n"
+        + tok.eos_token
+        + " the hi"
+        for i in range(64)
+    ]
+    # Bytes 4 and 8 differ by the same bit, so the folded home addresses
+    # collide. A cached answer must still compare all bytes of the piece.
+    cases.extend(word + " the hello" * 16 for word in ("hellohello", "hellnhelmo", "hellohello"))
+    expected = [tok.encode(s, add_special_tokens=False) + [tok.eos_token_id] for s in cases]
+    chunk = pa.array(["skip", *cases * 32], type=pa.large_string()).slice(1)
+    result = tokenize_arrow_native_bpe(
+        pa.chunked_array([chunk, chunk]),
+        tok,
+        max_length=4096,
+        append_eos=True,
+        truncate=False,
+        emit_mask=False,
+        indices=None,
+        num_proc=4,
+    )
+    assert result is not None
+    assert result.column("input_ids").to_pylist() == expected * 64
+
+
+def test_native_bpe_checks_overlapping_and_replaced_special_tokens(tmp_path: Path) -> None:
+    hf_tok, tok_dir = _make_bytelevel_bpe_tokenizer(tmp_path)
+    backend = hf_tok.backend_tokenizer
+    # U+0100 already has ID zero in this vocabulary. Only the new markers grow it.
+    markers = [f"<|marker{i}|>" for i in range(8)]
+    backend.add_special_tokens([AddedToken(s, special=True) for s in ["\u0100", *markers]])
+    path = tok_dir / "tokenizer.json"
+    backend.save(str(path))
+    raw = json.loads(path.read_text())
+    # Keep the same vocabulary size and IDs but change a marker beyond the small probe set.
+    for entry in raw["added_tokens"]:
+        if entry["content"] == markers[-1]:
+            entry["content"] = "<|stale|>"
+    path.write_text(json.dumps(raw))
+    texts = [f"the {marker} hello" for marker in markers]
+    result = tokenize_arrow_native_bpe(
+        pa.chunked_array([texts]),
+        hf_tok,
+        max_length=64,
+        append_eos=False,
+        truncate=False,
+        emit_mask=False,
+        indices=None,
+        num_proc=2,
+    )
+    assert result is not None
+    assert result.column("input_ids").to_pylist() == [backend.encode(s, add_special_tokens=False).ids for s in texts]
+
+
 def test_native_bpe_spiece_handles_guards_and_literal_metaspace_without_fallback(tmp_path: Path) -> None:
     hf_tok, tok_dir = _make_spiece_bpe_tokenizer(tmp_path)
     texts = [
@@ -292,6 +354,165 @@ def test_native_bpe_rejects_complex_added_tokens_and_config_overrides(tmp_path: 
         )
         is None
     )
+
+
+def test_bytelevel_terminal_merges_match_hf(tmp_path: Path) -> None:
+    _, tok_dir = _make_bytelevel_bpe_tokenizer(tmp_path)
+    config = json.loads((tok_dir / "tokenizer.json").read_bytes())
+    for ignore_merges in (False, True):
+        config["model"]["ignore_merges"] = ignore_merges
+        payload = json.dumps(config)
+        hf = Tokenizer.from_str(payload)
+        native = load_native_bpe_from_bytes(payload.encode(), num_threads=4)
+        assert native is not None
+        for text in ("ax", "th", "tha", "ath", "the", " the", "hello", "helloth", "é", "l" * 24, "l" * 25):
+            assert native.encode_one(text) == hf.encode(text, add_special_tokens=False).ids
+
+
+def test_raw_vocab_miss_with_nonunique_or_added_ids(tmp_path: Path) -> None:
+    _, tok_dir = _make_bytelevel_bpe_tokenizer(tmp_path)
+    config = json.loads((tok_dir / "tokenizer.json").read_bytes())
+    model = config["model"]
+    model["ignore_merges"] = True
+    vocab = model["vocab"]
+
+    # Non-unique IDs: a rule for "th" now also applies to the absent "tb".
+    original = vocab["b"]
+    vocab["b"] = vocab["h"]
+    native = load_native_bpe_from_bytes(json.dumps(config).encode(), num_threads=1)
+    assert native is not None
+    assert native.encode_one("tb") == [vocab["th"]]
+    assert native.encode_one("tbe") == [vocab["the"]]
+    vocab["b"] = original
+
+    # The added spelling is not a literal input match, but its ID is reachable
+    # by a merge of the mapped space and x, despite having no raw vocab entry.
+    added = config["added_tokens"][0]
+    added["content"] = "Ġx"
+    model["merges"].append(["Ġ", "x"])
+    native = load_native_bpe_from_bytes(json.dumps(config).encode(), num_threads=4)
+    assert native is not None
+    assert native.encode_one(" x") == [added["id"]]
+    added["id"] = vocab["z"]
+    native = load_native_bpe_from_bytes(json.dumps(config).encode(), num_threads=1)
+    assert native is not None
+    assert native.encode_one(" x") == [vocab["z"]]
+
+
+def _fill_dense_pairs(model: dict) -> None:
+    """Exercise the packed rank table without changing the priority of existing merges."""
+    vocab = model["vocab"]
+    symbols = [s for s, token_id in vocab.items() if token_id < 160]
+    for left in symbols:
+        for right in symbols:
+            if left + right not in vocab:
+                vocab[left + right] = len(vocab)
+                model["merges"].append([left, right])
+
+
+def test_dense_merge_ranks_and_sparse_ids_match_hf(tmp_path: Path) -> None:
+    _, tok_dir = _make_bytelevel_bpe_tokenizer(tmp_path)
+    config = json.loads((tok_dir / "tokenizer.json").read_bytes())
+    model = config["model"]
+    vocab = model["vocab"]
+    vocab["<|eos|>"] = len(vocab)
+    _fill_dense_pairs(model)
+
+    # Each contraction changes both neighboring candidates. The winning
+    # pair at the next step can be on either side, including at a rank tie.
+    for left, right in (("aa", "aa"), ("aaaa", "aa"), ("aa", "aaaa"), ("ab", "cd"), ("abcd", "ef")):
+        if left + right not in vocab:
+            vocab[left + right] = len(vocab)
+        model["merges"].append([left, right])
+    vocab["abcdef"] = (1 << 18) - 1
+    # These two right IDs agree in their low 16 bits. After the first
+    # contractions the same left ID must still select two distinct rules.
+    vocab["ef"] = vocab["cd"] + (1 << 16)
+    vocab["abef"] = len(vocab)
+    model["merges"].append(["ab", "ef"])
+
+    # A newly exposed rank-zero rule beats the already available z + w.
+    # Admit the rule before its operand is formed: ranks need not increase.
+    vocab["xyz"] = len(vocab)
+    model["merges"].insert(0, ["xy", "z"])
+
+    # Overlapping pairs, ties, escaped strings and both inline and longer vocabulary keys.
+    texts = ["a" * n for n in (2, 3, 16, 17, 24, 25, 127)]
+    texts += ["abcdef", "abcdefabcdef", "xabcdefx", "a" * 23, "a" * 26, "abcdef" * 5]
+    texts += ["abcd", "abef", "abcdabef", "abefabcd" * 4]
+    texts += ["xyzw", "xyzwxyzw", "xyzw" * 6, "xyzw" * 6 + "q"]
+    texts += ["the hell hello!", "abcabcabc", 'ab\\cd"\n', "café", "ab\x00ab", "abcdefgh"]
+    vocab["abcdefgh"] = len(vocab)
+    for ignore_merges in (False, True):
+        model["ignore_merges"] = ignore_merges
+        payload = json.dumps(config, ensure_ascii=False, indent=2)
+        hf = Tokenizer.from_str(payload)
+        native = load_native_bpe_from_bytes(payload.encode(), num_threads=4)
+        assert native is not None
+        for text in texts:
+            assert native.encode_one(text) == hf.encode(text, add_special_tokens=False).ids
+
+    # Reject a missing separator even in the middle of a run of uniform pairs.
+    malformed = json.dumps(config).replace('["a", "b"]', '["a" "b"]', 1)
+    assert load_native_bpe_from_bytes(malformed.encode(), num_threads=1) is None
+
+    # A merged ID that cannot be represented in the compact table must not truncate.
+    model["ignore_merges"] = False
+    vocab["ab"] = 400_000
+    native = load_native_bpe_from_bytes(json.dumps(config).encode(), num_threads=2)
+    assert native is not None
+    assert native.encode_one("ab") == [400_000]
+    assert native.encode_one("abcdef") == [vocab["abcdef"]]
+    assert native.encode_one("xyzw") == [vocab["xyz"], vocab["w"]]
+
+
+def test_parallel_bpe_boundary_competition_and_rank_inversions(tmp_path: Path) -> None:
+    _, tok_dir = _make_bytelevel_bpe_tokenizer(tmp_path)
+    config = json.loads((tok_dir / "tokenizer.json").read_bytes())
+    model = config["model"]
+    vocab = model["vocab"]
+    vocab["<|eos|>"] = len(vocab)
+    # In abcd, premerging ab exposes abc before cd. In efgh and ijkl
+    # a growing neighbor steals an atom from an apparent local winner.
+    merges = [
+        ("ab", "c"),
+        ("c", "d"),
+        ("a", "b"),
+        ("ef", "g"),
+        ("e", "f"),
+        ("g", "h"),
+        ("j", "kl"),
+        ("k", "l"),
+        ("i", "j"),
+        ("m", "m"),
+        ("mm", "m"),
+        ("n", "o"),
+        ("p", "q"),
+        ("no", "pq"),
+    ]
+    for a, b in merges:
+        vocab[a + b] = len(vocab)
+    model["merges"] = merges
+    _fill_dense_pairs(model)
+    backend = Tokenizer.from_str(json.dumps(config))
+    tok = PreTrainedTokenizerFast(tokenizer_object=backend, eos_token="<|eos|>")
+    words = ["abcd", "efgh", "ijkl", "mmm", "mmmmm", "nopq", "Abcd", "éabc"]
+    words += ["m" * k for k in (14, 15, 16, 17)]
+    # Exercise the queued Arrow path, not only the single-string encoder.
+    cases = [word + " nopq abcd efgh ijkl mmm" * 24 for word in words]
+    expected = [backend.encode(s, add_special_tokens=False).ids for s in cases]
+    result = tokenize_arrow_native_bpe(
+        pa.chunked_array([cases * 192]),
+        tok,
+        max_length=4096,
+        append_eos=False,
+        truncate=False,
+        emit_mask=False,
+        indices=None,
+        num_proc=4,
+    )
+    assert result is not None
+    assert result.column("input_ids").to_pylist() == expected * 192
 
 
 def test_native_bpe_supplementary_nfc_and_malformed_json_guards(tmp_path: Path) -> None:
