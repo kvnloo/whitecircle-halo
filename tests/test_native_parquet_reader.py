@@ -341,3 +341,40 @@ def test_native_parquet_rejects_rle_bitpacked_overflow_and_excess_groups(tmp_pat
     out_ovf, reason_ovf = read_table_native(ovf_file, columns=["text"])
     assert out_ovf is None
     assert reason_ovf is not None
+
+
+def test_native_parquet_zero_copy_chunks_parity(tmp_path):
+    """zero_copy_chunks=True matches PyArrow across PLAIN, RLE_DICTIONARY, nulls, empty strings, and 0-row files."""
+    # 1. Non-empty tables with nulls, empty strings, UTF-8, repeated dict values, and >1 KB strings.
+    values = [
+        None if i % 17 == 0 else ("" if i % 13 == 0 else (f"row-{i % 19}-café-🚀" * ((i % 5) + 1))) for i in range(513)
+    ]
+    tbl = pa.table({"text": pa.array(values, type=pa.string())})
+
+    for compression in ("none", "snappy"):
+        for use_dictionary in (False, True):
+            pq_path = tmp_path / f"zc_{compression}_{'dict' if use_dictionary else 'plain'}.parquet"
+            pq.write_table(
+                tbl,
+                pq_path,
+                compression=compression,
+                use_dictionary=use_dictionary,
+                data_page_version="1.0",
+                row_group_size=200,
+            )
+            expected = pq.read_table(pq_path, columns=["text"])
+            out, reason = read_table_native(pq_path, columns=["text"], num_threads=4, zero_copy_chunks=True)
+            assert reason is None, f"unexpected fallback reason: {reason}"
+            assert out is not None
+            assert out.schema == expected.schema
+            assert out.column("text").to_pylist() == expected.column("text").to_pylist()
+
+    # 2. 0-row Parquet table.
+    empty_path = tmp_path / "zc_empty.parquet"
+    empty_tbl = pa.table({"text": pa.array([], type=pa.string())})
+    pq.write_table(empty_tbl, empty_path, compression="snappy", use_dictionary=True)
+    out_empty, reason_empty = read_table_native(empty_path, columns=["text"], num_threads=2, zero_copy_chunks=True)
+    assert reason_empty is None
+    assert out_empty is not None
+    assert out_empty.num_rows == 0
+    assert out_empty.column("text").to_pylist() == []

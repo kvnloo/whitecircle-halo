@@ -15,6 +15,7 @@ import logging
 import os
 import threading
 import time
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import asdict
 from pathlib import Path
 from typing import Any
@@ -26,7 +27,12 @@ import pyarrow.parquet as pq
 from datasets import Dataset, Features, Sequence, Value
 from transformers import PreTrainedTokenizer
 
-from halo.data.native_data_lib import ArrowStringChunkStruct, load_native_data_lib
+from halo.data.native_data_lib import (
+    ArrowStringChunkStruct,
+    is_native_data_lib_loaded,
+    load_native_data_lib,
+    start_native_data_compile,
+)
 from halo.data.native_parquet_reader import read_table_native
 from halo.data.pipeline.coordinated_map import _PACK_BATCH_ROWS, resolve_map_num_proc
 from halo.data.pipeline.rejected_rows import report_rejected_rows
@@ -668,21 +674,36 @@ def try_run_native_text_parquet_bake(
     if validated is None:
         return None
     tjson, tcfg, eos_token_str = validated
+    start_native_data_compile()
 
     num_proc = resolve_map_num_proc(config.num_proc)
     threads = max(1, num_proc)
+    pq_threads = min(threads, max(1, threads - 4)) if (threads >= 8 and not is_native_data_lib_loaded()) else threads
 
-    # Stage 1: Load unified C11 library (parallel compile), parse tokenizer.json in parallel C11, read Parquet.
-    model = load_native_bpe_from_file(tjson, num_threads=threads)
-    if model is None:
-        return None
-    verified = _verify_standalone_model_against_config(model, tcfg, eos_token_str)
-    if verified is None:
-        return None
-    eos_id, vocab_size = verified
-    tbl, _reason = read_table_native(local_key, columns=[config.text_field], num_threads=threads)
-    if tbl is None:
-        tbl = pq.read_table(local_key, columns=[config.text_field], use_threads=True)
+    def _read_text_column() -> pa.Table:
+        res_tbl, _reason = read_table_native(
+            local_key,
+            columns=[config.text_field],
+            num_threads=pq_threads,
+            zero_copy_chunks=True,
+        )
+        if res_tbl is None:
+            res_tbl = pq.read_table(local_key, columns=[config.text_field], use_threads=True)
+        return res_tbl
+
+    # Stage 1: Load 2-stage C11 lib, parse tokenizer.json, and Snappy-decode Parquet overlapped.
+    with ThreadPoolExecutor(max_workers=1) as pq_pool:
+        pq_fut = pq_pool.submit(_read_text_column)
+        model = load_native_bpe_from_file(tjson, num_threads=threads)
+        if model is None:
+            pq_fut.cancel()
+            return None
+        verified = _verify_standalone_model_against_config(model, tcfg, eos_token_str)
+        if verified is None:
+            pq_fut.cancel()
+            return None
+        eos_id, vocab_size = verified
+        tbl = pq_fut.result()
     original_rows = tbl.num_rows
     if original_rows == 0:
         return None
@@ -758,16 +779,14 @@ def try_run_native_text_parquet_bake(
         nelems = c_e.value
         nfrags = c_f.value
         io_buf = pa.foreign_buffer(int(c_io.value), (nbins + 1) * 4, owner)
-        io_arr = pa.Array.from_buffers(pa.int32(), nbins + 1, [None, io_buf])
         iv_buf = pa.foreign_buffer(int(c_iv.value), nelems * 4, owner)
         iv_arr = pa.Array.from_buffers(pa.int32(), nelems, [None, iv_buf])
-        ids_chunks.append(pa.ListArray.from_arrays(io_arr, iv_arr))
+        ids_chunks.append(pa.Array.from_buffers(pa.list_(pa.int32()), nbins, [None, io_buf], children=[iv_arr]))
 
         so_buf = pa.foreign_buffer(int(c_so.value), (nbins + 1) * 4, owner)
-        so_arr = pa.Array.from_buffers(pa.int32(), nbins + 1, [None, so_buf])
         sv_buf = pa.foreign_buffer(int(c_sv.value), nfrags * sl_elem_bytes, owner)
         sv_arr = pa.Array.from_buffers(sl_pa_type, nfrags, [None, sv_buf])
-        sl_chunks.append(pa.ListArray.from_arrays(so_arr, sv_arr))
+        sl_chunks.append(pa.Array.from_buffers(pa.list_(sl_pa_type), nbins, [None, so_buf], children=[sv_arr]))
 
     packed_table = pa.table(
         {

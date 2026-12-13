@@ -45,6 +45,7 @@ from halo.data.pipeline.rejected_rows import report_rejected_rows
 from halo.data.preprocessed.metadata import PreprocessedDatasetMetadata, PreprocessingConfig
 from halo.data.sources.paths import parse_dataset_source
 from halo.data.vlm_detection import VLM_IMAGE_COLUMNS
+from halo.env import env_flag
 from halo.model_loading.tokenizer_backend import GigatokenTokenizerProxy
 
 try:
@@ -65,8 +66,8 @@ _MAX_SPECIAL_PROBES = 4
 
 
 def is_gigatoken_bulk_available() -> bool:
-    """True when both ``gigatoken`` and ``awkward`` are importable."""
-    return gigatoken is not None and ak is not None
+    """True when ``gigatoken`` and ``awkward`` are importable and enabled."""
+    return gigatoken is not None and ak is not None and env_flag("HALO_GIGATOKEN_BULK", default=True)
 
 
 def _ensure_rayon_threads(num_proc: int) -> None:

@@ -3,8 +3,10 @@
 from __future__ import annotations
 
 import json
+import unicodedata
 from pathlib import Path
 
+import numpy as np
 import pyarrow as pa
 import pyarrow.parquet as pq
 import pytest
@@ -12,6 +14,8 @@ from datasets import Dataset, load_from_disk
 from tokenizers import AddedToken, Regex, Tokenizer, models, normalizers, pre_tokenizers
 from transformers import PreTrainedTokenizerFast
 
+import halo.data.native_data_lib as ndl
+from halo.data._ucd_tables import load_prebaked_unicode_tables
 from halo.data.native_bpe import (
     _has_unsupported_added_token_flags,
     load_native_bpe_from_bytes,
@@ -602,6 +606,21 @@ def test_native_bpe_supplementary_nfc_and_malformed_json_guards(tmp_path: Path) 
     assert load_native_bpe_from_bytes(missing_comma, num_threads=1) is None
     trailing_comma = valid_bytes[:-1] + b",}"
     assert load_native_bpe_from_bytes(trailing_comma, num_threads=1) is None
+
+
+def test_prebaked_unicode_tables_match_live_ucd_scan(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Pre-baked UCD tables in _ucd_tables match live unicodedata scan bit-for-bit."""
+    prebaked = load_prebaked_unicode_tables(unicodedata.unidata_version)
+    assert prebaked is not None, f"Expected pre-baked UCD table for {unicodedata.unidata_version}"
+
+    monkeypatch.setattr(ndl, "load_prebaked_unicode_tables", lambda _ver: None)
+    monkeypatch.setattr(ndl, "_cache_dir", lambda: tmp_path / "empty_ucd_cache")
+    live = ndl._build_unicode_tables()
+
+    assert prebaked[0] == live[0]
+    assert np.array_equal(prebaked[1], live[1])
+    assert np.array_equal(prebaked[2], live[2])
+    assert np.array_equal(prebaked[3], live[3])
 
 
 if __name__ == "__main__":

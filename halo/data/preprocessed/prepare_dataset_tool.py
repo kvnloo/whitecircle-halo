@@ -19,7 +19,8 @@ from transformers import AutoConfig, AutoProcessor, AutoTokenizer, PreTrainedTok
 from halo.checkpoint.atomic import DISPLACED_SUFFIX, clear_staging_path
 from halo.data.collators.collator_rules import reject_unpackable_family
 from halo.data.conversation import TEMPLATE_COLUMN_KNOBS
-from halo.data.native_bpe import try_run_native_text_parquet_bake
+from halo.data.native_bpe import native_bpe_enabled, try_run_native_text_parquet_bake
+from halo.data.native_data_lib import start_native_data_compile
 from halo.data.pipeline.coordinated_map import dataset_num_proc_override, ensure_cache_dir, scratch_dataset_maps
 from halo.data.pipeline.gigatoken_text import try_run_fast_text_parquet_bake
 from halo.data.pipeline.text_tokenization import fast_text_tokenization_enabled
@@ -289,6 +290,24 @@ def bake(
 def run_dataset_preparation(args: PrepareDatasetArguments, config: PreprocessingConfig) -> None:
     """Refused under a multi-process launch and while another run bakes the same output; a dry run stops after the
     summary. The destination is checked before the input loads; a local output is baked beside it and swapped in."""
+    if (
+        not args.dry_run
+        and int(os.environ.get("WORLD_SIZE", "1")) <= 1
+        and fast_text_tokenization_enabled()
+        and native_bpe_enabled()
+        and not config.is_vlm
+        and config.mode == "text"
+        and config.pack_sequences
+        and not config.train_on_completions_only
+        and args.test_size is None
+        and config.num_shards == 1
+        and config.packing_strategy in ("bfd", "bfd_split", "wrapped")
+        and not config.chat_template
+        and not config.reasoning_effort_field
+        and args.input.endswith(".parquet")
+        and os.path.isfile(args.input)
+    ):
+        start_native_data_compile()
     state = PartialState()
     if state.num_processes > 1:
         # The publish does not coordinate: every rank would push one artifact to one S3 key, directory or Hub repo.

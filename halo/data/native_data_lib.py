@@ -1,8 +1,8 @@
-"""Launch-local compiler and loader for Halo's C11 data-pipeline library.
+"""Launch-local 2-stage parallel compiler and loader for Halo's C11 data-pipeline library.
 
-Compiles the C11 Parquet reader, parallel BPE tokenizer, and O(1) bitset sequence packer into a single
-launch-local shared library in ``TMPDIR`` across parallel translation units (linked once via ``ld -shared``
-on Linux), with full subprocess lifecycle reaping on timeout or cancellation.
+Compiles the 3 Parquet C11 units first and links a minimal ``halo_native_parquet_*.so`` as soon as they
+complete (~140–190 ms) while continuing the remaining BPE/packer units in the same worker pool to link the
+unified ``halo_native_data_*.so`` (~200–240 ms), reusing every compiled object file.
 """
 
 from __future__ import annotations
@@ -29,6 +29,7 @@ from typing import Any
 
 import numpy as np
 
+from halo.data._ucd_tables import load_prebaked_unicode_tables
 from halo.env import env_flag
 from halo.hardware import available_cpu_count
 
@@ -37,23 +38,37 @@ logger = logging.getLogger(__name__)
 _NATIVE_DATA_ENV = "HALO_NATIVE_DATA_LIB"
 _DATA_DIR = Path(__file__).resolve().parent
 
-# Source, optimization level and eligibility for AVX2. Start the longest
-# units first; the JSON loader runs once, unlike the per-piece hot loops.
-_C11_UNITS: tuple[tuple[str, str, bool], ...] = (
+_PARQUET_UNITS: tuple[tuple[str, str, bool], ...] = (
+    ("native_parquet_snappy.c", "-O1", False),
+    ("native_parquet_decode.c", "-O0", False),
+    ("native_parquet_thrift.c", "-O0", False),
+)
+_PARQUET_HEADERS: tuple[str, ...] = ("native_parquet_internal.h",)
+
+# Longest BPE units first; tiny fast units last so they backfill slots freed early.
+_BPE_UNITS: tuple[tuple[str, str, bool], ...] = (
     ("native_bpe_bytelevel.c", "-O2", True),
     ("native_bpe_spiece.c", "-O2", True),
-    ("native_bpe_merge.c", "-O2", True),
-    ("native_parquet_reader.c", "-O1", False),
-    ("native_bpe_json.c", "-Og", False),
-    ("native_bpe_driver.c", "-O1", False),
-    ("native_bpe_pairs.c", "-O2", True),
-    ("native_bpe_unicode.c", "-O1", False),
-    ("fast_c_ops.c", "-O1", False),
-    ("native_bpe_tables.c", "-O1", False),
+    ("native_bpe_memo.c", "-O2", True),
+    ("native_bpe_pairs.c", "-O2", False),
+    ("native_bpe_tables.c", "-Og", False),
+    ("native_bpe_json_workers.c", "-Og", False),
+    ("native_bpe_pack.c", "-O0", False),
+    ("native_bpe_driver.c", "-O0", False),
+    ("native_bpe_json.c", "-O0", False),
+    ("native_bpe_spiece_slow.c", "-O0", False),
+    ("native_bpe_bytelevel_legacy.c", "-O0", False),
+    ("native_bpe_merge.c", "-O0", False),
+    ("fast_c_ops.c", "-O0", False),
+    ("native_bpe_unicode.c", "-O0", False),
     ("native_bpe_pool.c", "-O1", False),
-    ("native_bpe_verify.c", "-O2", False),
 )
-_HEADERS: tuple[str, ...] = ("native_bpe_internal.h",)
+_C11_UNITS: tuple[tuple[str, str, bool], ...] = (*_PARQUET_UNITS, *_BPE_UNITS)
+_HEADERS: tuple[str, ...] = (
+    "native_bpe_internal.h",
+    "native_bpe_json_internal.h",
+    "native_parquet_internal.h",
+)
 type _UnicodeTables = tuple[bytes, np.ndarray, np.ndarray, np.ndarray]
 
 # Unicode category codes matching HALO_UC_* in native_bpe_internal.h.
@@ -69,8 +84,16 @@ _UC_NFC_MAYBE = 0x10
 
 _lock = threading.Lock()
 _proc_lock = threading.Lock()
+_parquet_lib: ctypes.CDLL | None = None
+_parquet_done = threading.Event()
+_parquet_error: str | None = None
+_parquet_compile_seconds = 0.0
+_parquet_compile_path: str | None = None
+
 _lib: ctypes.CDLL | None = None
-_compile_attempted = False
+_lib_done = threading.Event()
+_compile_started = False
+_compile_thread: threading.Thread | None = None
 _compile_error: str | None = None
 _compile_seconds = 0.0
 _compile_path: str | None = None
@@ -130,7 +153,16 @@ def _reap_active() -> None:
 
 def cancel_native_data_compile() -> None:
     """Cancel any in-flight native data library compilation and clean temporary build artifacts."""
+    global _compile_started, _compile_thread
     _reap_active()
+    with _lock:
+        thr = _compile_thread
+    if thr is not None and thr is not threading.current_thread() and thr.is_alive():
+        thr.join(timeout=2.0)
+    with _lock:
+        if _lib is None:
+            _compile_started = False
+            _compile_thread = None
 
 
 def _detect_cc() -> str | None:
@@ -164,9 +196,9 @@ def _cache_dir() -> Path:
         return Path(tempfile.gettempdir())
 
 
-def _source_digest() -> str | None:
-    h = hashlib.sha256(repr(_C11_UNITS).encode())
-    for name in (*_HEADERS, *(u for u, _, _ in _C11_UNITS)):
+def _digest_for(headers: tuple[str, ...], units: tuple[tuple[str, str, bool], ...]) -> str | None:
+    h = hashlib.sha256(repr(units).encode())
+    for name in (*headers, *(u for u, _, _ in units)):
         path = _DATA_DIR / name
         if not path.is_file():
             return None
@@ -179,9 +211,13 @@ def _source_digest() -> str | None:
 
 
 def _build_unicode_tables() -> _UnicodeTables:
-    """Build the 64 KB BMP table and compact supplementary-plane range table for Python's UCD version."""
-    cache = _cache_dir()
+    """Return the 64 KB BMP table and compact supplementary-plane range table for Python's UCD version."""
     ucd_ver = unicodedata.unidata_version
+    prebaked = load_prebaked_unicode_tables(ucd_ver)
+    if prebaked is not None:
+        return prebaked
+
+    cache = _cache_dir()
     bmp_path = cache / f"halo_ucd_bmp_v2_{ucd_ver}.bin"
     supp_path = cache / f"halo_ucd_supp_v2_{ucd_ver}.npz"
     if bmp_path.is_file() and supp_path.is_file():
@@ -237,9 +273,6 @@ def _build_unicode_tables() -> _UnicodeTables:
     for cp in range(65536):
         bmp[cp] = _classify(cp, True)
 
-    # Compact RLE ranges over supplementary planes (0x10000..0x10FFFF): only ~870 non-OTHER ranges.
-    # For Unicode 15.x/16.x, planes 4..13 (0x40000..0xDFFFF) are 100% unassigned (Cn -> _UC_FALLBACK)
-    # and planes 15..16 (0xF0000..0x10FFFF) are Private Use (Co -> _UC_OTHER) except 0x*FFFE..0x*FFFF (Cn).
     starts_list: list[int] = []
     ends_list: list[int] = []
     vals_list: list[int] = []
@@ -291,113 +324,45 @@ def _build_unicode_tables() -> _UnicodeTables:
     return bmp_raw, starts_arr, ends_arr, vals_arr
 
 
-def _bind_all_symbols(lib: ctypes.CDLL) -> ctypes.CDLL:
+def _bind_parquet_symbols(lib: ctypes.CDLL) -> ctypes.CDLL:
     c_vp = ctypes.c_void_p
-    c_vpp = ctypes.POINTER(ctypes.c_void_p)
     c_cp = ctypes.c_char_p
-    c_sz = ctypes.c_size_t
     c_i32 = ctypes.c_int32
-    c_i32p = ctypes.POINTER(ctypes.c_int32)
-    c_u32 = ctypes.c_uint32
-    c_u32p = ctypes.POINTER(ctypes.c_uint32)
     c_i64 = ctypes.c_int64
-    c_i64p = ctypes.POINTER(ctypes.c_int64)
+    c_i64p = ctypes.POINTER(c_i64)
     c_u64 = ctypes.c_uint64
-    c_int = ctypes.c_int
+    c_u64p = ctypes.POINTER(c_u64)
 
-    # --- Native BPE symbols ---
-    lib.halo_bpe_init_unicode_tables.argtypes = [c_vp, c_u32p, c_u32p, c_vp, c_u32]
-    lib.halo_bpe_init_unicode_tables.restype = None
-
-    lib.halo_bpe_load_json.argtypes = [c_vp, c_sz, c_int]
-    lib.halo_bpe_load_json.restype = c_vp
-
-    lib.halo_bpe_load_file.argtypes = [c_cp, c_int]
-    lib.halo_bpe_load_file.restype = c_vp
-
-    lib.halo_bpe_free.argtypes = [c_vp]
-    lib.halo_bpe_free.restype = None
-
-    lib.halo_bpe_get_mode.argtypes = [c_vp]
-    lib.halo_bpe_get_mode.restype = c_i32
-
-    lib.halo_bpe_get_vocab_size.argtypes = [c_vp]
-    lib.halo_bpe_get_vocab_size.restype = c_i32
-
-    lib.halo_bpe_has_complex_added.argtypes = [c_vp]
-    lib.halo_bpe_has_complex_added.restype = c_i32
-
-    lib.halo_bpe_lookup_token.argtypes = [c_vp, c_vp, c_sz]
-    lib.halo_bpe_lookup_token.restype = c_i32
-
-    lib.halo_bpe_encode_one.argtypes = [c_vp, c_vp, c_sz, c_i32, c_i32p, c_i64]
-    lib.halo_bpe_encode_one.restype = c_i64
-
-    lib.halo_bpe_verify_batch.argtypes = [c_vp, c_vp, c_vp, c_i32, c_vp, c_cp, c_i32, c_vp, c_vp, c_i32]
-    lib.halo_bpe_verify_batch.restype = c_i32
-
-    lib.halo_bpe_tokenize_arrow_chunked.argtypes = [
-        c_vp,
-        ctypes.POINTER(ArrowStringChunkStruct),
-        c_i32,
-        c_i64p,
-        c_i64,
-        c_i32,
-        c_i32,
-        c_i32,
-        c_i32,
-        c_i32,
-    ]
-    lib.halo_bpe_tokenize_arrow_chunked.restype = c_vp
-
-    lib.halo_bpe_chunked_info.argtypes = [c_vp, c_i64p, c_i64p, c_i64p]
-    lib.halo_bpe_chunked_info.restype = c_i32
-
-    lib.halo_bpe_chunked_get_chunk.argtypes = [c_vp, c_i64, c_i64p, c_i64p, c_vpp, c_vpp, c_vpp]
-    lib.halo_bpe_chunked_get_chunk.restype = None
-
-    lib.halo_bpe_chunked_free.argtypes = [c_vp]
-    lib.halo_bpe_chunked_free.restype = None
-
-    lib.halo_bpe_tokenize_and_pack_bfd.argtypes = [
-        c_vp,
-        ctypes.POINTER(ArrowStringChunkStruct),
-        c_i32,
-        c_i64,
-        c_i32,
-        c_i32,
-        c_i32,
-        c_i64,
-        c_i32,
-    ]
-    lib.halo_bpe_tokenize_and_pack_bfd.restype = c_vp
-
-    lib.halo_bpe_fused_pack_info.argtypes = [c_vp, c_i64p, c_i64p, c_i64p, c_i64p]
-    lib.halo_bpe_fused_pack_info.restype = c_i32
-
-    lib.halo_bpe_fused_pack_get_batch.argtypes = [c_vp, c_i64, c_i64p, c_i64p, c_i64p, c_vpp, c_vpp, c_vpp, c_vpp]
-    lib.halo_bpe_fused_pack_get_batch.restype = None
-
-    lib.halo_bpe_fused_pack_free.argtypes = [c_vp]
-    lib.halo_bpe_fused_pack_free.restype = None
-
-    # --- Native Parquet Reader symbols ---
     lib.halo_np_open_plan.argtypes = [c_cp, c_cp]
     lib.halo_np_open_plan.restype = c_vp
     lib.halo_np_num_dict_tasks.argtypes = [c_vp]
     lib.halo_np_num_dict_tasks.restype = c_i64
     lib.halo_np_num_page_tasks.argtypes = [c_vp]
     lib.halo_np_num_page_tasks.restype = c_i64
+    lib.halo_np_num_plain_tasks.argtypes = [c_vp]
+    lib.halo_np_num_plain_tasks.restype = c_i64
+    lib.halo_np_num_dict_page_tasks.argtypes = [c_vp]
+    lib.halo_np_num_dict_page_tasks.restype = c_i64
+    lib.halo_np_page_needs_dict.argtypes = [c_vp, c_i64]
+    lib.halo_np_page_needs_dict.restype = c_i32
+    lib.halo_np_alloc_page_slab.argtypes = [c_vp]
+    lib.halo_np_alloc_page_slab.restype = c_i32
     lib.halo_np_run_dict_range.argtypes = [c_vp, c_i64, c_i64]
     lib.halo_np_run_dict_range.restype = c_i32
     lib.halo_np_run_page_range.argtypes = [c_vp, c_i64, c_i64]
     lib.halo_np_run_page_range.restype = c_i32
+    lib.halo_np_run_plain_range.argtypes = [c_vp, c_i64, c_i64, c_i32]
+    lib.halo_np_run_plain_range.restype = c_i32
+    lib.halo_np_run_dict_page_range.argtypes = [c_vp, c_i64, c_i64, c_i32]
+    lib.halo_np_run_dict_page_range.restype = c_i32
     lib.halo_np_alloc_output.argtypes = [c_vp]
     lib.halo_np_alloc_output.restype = c_i32
     lib.halo_np_run_fill_range.argtypes = [c_vp, c_i64, c_i64]
     lib.halo_np_run_fill_range.restype = None
     lib.halo_np_finalize.argtypes = [c_vp]
     lib.halo_np_finalize.restype = None
+    lib.halo_np_finalize_chunks.argtypes = [c_vp]
+    lib.halo_np_finalize_chunks.restype = c_i32
     lib.halo_np_free.argtypes = [c_vp]
     lib.halo_np_free.restype = None
     lib.halo_np_status.argtypes = [c_vp]
@@ -430,6 +395,98 @@ def _bind_all_symbols(lib: ctypes.CDLL) -> ctypes.CDLL:
     lib.halo_np_column_offsets_size.restype = c_i64
     lib.halo_np_column_validity_size.argtypes = [c_vp, c_i64]
     lib.halo_np_column_validity_size.restype = c_i64
+    lib.halo_np_column_num_chunks.argtypes = [c_vp, c_i64]
+    lib.halo_np_column_num_chunks.restype = c_i64
+    lib.halo_np_column_chunk_info.argtypes = [
+        c_vp,
+        c_i64,
+        c_i64,
+        c_i64p,
+        c_i64p,
+        c_u64p,
+        c_i64p,
+        c_u64p,
+        c_i64p,
+        c_u64p,
+        c_i64p,
+    ]
+    lib.halo_np_column_chunk_info.restype = c_i32
+    return lib
+
+
+def _bind_all_symbols(lib: ctypes.CDLL) -> ctypes.CDLL:
+    c_vp = ctypes.c_void_p
+    c_vpp = ctypes.POINTER(ctypes.c_void_p)
+    c_cp = ctypes.c_char_p
+    c_sz = ctypes.c_size_t
+    c_i32 = ctypes.c_int32
+    c_i32p = ctypes.POINTER(ctypes.c_int32)
+    c_u32 = ctypes.c_uint32
+    c_u32p = ctypes.POINTER(ctypes.c_uint32)
+    c_i64 = ctypes.c_int64
+    c_i64p = ctypes.POINTER(ctypes.c_int64)
+    c_int = ctypes.c_int
+
+    _bind_parquet_symbols(lib)
+
+    # --- Native BPE symbols ---
+    lib.halo_bpe_init_unicode_tables.argtypes = [c_vp, c_u32p, c_u32p, c_vp, c_u32]
+    lib.halo_bpe_init_unicode_tables.restype = None
+    lib.halo_bpe_load_json.argtypes = [c_vp, c_sz, c_int]
+    lib.halo_bpe_load_json.restype = c_vp
+    lib.halo_bpe_load_file.argtypes = [c_cp, c_int]
+    lib.halo_bpe_load_file.restype = c_vp
+    lib.halo_bpe_free.argtypes = [c_vp]
+    lib.halo_bpe_free.restype = None
+    lib.halo_bpe_get_mode.argtypes = [c_vp]
+    lib.halo_bpe_get_mode.restype = c_i32
+    lib.halo_bpe_get_vocab_size.argtypes = [c_vp]
+    lib.halo_bpe_get_vocab_size.restype = c_i32
+    lib.halo_bpe_has_complex_added.argtypes = [c_vp]
+    lib.halo_bpe_has_complex_added.restype = c_i32
+    lib.halo_bpe_lookup_token.argtypes = [c_vp, c_vp, c_sz]
+    lib.halo_bpe_lookup_token.restype = c_i32
+    lib.halo_bpe_encode_one.argtypes = [c_vp, c_vp, c_sz, c_i32, c_i32p, c_i64]
+    lib.halo_bpe_encode_one.restype = c_i64
+    lib.halo_bpe_verify_batch.argtypes = [c_vp, c_vp, c_vp, c_i32, c_vp, c_cp, c_i32, c_vp, c_vp, c_i32]
+    lib.halo_bpe_verify_batch.restype = c_i32
+    lib.halo_bpe_tokenize_arrow_chunked.argtypes = [
+        c_vp,
+        ctypes.POINTER(ArrowStringChunkStruct),
+        c_i32,
+        c_i64p,
+        c_i64,
+        c_i32,
+        c_i32,
+        c_i32,
+        c_i32,
+        c_i32,
+    ]
+    lib.halo_bpe_tokenize_arrow_chunked.restype = c_vp
+    lib.halo_bpe_chunked_info.argtypes = [c_vp, c_i64p, c_i64p, c_i64p]
+    lib.halo_bpe_chunked_info.restype = c_i32
+    lib.halo_bpe_chunked_get_chunk.argtypes = [c_vp, c_i64, c_i64p, c_i64p, c_vpp, c_vpp, c_vpp]
+    lib.halo_bpe_chunked_get_chunk.restype = None
+    lib.halo_bpe_chunked_free.argtypes = [c_vp]
+    lib.halo_bpe_chunked_free.restype = None
+    lib.halo_bpe_tokenize_and_pack_bfd.argtypes = [
+        c_vp,
+        ctypes.POINTER(ArrowStringChunkStruct),
+        c_i32,
+        c_i64,
+        c_i32,
+        c_i32,
+        c_i32,
+        c_i64,
+        c_i32,
+    ]
+    lib.halo_bpe_tokenize_and_pack_bfd.restype = c_vp
+    lib.halo_bpe_fused_pack_info.argtypes = [c_vp, c_i64p, c_i64p, c_i64p, c_i64p]
+    lib.halo_bpe_fused_pack_info.restype = c_i32
+    lib.halo_bpe_fused_pack_get_batch.argtypes = [c_vp, c_i64, c_i64p, c_i64p, c_i64p, c_vpp, c_vpp, c_vpp, c_vpp]
+    lib.halo_bpe_fused_pack_get_batch.restype = None
+    lib.halo_bpe_fused_pack_free.argtypes = [c_vp]
+    lib.halo_bpe_fused_pack_free.restype = None
 
     # --- Fast C Ops symbols ---
     lib.halo_alloc_buf.argtypes = [c_sz, c_i32p]
@@ -500,151 +557,251 @@ def _ensure_unicode_initialized(lib: ctypes.CDLL, tables: _UnicodeTables | None 
     _unicode_inited = True
 
 
-def _compile_unified_so(cc: str, cache: Path, digest: str, so_path: Path) -> tuple[str | None, _UnicodeTables | None]:
-    global _active_tmp_dir, _atexit_registered
-    build_dir = cache / f".build_{digest}_{os.getpid()}_{uuid.uuid4().hex[:8]}"
-    build_dir.mkdir(parents=True, exist_ok=True)
-    with _proc_lock:
-        _active_tmp_dir = build_dir
+def _run_tool(cmd: list[str], label: str) -> tuple[int, str]:
+    proc: subprocess.Popen[str] | None = None
+    try:
+        proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, start_new_session=True)
+        with _proc_lock:
+            _active_procs.append(proc)
+        _, stderr = proc.communicate(timeout=30)
+        return int(proc.returncode or 0), (stderr or "").strip()
+    except subprocess.TimeoutExpired:
+        if proc is not None:
+            _terminate_proc_group(proc)
+        return -1, f"{label}: subprocess timed out"
+    except OSError as exc:
+        return -1, f"{label}: {exc}"
+    finally:
+        if proc is not None:
+            with _proc_lock:
+                if proc in _active_procs:
+                    _active_procs.remove(proc)
+
+
+def _link_shared_so(
+    cc: str, is_linux: bool, ld_bin: str | None, tmp_so: Path, objs: list[Path], so_path: Path
+) -> str | None:
+    linked = False
+    if ld_bin:
+        rc, _ = _run_tool([ld_bin, "-shared", "-o", str(tmp_so), *(str(o) for o in objs)], "ld")
+        linked = rc == 0 and tmp_so.is_file()
+    if not linked:
+        link_cmd = [cc, "-shared", "-o", str(tmp_so), *(str(o) for o in objs)]
+        if is_linux:
+            link_cmd.append("-pthread")
+        rc, stderr = _run_tool(link_cmd, "link")
+        if rc != 0 or not tmp_so.is_file():
+            return stderr or f"link rc={rc}"
+    os.replace(tmp_so, so_path)
+    return None
+
+
+def _coordinate_compile() -> None:
+    global _active_tmp_dir, _parquet_lib, _parquet_error, _parquet_compile_seconds, _parquet_compile_path
+    global _lib, _compile_error, _compile_seconds, _compile_path
+
+    t0 = time.perf_counter()
+    build_dir: Path | None = None
+    try:
+        cc = _detect_cc()
+        pq_digest = _digest_for(_PARQUET_HEADERS, _PARQUET_UNITS)
+        digest = _digest_for(_HEADERS, _C11_UNITS)
+        if cc is None or pq_digest is None or digest is None:
+            msg = "no C11 compiler or source files missing"
+            with _lock:
+                _parquet_error = msg
+                _compile_error = msg
+            return
+
+        cache = _cache_dir()
+        so_path = cache / f"halo_native_data_{digest}.so"
+        pq_so_path = cache / f"halo_native_parquet_{pq_digest}.so"
+
+        if so_path.is_file():
+            try:
+                loaded = _bind_all_symbols(ctypes.CDLL(str(so_path)))
+                with _lock:
+                    _ensure_unicode_initialized(loaded)
+                    _parquet_lib = loaded
+                    _parquet_compile_path = str(so_path)
+                    _lib = loaded
+                    _compile_seconds = time.perf_counter() - t0
+                    _compile_path = str(so_path)
+                _parquet_done.set()
+                _lib_done.set()
+                return
+            except OSError:
+                pass
+
+        build_dir = cache / f".build_{digest}_{os.getpid()}_{uuid.uuid4().hex[:8]}"
+        build_dir.mkdir(parents=True, exist_ok=True)
+        with _proc_lock:
+            _active_tmp_dir = build_dir
+
+        use_avx2 = _host_supports_avx2()
+        is_linux = platform.system() == "Linux"
+        ld_bin = shutil.which("ld") if is_linux else None
+
+        def _make_spec(unit: tuple[str, str, bool]) -> tuple[Path, Path, list[str]]:
+            fname, optimization, vectorized = unit
+            src = _DATA_DIR / fname
+            obj = build_dir / f"{Path(fname).stem}.o"
+            flags = [
+                optimization,
+                "-pipe",
+                "-std=c11",
+                "-fPIC",
+                "-fno-asynchronous-unwind-tables",
+                "-fno-ident",
+                "-I",
+                str(_DATA_DIR),
+            ]
+            if vectorized and use_avx2:
+                flags.append("-mavx2")
+            return src, obj, flags
+
+        pq_specs = [_make_spec(u) for u in _PARQUET_UNITS]
+        bpe_specs = [_make_spec(u) for u in _BPE_UNITS]
+        pq_objs = [s[1] for s in pq_specs]
+        all_objs = [s[1] for s in (*pq_specs, *bpe_specs)]
+
+        def _compile_tu(spec: tuple[Path, Path, list[str]]) -> str | None:
+            src, obj, flags = spec
+            rc, stderr = _run_tool([cc, *flags, "-c", str(src), "-o", str(obj)], src.name)
+            if rc != 0:
+                return f"{src.name}: {stderr or f'rc={rc}'}"
+            return None
+
+        workers = max(1, min(len(pq_specs) + len(bpe_specs), available_cpu_count()))
+        with ThreadPoolExecutor(max_workers=workers) as pool:
+            hot_bpe_futs = [pool.submit(_compile_tu, s) for s in bpe_specs[:4]]
+            pq_futs = [pool.submit(_compile_tu, s) for s in pq_specs]
+            rest_bpe_futs = [pool.submit(_compile_tu, s) for s in bpe_specs[4:]]
+            bpe_futs = [*hot_bpe_futs, *rest_bpe_futs]
+
+            pq_errs = [e for f in pq_futs if (e := f.result()) is not None]
+            if pq_errs:
+                with _lock:
+                    _parquet_error = "; ".join(pq_errs)
+                _parquet_done.set()
+            else:
+                if not pq_so_path.is_file():
+                    tmp_pq_so = build_dir / f"halo_native_parquet_{pq_digest}.so"
+                    link_err = _link_shared_so(cc, is_linux, ld_bin, tmp_pq_so, pq_objs, pq_so_path)
+                    if link_err is not None:
+                        with _lock:
+                            _parquet_error = link_err
+                        _parquet_done.set()
+                        return
+                try:
+                    pq_loaded = _bind_parquet_symbols(ctypes.CDLL(str(pq_so_path)))
+                    with _lock:
+                        _parquet_lib = pq_loaded
+                        _parquet_compile_seconds = time.perf_counter() - t0
+                        _parquet_compile_path = str(pq_so_path)
+                except OSError as exc:
+                    with _lock:
+                        _parquet_error = f"dlopen failed: {exc}"
+                _parquet_done.set()
+
+            bpe_errs = [e for f in bpe_futs if (e := f.result()) is not None]
+            all_errs = [*pq_errs, *bpe_errs]
+            if all_errs:
+                with _lock:
+                    _compile_error = "; ".join(all_errs)
+                return
+
+        if not so_path.is_file():
+            tmp_so = build_dir / f"halo_native_data_{digest}.so"
+            link_err = _link_shared_so(cc, is_linux, ld_bin, tmp_so, all_objs, so_path)
+            if link_err is not None:
+                with _lock:
+                    _compile_error = link_err
+                return
+
+        loaded = _bind_all_symbols(ctypes.CDLL(str(so_path)))
+        with _lock:
+            _ensure_unicode_initialized(loaded)
+            _lib = loaded
+            if _parquet_lib is None:
+                _parquet_lib = loaded
+            _compile_seconds = time.perf_counter() - t0
+            _compile_path = str(so_path)
+    except Exception as exc:
+        with _lock:
+            if _parquet_error is None:
+                _parquet_error = str(exc)
+            if _compile_error is None:
+                _compile_error = str(exc)
+    finally:
+        _parquet_done.set()
+        _lib_done.set()
+        if build_dir is not None:
+            with _proc_lock:
+                if _active_tmp_dir == build_dir:
+                    _active_tmp_dir = None
+            shutil.rmtree(build_dir, ignore_errors=True)
+
+
+def start_native_data_compile() -> None:
+    """Start the 2-stage background C11 compilation immediately (idempotent and non-blocking)."""
+    global _compile_started, _compile_thread, _atexit_registered
+    if not native_data_lib_enabled() or _lib is not None:
+        return
+    with _lock:
+        if _compile_started or _lib is not None:
+            return
+        _compile_started = True
+        _parquet_done.clear()
+        _lib_done.clear()
         if not _atexit_registered:
             atexit.register(_reap_active)
             _atexit_registered = True
+        thr = threading.Thread(target=_coordinate_compile, name="halo-c11-build", daemon=True)
+        _compile_thread = thr
+    thr.start()
 
-    use_avx2 = _host_supports_avx2()
-    is_linux = platform.system() == "Linux"
-    objs: list[Path] = []
-    specs: list[tuple[Path, Path, list[str]]] = []
-    for fname, optimization, vectorized in _C11_UNITS:
-        src = _DATA_DIR / fname
-        obj = build_dir / f"{Path(fname).stem}.o"
-        objs.append(obj)
-        flags = [optimization, "-pipe", "-std=c11", "-fPIC", "-I", str(_DATA_DIR)]
-        if vectorized and use_avx2:
-            flags.append("-mavx2")
-        specs.append((src, obj, flags))
 
-    def _run_tool(cmd: list[str], label: str) -> tuple[int, str]:
-        proc: subprocess.Popen[str] | None = None
-        try:
-            proc = subprocess.Popen(
-                cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, start_new_session=True
-            )
-            with _proc_lock:
-                _active_procs.append(proc)
-            _, stderr = proc.communicate(timeout=30)
-            return int(proc.returncode or 0), (stderr or "").strip()
-        except subprocess.TimeoutExpired:
-            if proc is not None:
-                _terminate_proc_group(proc)
-            return -1, f"{label}: subprocess timed out"
-        except OSError as exc:
-            return -1, f"{label}: {exc}"
-        finally:
-            if proc is not None:
-                with _proc_lock:
-                    if proc in _active_procs:
-                        _active_procs.remove(proc)
-
-    def _compile_tu(spec: tuple[Path, Path, list[str]]) -> str | None:
-        src, obj, flags = spec
-        rc, stderr = _run_tool([cc, *flags, "-c", str(src), "-o", str(obj)], src.name)
-        if rc != 0:
-            return f"{src.name}: {stderr or f'rc={rc}'}"
+def load_native_parquet_lib() -> ctypes.CDLL | None:
+    """Return the C11 library with Parquet symbols as soon as Stage 1 links (~140–190 ms)."""
+    if not native_data_lib_enabled():
         return None
-
-    try:
-        workers = max(1, min(len(specs) + 1, available_cpu_count()))
-        tables = None
-        if workers == 1:
-            errs = [_compile_tu(s) for s in specs]
-        else:
-            with ThreadPoolExecutor(max_workers=workers) as pool:
-                # Submit the compiler jobs before the Unicode scan competes for the GIL.
-                jobs = pool.map(_compile_tu, specs)
-                unicode_job = pool.submit(_build_unicode_tables)
-                errs = list(jobs)
-                tables = unicode_job.result()
-        failed = [e for e in errs if e is not None]
-        if failed:
-            return "; ".join(failed), None
-
-        tmp_so = build_dir / f"halo_native_data_{digest}.so"
-        ld_bin = shutil.which("ld") if is_linux else None
-        linked = False
-        if ld_bin:
-            rc, _ = _run_tool([ld_bin, "-shared", "-o", str(tmp_so), *(str(o) for o in objs)], "ld")
-            linked = rc == 0 and tmp_so.is_file()
-        if not linked:
-            link_cmd = [cc, "-shared", "-o", str(tmp_so), *(str(o) for o in objs)]
-            if is_linux:
-                link_cmd.append("-pthread")
-            rc, stderr = _run_tool(link_cmd, "link")
-            if rc != 0 or not tmp_so.is_file():
-                return stderr or f"link rc={rc}", None
-
-        os.replace(tmp_so, so_path)
-        return None, tables
-    finally:
-        with _proc_lock:
-            if _active_tmp_dir == build_dir:
-                _active_tmp_dir = None
-        shutil.rmtree(build_dir, ignore_errors=True)
+    if _lib is not None:
+        return _lib
+    if _parquet_lib is not None:
+        return _parquet_lib
+    start_native_data_compile()
+    _parquet_done.wait()
+    return _lib if _lib is not None else _parquet_lib
 
 
 def load_native_data_lib(*, init_unicode: bool = False) -> ctypes.CDLL | None:
     """Compile (once per launch-local ``TMPDIR``) and load Halo's unified C11 data-pipeline library."""
-    global _lib, _compile_attempted, _compile_error, _compile_seconds, _compile_path
     if not native_data_lib_enabled():
         return None
-    if _lib is not None:
-        if init_unicode and not _unicode_inited:
-            with _lock:
-                _ensure_unicode_initialized(_lib)
-        return _lib
-
-    with _lock:
-        if _lib is not None:
-            if init_unicode and not _unicode_inited:
-                _ensure_unicode_initialized(_lib)
-            return _lib
-        if _compile_attempted:
-            return None
-        _compile_attempted = True
-
-        t0 = time.perf_counter()
-        cc = _detect_cc()
-        digest = _source_digest()
-        if cc is None or digest is None:
-            _compile_error = "no C11 compiler or source files missing"
-            return None
-
-        cache = _cache_dir()
-        so_path = cache / f"halo_native_data_{digest}.so"
-        tables = None
-        try:
-            if not so_path.is_file():
-                err, tables = _compile_unified_so(cc, cache, digest, so_path)
-                if err is not None:
-                    _compile_error = err
-                    logger.debug("Unified C11 native data library compile failed: %s", err)
-                    return None
-
-            loaded = _bind_all_symbols(ctypes.CDLL(str(so_path)))
-            if init_unicode or tables is not None:
-                _ensure_unicode_initialized(loaded, tables)
-            _lib = loaded
-            _compile_seconds = time.perf_counter() - t0
-            _compile_path = str(so_path)
-            return _lib
-        except OSError as exc:
-            _compile_error = f"dlopen failed: {exc}"
-            logger.debug("Unified C11 native data library dlopen failed: %s", exc)
-            return None
+    if _lib is None:
+        start_native_data_compile()
+        _lib_done.wait()
+    if _lib is not None and init_unicode and not _unicode_inited:
+        with _lock:
+            _ensure_unicode_initialized(_lib)
+    return _lib
 
 
 def is_native_data_lib_loaded() -> bool:
     """True if the unified C11 library is already loaded in this process."""
     return _lib is not None
+
+
+def native_parquet_lib_info() -> dict[str, Any]:
+    """Build diagnostics for the Stage 1 C11 Parquet reader library."""
+    lib = load_native_parquet_lib()
+    return {
+        "available": lib is not None,
+        "compile_seconds": _parquet_compile_seconds or _compile_seconds,
+        "cache_path": _parquet_compile_path or _compile_path,
+        "error": _parquet_error or _compile_error,
+    }
 
 
 def native_data_lib_info() -> dict[str, Any]:

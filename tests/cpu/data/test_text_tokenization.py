@@ -37,6 +37,28 @@ from tests.common.tokenizers import load_cached_tokenizer
 MODEL = "Qwen/Qwen3-0.6B"
 
 
+@pytest.fixture(autouse=True)
+def _restore_live_halo_env():
+    """Restore env vars on the live os.environ in case datasets/accelerate replaces os.environ mid-test."""
+    keys = (
+        "HF_DATASETS_CACHE",
+        "HALO_FAST_TEXT_TOKENIZATION",
+        "HALO_FAST_C_OPS",
+        "HALO_NATIVE_TEXT_ENGINE",
+        "HALO_NATIVE_BPE_ENGINE",
+        "HALO_GIGATOKEN_BULK",
+    )
+    saved = {k: os.environ.get(k) for k in keys}
+    try:
+        yield
+    finally:
+        for k, v in saved.items():
+            if v is None:
+                os.environ.pop(k, None)
+            else:
+                os.environ[k] = v
+
+
 class _WordTokenizer:
     """Deterministic whitespace tokenizer with the batched-encode surface of an HF fast tokenizer."""
 

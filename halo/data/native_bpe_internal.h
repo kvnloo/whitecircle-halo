@@ -692,6 +692,21 @@ HALO_INTERNAL HALO_NOINLINE void halo_run_bpe_merges(
     int32_t n,
     HaloThreadScratch* sc
 );
+HALO_INTERNAL HALO_NOINLINE void halo_run_bpe_merges_slow(
+    const HaloBpeModel* model,
+    int32_t* syms,
+    int32_t n,
+    HaloThreadScratch* sc
+);
+HALO_INTERNAL size_t halo_populate_spiece_symbols(
+    const HaloBpeModel* model,
+    const uint8_t* p,
+    size_t len,
+    bool is_ascii,
+    HaloThreadScratch* sc
+);
+HALO_INTERNAL bool halo_ensure_sym_cap(HaloThreadScratch* sc, size_t need);
+HALO_INTERNAL bool halo_ensure_piece_out_cap(HaloThreadScratch* sc, size_t need);
 HALO_INTERNAL HALO_NOINLINE void halo_encode_bytelevel_miss(
     const HaloBpeModel* model,
     const uint8_t* p,
@@ -837,7 +852,58 @@ static HALO_ALWAYS_INLINE int32_t* halo_queue_tile(
 }
 #endif
 
-/* TU 3: native_bpe_bytelevel.c */
+/* TU 3: native_bpe_bytelevel.c & native_bpe_bytelevel_legacy.c */
+static inline size_t halo_match_contraction_ci(const uint8_t* s, size_t pos, size_t len) {
+    if (pos + 1 >= len || s[pos] != '\'') return 0;
+    uint8_t c1 = s[pos + 1] | 0x20U;
+    if (c1 == 's' || c1 == 't' || c1 == 'm' || c1 == 'd') return 2;
+    if (pos + 2 < len) {
+        uint8_t c2 = s[pos + 2] | 0x20U;
+        if ((c1 == 'r' && c2 == 'e') || (c1 == 'v' && c2 == 'e') || (c1 == 'l' && c2 == 'l')) return 3;
+    }
+    return 0;
+}
+
+HALO_INTERNAL HALO_NOINLINE size_t halo_scan_bl_o200k_scalar(
+    const HaloBpeModel* model,
+    const uint8_t* s,
+    size_t pos,
+    size_t len,
+    bool has_contraction,
+    size_t max_digits,
+    bool* out_has_fb
+);
+HALO_INTERNAL HALO_NOINLINE int32_t* halo_emit_bl_hot(
+    const HaloBpeModel* model,
+    const uint8_t* p,
+    size_t plen,
+    const uint8_t* buf_end,
+    const int32_t* restrict b2id,
+    const HaloInlineSlot* restrict cache,
+    const HaloFast16Slot* restrict f16_cache,
+    HaloThreadScratch* sc,
+    HaloTokenBuf* dst,
+    int32_t* out_p
+);
+HALO_INTERNAL void halo_tokenize_bl_qwen_cl100k(
+    const HaloBpeModel* model,
+    const uint8_t* s,
+    size_t len,
+    const uint8_t* buf_end,
+    size_t max_digits,
+    HaloThreadScratch* sc,
+    HaloTokenBuf* dst,
+    bool* out_has_fb
+);
+HALO_INTERNAL void halo_tokenize_bl_gpt2(
+    const HaloBpeModel* model,
+    const uint8_t* s,
+    size_t len,
+    const uint8_t* buf_end,
+    HaloThreadScratch* sc,
+    HaloTokenBuf* dst,
+    bool* out_has_fb
+);
 HALO_INTERNAL void halo_tokenize_bytelevel_doc(
     const HaloBpeModel* model,
     const uint8_t* doc,
@@ -858,7 +924,49 @@ HALO_INTERNAL HALO_NOINLINE size_t halo_scan_unicode_bl_piece(
     bool* out_has_fb
 );
 
-/* TU 4: native_bpe_spiece.c */
+/* TU 4: native_bpe_spiece.c & native_bpe_spiece_slow.c */
+HALO_INTERNAL HALO_NOINLINE int32_t* halo_spiece_scan_scalar_step(
+    const HaloBpeModel* model,
+    const uint8_t* s,
+    size_t len,
+    size_t* pos_io,
+    const uint8_t* buf_end,
+    bool ascii_subsplit,
+    WordBatch* batch,
+    HaloThreadScratch* sc,
+    HaloTokenBuf* dst,
+    int32_t* out_p
+);
+HALO_INTERNAL HALO_NOINLINE int32_t* halo_emit_sp_piece_fallback(
+    const HaloBpeModel* model,
+    const uint8_t* p,
+    size_t plen,
+    bool is_ascii,
+    const uint8_t* buf_end,
+    WordBatch* batch,
+    HaloThreadScratch* sc,
+    HaloTokenBuf* dst,
+    int32_t* out_p
+);
+HALO_INTERNAL void halo_tokenize_spiece_segment(
+    const HaloBpeModel* model,
+    const uint8_t* s,
+    size_t len,
+    const uint8_t* buf_end,
+    bool ascii_subsplit,
+    HaloThreadScratch* sc,
+    HaloTokenBuf* dst
+);
+HALO_INTERNAL void halo_tokenize_spiece_doc_guarded(
+    const HaloBpeModel* model,
+    const uint8_t* doc,
+    size_t len,
+    const uint8_t* buf_end,
+    bool skip_special,
+    bool ascii_subsplit,
+    HaloThreadScratch* sc,
+    HaloTokenBuf* dst
+);
 HALO_INTERNAL void halo_tokenize_spiece_doc(
     const HaloBpeModel* model,
     const uint8_t* doc,
@@ -868,6 +976,70 @@ HALO_INTERNAL void halo_tokenize_spiece_doc(
     HaloThreadScratch* sc,
     HaloTokenBuf* dst,
     bool* out_has_fb
+);
+
+/* TU 5: native_bpe_driver.c & native_bpe_pack.c */
+static inline bool halo_arrow_is_valid(const uint8_t* bitmap, int64_t idx) {
+    if (!bitmap) return true;
+    return ((bitmap[idx >> 3] >> (idx & 7)) & 1U) != 0;
+}
+
+static inline void halo_read_arrow_str_bounds(
+    const void* offsets_ptr, int32_t is_large, int64_t row, int64_t* out_s, int64_t* out_e
+) {
+    if (is_large) {
+        const int64_t* o = (const int64_t*)offsets_ptr;
+        *out_s = o[row];
+        *out_e = o[row + 1];
+    } else {
+        const int32_t* o = (const int32_t*)offsets_ptr;
+        *out_s = (int64_t)o[row];
+        *out_e = (int64_t)o[row + 1];
+    }
+}
+
+static inline void halo_tokenize_one_doc(
+    const HaloBpeModel* model,
+    const uint8_t* doc,
+    size_t len,
+    const uint8_t* buf_end,
+    bool skip_special,
+    HaloThreadScratch* sc,
+    HaloTokenBuf* dst,
+    bool* out_has_fb
+) {
+    if (model->mode == HALO_MODE_SPIECE_ASCII || model->mode == HALO_MODE_SPIECE_FULL) {
+        halo_tokenize_spiece_doc(model, doc, len, buf_end, skip_special, sc, dst, out_has_fb);
+    } else {
+        halo_tokenize_bytelevel_doc(model, doc, len, buf_end, skip_special, sc, dst, out_has_fb);
+    }
+}
+
+static inline bool halo_supports_shared_memo(const HaloBpeModel* m) {
+    return m->mode == HALO_MODE_BYTELEVEL_O200K || m->mode == HALO_MODE_BYTELEVEL_TEKKEN ||
+           m->mode == HALO_MODE_SPIECE_ASCII || m->mode == HALO_MODE_SPIECE_FULL;
+}
+
+static inline void halo_locate_chunk(
+    int32_t n_chunks, const int64_t* row_ends, int64_t global_phys, int32_t* out_ci, int64_t* out_local
+) {
+    if (HALO_LIKELY(n_chunks == 1)) {
+        *out_ci = 0;
+        *out_local = global_phys;
+        return;
+    }
+    int32_t lo = 0, hi = n_chunks - 1;
+    while (lo < hi) {
+        int32_t mid = (lo + hi) >> 1;
+        if (row_ends[mid] <= global_phys) lo = mid + 1;
+        else hi = mid;
+    }
+    *out_ci = lo;
+    *out_local = (lo == 0) ? global_phys : (global_phys - row_ends[lo - 1]);
+}
+
+HALO_INTERNAL HaloMemo* halo_alloc_shared_memo(
+    const HaloBpeModel* m, int threads, int32_t* out_mapped, size_t* out_bytes
 );
 
 /* Public C ABI exported across the shared library */
