@@ -378,3 +378,29 @@ def test_native_parquet_zero_copy_chunks_parity(tmp_path):
     assert out_empty is not None
     assert out_empty.num_rows == 0
     assert out_empty.column("text").to_pylist() == []
+
+
+def test_parallel_decode_failure_joins_workers_before_free(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Regression: a failing dictionary decode must not free the read context or re-enter the reader while the
+    executor's plain/dict-page C workers are still in flight (use-after-free); the failure must surface cleanly."""
+    rows = _strings(3000, seed=7)
+    table = pa.table({"text": pa.array(rows)})
+    path = tmp_path / "dict_parallel.parquet"
+    pq.write_table(table, path, compression="snappy", use_dictionary=True, data_page_size=4096)
+    assert native_reader_build_info()["available"]
+    lib = npr._compile_native()
+    assert lib is not None
+
+    def failing_dict_range(ptr, a, b):  # noqa: ANN001, ANN202 - mimics the ctypes signature
+        return 1
+
+    monkeypatch.setattr(lib, "halo_np_run_dict_range", failing_dict_range)
+    for zero_copy in (False, True):
+        native, reason = read_table_native(path, num_threads=16, zero_copy_chunks=zero_copy)
+        assert native is None
+        assert reason is not None and "dictionary decode failed" in reason
+    monkeypatch.undo()
+    # The module stays usable after the failure path: a clean read of the same file still succeeds.
+    native, reason = read_table_native(path, num_threads=16)
+    assert native is not None, reason
+    _assert_same_table(native, pq.read_table(path))

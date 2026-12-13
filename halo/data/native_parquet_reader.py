@@ -23,8 +23,6 @@ import pyarrow as pa
 import pyarrow.parquet as pq
 
 from halo.data.native_data_lib import (
-    is_native_data_lib_loaded,
-    load_native_data_lib,
     load_native_parquet_lib,
     native_data_lib_enabled,
     native_parquet_lib_info,
@@ -419,14 +417,7 @@ def read_table_native(
         n_plain = int(lib.halo_np_num_plain_tasks(ptr))
         n_dict_page = int(lib.halo_np_num_dict_page_tasks(ptr))
         n_pages = int(lib.halo_np_num_page_tasks(ptr))
-        decode_threads = (
-            min(threads, max(4, threads - 6))
-            if (
-                not zero_copy_chunks and threads >= 8 and native_data_lib_enabled() and not is_native_data_lib_loaded()
-            )
-            else threads
-        )
-        pool_size = min(decode_threads, max(1, max(n_dict, n_pages)))
+        pool_size = min(threads, max(1, max(n_dict, n_pages)))
 
         if pool_size <= 1:
             if n_dict > 0 and lib.halo_np_run_dict_range(ptr, 0, n_dict) != 0:
@@ -443,6 +434,10 @@ def read_table_native(
                     return read_table_native(path, columns=columns, num_threads=num_threads, zero_copy_chunks=False)
                 return None, "page decode failed"
         else:
+            # Failure handling stays outside the ``with``: freeing ``ptr`` or retrying the read while the executor's
+            # C worker threads are still in flight is a use-after-free, and ``pool.__exit__`` joins them all first.
+            dict_failed = False
+            pages_failed = False
             with ThreadPoolExecutor(max_workers=pool_size) as pool:
                 d_futs = [
                     pool.submit(lib.halo_np_run_dict_range, ptr, a, b) for a, b in _split_ranges(n_dict, pool_size)
@@ -451,20 +446,21 @@ def read_table_native(
                     pool.submit(lib.halo_np_run_plain_range, ptr, a, b, zc_flag)
                     for a, b in _split_ranges(n_plain, min(n_plain, pool_size * 4))
                 ]
-                if any(f.result() != 0 for f in d_futs):
-                    lib.halo_np_free(ptr)
-                    return None, "dictionary decode failed"
-                dp_futs = [
-                    pool.submit(lib.halo_np_run_dict_page_range, ptr, a, b, zc_flag)
-                    for a, b in _split_ranges(n_dict_page, min(n_dict_page, pool_size * 4))
-                ]
-                if any(f.result() != 0 for f in plain_futs) or any(f.result() != 0 for f in dp_futs):
-                    lib.halo_np_free(ptr)
-                    if zero_copy_chunks:
-                        return read_table_native(
-                            path, columns=columns, num_threads=num_threads, zero_copy_chunks=False
-                        )
-                    return None, "page decode failed"
+                dict_failed = any(f.result() != 0 for f in d_futs)
+                if not dict_failed:
+                    dp_futs = [
+                        pool.submit(lib.halo_np_run_dict_page_range, ptr, a, b, zc_flag)
+                        for a, b in _split_ranges(n_dict_page, min(n_dict_page, pool_size * 4))
+                    ]
+                    pages_failed = any(f.result() != 0 for f in plain_futs) or any(f.result() != 0 for f in dp_futs)
+            if dict_failed:
+                lib.halo_np_free(ptr)
+                return None, "dictionary decode failed"
+            if pages_failed:
+                lib.halo_np_free(ptr)
+                if zero_copy_chunks:
+                    return read_table_native(path, columns=columns, num_threads=num_threads, zero_copy_chunks=False)
+                return None, "page decode failed"
 
         if zero_copy_chunks:
             if lib.halo_np_finalize_chunks(ptr) != 0:
@@ -558,8 +554,6 @@ def read_table_native(
                 dtype = pa.large_binary() if large else pa.binary()
             arrays.append(pa.Array.from_buffers(dtype, rows, [validity, offsets, values], null_count=null_count))
             names.append(name)
-        if native_data_lib_enabled() and not is_native_data_lib_loaded():
-            load_native_data_lib(init_unicode=True)
         return pa.Table.from_arrays(arrays, names=names), None
     except Exception as exc:
         return None, f"arrow assembly failed: {exc}"
