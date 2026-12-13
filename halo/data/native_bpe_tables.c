@@ -40,8 +40,27 @@ HALO_INTERNAL void* halo_bpe_alloc_buf(size_t nbytes, int32_t* out_used_mmap) {
     return malloc(nbytes);
 }
 
+/* Overmap and trim page-aligned ends. The caller frees the rounded size. */
+HALO_INTERNAL void* halo_alloc_aligned(size_t bytes, int32_t* mapped) {
+    *mapped = 0;
+#if defined(__linux__) && defined(MADV_HUGEPAGE)
+    size_t span = bytes + HALO_HUGE_PAGE;
+    void* p = mmap(NULL, span, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    if (p != MAP_FAILED) {
+        size_t lead = -(uintptr_t)p & (HALO_HUGE_PAGE - 1);
+        void* start = (uint8_t*)p + lead;
+        if (lead) munmap(p, lead);
+        munmap((uint8_t*)start + bytes, HALO_HUGE_PAGE - lead);
+        madvise(start, bytes, MADV_HUGEPAGE);
+        *mapped = 1;
+        return start;
+    }
+#endif
+    return aligned_alloc(HALO_HUGE_PAGE, bytes);
+}
+
 HALO_INTERNAL void halo_bpe_free_buf(void* ptr, size_t nbytes, int32_t used_mmap) {
-    if (!ptr) return;
+    if (!ptr || used_mmap == HALO_BORROWED) return;
 #if defined(__linux__) && defined(MADV_HUGEPAGE)
     if (used_mmap) {
         munmap(ptr, nbytes);
@@ -256,18 +275,6 @@ HALO_INTERNAL void halo_merge_table_free(HaloMergeTable* t) {
 }
 
 /* Parallel construction from vocabulary and merge records. */
-HALO_INTERNAL void halo_run_workers(int n, void* (*work)(void*), void* chunks, size_t stride) {
-    pthread_t threads[HALO_BUILD_THREADS];
-    int started = 0;
-    for (int i = 1; i < n; ++i) {
-        void* chunk = (char*)chunks + (size_t)i * stride;
-        if (pthread_create(&threads[started], NULL, work, chunk) == 0) ++started;
-        else work(chunk);
-    }
-    work(chunks);
-    for (int i = 0; i < started; ++i) pthread_join(threads[i], NULL);
-}
-
 typedef struct {
     TableBuild* tables;
     int table_count;
@@ -471,10 +478,10 @@ static void* fill_worker(void* arg) {
     return NULL;
 }
 
-HALO_INTERNAL bool halo_build_tables(TableBuild* tables, int table_count, int n) {
+HALO_INTERNAL bool halo_build_tables(HaloPool* pool, TableBuild* tables, int table_count, int n) {
     BuildWorker workers[HALO_BUILD_THREADS];
     for (int i = 0; i < n; ++i) workers[i] = (BuildWorker){tables, table_count, n, i, false};
-    halo_run_workers(n, fill_worker, workers, sizeof(*workers));
+    halo_run_workers(pool, n, fill_worker, workers, sizeof(*workers));
     if (tables->pairs && tables->pairs->packed) {
         for (int i = 0; i < n; ++i) if (workers[i].failed) return false;
         return true;
@@ -693,6 +700,7 @@ HALO_INTERNAL HaloTrieMatch halo_trie_longest_match(
 void halo_bpe_free(void* model_ptr) {
     HaloBpeModel* m = (HaloBpeModel*)model_ptr;
     if (!m) return;
+    halo_pool_free(m->pool);
     halo_merge_table_free(&m->merges);
     halo_bytes_table_free(&m->raw_vocab);
     halo_bytes_table_free(&m->full_vocab);

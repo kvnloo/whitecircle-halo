@@ -50,6 +50,8 @@ _C11_UNITS: tuple[tuple[str, str, bool], ...] = (
     ("native_bpe_unicode.c", "-O1", False),
     ("fast_c_ops.c", "-O1", False),
     ("native_bpe_tables.c", "-O1", False),
+    ("native_bpe_pool.c", "-O1", False),
+    ("native_bpe_verify.c", "-O2", False),
 )
 _HEADERS: tuple[str, ...] = ("native_bpe_internal.h",)
 type _UnicodeTables = tuple[bytes, np.ndarray, np.ndarray, np.ndarray]
@@ -330,6 +332,9 @@ def _bind_all_symbols(lib: ctypes.CDLL) -> ctypes.CDLL:
 
     lib.halo_bpe_encode_one.argtypes = [c_vp, c_vp, c_sz, c_i32, c_i32p, c_i64]
     lib.halo_bpe_encode_one.restype = c_i64
+
+    lib.halo_bpe_verify_batch.argtypes = [c_vp, c_vp, c_vp, c_i32, c_vp, c_cp, c_i32, c_vp, c_vp, c_i32]
+    lib.halo_bpe_verify_batch.restype = c_i32
 
     lib.halo_bpe_tokenize_arrow_chunked.argtypes = [
         c_vp,

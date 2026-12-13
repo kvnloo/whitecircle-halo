@@ -13,6 +13,8 @@ import hashlib
 import json
 import logging
 import os
+import threading
+import time
 from dataclasses import asdict
 from pathlib import Path
 from typing import Any
@@ -51,6 +53,12 @@ _PARITY_PROBES: tuple[str, ...] = (
     "a\u2581b literal spiece space",
 )
 _MAX_SPECIAL_PROBES = 4
+
+# Reuse only a small fraction of a recent sample, debiting each admission.
+# Larger jobs and bursts beyond this allowance always recheck live pressure.
+_RAM_SAMPLE_TTL = 0.25
+_RAM_MAX_CREDIT = 8 << 30
+_ram_sample = threading.local()
 
 
 def native_bpe_enabled() -> bool:
@@ -102,10 +110,15 @@ def _available_memory_bytes() -> int | None:
 def _fits_ram_budget(estimated_bytes: int, *, multiplier: int) -> bool:
     if estimated_bytes <= 0:
         return True
-    avail = _available_memory_bytes()
-    if avail is None:
+    required = estimated_bytes * multiplier
+    now = time.monotonic()
+    if now < getattr(_ram_sample, "expires", 0.0) and required <= _ram_sample.credit:
+        _ram_sample.credit -= required
         return True
-    return estimated_bytes * multiplier <= avail // 2
+    avail = _available_memory_bytes()
+    _ram_sample.expires = now + _RAM_SAMPLE_TTL
+    _ram_sample.credit = max(0, min(_RAM_MAX_CREDIT, avail // 8) - required) if avail is not None else 0
+    return avail is None or required <= avail // 2
 
 
 class _NativeHandleOwner:
@@ -223,16 +236,18 @@ def _verify_native_matches_backend(backend: Any, model: NativeBpeModel, *, split
         # get_vocab_size(True) materializes the entire vocabulary. Count |V ∪ A| as
         # |V| + |A − V| instead: a special token can already belong to the BPE model.
         added_decoder = backend.get_added_tokens_decoder()
-        if _has_unsupported_added_token_flags(added_decoder):
-            return False
-        sample_added = []
-        base = backend.model
+        texts: list[str] = []
+        special = bytearray()
+        sample_added: list[str] = []
+        base_token_id = backend.model.token_to_id
         vocab_size = backend.get_vocab_size(with_added_tokens=False)
-        for token_id, token in added_decoder.items():
-            content = token.content
-            if model.lookup_token(content) != token_id:
+        for token in added_decoder.values():
+            if token.single_word or token.lstrip or token.rstrip or token.normalized:
                 return False
-            if base.token_to_id(content) is None:
+            content = token.content
+            texts.append(content)
+            special.append(token.special)
+            if base_token_id(content) is None:
                 vocab_size += 1
             if content and len(sample_added) < _MAX_SPECIAL_PROBES:
                 sample_added.append(content)
@@ -245,20 +260,40 @@ def _verify_native_matches_backend(backend: Any, model: NativeBpeModel, *, split
     saved_truncation = backend.truncation
     saved_encode_special = backend.encode_special_tokens
     try:
-        backend.no_padding()
-        backend.no_truncation()
+        if saved_padding is not None:
+            backend.no_padding()
+        if saved_truncation is not None:
+            backend.no_truncation()
         if bool(backend.encode_special_tokens) != split_special:
             backend.encode_special_tokens = split_special
         probes = list(_PARITY_PROBES)
         if sample_added:
             probes.append(" mid ".join(sample_added))
             probes.extend(f"foo{tok}bar" for tok in sample_added)
-        for text in probes:
-            expected = backend.encode(text, add_special_tokens=False).ids
-            actual = model.encode_one(text, split_special_tokens=split_special)
-            if actual is None or expected != actual:
-                return False
-        return True
+        encoded = backend.encode_batch_fast(probes, add_special_tokens=False)
+        if len(encoded) != len(probes):
+            return False
+        texts.extend(probes)
+        strings = pa.array(texts, type=pa.string())
+        added_ids = pa.array(added_decoder.keys(), type=pa.int32())
+        expected = pa.array([row.ids for row in encoded], type=pa.list_(pa.int32()))
+        _, offsets, data = strings.buffers()
+        added_buf = added_ids.buffers()[1]
+        _, id_offsets, _, ids = expected.buffers()
+        return bool(
+            model._lib.halo_bpe_verify_batch(
+                model._ptr,
+                data.address if data is not None else 0,
+                offsets.address if offsets is not None else 0,
+                len(added_decoder),
+                added_buf.address if added_buf is not None else 0,
+                bytes(special),
+                len(probes),
+                id_offsets.address if id_offsets is not None else 0,
+                ids.address if ids is not None else 0,
+                int(split_special),
+            )
+        )
     except Exception:
         return False
     finally:
@@ -283,6 +318,7 @@ def _load_native_bpe_for_hf(tokenizer: PreTrainedTokenizer, *, num_threads: int)
             cand = load_native_bpe_from_file(tjson, num_threads=num_threads)
             if cand is not None and _verify_native_matches_backend(backend, cand, split_special=split_special):
                 return cand
+            del cand  # Release the rejected model and its worker pool before rebuilding.
     try:
         raw = backend.to_str().encode("utf-8")
     except Exception:
@@ -329,7 +365,7 @@ def tokenize_arrow_native_bpe(
         return None
     if not (pa.types.is_string(column.type) or pa.types.is_large_string(column.type)):
         return None
-    est_bytes = sum(chunk.nbytes for chunk in column.chunks)
+    est_bytes = column.nbytes
     if not _fits_ram_budget(est_bytes, multiplier=4):
         logger.debug("Skipping native C11 BPE fast path: %d bytes exceeds RAM budget", est_bytes)
         return None
@@ -344,6 +380,7 @@ def tokenize_arrow_native_bpe(
     split_special = 1 if bool(getattr(tokenizer, "split_special_tokens", False)) else 0
 
     c_chunks, keepalive = _build_arrow_string_chunks(column)
+
     idx_np: np.ndarray | None = None
     idx_ptr = None
     if indices is not None:

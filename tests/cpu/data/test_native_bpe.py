@@ -254,6 +254,50 @@ def test_native_bpe_parallel_piece_boundaries(tmp_path: Path, spiece: bool) -> N
     assert result.column("input_ids").to_pylist() == expected * 64
 
 
+@pytest.mark.parametrize("spiece", [False, True])
+def test_large_native_batches_preserve_pending_merges_and_row_tails(tmp_path: Path, spiece: bool) -> None:
+    make = _make_spiece_bpe_tokenizer if spiece else _make_bytelevel_bpe_tokenizer
+    _, directory = make(tmp_path)
+    path = directory / "tokenizer.json"
+    spec = json.loads(path.read_bytes())
+    model = spec["model"]
+    model["ignore_merges"] = not spiece
+    # This spelling exists but is unreachable by the SentencePiece merge rules.
+    vocab = model["vocab"]
+    for added in spec["added_tokens"]:
+        vocab[added["content"]] = added["id"]
+    vocab["phantom"] = len(vocab)
+    path.write_text(json.dumps(spec, indent=2))
+    eos = "<eos>" if spiece else "<|eos|>"
+    backend = Tokenizer.from_file(str(path))
+    tok = PreTrainedTokenizerFast(tokenizer_object=backend, eos_token=eos)
+    tok.name_or_path = str(directory)
+    cases = [
+        ("phantom the abcdefghijklmnop! hi it's 0012345678\r\n" * 14) + eos,
+        ("hello _the \x00abcd don't've I'LL xyz\n/n 12345678 " * 16) + "hello",
+        "abcd" * 511 + " the",
+    ]
+    # Exercise the shared cache, split a >4 KiB row at EOS, and retain output
+    # slices after the input has been released. Null/empty rows are discarded.
+    expected = [backend.encode(text, add_special_tokens=False).ids[:1024] + [tok.eos_token_id] for text in cases]
+    chunk = pa.array(["skip", *([None, *cases, ""] * 256)], type=pa.large_string()).slice(1)
+    table = tokenize_arrow_native_bpe(
+        pa.chunked_array([chunk, chunk]),
+        tok,
+        max_length=1025,
+        append_eos=True,
+        truncate=True,
+        emit_mask=True,
+        indices=None,
+        num_proc=4,
+    )
+    assert table is not None
+    del chunk
+    assert table["input_ids"].combine_chunks().equals(pa.array(expected * 512, type=pa.list_(pa.int32())))
+    masks = [[1] * len(row) for row in expected] * 512
+    assert table["attention_mask"].combine_chunks().equals(pa.array(masks, type=pa.list_(pa.int8())))
+
+
 def test_native_bpe_checks_overlapping_and_replaced_special_tokens(tmp_path: Path) -> None:
     hf_tok, tok_dir = _make_bytelevel_bpe_tokenizer(tmp_path)
     backend = hf_tok.backend_tokenizer

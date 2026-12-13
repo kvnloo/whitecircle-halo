@@ -1526,6 +1526,7 @@ void* halo_bpe_load_json(const char* json_bytes, size_t json_len, int compile_th
     const bool is_spiece = (m->mode == HALO_MODE_SPIECE_ASCII || m->mode == HALO_MODE_SPIECE_FULL);
     int n_thr = compile_threads > 0 ? compile_threads : 16;
     if (n_thr > HALO_BUILD_THREADS) n_thr = HALO_BUILD_THREADS;
+    m->pool = halo_pool_create(n_thr);
 
     /* 1. Parallel vocab parse */
     const char* vsplits[HALO_BUILD_THREADS + 1];
@@ -1546,7 +1547,7 @@ void* halo_bpe_load_json(const char* json_bytes, size_t json_len, int compile_th
         for (int i = 0; i < 256; ++i) { vchunks[t].b2id[i] = -1; vchunks[t].bf2id[i] = -1; }
         for (int i = 0; i < 128; ++i) vchunks[t].a2id[i] = -1;
     }
-    halo_run_workers(vthr, parse_vocab_worker, vchunks, sizeof(*vchunks));
+    halo_run_workers(m->pool, vthr, parse_vocab_worker, vchunks, sizeof(*vchunks));
 
     size_t total_vocab = 0, total_arena = 0, total_raw = 0, total_raw_arena = 0, total_cp = 0;
     size_t total_guards = 0;
@@ -1604,7 +1605,7 @@ void* halo_bpe_load_json(const char* json_bytes, size_t json_len, int compile_th
         for (size_t i = 0; i < v->cp_len; ++i)
             halo_u32_table_insert(&m->spiece_cp, v->cp_recs[i].cp, v->cp_recs[i].id);
     }
-    halo_build_tables(vocab_tables, total_raw ? 2 : 1, vthr);
+    halo_build_tables(m->pool, vocab_tables, total_raw ? 2 : 1, vthr);
 
     /* Added tokens enter full_vocab but not raw_vocab. For the proof, an
      * in-range ID must retain its base spelling, and no merge may produce
@@ -1693,7 +1694,7 @@ free_vocab:
         mchunks[t].last = t + 1 == mthr;
         mchunks[t].vocab = &m->full_vocab;
     }
-    halo_run_workers(mthr, parse_merges_worker, mchunks, sizeof(*mchunks));
+    halo_run_workers(m->pool, mthr, parse_merges_worker, mchunks, sizeof(*mchunks));
 
     TableBuild pairs = {.pairs = &m->merges, .cut_model = m, .spiece = is_spiece};
     uint32_t total_merges = 0;
@@ -1708,12 +1709,12 @@ free_vocab:
     }
     if (mok && total_merges) {
         mok = halo_merge_table_init(&m->merges, total_merges, (uint32_t)max_id < HALO_PAIR_ID_LIMIT);
-        if (mok && !halo_build_tables(&pairs, 1, mthr)) {
+        if (mok && !halo_build_tables(m->pool, &pairs, 1, mthr)) {
             free(m->cuts);
             m->cuts = NULL;
             halo_merge_table_free(&m->merges);
             mok = halo_merge_table_init(&m->merges, total_merges, false);
-            if (mok) mok = halo_build_tables(&pairs, 1, mthr);
+            if (mok) mok = halo_build_tables(m->pool, &pairs, 1, mthr);
         }
         m->merges.size = total_merges;
     }

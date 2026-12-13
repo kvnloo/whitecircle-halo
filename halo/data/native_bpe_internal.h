@@ -183,6 +183,8 @@ typedef struct {
     int32_t id;
 } HaloCut;
 
+typedef struct HaloPool HaloPool;
+
 typedef struct {
     int mode;
     int normalizer;
@@ -206,6 +208,7 @@ typedef struct {
     HaloU32Table spiece_cp;
     HaloPrefixTrie trie;
     HaloCut* cuts;
+    HaloPool* pool;
 } HaloBpeModel;
 
 /* -------------------------------------------------------------------------
@@ -242,6 +245,8 @@ typedef struct {
     int32_t token_id;
 } HaloSplitHit;
 
+enum { HALO_BORROWED = -1, HALO_HUGE_PAGE = 2U << 20 };
+
 typedef struct {
     int32_t* data;
     size_t len;
@@ -257,16 +262,26 @@ typedef struct {
 } HaloFallbackSpan;
 
 /* Keep the memo an exact power of two. Only displaced probes need to wrap. */
-enum { WORD_BITS = 19, WORD_CAP = 1U << WORD_BITS, WORD_PROBES = 15, WORD_BATCH = 128 };
+enum {
+    WORD_BITS = 21,
+    WORD_CAP = 1U << WORD_BITS,
+    WORD_PROBES = 15,
+    WORD_BATCH = 128,
+    WORD_OV_CAP = (1U << 20) - 16,
+    WORD_OV_TAG = 0x40U
+};
 typedef struct {
     uint64_t k0, k1;
     int32_t ids[3];
-    uint32_t meta;  /* 0 = empty, UINT32_MAX = writing, else (piece code << 8) | ID count */
+    uint32_t meta;  /* 0 = empty, UINT32_MAX = writing, else ((code | OV_TAG?) << 8) | ID count */
 } WordRecord;
 
 typedef struct {
     WordRecord cells[WORD_CAP];
+    int32_t ov_ids[WORD_OV_CAP];
+    uint32_t ov_used;
 } HaloMemo;
+_Static_assert(offsetof(HaloMemo, cells) == 0, "cells must lead HaloMemo");
 
 typedef struct {
     HaloMemo* words;
@@ -619,10 +634,13 @@ typedef struct {
     bool spiece, raw;
 } TableBuild;
 
-/* TU 0: native_bpe_tables.c */
-HALO_INTERNAL void halo_run_workers(int n, void* (*work)(void*), void* chunks, size_t stride);
-HALO_INTERNAL bool halo_build_tables(TableBuild* tables, int table_count, int n);
+/* TU 0: native_bpe_tables.c & native_bpe_pool.c */
+HALO_INTERNAL HaloPool* halo_pool_create(int n);
+HALO_INTERNAL void halo_pool_free(HaloPool* pool);
+HALO_INTERNAL void halo_run_workers(HaloPool* pool, int n, void* (*work)(void*), void* chunks, size_t stride);
+HALO_INTERNAL bool halo_build_tables(HaloPool* pool, TableBuild* tables, int table_count, int n);
 HALO_INTERNAL void* halo_bpe_alloc_buf(size_t nbytes, int32_t* out_used_mmap);
+HALO_INTERNAL void* halo_alloc_aligned(size_t bytes, int32_t* mapped);
 HALO_INTERNAL void halo_bpe_free_buf(void* ptr, size_t nbytes, int32_t used_mmap);
 HALO_INTERNAL void halo_bpe_ensure_static_tables(void);
 HALO_INTERNAL bool halo_bytes_table_init(HaloBytesTable* t, uint32_t expected_items, size_t arena_cap);
@@ -872,6 +890,18 @@ int64_t halo_bpe_encode_one(
     int32_t split_special_tokens,
     int32_t* out_ids,
     int64_t out_cap
+);
+int32_t halo_bpe_verify_batch(
+    const HaloBpeModel* model,
+    const uint8_t* text,
+    const int32_t* offsets,
+    int32_t n_added,
+    const int32_t* added_ids,
+    const uint8_t* special,
+    int32_t n_probes,
+    const int32_t* id_offsets,
+    const int32_t* ids,
+    int32_t split_special
 );
 
 #endif /* HALO_NATIVE_BPE_INTERNAL_H */

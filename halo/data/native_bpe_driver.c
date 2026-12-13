@@ -101,12 +101,19 @@ typedef struct {
 } TokTaskChunk;
 
 typedef struct {
+    int32_t* base;
+    size_t bytes;
+    int32_t mapped;
+} OutputSlabs;
+
+typedef struct {
     TokTaskChunk* chunks;
     int64_t num_chunks;
     int64_t total_rows;
     int64_t total_tokens;
     int32_t status; /* 0=ok, 1=fallback_needed, 2=error */
     int32_t emit_mask;
+    OutputSlabs slabs;
 } HaloChunkedTokResult;
 
 typedef struct {
@@ -127,6 +134,59 @@ typedef struct {
     TokTaskChunk* out_chunks;
 } TokWorkShared;
 
+typedef struct {
+    TokWorkShared* shared;
+    int32_t* cursor;
+    size_t available;
+    bool failed;
+} TokWorker;
+
+typedef struct {
+    uint8_t* begin;
+    size_t bytes;
+} MemoStripe;
+
+/* Fault the shared table concurrently so workers don't serialize on first huge-page faults. */
+static void* populate_stripe(void* arg) {
+    MemoStripe* stripe = arg;
+#if defined(__linux__) && defined(MADV_POPULATE_WRITE)
+    if (madvise(stripe->begin, stripe->bytes, MADV_POPULATE_WRITE) == 0) return NULL;
+#endif
+    volatile uint8_t* p = (volatile uint8_t*)stripe->begin;
+    for (size_t i = 0; i < stripe->bytes; i += 4096) p[i] = 0;
+    return NULL;
+}
+
+static inline bool supports_shared_memo(const HaloBpeModel* m) {
+    return m->mode == HALO_MODE_BYTELEVEL_O200K || m->mode == HALO_MODE_BYTELEVEL_TEKKEN ||
+           m->mode == HALO_MODE_SPIECE_ASCII || m->mode == HALO_MODE_SPIECE_FULL;
+}
+
+static HaloMemo* alloc_shared_memo(const HaloBpeModel* m, int threads, int32_t* out_mapped, size_t* out_bytes) {
+    const size_t align_mask = HALO_HUGE_PAGE - 1;
+    size_t table_bytes = (sizeof(HaloMemo) + align_mask) & ~align_mask;
+    HaloMemo* memo = halo_alloc_aligned(table_bytes, out_mapped);
+    *out_bytes = table_bytes;
+    if (!memo) return NULL;
+    if (!*out_mapped) {
+        memset(memo, 0, sizeof(*memo));
+        return memo;
+    }
+    enum { MAX_STRIPES = 64 };
+    int pages = (int)(table_bytes / HALO_HUGE_PAGE);
+    if (pages < 1) pages = 1;
+    int count = threads < pages ? threads : pages;
+    if (count > MAX_STRIPES) count = MAX_STRIPES;
+    MemoStripe stripes[MAX_STRIPES];
+    for (int i = 0; i < count; ++i) {
+        int lo = (i * pages) / count, hi = ((i + 1) * pages) / count;
+        stripes[i].begin = (uint8_t*)memo + (size_t)lo * HALO_HUGE_PAGE;
+        stripes[i].bytes = (size_t)(hi - lo) * HALO_HUGE_PAGE;
+    }
+    halo_run_workers(m->pool, count, populate_stripe, stripes, sizeof(*stripes));
+    return memo;
+}
+
 static inline void locate_chunk(
     int32_t n_chunks, const int64_t* row_ends, int64_t global_phys, int32_t* out_ci, int64_t* out_local
 ) {
@@ -146,9 +206,13 @@ static inline void locate_chunk(
 }
 
 static void* tok_chunked_worker(void* arg) {
-    TokWorkShared* sh = (TokWorkShared*)arg;
+    TokWorker* worker = (TokWorker*)arg;
+    TokWorkShared* sh = worker->shared;
     HaloThreadScratch sc;
-    if (!halo_scratch_init(&sc)) return NULL;
+    if (!(sh->words ? halo_scratch_init_tiny(&sc) : halo_scratch_init(&sc))) {
+        worker->failed = true;
+        return NULL;
+    }
     sc.words = sh->words;
 
     const bool add_eos = (sh->eos_id >= 0);
@@ -174,21 +238,28 @@ static void* tok_chunked_worker(void* arg) {
             tc->status = 2;
             continue;
         }
-        /* Estimate task token count tightly from input slice bytes (~3.2 bytes/token + EOS) to minimize page faults. */
-        size_t est_toks = (size_t)n_local * 64U + 1024U;
-        if (!sh->indices_ptr && sh->n_in_chunks == 1) {
-            int64_t s0 = 0, e0 = 0, s1 = 0, e1 = 0;
-            const HaloArrowStringChunk* ch0 = &sh->in_chunks[0];
-            read_arrow_str_bounds(ch0->offsets_ptr, ch0->is_large, ch0->array_offset + r0, &s0, &e0);
-            read_arrow_str_bounds(ch0->offsets_ptr, ch0->is_large, ch0->array_offset + r1 - 1, &s1, &e1);
-            if (e1 > s0) {
-                size_t bytes = (size_t)(e1 - s0);
-                est_toks = (bytes >> 2) + (bytes >> 4) + (size_t)n_local + 2048U;
+        /* Borrow the uncommitted tail directly; halo_tokbuf_grow detaches on overflow. */
+        bool borrowed = worker->available >= 1024;
+        if (borrowed) {
+            tc->tokens = (HaloTokenBuf){
+                .data = worker->cursor, .len = 0, .cap = worker->available, .used_mmap = HALO_BORROWED, .oom = false
+            };
+        } else {
+            size_t est_toks = (size_t)n_local * 64U + 1024U;
+            if (!sh->indices_ptr && sh->n_in_chunks == 1) {
+                int64_t s0 = 0, e0 = 0, s1 = 0, e1 = 0;
+                const HaloArrowStringChunk* ch0 = &sh->in_chunks[0];
+                read_arrow_str_bounds(ch0->offsets_ptr, ch0->is_large, ch0->array_offset + r0, &s0, &e0);
+                read_arrow_str_bounds(ch0->offsets_ptr, ch0->is_large, ch0->array_offset + r1 - 1, &s1, &e1);
+                if (e1 > s0) {
+                    size_t bytes = (size_t)(e1 - s0);
+                    est_toks = (bytes >> 2) + (bytes >> 4) + (size_t)n_local + 2048U;
+                }
             }
-        }
-        if (!halo_tokbuf_init(&tc->tokens, est_toks, true)) {
-            tc->status = 2;
-            continue;
+            if (!halo_tokbuf_init(&tc->tokens, est_toks, true)) {
+                tc->status = 2;
+                continue;
+            }
         }
 
         tc->offsets[0] = 0;
@@ -239,6 +310,13 @@ static void* tok_chunked_worker(void* arg) {
         } else if (tc->tokens.oom || sc.oom || tc->status != 0) {
             tc->status = 2;
         } else {
+            if (borrowed && tc->tokens.used_mmap == HALO_BORROWED) {
+                size_t used = (tc->tokens.len + 15U) & ~(size_t)15U;
+                if (used > worker->available) used = worker->available;
+                worker->cursor += used;
+                worker->available -= used;
+                tc->tokens.cap = tc->tokens.len;
+            }
             tc->num_rows = kept;
             if (sh->emit_mask && tc->tokens.len > 0) {
                 tc->mask_bytes = tc->tokens.len;
@@ -315,10 +393,8 @@ void* halo_bpe_tokenize_arrow_chunked(
     /* Keep byte-balanced chunks small enough that one slow worker doesn't
      * determine the wall time. The last task still owns its Arrow buffers. */
     bool parallel = threads > 1 && num_rows >= 2048;
-    bool shared = parallel && total_bytes >= (1U << 20) &&
-                  (m->mode == HALO_MODE_BYTELEVEL_O200K || m->mode == HALO_MODE_BYTELEVEL_TEKKEN ||
-                   m->mode == HALO_MODE_SPIECE_ASCII || m->mode == HALO_MODE_SPIECE_FULL);
-    int64_t n_tasks = threads * (shared ? 8 : parallel ? 2 : 1);
+    bool shared = parallel && total_bytes >= (1U << 20) && supports_shared_memo(m);
+    int64_t n_tasks = threads * (shared ? 16 : parallel ? 2 : 1);
     if (n_tasks > num_rows) n_tasks = num_rows;
 
     int64_t* bounds = (int64_t*)calloc((size_t)(n_tasks + 1), sizeof(int64_t));
@@ -372,33 +448,30 @@ void* halo_bpe_tokenize_arrow_chunked(
     sh.split_special = split_special_tokens;
     sh.out_chunks = out_chunks;
     int32_t mapped = 0;
-    size_t table_bytes = sizeof(HaloMemo);
+    size_t table_bytes = 0;
+    size_t stride = 0;
     if (shared) {
-        sh.words = halo_bpe_alloc_buf(table_bytes, &mapped);
-        /* The full record array is probed at random. Establish writable
-         * pages before workers compete for the same first faults. */
-        if (sh.words && mapped) {
-#if defined(__linux__) && defined(MADV_POPULATE_WRITE)
-            if (madvise(sh.words, table_bytes, MADV_POPULATE_WRITE) != 0)
-#endif
-            {
-                volatile unsigned char* bytes = (volatile unsigned char*)sh.words;
-                for (size_t i = 0; i < table_bytes; i += 4096) bytes[i] = 0;
-            }
-        }
-        if (sh.words && !mapped) memset(sh.words, 0, table_bytes);
+        sh.words = alloc_shared_memo(m, threads, &mapped, &table_bytes);
+        const size_t align_mask = HALO_HUGE_PAGE - 1;
+        size_t share = (size_t)total_bytes / (size_t)threads;
+        stride = (share + share / 2 + align_mask) & ~align_mask;
+        res->slabs.bytes = stride * (size_t)threads;
+        res->slabs.base = halo_alloc_aligned(res->slabs.bytes, &res->slabs.mapped);
     }
 
-    pthread_t th[32];
-    int started = 0;
-    for (int t = 1; t < threads; ++t) {
-        if (pthread_create(&th[started], NULL, tok_chunked_worker, &sh) == 0) ++started;
+    TokWorker workers[HALO_BUILD_THREADS];
+    for (int i = 0; i < threads; ++i) {
+        workers[i] = (TokWorker){.shared = &sh};
+        if (res->slabs.base) {
+            workers[i].available = stride / sizeof(int32_t);
+            workers[i].cursor = res->slabs.base + (size_t)i * workers[i].available;
+        }
     }
-    tok_chunked_worker(&sh);
-    for (int t = 0; t < started; ++t) pthread_join(th[t], NULL);
+    halo_run_workers(m->pool, threads, tok_chunked_worker, workers, sizeof(*workers));
     halo_bpe_free_buf(sh.words, table_bytes, mapped);
 
     int32_t worst = 0;
+    for (int i = 0; i < threads; ++i) if (workers[i].failed) worst = 2;
     int64_t tot_r = 0, tot_t = 0;
     for (int64_t k = 0; k < n_tasks; ++k) {
         if (out_chunks[k].status > worst) worst = out_chunks[k].status;
@@ -468,6 +541,7 @@ void halo_bpe_chunked_free(void* res_ptr) {
         }
         free(r->chunks);
     }
+    halo_bpe_free_buf(r->slabs.base, r->slabs.bytes, r->slabs.mapped);
     free(r);
 }
 
@@ -614,6 +688,7 @@ typedef struct {
     int32_t overflow_mode; /* 0=bfd, 1=bfd_split, 2=wrapped */
     int32_t eos_id;        /* <0 means no EOS */
     const HaloThreadScratch* warm_sc;
+    HaloMemo* words;
     PackedBatchOut* out_batches;
     FusedSlab* slabs;
     size_t slab_bytes;
@@ -646,8 +721,9 @@ static void* fused_pack_worker(void* arg) {
         slab->used = 0;
     }
     HaloThreadScratch sc;
-    if (!halo_scratch_init(&sc)) return NULL;
-    if (sh->warm_sc) {
+    if (!(sh->words ? halo_scratch_init_tiny(&sc) : halo_scratch_init(&sc))) return NULL;
+    sc.words = sh->words;
+    if (!sh->words && sh->warm_sc) {
         if (!halo_scratch_copy_warm(&sc, sh->warm_sc)) {
             halo_scratch_free(&sc);
             return NULL;
@@ -1154,6 +1230,11 @@ void* halo_bpe_tokenize_and_pack_bfd(
     sh.overflow_mode = overflow_mode;
     sh.eos_id = eos_id;
     sh.warm_sc = NULL;
+    int32_t memo_mapped = 0;
+    size_t memo_bytes = 0;
+    if (threads > 1 && total_input_bytes >= (1U << 20) && supports_shared_memo(m)) {
+        sh.words = alloc_shared_memo(m, threads, &memo_mapped, &memo_bytes);
+    }
     sh.out_batches = out_batches;
     sh.slabs = slabs;
     sh.slab_bytes = slab_bytes;
@@ -1163,13 +1244,8 @@ void* halo_bpe_tokenize_and_pack_bfd(
         wargs[t].sh = &sh;
         wargs[t].tid = t;
     }
-    if (threads == 1) {
-        fused_pack_worker(&wargs[0]);
-    } else {
-        pthread_t th[32];
-        for (int t = 0; t < threads; ++t) pthread_create(&th[t], NULL, fused_pack_worker, &wargs[t]);
-        for (int t = 0; t < threads; ++t) pthread_join(th[t], NULL);
-    }
+    halo_run_workers(m->pool, threads, fused_pack_worker, wargs, sizeof(*wargs));
+    halo_bpe_free_buf(sh.words, memo_bytes, memo_mapped);
 
     int32_t worst = 0;
     int64_t tot_bins = 0, tot_elems = 0;

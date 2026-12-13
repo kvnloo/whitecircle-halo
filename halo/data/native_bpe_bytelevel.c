@@ -209,9 +209,8 @@ static inline halo_v32u8 ascii_range(halo_v32u8 v, uint8_t first, uint8_t count)
     return (halo_v32u8)((halo_v32s8)(v + (uint8_t)(128 - first)) < (int8_t)(count - 128));
 }
 
-/* Bit i marks a boundary just before byte i. Stop before ambiguous joins
- * (including Unicode, newlines and contractions) and let the scalar scanner
- * restart on the last, not yet committed, piece. */
+/* Bit i marks a boundary just before byte i. Never commit the last piece:
+ * the rest of the document can extend it, including across the tile edge. */
 static inline uint64_t ascii_piece_breaks(const uint8_t* p, bool contractions, bool* blocked) {
     halo_v32u8 a, b;
     memcpy(&a, p, 32);
@@ -221,7 +220,12 @@ static inline uint64_t ascii_piece_breaks(const uint8_t* p, bool contractions, b
     uint64_t lower = mask64(ascii_range(a, 'a', 26), ascii_range(b, 'a', 26));
     uint64_t upper = mask64(ascii_range(a, 'A', 26), ascii_range(b, 'A', 26));
     uint64_t digit = mask64(ascii_range(a, '0', 10), ascii_range(b, '0', 10));
-    uint64_t punct = ~(lower | upper | digit | space);
+    uint64_t nl = 0;
+    if (stop) {
+        nl = mask64((a == '\r') | (a == '\n'), (b == '\r') | (b == '\n'));
+        stop &= ~nl;
+    }
+    uint64_t punct = ~(lower | upper | digit | space | nl);
     /* A single punctuation byte may introduce a word unless already
      * consumed by a punctuation run (which may start with a space). */
     uint64_t in_punct = punct & ((punct | space) << 1);
@@ -229,11 +233,41 @@ static inline uint64_t ascii_piece_breaks(const uint8_t* p, bool contractions, b
     uint64_t joined = in_punct | ((lower | upper) & ((prefix | upper) << 1))
                                | (lower & (lower << 1));
     stop |= space & (space << 1);
+    if (nl) {
+        joined |= nl & ((punct | space | nl) << 1);
+        /* Whitespace can consume through the last newline, and punctuation
+         * through a mixed newline/slash suffix. Restart the unfinished piece
+         * when deciding either join requires more than adjacent classes. */
+        uint64_t after_nl = nl << 1;
+        uint64_t before_ws = ((space | nl | stop) >> 1) | (UINT64_C(1) << 63);
+        stop |= after_nl & ((space & before_ws) | mask64(a == '/', b == '/'));
+    }
     if (contractions) {
-        stop |= mask64(a == '\'', b == '\'');
+        uint64_t quotes = mask64(a == '\'', b == '\'') & ((lower | upper) << 1);
+        while (quotes) {
+            unsigned i = (unsigned)__builtin_ctzll(quotes);
+            uint64_t q = UINT64_C(1) << i;
+            quotes &= quotes - 1;
+            /* The caller guarantees at least two lookahead bytes. */
+            size_t n = match_contraction_ci(p, i, 66);
+            if (n) {
+                uint64_t end = q << n;
+                joined |= (end - q); /* The quote and all suffix letters. */
+                joined &= ~end;
+                quotes &= ~end; /* One contraction per word. */
+            }
+        }
         uint64_t pairs = digit & (digit << 1);
         joined |= pairs;
-        stop |= pairs & (pairs << 2);
+        uint64_t fourth = pairs & (pairs << 2);
+        while (fourth) {
+            uint64_t first = fourth & -fourth;
+            uint64_t end = (digit + first) & ~digit;
+            uint64_t run = end - first;
+            /* Split every third byte, anchored to this digit run. */
+            joined &= ~(run & (first * UINT64_C(0x9249249249249249)));
+            fourth &= ~run;
+        }
     }
     /* Retain only complete pieces; unsigned wrap keeps all bits when
      * there is no stop. The start of the block isn't an end boundary. */
@@ -269,7 +303,7 @@ static void tokenize_bl_o200k_tekken(
         size_t ep;
 #if defined(__AVX2__)
         /* Last possible piece starts at byte 62; the key load reads 16. */
-        if (sc->words && len - pos >= 78 && (int8_t)b0 >= ' ') {
+        if (sc->words && len - pos >= 78 && b0 < 0x80U) {
             bool blocked;
             uint64_t splits = ascii_piece_breaks(s + pos, has_contraction, &blocked);
             if (HALO_LIKELY(splits)) {

@@ -720,9 +720,15 @@ static HALO_NOINLINE int32_t* resolve_word(
             cell = slot;
             break;
         }
-        if ((meta >> 8) == q->code && slot->k0 == q->key[0] && slot->k1 == q->key[1]) {
-            memcpy(out, slot->ids, sizeof(slot->ids));
-            return out + (uint8_t)meta;
+        uint32_t tag = meta >> 8;
+        if ((tag & ~WORD_OV_TAG) == q->code && slot->k0 == q->key[0] && slot->k1 == q->key[1]) {
+            uint32_t cnt = (uint8_t)meta;
+            if (HALO_LIKELY(!(tag & WORD_OV_TAG))) {
+                memcpy(out, slot->ids, sizeof(slot->ids));
+            } else {
+                memcpy(out, sc->words->ov_ids + (uint32_t)slot->ids[0], cnt * sizeof(int32_t));
+            }
+            return out + cnt;
         }
     }
 
@@ -752,13 +758,29 @@ static HALO_NOINLINE int32_t* resolve_word(
     /* Losing the claim only costs a future lookup; the caller already
      * has the exact result. Never wait for or overwrite another writer. */
     uint32_t empty = 0;
-    if (cell && count > 0 && count <= 3 &&
-        __atomic_compare_exchange_n(&cell->meta, &empty, UINT32_MAX, false,
-                                    __ATOMIC_RELAXED, __ATOMIC_RELAXED)) {
-        cell->k0 = q->key[0];
-        cell->k1 = q->key[1];
-        memcpy(cell->ids, out, count * sizeof(int32_t));
-        __atomic_store_n(&cell->meta, (q->code << 8) | (uint32_t)count, __ATOMIC_RELEASE);
+    if (cell && count > 0 && count <= 255) {
+        uint32_t ov_off = 0;
+        if (count > 3) {
+            if (__atomic_load_n(&sc->words->ov_used, __ATOMIC_RELAXED) + (uint32_t)count > WORD_OV_CAP) {
+                cell = NULL;
+            } else {
+                ov_off = __atomic_fetch_add(&sc->words->ov_used, (uint32_t)count, __ATOMIC_RELAXED);
+                if (ov_off > WORD_OV_CAP || count > WORD_OV_CAP - ov_off) cell = NULL;
+            }
+        }
+        if (cell && __atomic_compare_exchange_n(&cell->meta, &empty, UINT32_MAX, false,
+                                                __ATOMIC_RELAXED, __ATOMIC_RELAXED)) {
+            cell->k0 = q->key[0];
+            cell->k1 = q->key[1];
+            if (count <= 3) {
+                memcpy(cell->ids, out, count * sizeof(int32_t));
+                __atomic_store_n(&cell->meta, (q->code << 8) | (uint32_t)count, __ATOMIC_RELEASE);
+            } else {
+                memcpy(sc->words->ov_ids + ov_off, out, count * sizeof(int32_t));
+                cell->ids[0] = (int32_t)ov_off;
+                __atomic_store_n(&cell->meta, ((q->code | WORD_OV_TAG) << 8) | (uint32_t)count, __ATOMIC_RELEASE);
+            }
+        }
     }
     return out + count;
 }
