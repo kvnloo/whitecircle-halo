@@ -707,6 +707,28 @@ HALO_INTERNAL size_t halo_populate_spiece_symbols(
 );
 HALO_INTERNAL bool halo_ensure_sym_cap(HaloThreadScratch* sc, size_t need);
 HALO_INTERNAL bool halo_ensure_piece_out_cap(HaloThreadScratch* sc, size_t need);
+HALO_INTERNAL bool halo_arena_append_val(HaloThreadScratch* sc, const int32_t* vals, size_t n, uint32_t* out_off);
+HALO_INTERNAL bool halo_arena_append_key(HaloThreadScratch* sc, const uint8_t* p, size_t n, uint32_t* out_off);
+HALO_INTERNAL void halo_store_inline_and_emit(
+    HaloInlineSlot* slot,
+    uint64_t raw,
+    size_t len,
+    HaloThreadScratch* sc,
+    HaloTokenBuf* dst
+);
+HALO_INTERNAL void halo_store_fast16_and_emit(
+    HaloFast16Slot* slot,
+    uint64_t k0,
+    uint64_t k1,
+    size_t len,
+    HaloThreadScratch* sc,
+    HaloTokenBuf* dst
+);
+static inline uint64_t halo_load_tail_u64(const uint8_t* p, size_t len) {
+    uint64_t v = 0;
+    memcpy(&v, p, len);
+    return v;
+}
 HALO_INTERNAL HALO_NOINLINE void halo_encode_bytelevel_miss(
     const HaloBpeModel* model,
     const uint8_t* p,
@@ -864,7 +886,7 @@ static inline size_t halo_match_contraction_ci(const uint8_t* s, size_t pos, siz
     return 0;
 }
 
-HALO_INTERNAL HALO_NOINLINE size_t halo_scan_bl_o200k_scalar(
+HALO_INTERNAL size_t halo_scan_bl_o200k_scalar(
     const HaloBpeModel* model,
     const uint8_t* s,
     size_t pos,
@@ -873,7 +895,7 @@ HALO_INTERNAL HALO_NOINLINE size_t halo_scan_bl_o200k_scalar(
     size_t max_digits,
     bool* out_has_fb
 );
-HALO_INTERNAL HALO_NOINLINE int32_t* halo_emit_bl_hot(
+HALO_INTERNAL int32_t* halo_emit_bl_hot(
     const HaloBpeModel* model,
     const uint8_t* p,
     size_t plen,
@@ -924,8 +946,8 @@ HALO_INTERNAL HALO_NOINLINE size_t halo_scan_unicode_bl_piece(
     bool* out_has_fb
 );
 
-/* TU 4: native_bpe_spiece.c & native_bpe_spiece_slow.c */
-HALO_INTERNAL HALO_NOINLINE int32_t* halo_spiece_scan_scalar_step(
+/* TU 4: native_bpe_spiece.c, native_bpe_spiece_scalar.c & native_bpe_spiece_slow.c */
+HALO_INTERNAL int32_t* halo_spiece_scan_scalar_step(
     const HaloBpeModel* model,
     const uint8_t* s,
     size_t len,

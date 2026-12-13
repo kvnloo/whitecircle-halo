@@ -678,7 +678,7 @@ def try_run_native_text_parquet_bake(
 
     num_proc = resolve_map_num_proc(config.num_proc)
     threads = max(1, num_proc)
-    pq_threads = min(threads, max(1, threads - 4)) if (threads >= 8 and not is_native_data_lib_loaded()) else threads
+    pq_threads = min(threads, max(4, threads - 6)) if (threads >= 8 and not is_native_data_lib_loaded()) else threads
 
     def _read_text_column() -> pa.Table:
         res_tbl, _reason = read_table_native(

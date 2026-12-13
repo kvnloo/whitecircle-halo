@@ -22,7 +22,13 @@ from typing import Any
 import pyarrow as pa
 import pyarrow.parquet as pq
 
-from halo.data.native_data_lib import load_native_parquet_lib, native_data_lib_enabled, native_parquet_lib_info
+from halo.data.native_data_lib import (
+    is_native_data_lib_loaded,
+    load_native_data_lib,
+    load_native_parquet_lib,
+    native_data_lib_enabled,
+    native_parquet_lib_info,
+)
 from halo.hardware import available_cpu_count
 
 logger = logging.getLogger(__name__)
@@ -413,7 +419,14 @@ def read_table_native(
         n_plain = int(lib.halo_np_num_plain_tasks(ptr))
         n_dict_page = int(lib.halo_np_num_dict_page_tasks(ptr))
         n_pages = int(lib.halo_np_num_page_tasks(ptr))
-        pool_size = min(threads, max(1, max(n_dict, n_pages)))
+        decode_threads = (
+            min(threads, max(4, threads - 6))
+            if (
+                not zero_copy_chunks and threads >= 8 and native_data_lib_enabled() and not is_native_data_lib_loaded()
+            )
+            else threads
+        )
+        pool_size = min(decode_threads, max(1, max(n_dict, n_pages)))
 
         if pool_size <= 1:
             if n_dict > 0 and lib.halo_np_run_dict_range(ptr, 0, n_dict) != 0:
@@ -545,6 +558,8 @@ def read_table_native(
                 dtype = pa.large_binary() if large else pa.binary()
             arrays.append(pa.Array.from_buffers(dtype, rows, [validity, offsets, values], null_count=null_count))
             names.append(name)
+        if native_data_lib_enabled() and not is_native_data_lib_loaded():
+            load_native_data_lib(init_unicode=True)
         return pa.Table.from_arrays(arrays, names=names), None
     except Exception as exc:
         return None, f"arrow assembly failed: {exc}"

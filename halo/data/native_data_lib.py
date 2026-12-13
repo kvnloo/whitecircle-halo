@@ -47,21 +47,25 @@ _PARQUET_HEADERS: tuple[str, ...] = ("native_parquet_internal.h",)
 
 # Longest BPE units first; tiny fast units last so they backfill slots freed early.
 _BPE_UNITS: tuple[tuple[str, str, bool], ...] = (
-    ("native_bpe_bytelevel.c", "-O2", True),
-    ("native_bpe_spiece.c", "-O2", True),
-    ("native_bpe_memo.c", "-O2", True),
-    ("native_bpe_pairs.c", "-O2", False),
-    ("native_bpe_tables.c", "-Og", False),
+    ("native_bpe_merge_spiece.c", "-O2", True),
+    ("native_bpe_json.c", "-Og", False),
     ("native_bpe_json_workers.c", "-Og", False),
+    ("native_bpe_merge.c", "-O2", True),
+    ("native_bpe_bytelevel.c", "-O2", True),
+    ("native_bpe_bytelevel_scalar.c", "-O2", True),
+    ("native_bpe_spiece.c", "-O2", True),
+    ("native_bpe_spiece_scalar.c", "-O2", True),
+    ("native_bpe_driver.c", "-Og", False),
+    ("native_bpe_memo.c", "-O2", True),
+    ("native_bpe_pairs.c", "-O2", True),
+    ("native_bpe_tables_build.c", "-O1", False),
+    ("native_bpe_tables.c", "-O1", False),
+    ("native_bpe_unicode.c", "-Og", False),
     ("native_bpe_pack.c", "-O0", False),
-    ("native_bpe_driver.c", "-O0", False),
-    ("native_bpe_json.c", "-O0", False),
     ("native_bpe_spiece_slow.c", "-O0", False),
-    ("native_bpe_bytelevel_legacy.c", "-O0", False),
-    ("native_bpe_merge.c", "-O0", False),
     ("fast_c_ops.c", "-O0", False),
-    ("native_bpe_unicode.c", "-O0", False),
     ("native_bpe_pool.c", "-O1", False),
+    ("native_bpe_bytelevel_legacy.c", "-O0", False),
 )
 _C11_UNITS: tuple[tuple[str, str, bool], ...] = (*_PARQUET_UNITS, *_BPE_UNITS)
 _HEADERS: tuple[str, ...] = (
@@ -674,9 +678,9 @@ def _coordinate_compile() -> None:
 
         workers = max(1, min(len(pq_specs) + len(bpe_specs), available_cpu_count()))
         with ThreadPoolExecutor(max_workers=workers) as pool:
-            hot_bpe_futs = [pool.submit(_compile_tu, s) for s in bpe_specs[:4]]
+            hot_bpe_futs = [pool.submit(_compile_tu, s) for s in bpe_specs[:8]]
             pq_futs = [pool.submit(_compile_tu, s) for s in pq_specs]
-            rest_bpe_futs = [pool.submit(_compile_tu, s) for s in bpe_specs[4:]]
+            rest_bpe_futs = [pool.submit(_compile_tu, s) for s in bpe_specs[8:]]
             bpe_futs = [*hot_bpe_futs, *rest_bpe_futs]
 
             pq_errs = [e for f in pq_futs if (e := f.result()) is not None]
