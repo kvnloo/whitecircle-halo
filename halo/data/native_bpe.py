@@ -60,6 +60,29 @@ _RAM_SAMPLE_TTL = 0.25
 _RAM_MAX_CREDIT = 8 << 30
 _ram_sample = threading.local()
 
+_ONES_LOCK = threading.Lock()
+_ONES_ARR: np.ndarray | None = None
+_ONES_BUF: pa.Buffer | None = None
+
+
+def _shared_ones_buffer(length: int) -> pa.Buffer:
+    """Return an immutable int8 buffer of at least `length` ones for attention_mask chunks."""
+    global _ONES_ARR, _ONES_BUF
+    buf = _ONES_BUF
+    if buf is not None and buf.size >= length:
+        return buf
+    with _ONES_LOCK:
+        if _ONES_BUF is not None and _ONES_BUF.size >= length:
+            return _ONES_BUF
+        cap = max(1 << 20, _ONES_BUF.size * 2 if _ONES_BUF is not None else 0)
+        while cap < length:
+            cap *= 2
+        arr = np.ones(cap, dtype=np.int8)
+        arr.setflags(write=False)
+        _ONES_ARR = arr
+        _ONES_BUF = pa.py_buffer(arr)
+        return _ONES_BUF
+
 
 def native_bpe_enabled() -> bool:
     """Whether the pure-C11 native BPE engine is enabled."""
@@ -400,7 +423,7 @@ def tokenize_arrow_native_bpe(
             num_rows,
             int(eos_id),
             c_max_len,
-            1 if emit_mask else 0,
+            0,
             split_special,
             threads,
         )
@@ -426,8 +449,8 @@ def tokenize_arrow_native_bpe(
             empty["attention_mask"] = pa.array([], type=pa.list_(pa.int8()))
         return pa.table(empty)
 
-    ids_chunks: list[pa.Array] = []
-    mask_chunks: list[pa.Array] = []
+    raw_chunks: list[tuple[int, int, pa.Buffer, int]] = []
+    max_toks = 0
     c_r = ctypes.c_int64(0)
     c_t = ctypes.c_int64(0)
     c_off_p = ctypes.c_void_p(0)
@@ -448,24 +471,37 @@ def tokenize_arrow_native_bpe(
         if nrows_k <= 0:
             continue
         off_buf = pa.foreign_buffer(int(c_off_p.value), (nrows_k + 1) * 4, owner)
-        off_arr = pa.Array.from_buffers(pa.int32(), nrows_k + 1, [None, off_buf])
+        val_addr = int(c_val_p.value) if ntoks_k > 0 else 0
+        raw_chunks.append((nrows_k, ntoks_k, off_buf, val_addr))
+        if ntoks_k > max_toks:
+            max_toks = ntoks_k
+
+    list_i32 = pa.list_(pa.int32())
+    list_i8 = pa.list_(pa.int8())
+    empty_i32 = pa.array([], type=pa.int32()) if any(nt == 0 for _, nt, _, _ in raw_chunks) else None
+    ones_buf = _shared_ones_buffer(max_toks) if emit_mask and max_toks > 0 else None
+    empty_i8 = pa.array([], type=pa.int8()) if emit_mask and any(nt == 0 for _, nt, _, _ in raw_chunks) else None
+
+    ids_chunks: list[pa.Array] = []
+    mask_chunks: list[pa.Array] = []
+    for nrows_k, ntoks_k, off_buf, val_addr in raw_chunks:
         if ntoks_k > 0:
-            val_buf = pa.foreign_buffer(int(c_val_p.value), ntoks_k * 4, owner)
+            val_buf = pa.foreign_buffer(val_addr, ntoks_k * 4, owner)
             val_arr = pa.Array.from_buffers(pa.int32(), ntoks_k, [None, val_buf])
         else:
-            val_arr = pa.array([], type=pa.int32())
-        ids_chunks.append(pa.ListArray.from_arrays(off_arr, val_arr))
+            val_arr = empty_i32
+        ids_chunks.append(pa.Array.from_buffers(list_i32, nrows_k, [None, off_buf], children=[val_arr]))
         if emit_mask:
             if ntoks_k > 0:
-                msk_buf = pa.foreign_buffer(int(c_msk_p.value), ntoks_k, owner)
-                msk_arr = pa.Array.from_buffers(pa.int8(), ntoks_k, [None, msk_buf])
+                assert ones_buf is not None
+                msk_arr = pa.Array.from_buffers(pa.int8(), ntoks_k, [None, ones_buf.slice(0, ntoks_k)])
             else:
-                msk_arr = pa.array([], type=pa.int8())
-            mask_chunks.append(pa.ListArray.from_arrays(off_arr, msk_arr))
+                msk_arr = empty_i8
+            mask_chunks.append(pa.Array.from_buffers(list_i8, nrows_k, [None, off_buf], children=[msk_arr]))
 
-    cols: dict[str, Any] = {"input_ids": pa.chunked_array(ids_chunks, type=pa.list_(pa.int32()))}
+    cols: dict[str, Any] = {"input_ids": pa.chunked_array(ids_chunks, type=list_i32)}
     if emit_mask:
-        cols["attention_mask"] = pa.chunked_array(mask_chunks, type=pa.list_(pa.int8()))
+        cols["attention_mask"] = pa.chunked_array(mask_chunks, type=list_i8)
     return pa.table(cols)
 
 

@@ -99,13 +99,33 @@ static HALO_ALWAYS_INLINE size_t merge_short(
     uint64_t scores[SHORT_LIMIT];
     int32_t pos = 0;
     uint64_t best = UINT64_MAX;
-    for (int32_t i = 0; i < n - 1; ++i) {
-        prev[i] = i - 1;
-        next[i] = i + 1;
-        scores[i] = pair_score(t, syms[i], syms[i + 1], packed);
-        if (scores[i] < best) {
-            best = scores[i];
-            pos = i;
+    if (packed) {
+        uint32_t idxs[SHORT_LIMIT];
+        uint64_t tags[SHORT_LIMIT];
+        for (int32_t i = 0; i < n - 1; ++i) {
+            uint64_t h = halo_hash_pair64(((uint64_t)(uint32_t)syms[i] << 32) | (uint32_t)syms[i + 1]);
+            idxs[i] = (uint32_t)h & t->mask;
+            tags[i] = halo_pair_tag(h);
+            __builtin_prefetch(&t->packed[idxs[i]], 0, 2);
+        }
+        for (int32_t i = 0; i < n - 1; ++i) {
+            prev[i] = i - 1;
+            next[i] = i + 1;
+            scores[i] = halo_packed_score_hashed(t, idxs[i], tags[i]);
+            if (scores[i] < best) {
+                best = scores[i];
+                pos = i;
+            }
+        }
+    } else {
+        for (int32_t i = 0; i < n - 1; ++i) {
+            prev[i] = i - 1;
+            next[i] = i + 1;
+            scores[i] = pair_score(t, syms[i], syms[i + 1], false);
+            if (scores[i] < best) {
+                best = scores[i];
+                pos = i;
+            }
         }
     }
     prev[n - 1] = n - 2;
@@ -121,11 +141,22 @@ static HALO_ALWAYS_INLINE size_t merge_short(
             if (no_single) out[1] = syms[next[0]];
             return min_output;
         }
-        if (after >= 0) {
+        if (packed && before >= 0 && after >= 0) {
             prev[after] = pos;
-            scores[pos] = pair_score(t, merged, syms[after], packed);
+            uint64_t ha = halo_hash_pair64(((uint64_t)(uint32_t)merged << 32) | (uint32_t)syms[after]);
+            uint64_t hb = halo_hash_pair64(((uint64_t)(uint32_t)syms[before] << 32) | (uint32_t)merged);
+            uint32_t ia = (uint32_t)ha & t->mask, ib = (uint32_t)hb & t->mask;
+            __builtin_prefetch(&t->packed[ia], 0, 2);
+            __builtin_prefetch(&t->packed[ib], 0, 2);
+            scores[pos] = halo_packed_score_hashed(t, ia, halo_pair_tag(ha));
+            scores[before] = halo_packed_score_hashed(t, ib, halo_pair_tag(hb));
+        } else {
+            if (after >= 0) {
+                prev[after] = pos;
+                scores[pos] = pair_score(t, merged, syms[after], packed);
+            }
+            if (before >= 0) scores[before] = pair_score(t, syms[before], merged, packed);
         }
-        if (before >= 0) scores[before] = pair_score(t, syms[before], merged, packed);
 
         /* The left endpoint survives every contraction. Seed from its
          * edge and compare only the other live pairs, never the tail.

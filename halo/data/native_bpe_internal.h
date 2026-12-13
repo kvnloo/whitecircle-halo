@@ -405,16 +405,18 @@ static inline int32_t halo_pair_id(uint64_t score) {
 
 /* The loader uses packed slots only when every model ID fits in 18 bits.
  * Merging two model symbols therefore preserves this bound inductively. */
-static HALO_ALWAYS_INLINE uint64_t halo_packed_score(const HaloMergeTable* t, uint32_t left, uint32_t right) {
-    uint64_t hash = halo_hash_pair64(((uint64_t)left << 32) | right);
-    uint32_t idx = (uint32_t)hash & t->mask;
-    uint64_t tag = halo_pair_tag(hash);
+static HALO_ALWAYS_INLINE uint64_t halo_packed_score_hashed(const HaloMergeTable* t, uint32_t idx, uint64_t tag) {
     for (;;) {
         uint64_t diff = t->packed[idx] ^ tag;
         /* Negative = terminal slot; non-negative and < 2^37 = match. */
         if (HALO_LIKELY((int64_t)diff < (INT64_C(1) << HALO_PAIR_PAYLOAD_BITS))) return diff << 1;
         if (!halo_advance_pair(&idx, &tag)) return UINT64_MAX;
     }
+}
+
+static HALO_ALWAYS_INLINE uint64_t halo_packed_score(const HaloMergeTable* t, uint32_t left, uint32_t right) {
+    uint64_t hash = halo_hash_pair64(((uint64_t)left << 32) | right);
+    return halo_packed_score_hashed(t, (uint32_t)hash & t->mask, halo_pair_tag(hash));
 }
 
 static inline uint64_t halo_load_u64_fast(const uint8_t* p, size_t len, const uint8_t* buf_end) {
