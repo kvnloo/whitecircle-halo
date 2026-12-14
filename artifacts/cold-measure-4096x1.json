@@ -1,0 +1,100 @@
+{
+  "point": "4096x1",
+  "model_download_s": 4.6,
+  "measures": [
+    {
+      "point": "4096x1",
+      "side": "head",
+      "rc": 0,
+      "measure_with_data_s": 125.4,
+      "result": {
+        "row": "qwen3-4b-sft-lora-1gpu",
+        "point": "4096x1",
+        "unit": "tokens/s/GPU",
+        "rate": 16894.732432536304,
+        "seconds": 59.7,
+        "peak_mem_allocated_gib": 27.150397777557373,
+        "peak_mem_reserved_gib": 29.029296875,
+        "time_to_first_step_s": 29.589857578277588,
+        "batch_digests_sha256": "3486e2dd44fb8a6ee5037a845206a4d240197cd568946913932437fab3fe9118",
+        "step1_loss": 1.8083072900772095,
+        "last_step": 100,
+        "last_loss": 0.9345901608467102,
+        "world_size": 1,
+        "gpu_name": "NVIDIA RTX PRO 6000 Blackwell Server Edition",
+        "data_sha256": {
+          "4096": "4c6220119bc3b3aae3eb879a2b9396914c66a81bf408bdfc735f38f39fe814e0"
+        },
+        "kit": {
+          "scripts/benchmarks/reference/compare.py": "e3eb61ee95a1f9976fe4c6fa3c48e31bfaa6fee0a0739c854438d6dcb4cbeaf2",
+          "scripts/benchmarks/reference/rows.py": "760f881f23db1ede9c0a21708ca598f7cda6d32f4bcecda1d50ce3fcf8c19940",
+          "scripts/benchmarks/reference/provenance.py": "936abff5c178d978b378aed7ce4ba600810cd8bbc6defe8cb1c5a99e424a5c8b",
+          "scripts/benchmarks/reference/launching.py": "64df16b407aae775ebebaab3652105cae1c18a2d09a74da834053cd134acc0a2",
+          "scripts/benchmarks/reference/judging.py": "9c264a14fd3ab4725260dfc571d1169556bf2efd1415e9d5411c67b224b3ef0d",
+          "scripts/benchmarks/reference/recording.py": "16f0219325679e378c1dd8e7b9c495f4e874fce2b499f6d552c6ff5c43579ec8",
+          "scripts/benchmarks/reference/data.py": "6612ccef1a3e1f726aaf0b6d9534cae97c51023ac8757ce21a0f581508c74ef8",
+          "scripts/benchmarks/reference/canonical.py": "334a061279052b0dcccd49f5812c45c4071773c7648d0c2396c847d108c415ec",
+          "scripts/benchmarks/reference/preference_data.py": "c7ba841ee4e64ef36878e51173814565fc6e4b5efada06509e70ab75fbfa29e8",
+          "scripts/benchmarks/reference/labelled_data.py": "5f805ca7d197b885c8a89590a7e0ab9441c137e8d6f9771527d6178c18db50bc",
+          "scripts/benchmarks/reference/rollouts.py": "94ac934bc24f882aed3ab40bf56e43b8715d9045ec13da1824cb1867c8875a47",
+          "scripts/benchmarks/reference/preparation.py": "87d0078ca92f6e325ff0c24ee74c8b5c9f8353a07e3cd306bf5de746d509f413",
+          "scripts/benchmarks/reference/rl_metrics.py": "42f6de184b6e1bc6ca88806fdbfbe95035e30c7a191ad3b22b329425c3470f65",
+          "scripts/benchmarks/reference/rows.yaml": "8e7d7a824e3634ca58bef528485d2b064b61a607b64bbaee5ac2d7fe969fe79c",
+          "tests/common/equivalence/revisions.py": "34a84b78f94219ccbb5ab2322cba199fb55440cf31d5eed713fb4a019c9def56",
+          "tests/common/ports.py": "d16162ddf249b2407162d50b7ef5f47e7e6e5f07b422445e16ef374e32973507",
+          "scripts/benchmarks/reference/configs/qwen3-4b-sft-lora-1gpu.yaml": "4a12508d23c4207f99ae64e2fab528608a29db33dfae09e80ef49070c0809bb6"
+        }
+      }
+    },
+    {
+      "point": "4096x1",
+      "side": "base",
+      "rc": 0,
+      "measure_with_data_s": 132.3,
+      "result": {
+        "row": "qwen3-4b-sft-lora-1gpu",
+        "point": "4096x1",
+        "unit": "tokens/s/GPU",
+        "rate": 7546.242048934375,
+        "seconds": 81.4,
+        "peak_mem_allocated_gib": 12.468501091003418,
+        "peak_mem_reserved_gib": 12.771484375,
+        "time_to_first_step_s": 24.488309144973755,
+        "batch_digests_sha256": "3486e2dd44fb8a6ee5037a845206a4d240197cd568946913932437fab3fe9118",
+        "step1_loss": 1.8139708042144775,
+        "last_step": 100,
+        "last_loss": 0.9307318329811096,
+        "world_size": 1,
+        "gpu_name": "NVIDIA RTX PRO 6000 Blackwell Server Edition",
+        "data_sha256": {
+          "4096": "4c6220119bc3b3aae3eb879a2b9396914c66a81bf408bdfc735f38f39fe814e0"
+        },
+        "kit": {
+          "scripts/benchmarks/reference/compare.py": "e3eb61ee95a1f9976fe4c6fa3c48e31bfaa6fee0a0739c854438d6dcb4cbeaf2",
+          "scripts/benchmarks/reference/rows.py": "760f881f23db1ede9c0a21708ca598f7cda6d32f4bcecda1d50ce3fcf8c19940",
+          "scripts/benchmarks/reference/provenance.py": "936abff5c178d978b378aed7ce4ba600810cd8bbc6defe8cb1c5a99e424a5c8b",
+          "scripts/benchmarks/reference/launching.py": "64df16b407aae775ebebaab3652105cae1c18a2d09a74da834053cd134acc0a2",
+          "scripts/benchmarks/reference/judging.py": "9c264a14fd3ab4725260dfc571d1169556bf2efd1415e9d5411c67b224b3ef0d",
+          "scripts/benchmarks/reference/recording.py": "16f0219325679e378c1dd8e7b9c495f4e874fce2b499f6d552c6ff5c43579ec8",
+          "scripts/benchmarks/reference/data.py": "6612ccef1a3e1f726aaf0b6d9534cae97c51023ac8757ce21a0f581508c74ef8",
+          "scripts/benchmarks/reference/canonical.py": "334a061279052b0dcccd49f5812c45c4071773c7648d0c2396c847d108c415ec",
+          "scripts/benchmarks/reference/preference_data.py": "c7ba841ee4e64ef36878e51173814565fc6e4b5efada06509e70ab75fbfa29e8",
+          "scripts/benchmarks/reference/labelled_data.py": "5f805ca7d197b885c8a89590a7e0ab9441c137e8d6f9771527d6178c18db50bc",
+          "scripts/benchmarks/reference/rollouts.py": "94ac934bc24f882aed3ab40bf56e43b8715d9045ec13da1824cb1867c8875a47",
+          "scripts/benchmarks/reference/preparation.py": "87d0078ca92f6e325ff0c24ee74c8b5c9f8353a07e3cd306bf5de746d509f413",
+          "scripts/benchmarks/reference/rl_metrics.py": "42f6de184b6e1bc6ca88806fdbfbe95035e30c7a191ad3b22b329425c3470f65",
+          "scripts/benchmarks/reference/rows.yaml": "8e7d7a824e3634ca58bef528485d2b064b61a607b64bbaee5ac2d7fe969fe79c",
+          "tests/common/equivalence/revisions.py": "34a84b78f94219ccbb5ab2322cba199fb55440cf31d5eed713fb4a019c9def56",
+          "tests/common/ports.py": "d16162ddf249b2407162d50b7ef5f47e7e6e5f07b422445e16ef374e32973507",
+          "scripts/benchmarks/reference/configs/qwen3-4b-sft-lora-1gpu.yaml": "4a12508d23c4207f99ae64e2fab528608a29db33dfae09e80ef49070c0809bb6"
+        }
+      }
+    }
+  ],
+  "digest_match": true,
+  "head_measure_with_data_s": 125.4,
+  "base_measure_with_data_s": 132.3,
+  "cold_head_total_s": 130.0,
+  "cold_base_total_s": 136.9,
+  "run_minutes_worst_side": 2.28
+}
