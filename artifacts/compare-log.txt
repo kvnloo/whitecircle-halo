@@ -1,0 +1,51 @@
+$ python scripts/benchmarks/reference/compare.py run gemma4-26b-a4b-tokenization-cpu16 --base e4048dd7cbbfbc71dacf58281fa0f9063675af9f --repeats 3 --root /opt/run/ref --out /opt/run/out/gemma4-26b-a4b-tokenization-cpu16
+[compare] scratch root /opt/run/ref (from --root)
+[compare] gemma4-26b-a4b-tokenization-cpu16: 6 measured launches and 2 discarded warm-up launches, each a cold tokenization run over the whole sample on 16 pinned CPUs. A launch an earlier run of the same base, head and kit finished is read back.
+
+
+Downloading bytes:           |  0.00B            [A
+
+Reconstructing (incomplete total...): |          |  0.00B /  0.00B            [A
+
+Fetching 7 files:   0%|          | 0/7 [00:00<?, ?it/s][AWarning: You are sending unauthenticated requests to the HF Hub. Please set a HF_TOKEN to enable higher rate limits and faster downloads.
+12/13/2026 08:09:31 - WARNING - huggingface_hub.utils._http - Warning: You are sending unauthenticated requests to the HF Hub. Please set a HF_TOKEN to enable higher rate limits and faster downloads.
+
+
+Reconstructing (incomplete total...):   0%|          |  0.00B / 32.2MB            [A
+
+Reconstructing (incomplete total...):   0%|          |  0.00B / 32.2MB            [A
+
+Reconstructing (incomplete total...):   0%|          |   208B / 32.2MB            [A
+
+Reconstructing (incomplete total...):   0%|          | 4.02kB / 32.2MB            [A
+
+Reconstructing (incomplete total...):   0%|          | 4.02kB / 32.2MB            [A
+
+Reconstructing (incomplete total...):   0%|          | 25.8kB / 32.2MB            [A
+
+Reconstructing (incomplete total...):   0%|          | 27.5kB / 32.3MB            [A
+Fetching 7 files: 100%|██████████| 7/7 [00:00<00:00, 23.10it/s]
+
+
+Downloading bytes: ██████████| 8.89MB,   ???B/s  [A
+
+Download complete: ██████████| 8.89MB,   ???B/s  [A
+
+Reconstruction complete: 100%|██████████| 32.3MB / 32.3MB,   ???B/s               [A[compare] gemma4-26b-a4b-tokenization-cpu16 whole sample head in /opt/run/out/gemma4-26b-a4b-tokenization-cpu16/sample/warm-up-head
+[compare] gemma4-26b-a4b-tokenization-cpu16 whole sample base in /opt/run/out/gemma4-26b-a4b-tokenization-cpu16/sample/warm-up-base
+[compare] gemma4-26b-a4b-tokenization-cpu16 whole sample base in /opt/run/out/gemma4-26b-a4b-tokenization-cpu16/sample/base-1
+[compare] gemma4-26b-a4b-tokenization-cpu16 whole sample head in /opt/run/out/gemma4-26b-a4b-tokenization-cpu16/sample/head-1
+[compare] gemma4-26b-a4b-tokenization-cpu16 whole sample head in /opt/run/out/gemma4-26b-a4b-tokenization-cpu16/sample/head-2
+[compare] gemma4-26b-a4b-tokenization-cpu16 whole sample base in /opt/run/out/gemma4-26b-a4b-tokenization-cpu16/sample/base-2
+[compare] gemma4-26b-a4b-tokenization-cpu16 whole sample base in /opt/run/out/gemma4-26b-a4b-tokenization-cpu16/sample/base-3
+[compare] gemma4-26b-a4b-tokenization-cpu16 whole sample head in /opt/run/out/gemma4-26b-a4b-tokenization-cpu16/sample/head-3
+gemma4-26b-a4b-tokenization-cpu16: base e4048dd7cbbf, head 6d27f5fa4c9f
+CPU only: 16 map workers on CPUs 0-15
+point                   base text-tokens/s  head text-tokens/s  speedup  checks
+whole sample                   3,265,778.9     1,117,658,951.3  342.233  inputs ok, batch_digests ok
+gain (geometric mean over 1 of 1 points): 342.233 (+34123.3%, 1 points outside noise)
+[compare] wrote /opt/run/out/gemma4-26b-a4b-tokenization-cpu16/result.json
+
+Download complete: ██████████| 8.89MB,   ???B/s  
+
+Reconstruction complete: 100%|██████████| 32.3MB / 32.3MB,   ???B/s  
