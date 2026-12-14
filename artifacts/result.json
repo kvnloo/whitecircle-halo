@@ -1,0 +1,235 @@
+{
+ "row": "nemotron-3.5-lightning-tokenization-cpu16",
+ "method": "tokenization",
+ "launcher": "preparation",
+ "unit": "text-tokens",
+ "model": {
+  "id": "nvidia/NVIDIA-Nemotron-3.5-Lightning-30B-A3B-BF16",
+  "revision": "a9904d24bcc1d289a1950fa9d2b978c47cf903b9"
+ },
+ "cpus_pinned": [
+  0,
+  1,
+  2,
+  3,
+  4,
+  5,
+  6,
+  7,
+  8,
+  9,
+  10,
+  11,
+  12,
+  13,
+  14,
+  15
+ ],
+ "warm_up": "run",
+ "base_commit": "e4048dd7cbbfbc71dacf58281fa0f9063675af9f",
+ "head_commit": "6d27f5fa4c9f7c768bb6a7580cd8103440a08331",
+ "head": {
+  "commit": "6d27f5fa4c9f7c768bb6a7580cd8103440a08331",
+  "modified": false,
+  "changes_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+ },
+ "head_changed_during_run": false,
+ "config": "scripts/benchmarks/reference/configs/preparation-fineweb-edu.yaml",
+ "kit": {
+  "scripts/benchmarks/reference/compare.py": {
+   "head": "e3eb61ee95a1f9976fe4c6fa3c48e31bfaa6fee0a0739c854438d6dcb4cbeaf2",
+   "base": "e3eb61ee95a1f9976fe4c6fa3c48e31bfaa6fee0a0739c854438d6dcb4cbeaf2"
+  },
+  "scripts/benchmarks/reference/rows.py": {
+   "head": "760f881f23db1ede9c0a21708ca598f7cda6d32f4bcecda1d50ce3fcf8c19940",
+   "base": "760f881f23db1ede9c0a21708ca598f7cda6d32f4bcecda1d50ce3fcf8c19940"
+  },
+  "scripts/benchmarks/reference/provenance.py": {
+   "head": "936abff5c178d978b378aed7ce4ba600810cd8bbc6defe8cb1c5a99e424a5c8b",
+   "base": "936abff5c178d978b378aed7ce4ba600810cd8bbc6defe8cb1c5a99e424a5c8b"
+  },
+  "scripts/benchmarks/reference/launching.py": {
+   "head": "64df16b407aae775ebebaab3652105cae1c18a2d09a74da834053cd134acc0a2",
+   "base": "64df16b407aae775ebebaab3652105cae1c18a2d09a74da834053cd134acc0a2"
+  },
+  "scripts/benchmarks/reference/judging.py": {
+   "head": "9c264a14fd3ab4725260dfc571d1169556bf2efd1415e9d5411c67b224b3ef0d",
+   "base": "9c264a14fd3ab4725260dfc571d1169556bf2efd1415e9d5411c67b224b3ef0d"
+  },
+  "scripts/benchmarks/reference/recording.py": {
+   "head": "16f0219325679e378c1dd8e7b9c495f4e874fce2b499f6d552c6ff5c43579ec8",
+   "base": "16f0219325679e378c1dd8e7b9c495f4e874fce2b499f6d552c6ff5c43579ec8"
+  },
+  "scripts/benchmarks/reference/data.py": {
+   "head": "6612ccef1a3e1f726aaf0b6d9534cae97c51023ac8757ce21a0f581508c74ef8",
+   "base": "6612ccef1a3e1f726aaf0b6d9534cae97c51023ac8757ce21a0f581508c74ef8"
+  },
+  "scripts/benchmarks/reference/canonical.py": {
+   "head": "334a061279052b0dcccd49f5812c45c4071773c7648d0c2396c847d108c415ec",
+   "base": "334a061279052b0dcccd49f5812c45c4071773c7648d0c2396c847d108c415ec"
+  },
+  "scripts/benchmarks/reference/preference_data.py": {
+   "head": "c7ba841ee4e64ef36878e51173814565fc6e4b5efada06509e70ab75fbfa29e8",
+   "base": "c7ba841ee4e64ef36878e51173814565fc6e4b5efada06509e70ab75fbfa29e8"
+  },
+  "scripts/benchmarks/reference/labelled_data.py": {
+   "head": "5f805ca7d197b885c8a89590a7e0ab9441c137e8d6f9771527d6178c18db50bc",
+   "base": "5f805ca7d197b885c8a89590a7e0ab9441c137e8d6f9771527d6178c18db50bc"
+  },
+  "scripts/benchmarks/reference/rollouts.py": {
+   "head": "94ac934bc24f882aed3ab40bf56e43b8715d9045ec13da1824cb1867c8875a47",
+   "base": "94ac934bc24f882aed3ab40bf56e43b8715d9045ec13da1824cb1867c8875a47"
+  },
+  "scripts/benchmarks/reference/preparation.py": {
+   "head": "87d0078ca92f6e325ff0c24ee74c8b5c9f8353a07e3cd306bf5de746d509f413",
+   "base": "87d0078ca92f6e325ff0c24ee74c8b5c9f8353a07e3cd306bf5de746d509f413"
+  },
+  "scripts/benchmarks/reference/rl_metrics.py": {
+   "head": "42f6de184b6e1bc6ca88806fdbfbe95035e30c7a191ad3b22b329425c3470f65",
+   "base": "42f6de184b6e1bc6ca88806fdbfbe95035e30c7a191ad3b22b329425c3470f65"
+  },
+  "scripts/benchmarks/reference/rows.yaml": {
+   "head": "8e7d7a824e3634ca58bef528485d2b064b61a607b64bbaee5ac2d7fe969fe79c",
+   "base": "8e7d7a824e3634ca58bef528485d2b064b61a607b64bbaee5ac2d7fe969fe79c"
+  },
+  "tests/common/equivalence/revisions.py": {
+   "head": "34a84b78f94219ccbb5ab2322cba199fb55440cf31d5eed713fb4a019c9def56",
+   "base": "34a84b78f94219ccbb5ab2322cba199fb55440cf31d5eed713fb4a019c9def56"
+  },
+  "tests/common/ports.py": {
+   "head": "d16162ddf249b2407162d50b7ef5f47e7e6e5f07b422445e16ef374e32973507",
+   "base": "d16162ddf249b2407162d50b7ef5f47e7e6e5f07b422445e16ef374e32973507"
+  },
+  "scripts/benchmarks/reference/configs/preparation-fineweb-edu.yaml": {
+   "head": "c013adb6f4eb5ad3ef6599ed04ff7f56849ee04d990d229f94cee8b86e82e3b6",
+   "base": "c013adb6f4eb5ad3ef6599ed04ff7f56849ee04d990d229f94cee8b86e82e3b6"
+  }
+ },
+ "kit_modified": false,
+ "gpu_name": null,
+ "world_size": null,
+ "versions": {
+  "datasets": "5.0.1",
+  "pyarrow": "24.0.0",
+  "python": "3.12.3",
+  "tokenizers": "0.23.1",
+  "transformers": "5.24.1"
+ },
+ "data_sha256": {
+  "text_sha256": "387c4828c71b4461d730216b73216f3bd748445a3dada02bd49e5a1d554933c5",
+  "file_sha256": "6c28be092469c33d983d50786511908b4a77261e8dda3c677e8c2d04f1889bcf"
+ },
+ "repeats": 3,
+ "steps": 0,
+ "seed": null,
+ "points_complete": true,
+ "points_missing": [],
+ "points_outside_row": [],
+ "row_points": [
+  {
+   "key": "sample",
+   "measured": "sample",
+   "label": "whole sample"
+  }
+ ],
+ "max_batch": [],
+ "points": [
+  {
+   "point": "whole sample",
+   "key": "sample",
+   "fit_problems": [],
+   "base_fits": true,
+   "head_fits": true,
+   "base_rate": 3633320.7458314276,
+   "base_repeats": [
+    3273297.2776171206,
+    3633320.7458314276,
+    3720877.3890257366
+   ],
+   "base_launches": [
+    {
+     "tokens_per_second": 3273297.2776171206,
+     "dir": "/opt/run/out/nemotron-3.5-lightning-tokenization-cpu16/sample/base-1"
+    },
+    {
+     "tokens_per_second": 3633320.7458314276,
+     "dir": "/opt/run/out/nemotron-3.5-lightning-tokenization-cpu16/sample/base-2"
+    },
+    {
+     "tokens_per_second": 3720877.3890257366,
+     "dir": "/opt/run/out/nemotron-3.5-lightning-tokenization-cpu16/sample/base-3"
+    }
+   ],
+   "head_rate": 814551518.462939,
+   "head_repeats": [
+    1053699050.2065558,
+    553978157.1168195,
+    814551518.462939
+   ],
+   "head_launches": [
+    {
+     "tokens_per_second": 1053699050.2065558,
+     "dir": "/opt/run/out/nemotron-3.5-lightning-tokenization-cpu16/sample/head-1"
+    },
+    {
+     "tokens_per_second": 553978157.1168195,
+     "dir": "/opt/run/out/nemotron-3.5-lightning-tokenization-cpu16/sample/head-2"
+    },
+    {
+     "tokens_per_second": 814551518.462939,
+     "dir": "/opt/run/out/nemotron-3.5-lightning-tokenization-cpu16/sample/head-3"
+    }
+   ],
+   "noise_margin": 0.7853669713943153,
+   "within_noise": false,
+   "speedup": 224.18926801259929,
+   "checks": {
+    "inputs": {
+     "pass": true,
+     "base": {
+      "tokenizer_sha256": "09cb931bc995f3c3241983c8f224d7a0ba02a985f529216f32ebc1866f8d6ae1",
+      "sample_sha256": "6c28be092469c33d983d50786511908b4a77261e8dda3c677e8c2d04f1889bcf",
+      "workers": 16,
+      "cpus_pinned": [
+       0,
+       1,
+       2,
+       3,
+       4,
+       5,
+       6,
+       7,
+       8,
+       9,
+       10,
+       11,
+       12,
+       13,
+       14,
+       15
+      ],
+      "digest_columns": [
+       "input_ids"
+      ]
+     },
+     "repeats": {}
+    },
+    "batch_digests": {
+     "pass": true,
+     "problems": []
+    }
+   }
+  }
+ ],
+ "verdict": {
+  "gain": 224.1892680125993,
+  "points_measured": 1,
+  "points_outside_noise": 1,
+  "points_fit_on_head_only": [],
+  "failed": [],
+  "pass": true
+ },
+ "wall_seconds": 266.5,
+ "launch_seconds": 264.0,
+ "launches": 8
+}
