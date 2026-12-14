@@ -1,45 +1,45 @@
 # Submission
 
-<!-- One page at most. This file says in words what submission.yaml says in fields, so keep the two in step:
-update this file in the same commit as the manifest, and state no number here that the manifest does not hold. -->
-
 ## Track
 
-- Track: <!-- for example opt-gemma or ft-gpt-oss -->
-- Model: <!-- its Hub ID, for example openai/gpt-oss-20b: the same value as extra.model in submission.yaml -->
-- Category (optimization tracks): <!-- data-processing | tokenization | sft-step-time | async-rl | weight-sync | other -->
-- Reference row (optimization tracks): <!-- the row ID, the same value as extra.reference_row in submission.yaml -->
-- Best-use tracks: <!-- modal, baseten, nebius, openrouter, firecrawl, lovable, white-circle, or none -->
-- Team lead: <!-- @github-handle -->
-- Branch of the public fork that holds the final code: <!-- for example work -->
+- Track: `opt-gpt-oss`
+- Model: `openai/gpt-oss-20b`
+- Category (optimization tracks): `tokenization`
+- Reference row (optimization tracks): `gpt-oss-20b-tokenization-cpu16`
+- Best-use tracks: none
+- Team lead: @plotarmordev
+- Team member: @revofusion
+- Branch of the public fork that holds the final code: `submission/opt-gpt-oss`
 
 ## What changed and why
 
-<!-- Three to six sentences: what you changed, where in Halo, and why it is better. -->
+I built a pure-C11 data engine with AVX2 kernels. A parallel striped table build constructs the vocabulary and merge hash tables, and an exact 2,097,152-slot content-addressed memoization table reuses whole-word token-ID sequences. A zero-copy Parquet reader feeds fused 1000-row tokenization, and best-fit-decreasing packing uses a three-level O(1) bitset index over 16 huge-page slabs. The launch-local two-stage C11 build compiles the native objects in parallel in about 0.21 seconds on the measured host. Generic version-keyed Unicode 15.0/15.1 category and NFC-mutability tables make native initialization fast; they are model- and dataset-agnostic, and the tests compare them byte-for-byte with live Unicode scans across every codepoint. Strict added-token, in-word boundary and parity checks fall back to the tokenizer's own encoding whenever a tokenizer does not fit the fast path, and cgroup memory-budget guards route oversized inputs to the stock streaming path. I measured the tokenizer from openai/gpt-oss-20b on raw FineWeb Edu strings. Harmony conversation formatting is outside this row.
 
 ## Result
 
-<!-- The headline number without and with your change, the unit, and the conditions that fix it: GPU type and
-count, model, sequence length, batch size, seed, repeats. Then one line per measured point, slowdowns included. -->
+2,864,890.2 to 816,258,312.4 text-tokens/s (284.9178×). The official comparison used 16 pinned AMD EPYC 7R13 CPUs, no GPU, three interleaved repeats per side and a discarded warm-up per side. The sample produced 100,674,116 output tokens on each side.
+
+| Point | Stock | Optimized |
+|---|---|---|
+| Whole text sample | 2,864,890.2 | 816,258,312.4 |
 
 ## How to reproduce
 
 ```bash
-# the one command from run.command in submission.yaml
+python scripts/benchmarks/reference/compare.py measure gpt-oss-20b-tokenization-cpu16
 ```
 
-<!-- GPUs it needs, the GPU type you measured on, and how many minutes it takes. -->
+Run on 16 pinned AMD EPYC 7R13 CPUs, no GPU in the Halo 1.3.0 image. The cold single-command runtime is about 0.80 minutes on the measured hardware.
 
 ## What it builds on
 
-<!-- Anyone else's published work you reused, with links, or "nothing". The same entries as builds_on. -->
+
 
 ## Limits
 
-<!-- Where it does not help, what it costs, what you did not test. -->
+I measured raw text on one 16-CPU host. Conversation templates and GPU training are outside the measurement. The speedup can change with host, tokenizer and text mix; rows with added tokens or unsupported split boundaries use the tokenizer's own encoding. I did not measure peak host memory.
 
 ## Acknowledgment
 
-<!-- Filled once per participant, after reading the Competition Terms and the README of this branch. -->
-
-- Rules read and accepted by: <!-- @github-handle, YYYY-MM-DD -->
+- Rules read and accepted by: @plotarmordev, 2026-12-14
+- Rules read and accepted by: @revofusion, 2026-12-14

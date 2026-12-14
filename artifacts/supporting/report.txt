@@ -1,0 +1,23 @@
+$ python scripts/benchmarks/reference/compare.py report /opt/run/out/gpt-oss-20b-data-processing-cpu16
+gpt-oss-20b-data-processing-cpu16: base e4048dd7cbbf, head 6d27f5fa4c9f
+CPU only: 16 map workers on CPUs 0-15
+point                          base rows/s         head rows/s  speedup  checks
+whole sample                       2,851.3           268,096.5   94.027  inputs ok, batch_digests ok
+gain (geometric mean over 1 of 1 points): 94.027 (+9302.7%, 1 points outside noise)
+
+result:
+  metric: rows per second over the whole pinned text sample, on 16 pinned CPUs
+  unit: rows/s
+  repeats: 3
+  baseline: 2851.3
+  value: 268096.5
+  conditions: 'reference row gpt-oss-20b-data-processing-cpu16 (scripts/benchmarks/reference/rows.yaml), CPU only, 16 map
+    workers on CPUs 0-15, a cold run of the whole sample per launch, one discarded warm-up launch per side, 3 interleaved
+    repeats per side, base e4048dd7cbbfbc71dacf58281fa0f9063675af9f, gain 94.0268 (+9302.68%): the geometric mean of the speedups
+    of the 1 points both sides fit, a point within noise counted as 1.0 (none). Not measured: none. Checks passed on every
+    repeat: inputs, batch_digests.'
+  points:
+  - label: whole sample
+    baseline: 2851.3
+    value: 268096.5
+

@@ -1,0 +1,69 @@
+$ python scripts/benchmarks/reference/compare.py run gpt-oss-20b-tokenization-cpu16 --base e4048dd7cbbfbc71dacf58281fa0f9063675af9f --repeats 3 --root /opt/run/ref --out /opt/run/out/gpt-oss-20b-tokenization-cpu16
+[compare] scratch root /opt/run/ref (from --root)
+[compare] gpt-oss-20b-tokenization-cpu16: 6 measured launches and 2 discarded warm-up launches, each a cold tokenization run over the whole sample on 16 pinned CPUs. A launch an earlier run of the same base, head and kit finished is read back.
+/usr/local/lib/python3.12/dist-packages/fla/utils/hardware.py:62: UserWarning: Triton is not supported on current platform, roll back to CPU.
+  _cpu_device_warning()
+{
+ "repo": "HuggingFaceFW/fineweb-edu",
+ "revision": "87f09149ef4734204d70ed1d046ddc9ca3f2b8f9",
+ "file": "sample/10BT/000_00000.parquet",
+ "rows": 100000,
+ "columns": [
+  "id",
+  "text"
+ ],
+ "file_sha256": "6c28be092469c33d983d50786511908b4a77261e8dda3c677e8c2d04f1889bcf",
+ "text_sha256": "387c4828c71b4461d730216b73216f3bd748445a3dada02bd49e5a1d554933c5"
+}
+
+
+Downloading bytes:           |  0.00B            [A
+
+Reconstructing (incomplete total...): |          |  0.00B /  0.00B            [A
+
+Fetching 9 files:   0%|          | 0/9 [00:00<?, ?it/s][AWarning: You are sending unauthenticated requests to the HF Hub. Please set a HF_TOKEN to enable higher rate limits and faster downloads.
+12/13/2026 07:59:19 - WARNING - huggingface_hub.utils._http - Warning: You are sending unauthenticated requests to the HF Hub. Please set a HF_TOKEN to enable higher rate limits and faster downloads.
+
+
+Reconstructing (incomplete total...):   0%|          |  0.00B /   177B            [A
+
+Reconstructing (incomplete total...):   0%|          |  0.00B / 1.98kB            [A
+
+Reconstructing (incomplete total...):  84%|████████▍ | 1.98kB / 2.36kB            [A
+
+Reconstructing (incomplete total...):   6%|▌         | 2.36kB / 38.8kB            [A
+
+Reconstructing (incomplete total...):   3%|▎         | 2.36kB / 68.6kB            [A
+
+Reconstructing (incomplete total...):  57%|█████▋    | 38.8kB / 68.6kB            [A
+
+Reconstructing (incomplete total...):  57%|█████▋    | 38.8kB / 68.6kB            [A
+
+Reconstructing (incomplete total...):   0%|          | 68.6kB / 27.9MB            [A
+
+Reconstructing (incomplete total...):   0%|          | 68.6kB / 27.9MB            [A
+Fetching 9 files: 100%|██████████| 9/9 [00:00<00:00, 17.69it/s]
+
+
+Downloading bytes: ██████████| 7.36MB,   ???B/s  [A
+
+Download complete: ██████████| 7.36MB,   ???B/s  [A
+
+Reconstruction complete: 100%|██████████| 27.9MB / 27.9MB,   ???B/s               [A[compare] gpt-oss-20b-tokenization-cpu16 whole sample head in /opt/run/out/gpt-oss-20b-tokenization-cpu16/sample/warm-up-head
+[compare] gpt-oss-20b-tokenization-cpu16 whole sample base in /opt/run/out/gpt-oss-20b-tokenization-cpu16/sample/warm-up-base
+[compare] gpt-oss-20b-tokenization-cpu16 whole sample base in /opt/run/out/gpt-oss-20b-tokenization-cpu16/sample/base-1
+[compare] gpt-oss-20b-tokenization-cpu16 whole sample head in /opt/run/out/gpt-oss-20b-tokenization-cpu16/sample/head-1
+[compare] gpt-oss-20b-tokenization-cpu16 whole sample head in /opt/run/out/gpt-oss-20b-tokenization-cpu16/sample/head-2
+[compare] gpt-oss-20b-tokenization-cpu16 whole sample base in /opt/run/out/gpt-oss-20b-tokenization-cpu16/sample/base-2
+[compare] gpt-oss-20b-tokenization-cpu16 whole sample base in /opt/run/out/gpt-oss-20b-tokenization-cpu16/sample/base-3
+[compare] gpt-oss-20b-tokenization-cpu16 whole sample head in /opt/run/out/gpt-oss-20b-tokenization-cpu16/sample/head-3
+gpt-oss-20b-tokenization-cpu16: base e4048dd7cbbf, head 6d27f5fa4c9f
+CPU only: 16 map workers on CPUs 0-15
+point                   base text-tokens/s  head text-tokens/s  speedup  checks
+whole sample                   2,864,890.2       816,258,312.4  284.918  inputs ok, batch_digests ok
+gain (geometric mean over 1 of 1 points): 284.918 (+28391.8%, 1 points outside noise)
+[compare] wrote /opt/run/out/gpt-oss-20b-tokenization-cpu16/result.json
+
+Download complete: ██████████| 7.36MB,   ???B/s  
+
+Reconstruction complete: 100%|██████████| 27.9MB / 27.9MB,   ???B/s  
