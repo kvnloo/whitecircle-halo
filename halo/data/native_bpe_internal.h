@@ -31,6 +31,61 @@
 #define HALO_INTERNAL
 #endif
 
+/* Portable 128/256-bit SIMD byte-mask helpers.
+ * x86-64: SSE2 pmovmskb (128) and AVX2 vpmovmskb (256), unchanged codegen.
+ * ARM64 / ARMv7 NEON: the same GCC/Clang vector-extension kernels, with the
+ * movemask emulated bit-for-bit by halo_neon_movemask_u8(). Define
+ * HALO_NO_NEON to force the scalar fallbacks on ARM. */
+#if defined(__SSE2__) && (defined(__GNUC__) || defined(__clang__))
+#define HALO_SIMD128 1
+#define HALO_MOVEMASK16(v) ((uint32_t)__builtin_ia32_pmovmskb128((char __attribute__((vector_size(16))))(v)))
+#elif (defined(__ARM_NEON) || defined(__aarch64__)) && (defined(__GNUC__) || defined(__clang__)) && \
+    !defined(HALO_NO_NEON)
+#include <arm_neon.h>
+#define HALO_NEON 1
+#define HALO_SIMD128 1
+#define HALO_SIMD256 1
+
+/* Bit i of the result is the most significant bit of byte i: an exact
+ * equivalent of x86 _mm_movemask_epi8 / pmovmskb for any input bytes. */
+static HALO_ALWAYS_INLINE uint32_t halo_neon_movemask_u8(uint8x16_t v) {
+    static const int8_t shift[16] = {0, 1, 2, 3, 4, 5, 6, 7, 0, 1, 2, 3, 4, 5, 6, 7};
+    uint8x16_t bits = vshlq_u8(vshrq_n_u8(v, 7), vld1q_s8(shift));
+#if defined(__aarch64__)
+    return (uint32_t)vaddv_u8(vget_low_u8(bits)) | ((uint32_t)vaddv_u8(vget_high_u8(bits)) << 8);
+#else
+    uint8x8_t s = vpadd_u8(vget_low_u8(bits), vget_high_u8(bits));
+    s = vpadd_u8(s, s);
+    s = vpadd_u8(s, s);
+    return (uint32_t)vget_lane_u8(s, 0) | ((uint32_t)vget_lane_u8(s, 1) << 8);
+#endif
+}
+
+typedef uint8_t halo_neon_v16u8 __attribute__((vector_size(16)));
+typedef uint8_t halo_neon_v32u8 __attribute__((vector_size(32)));
+
+static HALO_ALWAYS_INLINE uint32_t halo_neon_movemask16(halo_neon_v16u8 v) {
+    uint8x16_t q;
+    memcpy(&q, &v, sizeof(q));
+    return halo_neon_movemask_u8(q);
+}
+
+/* A 32-byte GCC vector lowers to two q-registers on NEON. */
+static HALO_ALWAYS_INLINE uint32_t halo_neon_movemask32(halo_neon_v32u8 v) {
+    uint8x16_t lo, hi;
+    memcpy(&lo, &v, sizeof(lo));
+    memcpy(&hi, (const uint8_t*)&v + 16, sizeof(hi));
+    return halo_neon_movemask_u8(lo) | (halo_neon_movemask_u8(hi) << 16);
+}
+#define HALO_MOVEMASK16(v) halo_neon_movemask16((halo_neon_v16u8)(v))
+#define HALO_MOVEMASK32(v) halo_neon_movemask32((halo_neon_v32u8)(v))
+#endif
+
+#if defined(__AVX2__)
+#define HALO_SIMD256 1
+#define HALO_MOVEMASK32(v) ((uint32_t)__builtin_ia32_pmovmskb256((char __attribute__((vector_size(32))))(v)))
+#endif
+
 /* Tokenizer modes dynamically selected from tokenizer.json normalizer + pre_tokenizer. */
 enum {
     HALO_MODE_UNSUPPORTED = 0,
@@ -261,9 +316,19 @@ typedef struct {
     int32_t chunk_idx;
 } HaloFallbackSpan;
 
-/* Keep the memo an exact power of two. Only displaced probes need to wrap. */
+/* Keep the memo an exact power of two. Only displaced probes need to wrap.
+ * HALO_WORD_BITS sizes the shared word memo: 21 (default, "datacenter") is
+ * a 64 MB cell array; 16 ("compact", -DHALO_WORD_BITS=16) is 2 MB for
+ * memory-constrained hosts. The memo is a pure cache: token IDs are
+ * bit-identical for every size. All translation units must agree. */
+#ifndef HALO_WORD_BITS
+#define HALO_WORD_BITS 21
+#endif
+#if HALO_WORD_BITS < 10 || HALO_WORD_BITS > 24
+#error "HALO_WORD_BITS must be in [10, 24]"
+#endif
 enum {
-    WORD_BITS = 21,
+    WORD_BITS = HALO_WORD_BITS,
     WORD_CAP = 1U << WORD_BITS,
     WORD_PROBES = 15,
     WORD_BATCH = 128,
@@ -846,7 +911,7 @@ static HALO_ALWAYS_INLINE int32_t* halo_queue_word(
     return out;
 }
 
-#if defined(__AVX2__)
+#if defined(HALO_SIMD256)
 /* At most 63 boundaries in a tile. Reserve the whole tile once, then
  * consume its set bits in order. Leave long pieces to the scalar scanner. */
 static HALO_ALWAYS_INLINE int32_t* halo_queue_tile(

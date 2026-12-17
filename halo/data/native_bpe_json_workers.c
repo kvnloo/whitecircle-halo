@@ -282,7 +282,7 @@ static bool resolve_merges(MergeChunk* mc, const MergeLookup* lookups, size_t co
     return true;
 }
 
-#if defined(__SSE2__) && (defined(__GNUC__) || defined(__clang__))
+#if defined(HALO_SIMD128)
 typedef struct {
     HaloJsonBytes16 bytes;
     unsigned mask, len;
@@ -322,7 +322,7 @@ static bool read_layout(JsonReader r, PairLayout* fmt, StrBuf* scratch) {
 static HALO_ALWAYS_INLINE bool matches_separator(const Separator* sep, const char* p) {
     HaloJsonBytes16 bytes;
     memcpy(&bytes, p, 16);
-    unsigned diff = (unsigned)__builtin_ia32_pmovmskb128((HaloJsonBytes16)(bytes != sep->bytes));
+    unsigned diff = (unsigned)HALO_MOVEMASK16(bytes != sep->bytes);
     return !(diff & sep->mask);
 }
 
@@ -330,7 +330,7 @@ static HALO_ALWAYS_INLINE unsigned plain_length(const char* p) {
     HaloJsonBytes16 bytes;
     memcpy(&bytes, p, 16);
     HaloJsonBytes16 stop = (HaloJsonBytes16)((bytes == '"') | (bytes == '\\') | ((bytes & (char)0xe0) == 0));
-    return (unsigned)__builtin_ctz(0x10000U | (unsigned)__builtin_ia32_pmovmskb128(stop));
+    return (unsigned)__builtin_ctz(0x10000U | (unsigned)HALO_MOVEMASK16(stop));
 }
 
 static HALO_ALWAYS_INLINE bool read_plain_pair(JsonReader* r, const PairLayout* fmt,
@@ -368,7 +368,7 @@ HALO_INTERNAL void* halo_parse_merges_worker(void* arg) {
     size_t count = 0;
     mc->ok = true;
     jr_skip_ws(&lr);
-#if defined(__SSE2__) && (defined(__GNUC__) || defined(__clang__))
+#if defined(HALO_SIMD128)
     PairLayout fmt;
     bool regular = read_layout(lr, &fmt, &s1);
 #endif
@@ -379,7 +379,7 @@ HALO_INTERNAL void* halo_parse_merges_worker(void* arg) {
         size_t n1 = 0, n2 = 0;
         bool pair = *lr.cur == '[';
         bool has_separator = false;
-#if defined(__SSE2__) && (defined(__GNUC__) || defined(__clang__))
+#if defined(HALO_SIMD128)
         has_separator = regular && read_plain_pair(&lr, &fmt, &p1, &n1, &p2, &n2);
 #endif
         if (pair && !has_separator) {

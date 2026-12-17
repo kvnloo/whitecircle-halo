@@ -5,7 +5,7 @@
 
 #include "native_bpe_internal.h"
 
-#if defined(__AVX2__)
+#if defined(HALO_SIMD256)
 typedef uint8_t halo_sp_v32u8 __attribute__((vector_size(32)));
 typedef char halo_sp_v32i8 __attribute__((vector_size(32)));
 
@@ -13,6 +13,27 @@ typedef struct {
     uint32_t unsafe, spaces, nl, alpha, digits;
 } SpByteMasks;
 
+#if defined(HALO_NEON)
+/* One 16-byte lane of sp_classify. Two per 32-byte half, four per tile. */
+static HALO_ALWAYS_INLINE void sp_classify16(const uint8_t* s, unsigned shift, SpByteMasks* m) {
+    uint8x16_t v = vld1q_u8(s);
+    uint8x16_t unsafe = vorrq_u8(v, vorrq_u8(vceqq_u8(v, vdupq_n_u8('<')), vceqq_u8(v, vdupq_n_u8('['))));
+    uint8x16_t alpha = vcltq_u8(vsubq_u8(vorrq_u8(v, vdupq_n_u8(0x20)), vdupq_n_u8('a')), vdupq_n_u8(26));
+    uint8x16_t digits = vcltq_u8(vsubq_u8(v, vdupq_n_u8('0')), vdupq_n_u8(10));
+    m->unsafe |= halo_neon_movemask_u8(unsafe) << shift;
+    m->spaces |= halo_neon_movemask_u8(vceqq_u8(v, vdupq_n_u8(' '))) << shift;
+    m->nl |= halo_neon_movemask_u8(vceqq_u8(v, vdupq_n_u8('\n'))) << shift;
+    m->alpha |= halo_neon_movemask_u8(alpha) << shift;
+    m->digits |= halo_neon_movemask_u8(digits) << shift;
+}
+
+static HALO_ALWAYS_INLINE SpByteMasks sp_classify(const uint8_t* s) {
+    SpByteMasks m = {0, 0, 0, 0, 0};
+    sp_classify16(s, 0, &m);
+    sp_classify16(s + 16, 16, &m);
+    return m;
+}
+#else
 static HALO_ALWAYS_INLINE SpByteMasks sp_classify(const uint8_t* s) {
     halo_sp_v32u8 v;
     memcpy(&v, s, sizeof(v));
@@ -26,6 +47,7 @@ static HALO_ALWAYS_INLINE SpByteMasks sp_classify(const uint8_t* s) {
     };
 #undef SP_MASK
 }
+#endif
 
 static HALO_ALWAYS_INLINE uint64_t sp_join(uint32_t lo, uint32_t hi) {
     return lo | ((uint64_t)hi << 32);
@@ -78,6 +100,26 @@ static inline size_t sp_find_next_trigger(
             }
         }
     }
+#elif defined(HALO_NEON)
+    const int nfast = trie->has_entries ? trie->num_fast_starters : 0;
+    if (nfast >= 0 && nfast <= 3) {
+        uint8_t trig[4];
+        int nt = 0;
+        for (int i = 0; i < nfast; ++i) trig[nt++] = trie->fast_starters[i];
+        trig[nt++] = 0xE2U;
+        uint8x16_t f0 = vdupq_n_u8(trig[0]);
+        uint8x16_t f1 = vdupq_n_u8(trig[nt > 1 ? 1 : 0]);
+        uint8x16_t f2 = vdupq_n_u8(trig[nt > 2 ? 2 : 0]);
+        uint8x16_t f3 = vdupq_n_u8(trig[nt > 3 ? 3 : 0]);
+        while (pos + 16 <= len) {
+            uint8x16_t chunk = vld1q_u8(s + pos);
+            uint8x16_t m = vorrq_u8(vorrq_u8(vceqq_u8(chunk, f0), vceqq_u8(chunk, f1)),
+                                    vorrq_u8(vceqq_u8(chunk, f2), vceqq_u8(chunk, f3)));
+            uint32_t mask = halo_neon_movemask_u8(m);
+            if (HALO_UNLIKELY(mask != 0U)) return pos + (size_t)__builtin_ctz(mask);
+            pos += 16;
+        }
+    }
 #endif
     const uint8_t* starters = trie->starters;
     const bool has_t = trie->has_entries;
@@ -105,7 +147,7 @@ HALO_INTERNAL void halo_tokenize_spiece_segment(
     batch.count = 0;
 
     while (pos < len) {
-#if defined(__AVX2__)
+#if defined(HALO_SIMD256)
         if (ascii_subsplit && sc->words && len - pos >= 78) {
             bool blocked;
             uint64_t splits = sp_ascii_splits(s + pos, &blocked);

@@ -107,7 +107,7 @@ static inline int jr_hex_digit(char c) {
     return -1;
 }
 
-#if defined(__SSE2__) && (defined(__GNUC__) || defined(__clang__))
+#if defined(HALO_SIMD128)
 typedef char HaloJsonBytes16 __attribute__((vector_size(16)));
 #endif
 
@@ -115,11 +115,11 @@ static HALO_ALWAYS_INLINE void jr_skip_ws(JsonReader* r) {
     const char* p = r->cur;
     if (p < r->end && *p == '\n') {
         ++p;
-#if defined(__SSE2__) && (defined(__GNUC__) || defined(__clang__))
+#if defined(HALO_SIMD128)
         if (r->end - p >= 16) {
             HaloJsonBytes16 bytes;
             memcpy(&bytes, p, sizeof(bytes));
-            unsigned spaces = (unsigned)__builtin_ia32_pmovmskb128((HaloJsonBytes16)(bytes == ' '));
+            unsigned spaces = (unsigned)HALO_MOVEMASK16(bytes == ' ');
             p += __builtin_ctz(~spaces);
         }
 #endif
@@ -166,12 +166,12 @@ static inline bool jr_read_str_view(JsonReader* r, const char** out_p, size_t* o
     const char* start = r->cur;
     const char* p = start;
     const char* end = r->end;
-#if defined(__SSE2__) && (defined(__GNUC__) || defined(__clang__))
+#if defined(HALO_SIMD128)
     if (end - p >= 16) {
         HaloJsonBytes16 bytes;
         memcpy(&bytes, p, sizeof(bytes));
         HaloJsonBytes16 stop = (HaloJsonBytes16)((bytes == '"') | (bytes == '\\') | ((bytes & (char)0xe0) == 0));
-        unsigned hits = (unsigned)__builtin_ia32_pmovmskb128(stop);
+        unsigned hits = (unsigned)HALO_MOVEMASK16(stop);
         p += hits ? __builtin_ctz(hits) : 16;
     }
 #endif

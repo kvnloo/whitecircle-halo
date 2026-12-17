@@ -55,8 +55,12 @@ HALO_INTERNAL void* halo_alloc_aligned(size_t bytes, int32_t* mapped) {
         *mapped = 1;
         return start;
     }
-#endif
     return aligned_alloc(HALO_HUGE_PAGE, bytes);
+#else
+    /* macOS & other POSIX hosts: no size-multiple constraint, free()-compatible. */
+    void* ptr = NULL;
+    return posix_memalign(&ptr, HALO_HUGE_PAGE, bytes) == 0 ? ptr : NULL;
+#endif
 }
 
 HALO_INTERNAL void halo_bpe_free_buf(void* ptr, size_t nbytes, int32_t used_mmap) {

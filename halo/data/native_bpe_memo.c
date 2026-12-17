@@ -11,6 +11,11 @@ static inline bool cut_alphabet(const uint8_t* p, size_t n) {
     memcpy(&v, p, 16);
     Mask bad = (Mask)((((v | 32) - 'a') > 25) & (v != ' '));
     return !(__builtin_ia32_pmovmskb128(bad) & ((1U << n) - 1));
+#elif defined(HALO_NEON)
+    uint8x16_t v = vld1q_u8(p);
+    uint8x16_t letter = vcleq_u8(vsubq_u8(vorrq_u8(v, vdupq_n_u8(32)), vdupq_n_u8('a')), vdupq_n_u8(25));
+    uint8x16_t bad = vbicq_u8(vmvnq_u8(letter), vceqq_u8(v, vdupq_n_u8(' ')));
+    return !(halo_neon_movemask_u8(bad) & ((1U << n) - 1));
 #else
     for (size_t i = 0; i < n; ++i)
         if (p[i] != ' ' && (p[i] | 32U) - 'a' >= 26) return false;

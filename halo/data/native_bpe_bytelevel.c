@@ -5,14 +5,14 @@
 
 #include "native_bpe_internal.h"
 
-#if defined(__AVX2__)
+#if defined(HALO_SIMD256)
 typedef uint8_t halo_v32u8 __attribute__((vector_size(32)));
 typedef int8_t halo_v32s8 __attribute__((vector_size(32)));
 typedef char halo_v32i8 __attribute__((vector_size(32)));
 
 static inline uint64_t mask64(halo_v32u8 a, halo_v32u8 b) {
-    uint32_t lo = __builtin_ia32_pmovmskb256((halo_v32i8)a);
-    uint32_t hi = __builtin_ia32_pmovmskb256((halo_v32i8)b);
+    uint32_t lo = HALO_MOVEMASK32(a);
+    uint32_t hi = HALO_MOVEMASK32(b);
     return lo | ((uint64_t)hi << 32);
 }
 
@@ -82,7 +82,7 @@ static inline uint64_t ascii_piece_breaks(const uint8_t* p, bool contractions, b
 static inline size_t find_next_starter(
     const uint8_t* s, size_t pos, size_t len, const HaloPrefixTrie* trie
 ) {
-#if defined(__AVX2__)
+#if defined(HALO_SIMD256)
     const int nfast = trie->num_fast_starters;
     if (nfast > 0 && nfast <= 4) {
         halo_v32u8 f0 = (halo_v32u8){0} + trie->fast_starters[0];
@@ -96,7 +96,7 @@ static inline size_t find_next_starter(
             if (nfast > 1) m |= (halo_v32i8)(chunk == f1);
             if (nfast > 2) m |= (halo_v32i8)(chunk == f2);
             if (nfast > 3) m |= (halo_v32i8)(chunk == f3);
-            uint32_t mask = (uint32_t)__builtin_ia32_pmovmskb256(m);
+            uint32_t mask = HALO_MOVEMASK32(m);
             if (HALO_UNLIKELY(mask != 0U)) {
                 return pos + (size_t)__builtin_ctz(mask);
             }
@@ -131,7 +131,7 @@ static HALO_NOINLINE void tokenize_bl_o200k_tekken(
 
     while (pos < len) {
         size_t start = pos;
-#if defined(__AVX2__)
+#if defined(HALO_SIMD256)
         if (sc->words && len - pos >= 78 && s[pos] < 0x80U) {
             bool blocked;
             uint64_t splits = ascii_piece_breaks(s + pos, has_contraction, &blocked);

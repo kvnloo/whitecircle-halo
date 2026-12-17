@@ -2,13 +2,13 @@
 
 #include "native_bpe_internal.h"
 
-#if defined(__SSE2__)
+#if defined(HALO_SIMD128)
 typedef uint8_t halo_bll_v16u8 __attribute__((vector_size(16)));
 typedef char halo_bll_v16i8 __attribute__((vector_size(16)));
 #endif
 
 static inline size_t scan_alpha_run(const uint8_t* s, size_t pos, size_t len) {
-#if defined(__SSE2__)
+#if defined(HALO_SIMD128)
     const halo_bll_v16u8 v_or = {0x20,0x20,0x20,0x20,0x20,0x20,0x20,0x20,0x20,0x20,0x20,0x20,0x20,0x20,0x20,0x20};
     const halo_bll_v16u8 v_a = {'a','a','a','a','a','a','a','a','a','a','a','a','a','a','a','a'};
     const halo_bll_v16u8 v_26 = {26,26,26,26,26,26,26,26,26,26,26,26,26,26,26,26};
@@ -17,7 +17,7 @@ static inline size_t scan_alpha_run(const uint8_t* s, size_t pos, size_t len) {
         memcpy(&chunk, s + pos, 16);
         halo_bll_v16u8 diff = (chunk | v_or) - v_a;
         halo_bll_v16i8 cmp = (halo_bll_v16i8)(diff < v_26);
-        uint32_t mask = (uint32_t)__builtin_ia32_pmovmskb128(cmp);
+        uint32_t mask = HALO_MOVEMASK16(cmp);
         if (HALO_LIKELY(mask != 0xFFFFU)) {
             return pos + (size_t)__builtin_ctz(~mask);
         }

@@ -178,6 +178,33 @@ def _detect_cc() -> str | None:
     return None
 
 
+_MEMO_PROFILES = {"datacenter": 21, "compact": 16}
+
+
+@cache
+def _memo_word_bits() -> int:
+    """Word-memo size exponent: HALO_WORD_BITS wins, else HALO_MEMO_PROFILE (datacenter=21, compact=16)."""
+    raw = os.environ.get("HALO_WORD_BITS", "").strip()
+    if raw:
+        try:
+            bits = int(raw)
+        except ValueError:
+            bits = -1
+        if 10 <= bits <= 24:
+            return bits
+        logger.warning("Ignoring HALO_WORD_BITS=%r: expected an integer in [10, 24]", raw)
+    profile = os.environ.get("HALO_MEMO_PROFILE", "datacenter").strip().lower() or "datacenter"
+    if profile not in _MEMO_PROFILES:
+        logger.warning("Ignoring HALO_MEMO_PROFILE=%r: expected one of %s", profile, sorted(_MEMO_PROFILES))
+        profile = "datacenter"
+    return _MEMO_PROFILES[profile]
+
+
+@cache
+def _host_is_arm64() -> bool:
+    return platform.machine().lower() in ("arm64", "aarch64")
+
+
 @cache
 def _host_supports_avx2() -> bool:
     if platform.machine().lower() not in ("x86_64", "amd64"):
@@ -211,6 +238,8 @@ def _digest_for(headers: tuple[str, ...], units: tuple[tuple[str, str, bool], ..
         h.update(path.read_bytes())
     h.update(platform.machine().encode("utf-8"))
     h.update(b"|avx2=" + (b"1" if _host_supports_avx2() else b"0"))
+    if _memo_word_bits() != _MEMO_PROFILES["datacenter"]:
+        h.update(b"|word_bits=%d" % _memo_word_bits())
     return h.hexdigest()[:20]
 
 
@@ -642,7 +671,10 @@ def _coordinate_compile() -> None:
         with _proc_lock:
             _active_tmp_dir = build_dir
 
+        # x86-64 AVX2 hosts get -mavx2 on the vectorized units. ARM64 hosts (Linux aarch64, macOS Apple
+        # Silicon) need no flag: NEON is baseline there and the same units select their NEON paths.
         use_avx2 = _host_supports_avx2()
+        word_bits = _memo_word_bits()
         is_linux = platform.system() == "Linux"
         ld_bin = shutil.which("ld") if is_linux else None
 
@@ -662,6 +694,9 @@ def _coordinate_compile() -> None:
             ]
             if vectorized and use_avx2:
                 flags.append("-mavx2")
+            if word_bits != _MEMO_PROFILES["datacenter"] and fname.startswith(("native_bpe", "fast_c_ops")):
+                # Every unit sharing native_bpe_internal.h must agree on the HaloMemo layout.
+                flags.append(f"-DHALO_WORD_BITS={word_bits}")
             return src, obj, flags
 
         pq_specs = [_make_spec(u) for u in _PARQUET_UNITS]
@@ -814,6 +849,8 @@ def native_data_lib_info() -> dict[str, Any]:
     return {
         "available": lib is not None,
         "avx2": _host_supports_avx2(),
+        "neon": _host_is_arm64(),
+        "word_bits": _memo_word_bits(),
         "compile_seconds": _compile_seconds,
         "cache_path": _compile_path,
         "error": _compile_error,
